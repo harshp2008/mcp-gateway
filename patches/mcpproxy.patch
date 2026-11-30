@@ -59,18 +59,22 @@ index 0000000..ce8fbaf
 +func (s *Server) SetConsent(f ConsentFunc) { s.consent = f }
 diff --git a/auth/authserver/consent_test.go b/auth/authserver/consent_test.go
 new file mode 100644
-index 0000000..aebbadd
+index 0000000..652b498
 --- /dev/null
 +++ b/auth/authserver/consent_test.go
-@@ -0,0 +1,29 @@
+@@ -0,0 +1,91 @@
 +package authserver
 +
 +import (
++	"context"
 +	"net/http"
 +	"net/http/httptest"
 +	"net/url"
++	"os"
++	"path/filepath"
 +	"strings"
 +	"testing"
++	"time"
 +
 +	"github.com/hoophq/mcpproxy/config"
 +)
@@ -92,8 +96,114 @@ index 0000000..aebbadd
 +		t.Fatalf("want access_denied redirect, got %d %q", rec.Code, loc)
 +	}
 +}
++
++// Local patch: registered clients and refresh tokens survive a restart (same
++// files, new Server), the signing key is reloaded so old access tokens still
++// validate, and the refresh file never holds a token in clear.
++func TestStateSurvivesRestart(t *testing.T) {
++	dir := t.TempDir()
++	cfg := config.AuthServer{Issuer: "https://gw.example", SigningKeyFile: dir + "/k.pem",
++		ClientsFile: dir + "/clients.json", RefreshFile: dir + "/refresh.json"}
++	s1, err := New(cfg, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	s1.store.putClient(&client{ID: "c1", RedirectURIs: []string{"https://app.example/cb"}})
++	access, err := s1.signAccessToken("c1", "oauth:c1", "", "", s1.now())
++	if err != nil {
++		t.Fatal(err)
++	}
++	s1.store.putRefresh("refresh-secret-value", &refreshGrant{ClientID: "c1", Subject: "oauth:c1", Expires: s1.now().Add(time.Hour)})
++
++	raw, _ := os.ReadFile(cfg.RefreshFile)
++	if strings.Contains(string(raw), "refresh-secret-value") {
++		t.Fatal("refresh token stored in clear")
++	}
++
++	s2, err := New(cfg, nil) // the restart
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, ok := s2.store.getClient("c1"); !ok {
++		t.Fatal("client lost across restart")
++	}
++	if id, err := s2.ValidateToken(context.Background(), access); err != nil || id.Subject != "oauth:c1" {
++		t.Fatalf("old access token rejected after restart: %v", err)
++	}
++	if rg, ok := s2.store.takeRefresh("refresh-secret-value", s2.now()); !ok || rg.Subject != "oauth:c1" {
++		t.Fatal("refresh token lost across restart")
++	}
++	if _, ok := s2.store.takeRefresh("refresh-secret-value", s2.now()); ok {
++		t.Fatal("refresh token reusable (rotation broken)")
++	}
++}
++
++// Local patch: torn clients/refresh files are moved aside, never fatal.
++func TestCorruptStateFilesAreQuarantined(t *testing.T) {
++	dir := t.TempDir()
++	cfg := config.AuthServer{Issuer: "https://gw.example", SigningKeyFile: dir + "/k.pem",
++		ClientsFile: dir + "/clients.json", RefreshFile: dir + "/refresh.json"}
++	_ = os.WriteFile(cfg.ClientsFile, []byte(`{"c1":{"id":"c1"`), 0o600)
++	_ = os.WriteFile(cfg.RefreshFile, []byte(``+"\x00\x00"), 0o600)
++	if _, err := New(cfg, nil); err != nil {
++		t.Fatalf("refused to start: %v", err)
++	}
++	for _, f := range []string{cfg.ClientsFile, cfg.RefreshFile} {
++		if m, _ := filepath.Glob(f + ".corrupt-*"); len(m) != 1 {
++			t.Fatalf("%s not quarantined: %v", f, m)
++		}
++	}
++}
+diff --git a/auth/authserver/keys.go b/auth/authserver/keys.go
+index df6a43a..9f3e5b3 100644
+--- a/auth/authserver/keys.go
++++ b/auth/authserver/keys.go
+@@ -10,8 +10,11 @@ import (
+ 	"encoding/json"
+ 	"encoding/pem"
+ 	"fmt"
++	"log/slog"
+ 	"os"
+ 	"path/filepath"
++
++	"github.com/hoophq/mcpproxy/internal/atomicfile"
+ )
+ 
+ // jwk is the subset of RFC 7517 this server emits: a P-256 signing key.
+@@ -44,10 +47,19 @@ func loadOrCreateKey(path string) (*ecdsa.PrivateKey, error) {
+ 	switch {
+ 	case err == nil:
+ 		key, perr := parseECKey(pemBytes)
+-		if perr != nil {
+-			return nil, fmt.Errorf("signing key %s: %w", path, perr)
++		if perr == nil {
++			return key, nil
+ 		}
+-		return key, nil
++		// Local patch: a torn key file (power cut) used to stop the gateway
++		// from starting. Keep it aside and make a new key: issued access
++		// tokens become invalid and clients sign in again; registered
++		// clients and trust are unaffected.
++		q, qerr := atomicfile.Quarantine(path)
++		if qerr != nil {
++			return nil, fmt.Errorf("signing key %s: %w (and cannot move it aside: %v)", path, perr, qerr)
++		}
++		slog.Error("OAuth signing key is corrupt; moved aside and generated a new one (clients will sign in again)",
++			"file", path, "moved_to", q, "err", perr)
+ 	case !os.IsNotExist(err):
+ 		return nil, fmt.Errorf("read signing key %s: %w", path, err)
+ 	}
+@@ -67,7 +79,7 @@ func loadOrCreateKey(path string) (*ecdsa.PrivateKey, error) {
+ 	}
+ 	block := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+ 	// 0600: this private key is the root of trust for every token minted here.
+-	if err := os.WriteFile(path, block, 0o600); err != nil {
++	if err := atomicfile.Write(path, block, 0o600); err != nil {
+ 		return nil, fmt.Errorf("write signing key %s: %w", path, err)
+ 	}
+ 	return key, nil
 diff --git a/auth/authserver/server.go b/auth/authserver/server.go
-index 4d868cc..1240e8e 100644
+index 4d868cc..08c6de7 100644
 --- a/auth/authserver/server.go
 +++ b/auth/authserver/server.go
 @@ -64,6 +64,10 @@ type Server struct {
@@ -107,17 +217,21 @@ index 4d868cc..1240e8e 100644
  	// now is the clock, swappable in tests.
  	now func() time.Time
  }
-@@ -109,6 +113,9 @@ func New(cfg config.AuthServer, upstream UpstreamFederator) (*Server, error) {
+@@ -109,6 +113,13 @@ func New(cfg config.AuthServer, upstream UpstreamFederator) (*Server, error) {
  		log:      slog.Default().With("component", "authserver"),
  		now:      time.Now,
  	}
++	s.store.log = s.log
 +	if cfg.ClientsFile != "" {
 +		s.store.loadClients(cfg.ClientsFile)
++	}
++	if cfg.RefreshFile != "" {
++		s.store.loadRefresh(cfg.RefreshFile, s.now())
 +	}
  	if cfg.SigningKeyFile == "" {
  		s.log.Warn("auth server signing key is ephemeral; set signing_key_file to survive restarts")
  	}
-@@ -224,7 +231,10 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
+@@ -224,7 +235,10 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
  		Name:         req.ClientName,
  		IssuedAt:     now,
  	}
@@ -130,7 +244,7 @@ index 4d868cc..1240e8e 100644
  
  	writeJSON(w, http.StatusCreated, registrationResponse{
 diff --git a/auth/authserver/server_test.go b/auth/authserver/server_test.go
-index 8881bcb..2290ba2 100644
+index 8881bcb..8939d73 100644
 --- a/auth/authserver/server_test.go
 +++ b/auth/authserver/server_test.go
 @@ -52,6 +52,10 @@ func newHarness(t *testing.T, upstream UpstreamFederator) *testHarness {
@@ -182,21 +296,61 @@ index 8881bcb..2290ba2 100644
  	}
  
  	if _, err := h.srv.Resolver(httptest.NewRequest(http.MethodPost, "/mcp", nil)); err == nil {
+@@ -767,13 +769,26 @@ func TestSigningKeyIsPersistedAndReused(t *testing.T) {
+ 	}
+ }
+ 
+-func TestSigningKeyRejectsGarbage(t *testing.T) {
+-	path := filepath.Join(t.TempDir(), "bad.pem")
++// Local patch: a corrupt signing key (torn by a power cut) is moved aside and
++// replaced instead of stopping the gateway; the bad file is kept.
++func TestSigningKeyGarbageIsQuarantined(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "bad.pem")
+ 	if err := os.WriteFile(path, []byte("this is not a PEM file"), 0o600); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	if _, err := New(config.AuthServer{Issuer: "https://gw.example", SigningKeyFile: path}, nil); err == nil {
+-		t.Fatal("New accepted an unparseable signing key file")
++	s, err := New(config.AuthServer{Issuer: "https://gw.example", SigningKeyFile: path}, nil)
++	if err != nil {
++		t.Fatalf("New refused to start over a corrupt key: %v", err)
++	}
++	if s.key == nil {
++		t.Fatal("no key")
++	}
++	if b, _ := os.ReadFile(path); !strings.Contains(string(b), "PRIVATE KEY") {
++		t.Fatal("no new key written")
++	}
++	if m, _ := filepath.Glob(path + ".corrupt-*"); len(m) != 1 {
++		t.Fatalf("garbage not kept aside: %v", m)
+ 	}
+ }
+ 
 diff --git a/auth/authserver/store.go b/auth/authserver/store.go
-index 5810490..b91e446 100644
+index 5810490..93f2bbc 100644
 --- a/auth/authserver/store.go
 +++ b/auth/authserver/store.go
-@@ -3,7 +3,9 @@ package authserver
+@@ -2,12 +2,18 @@ package authserver
+ 
  import (
  	"crypto/rand"
++	"crypto/sha256"
  	"encoding/base64"
++	"encoding/hex"
 +	"encoding/json"
  	"fmt"
++	"log/slog"
 +	"os"
  	"sync"
  	"time"
  
-@@ -23,10 +25,10 @@ const grantTTL = 15 * time.Minute
+ 	"github.com/hoophq/mcpproxy/auth/outbound"
++	"github.com/hoophq/mcpproxy/internal/atomicfile"
+ )
+ 
+ // codeTTL bounds how long an authorization code stays redeemable. RFC 6749
+@@ -23,10 +29,10 @@ const grantTTL = 15 * time.Minute
  // secret: MCP clients are native and CLI apps that cannot keep one, so PKCE
  // is mandatory here.
  type client struct {
@@ -211,12 +365,33 @@ index 5810490..b91e446 100644
  }
  
  // allowsRedirect reports whether uri was registered. The exact string match
-@@ -90,6 +92,39 @@ type store struct {
+@@ -65,12 +71,12 @@ type grant struct {
+ // refreshGrant is what a refresh token stands for. Refresh tokens are opaque
+ // random strings rather than JWTs, so revoking one deletes a map entry.
+ type refreshGrant struct {
+-	ClientID string
+-	Subject  string
+-	Email    string
+-	Scope    string
+-	Claims   map[string]any
+-	Expires  time.Time
++	ClientID string         `json:"client_id"`
++	Subject  string         `json:"subject"`
++	Email    string         `json:"email,omitempty"`
++	Scope    string         `json:"scope,omitempty"`
++	Claims   map[string]any `json:"claims,omitempty"`
++	Expires  time.Time      `json:"expires"`
+ }
+ 
+ // store holds every mutable piece of authorization state in memory. That
+@@ -90,6 +96,104 @@ type store struct {
  	codes    map[string]*grant
  	refresh  map[string]*refreshGrant
  	upstream map[string]*outbound.Token // subject -> upstream tokens
 +
 +	clientsFile string // local patch: persisted DCR clients
++	refreshFile string // local patch: persisted refresh grants (keyed by token hash)
++	log         *slog.Logger
 +}
 +
 +const maxClients = 50
@@ -225,11 +400,22 @@ index 5810490..b91e446 100644
 +	s.clientsFile = path
 +	b, err := os.ReadFile(path)
 +	if err != nil {
++		if !os.IsNotExist(err) {
++			s.logger().Error("cannot read OAuth clients file; starting with no registered clients", "file", path, "err", err)
++		}
 +		return
 +	}
 +	var m map[string]*client
-+	if json.Unmarshal(b, &m) == nil {
-+		for k, v := range m {
++	if err := json.Unmarshal(b, &m); err != nil {
++		// Local patch: a torn file (power cut) used to be ignored silently
++		// and then overwritten. Keep it aside and say so; clients simply
++		// register again (DCR) or are re-fetched (CIMD).
++		q, _ := atomicfile.Quarantine(path)
++		s.logger().Error("OAuth clients file is corrupt; moved aside, clients will register again", "file", path, "moved_to", q, "err", err)
++		return
++	}
++	for k, v := range m {
++		if v != nil {
 +			s.clients[k] = v
 +		}
 +	}
@@ -244,14 +430,66 @@ index 5810490..b91e446 100644
 +	if err != nil {
 +		return
 +	}
-+	tmp := s.clientsFile + ".tmp"
-+	if os.WriteFile(tmp, b, 0o600) == nil {
-+		_ = os.Rename(tmp, s.clientsFile)
++	if err := atomicfile.Write(s.clientsFile, b, 0o600); err != nil {
++		s.logger().Error("saving OAuth clients file", "file", s.clientsFile, "err", err)
++	}
++}
++
++func (s *store) logger() *slog.Logger {
++	if s.log != nil {
++		return s.log
++	}
++	return slog.Default()
++}
++
++// refreshKey is what the refresh file stores instead of the token itself, so
++// the file alone cannot be used to mint access tokens.
++func refreshKey(token string) string {
++	sum := sha256.Sum256([]byte(token))
++	return "sha256:" + hex.EncodeToString(sum[:])
++}
++
++// loadRefresh restores refresh grants persisted before a restart (local
++// patch: they used to live in memory only, so every restart logged every
++// OAuth client out once its access token expired).
++func (s *store) loadRefresh(path string, now time.Time) {
++	s.refreshFile = path
++	b, err := os.ReadFile(path)
++	if err != nil {
++		if !os.IsNotExist(err) {
++			s.logger().Error("cannot read refresh token file; clients will sign in again", "file", path, "err", err)
++		}
++		return
++	}
++	var m map[string]*refreshGrant
++	if err := json.Unmarshal(b, &m); err != nil {
++		q, _ := atomicfile.Quarantine(path)
++		s.logger().Error("refresh token file is corrupt; moved aside, clients will sign in again", "file", path, "moved_to", q, "err", err)
++		return
++	}
++	for k, v := range m {
++		if v != nil && now.Before(v.Expires) {
++			s.refresh[k] = v
++		}
++	}
++}
++
++// saveRefreshLocked persists refresh grants; caller holds s.mu.
++func (s *store) saveRefreshLocked() {
++	if s.refreshFile == "" {
++		return
++	}
++	b, err := json.Marshal(s.refresh)
++	if err != nil {
++		return
++	}
++	if err := atomicfile.Write(s.refreshFile, b, 0o600); err != nil {
++		s.logger().Error("saving refresh token file", "file", s.refreshFile, "err", err)
 +	}
  }
  
  func newStore() *store {
-@@ -102,10 +137,15 @@ func newStore() *store {
+@@ -102,10 +206,15 @@ func newStore() *store {
  	}
  }
  
@@ -268,6 +506,49 @@ index 5810490..b91e446 100644
  }
  
  func (s *store) getClient(id string) (*client, bool) {
+@@ -167,7 +276,8 @@ func (s *store) takeCode(code string, now time.Time) (*grant, bool) {
+ func (s *store) putRefresh(token string, rg *refreshGrant) {
+ 	s.mu.Lock()
+ 	defer s.mu.Unlock()
+-	s.refresh[token] = rg
++	s.refresh[refreshKey(token)] = rg
++	s.saveRefreshLocked()
+ }
+ 
+ // takeRefresh consumes a refresh token. Refresh tokens rotate: the caller
+@@ -175,11 +285,13 @@ func (s *store) putRefresh(token string, rg *refreshGrant) {
+ func (s *store) takeRefresh(token string, now time.Time) (*refreshGrant, bool) {
+ 	s.mu.Lock()
+ 	defer s.mu.Unlock()
+-	rg, ok := s.refresh[token]
++	key := refreshKey(token)
++	rg, ok := s.refresh[key]
+ 	if !ok {
+ 		return nil, false
+ 	}
+-	delete(s.refresh, token)
++	delete(s.refresh, key)
++	s.saveRefreshLocked()
+ 	if now.After(rg.Expires) {
+ 		return nil, false
+ 	}
+@@ -216,11 +328,16 @@ func (s *store) sweep(now time.Time) {
+ 			delete(s.codes, code)
+ 		}
+ 	}
++	dropped := false
+ 	for tok, rg := range s.refresh {
+ 		if now.After(rg.Expires) {
+ 			delete(s.refresh, tok)
++			dropped = true
+ 		}
+ 	}
++	if dropped {
++		s.saveRefreshLocked()
++	}
+ }
+ 
+ // randomToken returns n bytes of cryptographic randomness as base64url. It is
 diff --git a/auth/inbound/inbound.go b/auth/inbound/inbound.go
 index aa5bee8..2400e13 100644
 --- a/auth/inbound/inbound.go
@@ -765,15 +1046,16 @@ index 0000000..fc64169
 +}
 diff --git a/checks/sessiongate.go b/checks/sessiongate.go
 new file mode 100644
-index 0000000..7e06181
+index 0000000..f5a46fc
 --- /dev/null
 +++ b/checks/sessiongate.go
-@@ -0,0 +1,201 @@
+@@ -0,0 +1,207 @@
 +package checks
 +
 +import (
 +	"context"
 +	"encoding/json"
++	"log/slog"
 +	"os"
 +	"strings"
 +	"sync"
@@ -881,10 +1163,15 @@ index 0000000..7e06181
 +		t.mod, t.size = fi.ModTime(), fi.Size()
 +		b, err := os.ReadFile(t.path)
 +		if err != nil {
++			slog.Error("cannot read trust file; nobody is trusted until it is fixed", "file", t.path, "err", err)
 +			return false
 +		}
 +		var raw map[string]trustEntry
-+		if json.Unmarshal(b, &raw) != nil {
++		if err := json.Unmarshal(b, &raw); err != nil {
++			// Fail closed (nobody trusted, every session asks again), but
++			// say so once per file version: a torn file is otherwise
++			// invisible. `mcp-gateway doctor` names the fix.
++			slog.Error("trust file is corrupt; nobody is trusted until it is fixed (run: mcp-gateway doctor)", "file", t.path, "err", err)
 +			return false
 +		}
 +		for k, v := range raw {
@@ -970,6 +1257,197 @@ index 0000000..7e06181
 +	}
 +	return n
 +}
+diff --git a/cmd/mcpproxyd/check.go b/cmd/mcpproxyd/check.go
+new file mode 100644
+index 0000000..2f81486
+--- /dev/null
++++ b/cmd/mcpproxyd/check.go
+@@ -0,0 +1,185 @@
++package main
++
++// Local patch: offline checks used by `mcp-gateway doctor` and by systemd.
++// They read only; nothing here changes a file.
++
++import (
++	"bufio"
++	"crypto/x509"
++	"encoding/json"
++	"encoding/pem"
++	"fmt"
++	"os"
++	"sort"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/hoophq/mcpproxy/backend"
++	"github.com/hoophq/mcpproxy/config"
++	"github.com/hoophq/mcpproxy/gateway"
++)
++
++// loadEnvFile applies KEY=VALUE lines (systemd EnvironmentFile syntax subset:
++// comments, blank lines, optional double or single quotes). Values from the
++// file win, so a gateway.env repaired by ExecStartPre is what this process
++// uses even though systemd read the old one.
++func loadEnvFile(path string) error {
++	f, err := os.Open(path)
++	if err != nil {
++		return err
++	}
++	defer f.Close()
++	sc := bufio.NewScanner(f)
++	for sc.Scan() {
++		line := strings.TrimSpace(sc.Text())
++		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
++			continue
++		}
++		k, v, ok := strings.Cut(line, "=")
++		if !ok {
++			continue
++		}
++		k = strings.TrimSpace(k)
++		v = strings.TrimSpace(v)
++		if len(v) >= 2 && (v[0] == '"' && v[len(v)-1] == '"' || v[0] == '\'' && v[len(v)-1] == '\'') {
++			v = v[1 : len(v)-1]
++		}
++		_ = os.Setenv(k, v)
++	}
++	return sc.Err()
++}
++
++type checkResult struct {
++	Name   string `json:"name"`
++	OK     bool   `json:"ok"`
++	Detail string `json:"detail,omitempty"`
++}
++
++// runCheck validates the config and every state file it names.
++func runCheck(cfgPath string) []checkResult {
++	var out []checkResult
++	add := func(name string, err error, okDetail string) {
++		r := checkResult{Name: name, OK: err == nil, Detail: okDetail}
++		if err != nil {
++			r.Detail = err.Error()
++		}
++		out = append(out, r)
++	}
++	cfg, err := config.Load(cfgPath)
++	add("config "+cfgPath, err, fmt.Sprintf("%d backends", lenBackends(cfg)))
++	if err != nil {
++		return out
++	}
++	jsonFile := func(label, path string) {
++		if path == "" {
++			return
++		}
++		b, err := os.ReadFile(path)
++		if os.IsNotExist(err) {
++			add(label+" "+path, nil, "not created yet")
++			return
++		}
++		if err == nil {
++			var v any
++			err = json.Unmarshal(b, &v)
++		}
++		add(label+" "+path, err, "readable")
++	}
++	if a := cfg.AuthServer; a != nil {
++		if a.SigningKeyFile != "" {
++			b, err := os.ReadFile(a.SigningKeyFile)
++			if err == nil {
++				blk, _ := pem.Decode(b)
++				if blk == nil {
++					err = fmt.Errorf("not a PEM file")
++				} else if _, perr := x509.ParsePKCS8PrivateKey(blk.Bytes); perr != nil {
++					if _, perr2 := x509.ParseECPrivateKey(blk.Bytes); perr2 != nil {
++						err = fmt.Errorf("PEM does not hold an EC private key: %v", perr)
++					}
++				}
++			}
++			if os.IsNotExist(err) {
++				add("signing key "+a.SigningKeyFile, nil, "not created yet")
++			} else {
++				add("signing key "+a.SigningKeyFile, err, "readable")
++			}
++		}
++		jsonFile("oauth clients", a.ClientsFile)
++		jsonFile("refresh tokens", a.RefreshFile)
++	}
++	jsonFile("trust list", cfg.Policy.SessionTrustFile)
++	if cfg.WALDir != "" {
++		fi, err := os.Stat(cfg.WALDir)
++		if err == nil && !fi.IsDir() {
++			err = fmt.Errorf("exists but is not a directory")
++		}
++		if os.IsNotExist(err) {
++			err = nil
++		}
++		add("session log dir "+cfg.WALDir, err, "ok")
++	}
++	return out
++}
++
++func lenBackends(c *config.Config) int {
++	if c == nil {
++		return 0
++	}
++	return len(c.Backends)
++}
++
++type probeResult struct {
++	Name     string   `json:"name"`
++	Kind     string   `json:"kind"`
++	Optional bool     `json:"optional,omitempty"`
++	OK       bool     `json:"ok"`
++	Reason   string   `json:"reason,omitempty"`
++	Stderr   []string `json:"stderr,omitempty"`
++	Hint     string   `json:"hint,omitempty"`
++	Millis   int64    `json:"ms"`
++}
++
++// runProbe spawns every backend (or checks every device) once, in parallel,
++// with the configured timeout, and reports what happened.
++func runProbe(cfgPath string) ([]probeResult, error) {
++	cfg, err := config.Load(cfgPath)
++	if err != nil {
++		return nil, err
++	}
++	factories := map[string]backend.Factory{}
++	for name, b := range cfg.Backends {
++		factories[name] = backend.NewFactory(name, b, nil)
++	}
++	gw, err := gateway.New(gateway.Options{
++		Backends: factories, Specs: gatewaySpecs(cfg), Logger: quietLogger(),
++		BackendTimeout: cfg.Resilience.BackendTimeout, AllowNoBackends: true,
++	})
++	if err != nil {
++		return nil, err
++	}
++	defer gw.Close()
++	var mu sync.Mutex
++	var out []probeResult
++	var wg sync.WaitGroup
++	for name, b := range cfg.Backends {
++		wg.Add(1)
++		go func(name string, b config.Backend) {
++			defer wg.Done()
++			start := time.Now()
++			reason, tail, err := gw.Probe(name)
++			kind := "local"
++			if b.Kind == config.BackendKindDevice {
++				kind = "device"
++			}
++			r := probeResult{Name: name, Kind: kind, Optional: b.Optional, OK: err == nil, Reason: reason,
++				Stderr: tail, Hint: b.Hint, Millis: time.Since(start).Milliseconds()}
++			mu.Lock()
++			out = append(out, r)
++			mu.Unlock()
++		}(name, b)
++	}
++	wg.Wait()
++	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
++	return out, nil
++}
 diff --git a/cmd/mcpproxyd/consent.go b/cmd/mcpproxyd/consent.go
 new file mode 100644
 index 0000000..c3dc663
@@ -1040,10 +1518,10 @@ index 0000000..c3dc663
 +}
 diff --git a/cmd/mcpproxyd/health.go b/cmd/mcpproxyd/health.go
 new file mode 100644
-index 0000000..f09547d
+index 0000000..350b333
 --- /dev/null
 +++ b/cmd/mcpproxyd/health.go
-@@ -0,0 +1,150 @@
+@@ -0,0 +1,154 @@
 +package main
 +
 +// Local patch: tell the owner, on the machine, when a backend goes down or
@@ -1054,6 +1532,7 @@ index 0000000..f09547d
 +import (
 +	"context"
 +	"encoding/json"
++	"io"
 +	"log/slog"
 +	"os"
 +	"os/exec"
@@ -1194,6 +1673,9 @@ index 0000000..f09547d
 +	return *p
 +}
 +
++func quietLogger() *slog.Logger {
++	return slog.New(slog.NewTextHandler(io.Discard, nil))
++}
 diff --git a/cmd/mcpproxyd/health_test.go b/cmd/mcpproxyd/health_test.go
 new file mode 100644
 index 0000000..076dafc
@@ -1380,7 +1862,7 @@ index 0000000..41e1cf6
 +}
 diff --git a/cmd/mcpproxyd/icon.go b/cmd/mcpproxyd/icon.go
 new file mode 100644
-index 0000000..c3e3dc4
+index 0000000..5e828b8
 --- /dev/null
 +++ b/cmd/mcpproxyd/icon.go
 @@ -0,0 +1,101 @@
@@ -1467,8 +1949,8 @@ index 0000000..c3e3dc4
 +			}
 +		}
 +	}
-+	rect(30, 32, 98, 82, white) // lid
-+	rect(36, 38, 92, 76, bg)    // screen
++	rect(30, 32, 98, 82, white)  // lid
++	rect(36, 38, 92, 76, bg)     // screen
 +	rect(18, 88, 110, 98, white) // base
 +	var buf bytes.Buffer
 +	_ = png.Encode(&buf, img)
@@ -1486,7 +1968,7 @@ index 0000000..c3e3dc4
 +	mux.HandleFunc("/favicon.ico", h)
 +}
 diff --git a/cmd/mcpproxyd/main.go b/cmd/mcpproxyd/main.go
-index 75f897e..5c7249b 100644
+index 75f897e..47227f0 100644
 --- a/cmd/mcpproxyd/main.go
 +++ b/cmd/mcpproxyd/main.go
 @@ -9,6 +9,7 @@ package main
@@ -1497,7 +1979,78 @@ index 75f897e..5c7249b 100644
  	"errors"
  	"flag"
  	"fmt"
-@@ -132,8 +133,14 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -29,6 +30,7 @@ import (
+ 	"github.com/hoophq/mcpproxy/config"
+ 	"github.com/hoophq/mcpproxy/gateway"
+ 	"github.com/hoophq/mcpproxy/inspect"
++	"github.com/hoophq/mcpproxy/internal/atomicfile"
+ 	"github.com/hoophq/mcpproxy/optimizer"
+ 	"github.com/hoophq/mcpproxy/telemetry"
+ 	"github.com/hoophq/mcpproxy/wal"
+@@ -42,12 +44,39 @@ func main() {
+ 	cfgPath := flag.String("config", "config.yaml", "path to YAML config")
+ 	debug := flag.Bool("debug", false, "debug logging")
+ 	showVersion := flag.Bool("version", false, "print version and exit")
++	envFile := flag.String("env-file", "", "load KEY=VALUE lines from this file before reading the config (local patch)")
++	check := flag.Bool("check", false, "validate the config and its state files, print JSON, exit (local patch)")
++	probe := flag.Bool("probe", false, "start every backend once, print JSON results, exit (local patch)")
+ 	flag.Parse()
+ 
+ 	if *showVersion {
+ 		fmt.Println("mcpproxyd", version)
+ 		return
+ 	}
++	if *envFile != "" {
++		if err := loadEnvFile(*envFile); err != nil {
++			fmt.Fprintln(os.Stderr, "mcpproxyd: env file:", err)
++		}
++	}
++	if *check {
++		res := runCheck(*cfgPath)
++		_ = json.NewEncoder(os.Stdout).Encode(res)
++		for _, r := range res {
++			if !r.OK {
++				os.Exit(1)
++			}
++		}
++		return
++	}
++	if *probe {
++		res, err := runProbe(*cfgPath)
++		if err != nil {
++			fmt.Fprintln(os.Stderr, "mcpproxyd: probe:", err)
++			os.Exit(2)
++		}
++		_ = json.NewEncoder(os.Stdout).Encode(res)
++		return
++	}
+ 
+ 	lvl := slog.LevelInfo
+ 	if *debug {
+@@ -74,11 +103,20 @@ func run(cfgPath string, log *slog.Logger) error {
+ 	// ---- audit sinks --------------------------------------------------
+ 	sinks := audit.MultiSink{newLogSink(log)}
+ 	if cfg.WALDir != "" {
++		// Local patch: session recording must never stop the gateway from
++		// starting. An unusable wal_dir is moved aside and recreated; if
++		// that fails too, the gateway runs without recording and says so.
+ 		w, err := wal.New(cfg.WALDir)
+ 		if err != nil {
+-			return fmt.Errorf("wal: %w", err)
++			q, qerr := atomicfile.Quarantine(cfg.WALDir)
++			log.Error("session log dir unusable; moved aside", "dir", cfg.WALDir, "moved_to", q, "err", err, "move_err", qerr)
++			w, err = wal.New(cfg.WALDir)
++		}
++		if err != nil {
++			log.Error("session recording disabled", "dir", cfg.WALDir, "err", err)
++		} else {
++			sinks = append(sinks, w)
+ 		}
+-		sinks = append(sinks, w)
+ 	}
+ 	var sink audit.Sink = sinks
+ 
+@@ -132,8 +170,14 @@ func run(cfgPath string, log *slog.Logger) error {
  
  	// ---- approvals -------------------------------------------------------
  	heldStore := approval.New(cfg.Approvals.Timeout, sink)
@@ -1512,7 +2065,7 @@ index 75f897e..5c7249b 100644
  	hooks := inspect.Hooks{} // standalone: guardrails/redaction via future plugins
  	pipeline := checks.Assemble(cfg.Policy, hooks, sink, true)
  	if cfg.Optimizer != nil && cfg.Optimizer.TopK > 0 {
-@@ -141,14 +148,23 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -141,14 +185,24 @@ func run(cfgPath string, log *slog.Logger) error {
  	}
  
  	// ---- gateway ----------------------------------------------------------
@@ -1534,10 +2087,11 @@ index 75f897e..5c7249b 100644
 +		CatalogDir:          cfg.Resilience.CatalogDir,
 +		OnHealthChange:      notifier.hook,
 +		ProbeOnStart:        boolOr(cfg.Resilience.ProbeOnStart, true),
++		AllowNoBackends:     cfg.Pairing != nil,
  	})
  	if err != nil {
  		return err
-@@ -158,8 +174,9 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -158,8 +212,9 @@ func run(cfgPath string, log *slog.Logger) error {
  	// ---- HTTP mux -----------------------------------------------------------
  	mux := http.NewServeMux()
  	mux.Handle("/mcp", gw.Handler())
@@ -1549,7 +2103,7 @@ index 75f897e..5c7249b 100644
  	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
  		w.WriteHeader(http.StatusOK)
  		_, _ = w.Write([]byte("ok"))
-@@ -173,6 +190,11 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -173,6 +228,11 @@ func run(cfgPath string, log *slog.Logger) error {
  		mux.Handle("/token", authSrv.Routes())
  		mux.Handle("/register", authSrv.Routes())
  		mux.Handle("/callback", authSrv.Routes())
@@ -1561,7 +2115,7 @@ index 75f897e..5c7249b 100644
  	} else if cfg.Inbound.Mode == "oidc" {
  		// Serve RFC 9728 protected-resource metadata pointing at the
  		// external issuer, so MCP clients can discover where to
-@@ -209,11 +231,25 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -209,11 +269,25 @@ func run(cfgPath string, log *slog.Logger) error {
  // own tokens; otherwise the configured inbound mode decides.
  func buildResolver(cfg *config.Config, authSrv *authserver.Server) (gateway.IdentityResolver, error) {
  	if authSrv != nil {
@@ -1587,8 +2141,32 @@ index 75f897e..5c7249b 100644
  			return authSrv.ValidateToken(r.Context(), tok)
  		}, nil
  	}
+@@ -252,7 +326,22 @@ func buildOutboundDeps(cfg *config.Config, authSrv *authserver.Server, log *slog
+ 	}
+ 	store, err := outbound.NewFileStore(stateDir+"/tokens.enc", stateDir+"/tokens.key")
+ 	if err != nil {
+-		return outbound.Deps{}, err
++		// Local patch: a torn token store must not stop the gateway. Move it
++		// (and, if needed, its key) aside; backends using outbound OAuth
++		// will ask to authorize again.
++		for _, f := range []string{stateDir + "/tokens.enc", stateDir + "/tokens.key"} {
++			if _, serr := os.Stat(f); serr != nil {
++				continue
++			}
++			q, _ := atomicfile.Quarantine(f)
++			log.Error("outbound token store unreadable; moved aside", "file", f, "moved_to", q, "err", err)
++			if store, err = outbound.NewFileStore(stateDir+"/tokens.enc", stateDir+"/tokens.key"); err == nil {
++				break
++			}
++		}
++		if err != nil {
++			return outbound.Deps{}, err
++		}
+ 	}
+ 	deps := outbound.Deps{
+ 		Store:      store,
 diff --git a/config/config.go b/config/config.go
-index 421ef69..27419b0 100644
+index 421ef69..60de623 100644
 --- a/config/config.go
 +++ b/config/config.go
 @@ -39,6 +39,60 @@ type Config struct {
@@ -1716,17 +2294,21 @@ index 421ef69..27419b0 100644
  	// BlockSampling / BlockElicitation gate server-initiated requests.
  	// Default true (deny). nil means unset and resolves to true.
  	BlockSampling    *bool `yaml:"block_sampling,omitempty"`
-@@ -156,6 +253,9 @@ type AuthServer struct {
+@@ -156,6 +253,13 @@ type AuthServer struct {
  	SigningKeyFile string `yaml:"signing_key_file,omitempty"`
  	// AccessTokenTTL default 1h.
  	AccessTokenTTL time.Duration `yaml:"access_token_ttl,omitempty"`
 +	// ClientsFile (local patch) persists dynamically registered clients so
 +	// their client_ids survive restarts.
 +	ClientsFile string `yaml:"clients_file,omitempty"`
++	// RefreshFile (local patch) persists refresh grants (keyed by a hash of
++	// the token, never the token) so OAuth clients stay signed in across
++	// restarts.
++	RefreshFile string `yaml:"refresh_file,omitempty"`
  }
  
  // Optimizer configures semantic tool filtering.
-@@ -168,6 +268,13 @@ type Optimizer struct {
+@@ -168,6 +272,13 @@ type Optimizer struct {
  	Purpose string `yaml:"purpose,omitempty"`
  }
  
@@ -1740,7 +2322,17 @@ index 421ef69..27419b0 100644
  // Load reads and validates a YAML config, expanding ${ENV} references in
  // string values.
  func Load(path string) (*Config, error) {
-@@ -207,6 +314,17 @@ func (c *Config) Validate() error {
+@@ -191,7 +302,8 @@ func (c *Config) Validate() error {
+ 	if c.Listen == "" {
+ 		c.Listen = "127.0.0.1:8000"
+ 	}
+-	if len(c.Backends) == 0 {
++	if len(c.Backends) == 0 && c.Pairing == nil {
++		// Local patch: a hub may start before its first device is paired.
+ 		return fmt.Errorf("at least one backend is required")
+ 	}
+ 	for name, b := range c.Backends {
+@@ -207,6 +319,17 @@ func (c *Config) Validate() error {
  		default:
  			return fmt.Errorf("backend %q: unknown transport %q", name, b.Transport)
  		}
@@ -1758,7 +2350,7 @@ index 421ef69..27419b0 100644
  	}
  	switch c.Inbound.Mode {
  	case "", "anonymous", "local", "static", "oidc", "github", "awssts":
-@@ -216,7 +334,7 @@ func (c *Config) Validate() error {
+@@ -216,7 +339,7 @@ func (c *Config) Validate() error {
  	if c.Inbound.Mode == "oidc" && c.Inbound.Issuer == "" {
  		return fmt.Errorf("inbound oidc requires issuer")
  	}
@@ -2660,7 +3252,7 @@ index 0000000..0d79632
 +	}
 +}
 diff --git a/gateway/gateway.go b/gateway/gateway.go
-index dd4228f..5f9b4b7 100644
+index dd4228f..265ff89 100644
 --- a/gateway/gateway.go
 +++ b/gateway/gateway.go
 @@ -15,6 +15,7 @@ import (
@@ -2671,7 +3263,7 @@ index dd4228f..5f9b4b7 100644
  	"github.com/hoophq/mcpproxy/inspect"
  	"github.com/hoophq/mcpproxy/session"
  )
-@@ -45,6 +46,25 @@ type Options struct {
+@@ -45,6 +46,29 @@ type Options struct {
  	// Observer receives per-message timing/decision telemetry. Optional.
  	Observer Observer
  	Logger   *slog.Logger
@@ -2694,10 +3286,14 @@ index dd4228f..5f9b4b7 100644
 +	OnHealthChange HealthHook
 +	// ProbeOnStart checks every backend once in the background at startup.
 +	ProbeOnStart bool
++	// AllowNoBackends lets a gateway start with zero backends (a hub
++	// before its first device is paired). It still answers initialize and
++	// lists gateway_status.
++	AllowNoBackends bool
  }
  
  // Observer is the telemetry seam: one call per gateway-processed message.
-@@ -77,6 +97,9 @@ type Gateway struct {
+@@ -77,11 +101,14 @@ type Gateway struct {
  	mu     sync.Mutex
  	sess   map[string]*conn
  	closed bool
@@ -2707,7 +3303,13 @@ index dd4228f..5f9b4b7 100644
  }
  
  // New builds a Gateway.
-@@ -96,18 +119,77 @@ func New(opts Options) (*Gateway, error) {
+ func New(opts Options) (*Gateway, error) {
+-	if len(opts.Backends) == 0 {
++	if len(opts.Backends) == 0 && !opts.AllowNoBackends {
+ 		return nil, fmt.Errorf("gateway requires at least one backend")
+ 	}
+ 	if opts.Sink == nil {
+@@ -96,18 +123,87 @@ func New(opts Options) (*Gateway, error) {
  	if opts.RequestTimeout == 0 {
  		opts.RequestTimeout = 5 * time.Minute
  	}
@@ -2751,6 +3353,16 @@ index dd4228f..5f9b4b7 100644
  
 -// aggregated reports whether tool-prefix aggregation is active.
 -func (g *Gateway) aggregated() bool { return len(g.opts.Backends) > 1 }
++// Probe checks one backend outside any session (spawn + initialize, or the
++// device health URL) and reports why it failed (local patch; used by
++// `mcpproxyd -probe` for `mcp-gateway doctor`).
++func (g *Gateway) Probe(name string) (reason string, stderr []string, err error) {
++	if _, ok := g.opts.Backends[name]; !ok {
++		return "no such backend", nil, fmt.Errorf("no such backend %q", name)
++	}
++	return g.probe(name)
++}
++
 +// spec returns the resilience metadata of a backend (zero value if none).
 +func (g *Gateway) spec(name string) BackendSpec { return g.opts.Specs[name] }
 +
@@ -2758,7 +3370,7 @@ index dd4228f..5f9b4b7 100644
 +// a single device still prefixes, so the device's own gateway_status never
 +// collides with the hub's.
 +func (g *Gateway) aggregated() bool {
-+	if len(g.opts.Backends) > 1 {
++	if len(g.opts.Backends) != 1 {
 +		return true
 +	}
 +	for name := range g.opts.Backends {
@@ -2787,7 +3399,7 @@ index dd4228f..5f9b4b7 100644
  
  func newSessionID() string {
  	b := make([]byte, 16)
-@@ -145,6 +227,7 @@ func (g *Gateway) Close() {
+@@ -145,6 +241,7 @@ func (g *Gateway) Close() {
  		return
  	}
  	g.closed = true
@@ -2795,7 +3407,7 @@ index dd4228f..5f9b4b7 100644
  	conns := make([]*conn, 0, len(g.sess))
  	for _, c := range g.sess {
  		conns = append(conns, c)
-@@ -180,7 +263,9 @@ func (g *Gateway) reaper() {
+@@ -180,7 +277,9 @@ func (g *Gateway) reaper() {
  	}
  }
  
@@ -2806,7 +3418,7 @@ index dd4228f..5f9b4b7 100644
  func (g *Gateway) startSession(ctx context.Context, identity inspect.Identity) (*conn, error) {
  	st := session.New(newSessionID(), identity)
  	c := &conn{
-@@ -192,24 +277,13 @@ func (g *Gateway) startSession(ctx context.Context, identity inspect.Identity) (
+@@ -192,24 +291,13 @@ func (g *Gateway) startSession(ctx context.Context, identity inspect.Identity) (
  	}
  	c.touch()
  	c.setCaller(ctx)
@@ -2839,10 +3451,10 @@ index dd4228f..5f9b4b7 100644
  	g.sink.Emit(ctx, audit.Event{
 diff --git a/gateway/health.go b/gateway/health.go
 new file mode 100644
-index 0000000..c9ba7f6
+index 0000000..97e3ada
 --- /dev/null
 +++ b/gateway/health.go
-@@ -0,0 +1,759 @@
+@@ -0,0 +1,720 @@
 +package gateway
 +
 +// Local patch: per-backend health. One backend in any state (failing to
@@ -2869,6 +3481,7 @@ index 0000000..c9ba7f6
 +
 +	"github.com/hoophq/mcpproxy/backend"
 +	"github.com/hoophq/mcpproxy/config"
++	"github.com/hoophq/mcpproxy/internal/atomicfile"
 +	"github.com/hoophq/mcpproxy/jsonrpc"
 +	"github.com/hoophq/mcpproxy/mcp"
 +)
@@ -3190,8 +3803,7 @@ index 0000000..c9ba7f6
 +	}
 +	var tools []json.RawMessage
 +	if err := json.Unmarshal(b, &tools); err != nil {
-+		q := p + ".corrupt-" + time.Now().Format("20060102T150405")
-+		_ = os.Rename(p, q)
++		q, _ := atomicfile.Quarantine(p)
 +		h.g.log.Error("device catalog unreadable; moved aside", "file", p, "moved_to", q, "err", err)
 +		return
 +	}
@@ -3227,49 +3839,10 @@ index 0000000..c9ba7f6
 +	}
 +}
 +
-+// WriteFileAtomic writes data to path via temp file + fsync + rename, then
-+// fsyncs the directory, so a power cut leaves either the old or the new file,
-+// never a truncated one (local patch).
++// WriteFileAtomic writes data to path via temp file + fsync + rename (local
++// patch), so a power cut leaves the old or the new file, never a torn one.
 +func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
-+	dir := filepath.Dir(path)
-+	if err := os.MkdirAll(dir, 0o700); err != nil {
-+		return err
-+	}
-+	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
-+	if err != nil {
-+		return err
-+	}
-+	tmp := f.Name()
-+	ok := false
-+	defer func() {
-+		if !ok {
-+			_ = os.Remove(tmp)
-+		}
-+	}()
-+	if _, err := f.Write(data); err != nil {
-+		f.Close()
-+		return err
-+	}
-+	if err := f.Chmod(perm); err != nil {
-+		f.Close()
-+		return err
-+	}
-+	if err := f.Sync(); err != nil {
-+		f.Close()
-+		return err
-+	}
-+	if err := f.Close(); err != nil {
-+		return err
-+	}
-+	if err := os.Rename(tmp, path); err != nil {
-+		return err
-+	}
-+	ok = true
-+	if d, err := os.Open(dir); err == nil {
-+		_ = d.Sync()
-+		d.Close()
-+	}
-+	return nil
++	return atomicfile.Write(path, data, perm)
 +}
 +
 +// ---- probing -------------------------------------------------------------
@@ -3794,10 +4367,10 @@ index cab3417..b73d138 100644
 +}
 diff --git a/gateway/resilience_test.go b/gateway/resilience_test.go
 new file mode 100644
-index 0000000..ef7c5e5
+index 0000000..f6072c9
 --- /dev/null
 +++ b/gateway/resilience_test.go
-@@ -0,0 +1,448 @@
+@@ -0,0 +1,484 @@
 +package gateway_test
 +
 +// Local patch: backend isolation. One backend in any state must never break
@@ -4244,6 +4817,152 @@ index 0000000..ef7c5e5
 +	txt, isErr := resultText(callTool(c, 3, "app_echo"))
 +	if !isErr || !strings.Contains(txt, "Start the FigCraft app") || !strings.Contains(txt, "precheck") {
 +		t.Fatalf("got %v %q", isErr, txt)
++	}
++}
++
++// After a gateway restart the old Mcp-Session-Id is unknown: the answer is
++// 404 (MCP streamable HTTP: the client must re-initialize), never a hang or
++// a 500, and a fresh initialize works at once.
++func TestUnknownSessionAfterRestartAsksToReinitialize(t *testing.T) {
++	f := map[string]backend.Factory{"a": helperFactory(t, "a", "ok", helperOpts{}), "b": helperFactory(t, "b", "ok", helperOpts{})}
++	_, front1, _ := newResilientGateway(t, f, nil)
++	c := &tclient{t: t, url: front1.URL}
++	c.initialize()
++	old := c.sid
++	front1.Close()
++	_, front2, _ := newResilientGateway(t, f, nil) // the restarted gateway
++	c2 := &tclient{t: t, url: front2.URL, sid: old}
++	start := time.Now()
++	if code, _ := c2.postRaw(`{"jsonrpc":"2.0","id":5,"method":"tools/list","params":{}}`); code != http.StatusNotFound {
++		t.Fatalf("stale session got %d, want 404", code)
++	}
++	if time.Since(start) > 2*time.Second {
++		t.Fatal("stale session answer was slow")
++	}
++	c2.sid = ""
++	c2.initialize()
++	if tools := listTools(c2, 6); !contains(tools, "a_echo") {
++		t.Fatalf("re-initialize failed: %v", tools)
++	}
++}
++
++// A hub before its first device: no backends, still answers.
++func TestGatewayWithNoBackends(t *testing.T) {
++	_, front, _ := newResilientGateway(t, map[string]backend.Factory{}, func(o *gateway.Options) { o.AllowNoBackends = true })
++	c := &tclient{t: t, url: front.URL}
++	c.initialize()
++	if tools := listTools(c, 3); len(tools) != 1 || tools[0] != "gateway_status" {
++		t.Fatalf("got %v", tools)
++	}
++}
+diff --git a/internal/atomicfile/atomicfile.go b/internal/atomicfile/atomicfile.go
+new file mode 100644
+index 0000000..7050b1c
+--- /dev/null
++++ b/internal/atomicfile/atomicfile.go
+@@ -0,0 +1,61 @@
++// Package atomicfile writes state files so that a power cut or kill -9 leaves
++// either the old or the new content, never a truncated file, and moves
++// unreadable files aside instead of refusing to start (local patch).
++package atomicfile
++
++import (
++	"os"
++	"path/filepath"
++	"time"
++)
++
++// Write writes data to path via a temp file in the same directory, fsync,
++// rename, then fsyncs the directory.
++func Write(path string, data []byte, perm os.FileMode) error {
++	dir := filepath.Dir(path)
++	if err := os.MkdirAll(dir, 0o700); err != nil {
++		return err
++	}
++	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
++	if err != nil {
++		return err
++	}
++	tmp := f.Name()
++	ok := false
++	defer func() {
++		if !ok {
++			_ = os.Remove(tmp)
++		}
++	}()
++	if _, err := f.Write(data); err != nil {
++		f.Close()
++		return err
++	}
++	if err := f.Chmod(perm); err != nil {
++		f.Close()
++		return err
++	}
++	if err := f.Sync(); err != nil {
++		f.Close()
++		return err
++	}
++	if err := f.Close(); err != nil {
++		return err
++	}
++	if err := os.Rename(tmp, path); err != nil {
++		return err
++	}
++	ok = true
++	if d, err := os.Open(dir); err == nil {
++		_ = d.Sync()
++		d.Close()
++	}
++	return nil
++}
++
++// Quarantine renames path to path.corrupt-<time> and returns the new name.
++// The bad content is kept for a human to look at, never deleted.
++func Quarantine(path string) (string, error) {
++	q := path + ".corrupt-" + time.Now().Format("20060102T150405")
++	return q, os.Rename(path, q)
++}
+diff --git a/internal/atomicfile/atomicfile_test.go b/internal/atomicfile/atomicfile_test.go
+new file mode 100644
+index 0000000..7a0113d
+--- /dev/null
++++ b/internal/atomicfile/atomicfile_test.go
+@@ -0,0 +1,37 @@
++package atomicfile
++
++import (
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++func TestWriteAndQuarantine(t *testing.T) {
++	dir := t.TempDir()
++	p := filepath.Join(dir, "sub", "state.json")
++	if err := Write(p, []byte(`{"a":1}`), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if err := Write(p, []byte(`{"a":2}`), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	b, _ := os.ReadFile(p)
++	if string(b) != `{"a":2}` {
++		t.Fatalf("content %s", b)
++	}
++	if fi, _ := os.Stat(p); fi.Mode().Perm() != 0o600 {
++		t.Fatalf("perm %v", fi.Mode())
++	}
++	left, _ := filepath.Glob(filepath.Join(dir, "sub", ".state.json.tmp-*"))
++	if len(left) != 0 {
++		t.Fatalf("temp files left: %v", left)
++	}
++	q, err := Quarantine(p)
++	if err != nil || !strings.Contains(q, ".corrupt-") {
++		t.Fatal(q, err)
++	}
++	if _, err := os.Stat(p); !os.IsNotExist(err) {
++		t.Fatal("original still there")
 +	}
 +}
 diff --git a/mcp/mcp.go b/mcp/mcp.go

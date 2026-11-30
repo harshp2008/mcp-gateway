@@ -1,14 +1,26 @@
 [Unit]
 Description=Shared MCP gateway (patched mcpproxy: OAuth + PC-approval + dcg filter)
 After=network.target
+# Never give up after a crash loop: after a power cut the gateway must come
+# back by itself, whatever happened (it only binds 127.0.0.1, so it does not
+# need the network to be up).
+StartLimitIntervalSec=0
 
 [Service]
+Type=simple
 WorkingDirectory=@HOME@
-EnvironmentFile=@HOME@/gateway.env
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=@HOME@/bin/mcpproxyd -config @HOME@/config.yaml
-Restart=on-failure
+Environment=MCPGW_HOME=@HOME@
+# Regenerate config.yaml/gateway.env from settings.json at every start, so a
+# file torn by a hard power-off heals itself. A failure here is ignored ("-"):
+# the last good files stay in place.
+ExecStartPre=-/usr/bin/python3 -I @HOME@/bin/mcp-gateway render --quiet
+# -env-file: read gateway.env after ExecStartPre repaired it (systemd's own
+# EnvironmentFile= would be read before that).
+ExecStart=@HOME@/bin/mcpproxyd -config @HOME@/config.yaml -env-file @HOME@/gateway.env
+Restart=always
 RestartSec=3
+TimeoutStopSec=15
 NoNewPrivileges=yes
 
 [Install]

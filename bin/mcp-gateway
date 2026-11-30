@@ -20,15 +20,66 @@ SETTINGS = f"{HOME}/settings.json"
 ENVF = f"{HOME}/gateway.env"
 CFG = f"{HOME}/config.yaml"
 TRUST = f"{HOME}/trusted.json"
-PORT = 8765
-KNOWN_BACKENDS = {  # name -> (description, command-builder)
-    "terminal": ("open-terminal (shell + files)", lambda: [shutil.which("open-terminal") or "open-terminal", "mcp", "--cwd", os.path.expanduser("~")]),
-    "figcraft": ("FigCraft (Figma-style design tool)", lambda: [shutil.which("figcraft-cli") or "figcraft-cli", "mcp"]),
+PORT = int(os.environ.get("MCPGW_PORT") or 8765)   # override only for side-by-side test instances
+KNOWN_BACKENDS = {  # name -> (description, command-builder, extra settings)
+    "terminal": ("open-terminal (shell + files)", lambda: [shutil.which("open-terminal") or "open-terminal", "mcp", "--cwd", os.path.expanduser("~")], {}),
+    # FigCraft's MCP only works while its desktop app runs: expected to be down sometimes.
+    "figcraft": ("FigCraft (Figma-style design tool)", lambda: [shutil.which("figcraft-cli") or "figcraft-cli", "mcp"],
+                 {"optional": True, "hint": "start the FigCraft desktop app (its MCP needs the app running)"}),
 }
+RESERVED = {"gateway"}   # the gateway's own tools (gateway_status) use this prefix
 
 
 def die(m):
     sys.exit("error: " + m)
+
+
+def write_atomic(path, data, mode=0o600):
+    """temp file + fsync + rename + dir fsync: a power cut leaves the old or the new file, never a torn one."""
+    d = os.path.dirname(path) or "."
+    os.makedirs(d, exist_ok=True)
+    tmp = f"{path}.tmp-{os.getpid()}"
+    with open(tmp, "w") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+    try:
+        fd = os.open(d, os.O_RDONLY)
+        os.fsync(fd)
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def quarantine(path):
+    """Move an unreadable file aside (kept for inspection, never deleted)."""
+    q = f"{path}.corrupt-{datetime.datetime.now().strftime('%Y%m%dT%H%M%S')}"
+    os.replace(path, q)
+    return q
+
+
+def load_json_file(path, default, what):
+    """Read a JSON state file. Torn/corrupt -> restore the .bak if it is good, else move it aside and start from default."""
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+    except (ValueError, UnicodeDecodeError):
+        pass
+    bak = path + ".bak"
+    q = quarantine(path)
+    try:
+        with open(bak) as f:
+            data = json.load(f)
+        write_atomic(path, json.dumps(data, indent=2))
+        print(f"warning: {what} ({path}) was corrupt; moved to {q} and restored the last good copy", file=sys.stderr)
+        return data
+    except (FileNotFoundError, ValueError, UnicodeDecodeError):
+        print(f"warning: {what} ({path}) was corrupt and had no good backup; moved to {q}, starting empty", file=sys.stderr)
+        return default
 
 
 def slug(s):
@@ -37,41 +88,77 @@ def slug(s):
 
 
 def load():
-    try:
-        return json.load(open(SETTINGS))
-    except FileNotFoundError:
-        return {"name": "", "public_url": "", "backends": {}, "clients": []}
+    s = load_json_file(SETTINGS, None, "settings")
+    if s is None:
+        s = {}
+    s.setdefault("name", "")
+    s.setdefault("public_url", "")
+    s.setdefault("backends", {})
+    s.setdefault("clients", [])
+    s.setdefault("devices", {})
+    s.setdefault("role", "standalone")
+    return s
 
 
 def save(s):
     os.makedirs(HOME, exist_ok=True)
-    json.dump(s, open(SETTINGS, "w"), indent=2)
-    os.chmod(SETTINGS, 0o600)
+    if os.path.exists(SETTINGS):
+        try:
+            json.load(open(SETTINGS))          # only back up a good copy
+            shutil.copy2(SETTINGS, SETTINGS + ".bak")
+        except (ValueError, OSError):
+            pass
+    write_atomic(SETTINGS, json.dumps(s, indent=2) + "\n")
 
 
 def machine_name(s):
     return slug(s.get("name") or socket.gethostname())
 
 
-def read_env():
+REQUIRED_ENV = ("MCPPROXY_TOKEN", "MCPPROXY_APPROVAL_TOKEN")
+
+
+def _parse_env(path):
     d = {}
+    for line in open(path):
+        if "=" in line and not line.startswith("#"):
+            k, v = line.rstrip("\n").split("=", 1)
+            d[k] = v.strip('"')
+    return d
+
+
+def read_env():
+    """gateway.env holds the secrets. If it lost them (torn by a power cut) but the backup has them,
+    use the backup: regenerating would silently break every static-token client."""
     try:
-        for line in open(ENVF):
-            if "=" in line and not line.startswith("#"):
-                k, v = line.rstrip("\n").split("=", 1)
-                d[k] = v.strip('"')
+        d = _parse_env(ENVF)
     except FileNotFoundError:
-        pass
+        d = {}
+    except (OSError, UnicodeDecodeError):
+        d = {}
+    if all(d.get(k) for k in REQUIRED_ENV):
+        return d
+    try:
+        b = _parse_env(ENVF + ".bak")
+    except (OSError, UnicodeDecodeError):
+        return d
+    if all(b.get(k) for k in REQUIRED_ENV):
+        b.update({k: v for k, v in d.items() if v})
+        if os.path.exists(ENVF):
+            quarantine(ENVF)
+        print(f"warning: {ENVF} was missing secrets; restored them from {ENVF}.bak", file=sys.stderr)
+        return b
     return d
 
 
 def write_env(d):
-    tmp = ENVF + ".tmp"
-    with open(tmp, "w") as f:
-        for k, v in d.items():
-            f.write(f'{k}="{v}"\n' if re.search(r"[ ()]", v) else f"{k}={v}\n")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, ENVF)
+    out = []
+    for k, v in d.items():
+        v = str(v).replace('"', "'").replace("\n", " ")
+        out.append(f'{k}="{v}"\n' if re.search(r"[ ()\'$`\\]", v) else f"{k}={v}\n")
+    write_atomic(ENVF, "".join(out))
+    if all(d.get(k) for k in REQUIRED_ENV):
+        write_atomic(ENVF + ".bak", "".join(out))
 
 
 def ensure_secrets(env):
@@ -79,9 +166,19 @@ def ensure_secrets(env):
         env.setdefault(k, secrets.token_urlsafe(32))
 
 
-def render():
-    """settings.json -> gateway.env + config.yaml"""
+def has_role(s, r):
+    return r in (s.get("role") or "standalone").split("+")
+
+
+def env_var(prefix, name):
+    return prefix + re.sub(r"[^A-Z0-9]", "_", name.upper())
+
+
+def render(quiet=False):
+    """settings.json -> gateway.env + config.yaml (both written atomically; runs at every service start)."""
     s = load()
+    if has_role(s, "hub"):
+        fold_pair_results(s)
     env = read_env()
     ensure_secrets(env)
     name = machine_name(s)
@@ -89,16 +186,33 @@ def render():
     env["MCP_LABEL"] = f"{name.upper()} (hostname {socket.gethostname()})"
     if s.get("public_url"):
         env["MCP_PUBLIC_URL"] = s["public_url"]
+    else:
+        env.pop("MCP_PUBLIC_URL", None)
+    if s.get("devices"):
+        env["MCP_INSTRUCTIONS"] = (
+            f"This is a hub ({name.upper()}) that fronts several computers. Every tool name starts with the device it "
+            "runs on and its description says [RUNS ON: <device>]. Use only the tools of the computer the user asked "
+            f"for. Tools without a device prefix run on the hub itself ({name.upper()}). Call gateway_status to see "
+            "which devices are online.")
+    else:
+        env.pop("MCP_INSTRUCTIONS", None)
     for c in s["clients"]:
         env.setdefault("CLIENT_TOKEN_" + c.upper().replace("-", "_"), secrets.token_urlsafe(32))
-    y = [f"# generated by `mcp-gateway render` - edit with the CLI, not by hand",
+    q = json.dumps
+    y = ["# generated by `mcp-gateway render` - edit with the CLI, not by hand",
          f"listen: 127.0.0.1:{PORT}", "", "inbound:", "  mode: static", "  token: ${MCPPROXY_TOKEN}"]
     if s["clients"]:
         y.append("  tokens:")
         y += [f"    {c}: ${{CLIENT_TOKEN_{c.upper().replace('-', '_')}}}" for c in s["clients"]]
-    y += ["", "backends:"]
+    y += ["", "backends:" + ("" if (s["backends"] or s.get("devices")) else " {}")]
     for b, spec in s["backends"].items():
-        y += [f"  {b}:", "    transport: stdio", "    command: " + json.dumps(spec["command"])]
+        y += [f"  {b}:", "    transport: stdio", "    command: " + q(spec["command"])]
+        if spec.get("optional"):
+            y.append("    optional: true")
+        if spec.get("hint"):
+            y.append("    hint: " + q(spec["hint"]))
+        if spec.get("precheck"):
+            y.append("    precheck: " + q(spec["precheck"]))
         envs = dict(spec.get("env", {}))
         if b == "terminal":
             envs.setdefault("OPEN_TERMINAL_API_KEY", "${OPEN_TERMINAL_API_KEY}")
@@ -110,19 +224,43 @@ def render():
                     env[var] = v
                     v = "${" + var + "}"
                 y.append(f"      {k}: {v}")
+    for d, spec in (s.get("devices") or {}).items():
+        tv = spec.get("token_var") or env_var("DEVICE_TOKEN_", d)
+        y += [f"  {d}:", "    transport: streamable-http", "    kind: device", "    url: " + q(spec["url"]),
+              "    label: " + q(spec.get("label") or d.upper())]
+        if spec.get("health_url"):
+            y.append("    health_url: " + q(spec["health_url"]))
+        y += ["    headers:", f"      Authorization: \"Bearer ${{{tv}}}\""]
     y += ["", "policy:"]
     if "terminal" in s["backends"]:
         y += [f"  command_guard_bin: {HOME}/bin/dcg", "  command_guard_tools:",
               "    - terminal/run_command", "    - terminal/send_process_input", "    - terminal/send_user_terminal_input"]
     y += ["  session_approval: true", "  session_ttl: 1h", f"  session_trust_file: {TRUST}", "  approval_tools:", "",
-          "approvals:", "  timeout: 5m", "  api_token: ${MCPPROXY_APPROVAL_TOKEN}", "", f"wal_dir: {HOME}/sessions"]
+          "approvals:", "  timeout: 5m", "  api_token: ${MCPPROXY_APPROVAL_TOKEN}", "", f"wal_dir: {HOME}/sessions", "",
+          "resilience:", f"  backend_timeout: {s.get('backend_timeout', '10s')}", "  retry_max: 5m",
+          f"  status_file: {HOME}/backend-status.json", f"  catalog_dir: {HOME}/catalogs",
+          "  approver_heartbeat: 20s", f"  notify: {'false' if s.get('notify') is False else 'true'}"]
     if s.get("public_url"):
         y += ["", "auth_server:", f"  issuer: {s['public_url']}", f"  signing_key_file: {HOME}/oauth-signing-key.pem",
-              f"  clients_file: {HOME}/oauth-clients.json", "  access_token_ttl: 12h"]
+              f"  clients_file: {HOME}/oauth-clients.json", f"  refresh_file: {HOME}/oauth-refresh.json",
+              "  access_token_ttl: 12h"]
+        y += auth_extra_yaml(s)
+    if has_role(s, "hub"):
+        y += ["", "pairing:", f"  file: {HOME}/pairing.json", f"  results_dir: {HOME}/pair-results",
+              f"  hub_name: {q(name)}", f"  join_url: {q(s.get('tailnet_url') or '')}"]
     write_env(env)
-    open(CFG, "w").write("\n".join(y) + "\n")
-    os.chmod(CFG, 0o600)
+    write_atomic(CFG, "\n".join(y) + "\n")
     return s
+
+
+def auth_extra_yaml(s):
+    """OAuth extras (section H); empty until CIMD lands."""
+    return []
+
+
+def fold_pair_results(s):
+    """Hub: devices paired while the gateway ran (see `pair`) land here; nothing to do before pairing exists."""
+    return False
 
 
 def sctl(*a):
@@ -167,23 +305,57 @@ def cmd_backend(a):
     sub = a[0] if a else "list"
     if sub == "list":
         for b, spec in s["backends"].items():
-            print(f"{b}: {' '.join(spec['command'])}")
+            flags = " [optional]" if spec.get("optional") else ""
+            print(f"{b}{flags}: {' '.join(spec['command'])}" + (f"   (if down: {spec['hint']})" if spec.get("hint") else ""))
+        for d, spec in (s.get("devices") or {}).items():
+            print(f"{d} [device]: {spec.get('url')}")
         print("known presets:", ", ".join(KNOWN_BACKENDS))
     elif sub == "add":
+        usage = ("backend add NAME [--optional] [--hint TEXT] [--precheck 'CMD ARGS'] [-- command args...]\n"
+                 "  --optional   expected to be offline sometimes (e.g. needs a desktop app): never alerts\n"
+                 "  --hint       what to check when it is down, shown to you and to Claude\n"
+                 "  --precheck   command that must succeed before starting it, e.g. 'pgrep -x figcraft'\n"
+                 "  presets: " + ", ".join(KNOWN_BACKENDS))
         if len(a) < 2:
-            die("backend add NAME [-- command args...]   (presets: " + ", ".join(KNOWN_BACKENDS) + ")")
+            die(usage)
         n = slug(a[1])
+        if n in RESERVED:
+            die(f"'{n}' is reserved for the gateway's own tools; pick another name")
+        if n in (s.get("devices") or {}):
+            die(f"'{n}' is already a paired device")
+        opts = a[2:a.index("--")] if "--" in a else a[2:]
+        extra = {}
+        i = 0
+        while i < len(opts):
+            o = opts[i]
+            if o == "--optional":
+                extra["optional"] = True
+            elif o == "--hint" and i + 1 < len(opts):
+                extra["hint"] = opts[i + 1]; i += 1
+            elif o == "--precheck" and i + 1 < len(opts):
+                import shlex
+                extra["precheck"] = shlex.split(opts[i + 1]); i += 1
+            else:
+                die("unknown option " + o + "\n" + usage)
+            i += 1
         if "--" in a:
             cmd = a[a.index("--") + 1:]
         elif n in KNOWN_BACKENDS:
             cmd = KNOWN_BACKENDS[n][1]()
+            extra = {**KNOWN_BACKENDS[n][2], **extra}
         else:
             die("unknown preset; give a command: mcp-gateway backend add NAME -- cmd args")
-        s["backends"][n] = {"command": cmd}
+        s["backends"][n] = {"command": cmd, **{k: v for k, v in s["backends"].get(n, {}).items() if k == "env"}, **extra}
         save(s); render(); restart()
-        print(f"backend '{n}' added: {' '.join(cmd)}")
+        print(f"backend '{n}' added: {' '.join(cmd)}" + ("  [optional]" if extra.get("optional") else ""))
+        if not shutil.which(cmd[0]) and not os.path.exists(cmd[0]):
+            print(f"note: '{cmd[0]}' is not installed yet; the gateway keeps it marked down and retries by itself.")
     elif sub == "remove":
+        if len(a) < 2:
+            die("backend remove NAME")
         s["backends"].pop(a[1], None); save(s); render(); restart()
+    else:
+        die("backend list|add|remove")
 
 
 def cmd_client(a):
@@ -200,12 +372,18 @@ def cmd_client(a):
     print(f"client '{n}' (subject client:{n}). Authorization: Bearer {tok}")
 
 
+def load_trust():
+    d = load_json_file(TRUST, {}, "trust list")
+    return d if isinstance(d, dict) else {}
+
+
+def save_trust(d):
+    write_atomic(TRUST, json.dumps(d, indent=2))
+
+
 def cmd_trust(a):
     sub = a[0] if a else "list"
-    try:
-        d = json.load(open(TRUST))
-    except FileNotFoundError:
-        d = {}
+    d = load_trust()
     if sub == "list":
         for k, v in d.items():
             print(k, "trusted", v.get("trusted_at"), "expires", v.get("expires") or "never")
@@ -213,15 +391,26 @@ def cmd_trust(a):
             print("(nobody trusted)")
         return
     if sub == "revoke":
+        if len(a) < 2:
+            die("trust revoke SUBJECT")
         d.pop(a[1], None)
+    elif sub == "reset":
+        # A corrupt trust list means "nobody trusted" (fail closed). This keeps the bad file for
+        # inspection and starts an empty list; clients get one approval popup each again.
+        if os.path.exists(TRUST):
+            print("old trust list kept at", quarantine(TRUST))
+        d = {}
     elif sub == "add":
+        if len(a) < 2:
+            die("trust add SUBJECT [DAYS]")
         now = datetime.datetime.now(datetime.timezone.utc)
         e = {"trusted_at": now.isoformat(timespec="seconds")}
         if len(a) > 2:
             e["expires"] = (now + datetime.timedelta(days=float(a[2]))).isoformat(timespec="seconds")
         d[a[1]] = e
-    tmp = TRUST + ".tmp"
-    open(tmp, "w").write(json.dumps(d, indent=2)); os.chmod(tmp, 0o600); os.replace(tmp, TRUST)
+    else:
+        die("trust list|revoke SUBJECT|add SUBJECT [DAYS]|reset")
+    save_trust(d)
     print("ok")
 
 
@@ -327,7 +516,7 @@ def cmd_desktop(args):
         if pre:
             dupes.append(name)               # covered by a built-in preset
             if pre not in s["backends"] and pre in KNOWN_BACKENDS:
-                importable[pre] = {"command": KNOWN_BACKENDS[pre][1]()}
+                importable[pre] = {"command": KNOWN_BACKENDS[pre][1](), **KNOWN_BACKENDS[pre][2]}
         else:
             importable[slug(name)] = {"command": [spec["command"]] + list(spec.get("args") or []),
                                       **({"env": spec["env"]} if spec.get("env") else {})}
@@ -537,6 +726,177 @@ def cmd_status(_):
     cmd_trust(["list"])
 
 
+# ---------------------------------------------------------------- doctor
+def http_get(url, timeout=5, headers=None, data=None, method=None):
+    import urllib.request, urllib.error
+    req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+    except Exception as e:  # noqa: BLE001 - any failure is "unreachable"
+        return 0, str(e).encode()
+
+
+def tailscale_status():
+    if not shutil.which("tailscale"):
+        return None
+    try:
+        r = subprocess.run(["tailscale", "status", "--json"], capture_output=True, text=True, timeout=10)
+        return json.loads(r.stdout)
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def serve_config():
+    try:
+        r = subprocess.run(["tailscale", "serve", "status", "--json"], capture_output=True, text=True, timeout=10)
+        return json.loads(r.stdout or "{}")
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def cmd_doctor(args):
+    """Read-only health check. One line per check; every FAIL names the one command that fixes it."""
+    as_json = "--json" in args
+    probe = "--no-probe" not in args
+    s = load()
+    results = []
+
+    def rec(status, what, fix=""):
+        results.append({"status": status, "check": what, "fix": fix})
+        if not as_json:
+            tag = {"ok": "ok  ", "FAIL": "FAIL", "warn": "warn"}[status]
+            print(f"{tag}  {what}" + (f"\n        fix: {fix}" if fix and status != "ok" else ""))
+
+    unit_dir = os.path.expanduser("~/.config/systemd/user")
+    unit = f"{unit_dir}/mcp-gateway.service"
+    mine = os.path.exists(unit) and HOME in open(unit).read()
+    for u in ("mcp-gateway", "mcp-gateway-approver"):
+        if not mine:
+            rec("warn", f"{u}: no service installed for {HOME}", "./install.sh")
+            continue
+        act = sctl("is-active", u + ".service").stdout.strip()
+        en = sctl("is-enabled", u + ".service").stdout.strip()
+        if act == "active" and en == "enabled":
+            rec("ok", f"{u}: running, starts at boot")
+        elif act != "active":
+            note = " (it needs you logged in to the desktop)" if u.endswith("approver") else ""
+            rec("FAIL", f"{u}: {act or 'not running'}{note}",
+                f"systemctl --user restart {u}   (why: journalctl --user -u {u} -n 30)")
+        else:
+            rec("FAIL", f"{u}: running but not started at boot ({en})", f"systemctl --user enable {u}")
+    user = os.environ.get("USER", "")
+    r = subprocess.run(["loginctl", "show-user", user, "-p", "Linger"], capture_output=True, text=True)
+    if "Linger=yes" in r.stdout:
+        rec("ok", "linger on (services start at boot, before anyone logs in)")
+    else:
+        rec("FAIL", "linger off: the gateway only starts after you log in", f"loginctl enable-linger {user or '$USER'}")
+    code, body = http_get(f"http://127.0.0.1:{PORT}/healthz", timeout=3)
+    if code == 200:
+        rec("ok", f"gateway answers on 127.0.0.1:{PORT}")
+    else:
+        rec("FAIL", f"gateway does not answer on 127.0.0.1:{PORT} ({body.decode(errors='replace')[:80]})",
+            "systemctl --user restart mcp-gateway   (why: mcp-gateway logs)")
+    exe = f"{HOME}/bin/mcpproxyd"
+    if os.path.exists(exe):
+        r = subprocess.run([exe, "-config", CFG, "-env-file", ENVF, "-check"], capture_output=True, text=True, timeout=30)
+        try:
+            for c in json.loads(r.stdout or "[]"):
+                if c["ok"]:
+                    rec("ok", f"{c['name']}: {c['detail']}")
+                elif c["name"].startswith("config"):
+                    rec("FAIL", f"{c['name']}: {c['detail']}", "mcp-gateway render && mcp-gateway restart")
+                elif "trust" in c["name"]:
+                    rec("FAIL", f"{c['name']}: {c['detail']} (nobody is trusted: every client gets a popup)",
+                        "mcp-gateway trust reset   (keeps the bad file aside; approve your clients again)")
+                elif "signing key" in c["name"]:
+                    rec("FAIL", f"{c['name']}: {c['detail']}",
+                        "mcp-gateway restart   (the gateway sets a corrupt key aside and makes a new one; clients sign in again)")
+                else:
+                    rec("FAIL", f"{c['name']}: {c['detail']}", "mcp-gateway restart   (the gateway sets corrupt files aside by itself)")
+        except ValueError:
+            rec("FAIL", "cannot validate config: " + (r.stderr.strip()[:200] or "no output"), "mcp-gateway render && mcp-gateway restart")
+    else:
+        rec("FAIL", f"{exe} missing", "./install.sh")
+    try:
+        json.load(open(SETTINGS))
+        rec("ok", f"settings {SETTINGS}: readable")
+    except FileNotFoundError:
+        rec("FAIL", f"settings {SETTINGS}: missing", "./install.sh")
+    except ValueError:
+        rec("FAIL", f"settings {SETTINGS}: corrupt", "mcp-gateway status   (any command restores the last good copy)")
+    try:
+        envd = _parse_env(ENVF)
+    except OSError:
+        envd = {}
+    if all(envd.get(k) for k in REQUIRED_ENV):
+        rec("ok", f"secrets {ENVF}: present")
+    else:
+        rec("FAIL", f"secrets {ENVF}: missing or incomplete", "mcp-gateway restart   (restores them from gateway.env.bak if it can)")
+    if probe and os.path.exists(exe):
+        r = subprocess.run([exe, "-config", CFG, "-env-file", ENVF, "-probe"], capture_output=True, text=True, timeout=120)
+        try:
+            for b in json.loads(r.stdout or "[]"):
+                what = ("device " if b["kind"] == "device" else "backend ") + b["name"]
+                if b["ok"]:
+                    rec("ok", f"{what}: starts and answers ({b['ms']} ms)")
+                else:
+                    last = f" | last output: {b['stderr'][-1]}" if b.get("stderr") else ""
+                    hint = b.get("hint") or ("start the device or check Tailscale on it" if b["kind"] == "device"
+                                             else "run its command by hand to see why (mcp-gateway backend list)")
+                    rec("warn" if b.get("optional") else "FAIL", f"{what}: {b['reason']}{last}", hint)
+        except ValueError:
+            rec("FAIL", "backend probe failed: " + r.stderr.strip()[:200], "mcp-gateway logs")
+    st = tailscale_status()
+    if st is None:
+        rec("FAIL" if s.get("public_url") else "warn", "tailscale not installed (needed for web apps and other devices)",
+            "curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up")
+    else:
+        bs = st.get("BackendState")
+        if bs == "Running":
+            rec("ok", "tailscale connected (" + ((st.get("Self") or {}).get("DNSName") or "").rstrip(".") + ")")
+        else:
+            rec("FAIL", f"tailscale is {bs or 'not running'}", "sudo tailscale up")
+        en = subprocess.run(["systemctl", "is-enabled", "tailscaled"], capture_output=True, text=True).stdout.strip()
+        if en == "enabled":
+            rec("ok", "tailscaled starts at boot")
+        else:
+            rec("FAIL", f"tailscaled is {en or 'not enabled'} at boot", "sudo systemctl enable --now tailscaled")
+        if s.get("public_url"):
+            from urllib.parse import urlparse
+            u = urlparse(s["public_url"])
+            hp = f"{u.hostname}:{u.port or 443}"
+            sc = serve_config()
+            handlers = ((sc.get("Web") or {}).get(hp) or {}).get("Handlers") or {}
+            if (sc.get("AllowFunnel") or {}).get(hp) and "/mcp" in handlers:
+                rec("ok", f"funnel on for {s['public_url']}/mcp (tailscaled keeps it across reboots)")
+            else:
+                rec("FAIL", f"funnel not set for {hp}/mcp", "mcp-gateway funnel")
+            code, _ = http_get(s["public_url"] + "/.well-known/oauth-protected-resource", timeout=8)
+            if code == 200:
+                rec("ok", "public URL answers: " + s["public_url"])
+            else:
+                rec("FAIL", f"public URL does not answer (HTTP {code})", "mcp-gateway funnel")
+        if has_role(s, "node") and (s.get("hub") or {}).get("url"):
+            code, _ = http_get(s["hub"]["url"].rstrip("/") + "/healthz", timeout=8)
+            if code == 200:
+                rec("ok", "hub reachable over the tailnet: " + s["hub"]["url"])
+            else:
+                rec("FAIL", "hub not reachable: " + s["hub"]["url"], "tailscale status   (both machines must be on the same tailnet and online)")
+    if shutil.which("notify-send"):
+        rec("ok", "notify-send present (desktop alert when a backend goes down)")
+    else:
+        rec("warn", "notify-send missing: no desktop alerts (everything else works)", "sudo apt install libnotify-bin")
+    fails = [x for x in results if x["status"] == "FAIL"]
+    if as_json:
+        print(json.dumps({"ok": not fails, "checks": results}, indent=2))
+    else:
+        print("\nALL GOOD" if not fails else f"\n{len(fails)} problem(s). Run the fix line under each FAIL, then: mcp-gateway doctor")
+    sys.exit(1 if fails else 0)
+
+
 def cmd_connect(a):
     s = load()
     env = read_env()
@@ -574,11 +934,14 @@ def main():
         print(__doc__); return
     c, rest = a[0], a[1:]
     table = {"name": cmd_name, "url": cmd_url, "backend": cmd_backend, "client": cmd_client, "trust": cmd_trust,
-             "connect": cmd_connect, "status": cmd_status, "extension": lambda r: make_ext(r), "desktop": cmd_desktop, "funnel": cmd_funnel, "uninstall": cmd_uninstall, "remove": cmd_uninstall}
+             "connect": cmd_connect, "status": cmd_status, "extension": lambda r: make_ext(r), "desktop": cmd_desktop, "funnel": cmd_funnel, "uninstall": cmd_uninstall, "remove": cmd_uninstall,
+             "doctor": cmd_doctor}
     if c in table:
         table[c](rest)
     elif c == "render":
-        render(); print("rendered", CFG)
+        render(quiet="--quiet" in rest)
+        if "--quiet" not in rest:
+            print("rendered", CFG)
     elif c == "restart":
         render(); restart()
     elif c == "logs":

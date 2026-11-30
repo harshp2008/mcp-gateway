@@ -2,14 +2,16 @@
 Description=MCP gateway approval popups (needs the desktop session)
 After=graphical-session.target mcp-gateway.service
 PartOf=graphical-session.target
+StartLimitIntervalSec=0
 
 [Service]
 WorkingDirectory=@HOME@
 Environment=MCPGW_HOME=@HOME@
-EnvironmentFile=@HOME@/gateway.env
+# "-": the approver also reads gateway.env itself when the token is missing.
+EnvironmentFile=-@HOME@/gateway.env
 ExecStart=/usr/bin/python3 -I @HOME@/approver.py
 Restart=always
-RestartSec=2
+RestartSec=5
 
 [Install]
 WantedBy=graphical-session.target

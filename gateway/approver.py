@@ -1,29 +1,78 @@
 #!/usr/bin/env python3
 """Local approval popup for mcpproxy: polls /approvals/, asks via zenity, approves/rejects."""
-import json, os, subprocess, sys, time, urllib.request
+import datetime, json, os, subprocess, sys, threading, time, urllib.request
 
 HOME_DIR = os.environ.get("MCPGW_HOME", os.path.expanduser("~/.mcp-gateway"))
 BASE = os.environ.get("MCPGW_URL", "http://127.0.0.1:8765")
-TOKEN = os.environ["MCPPROXY_APPROVAL_TOKEN"]
 seen = set()
+
+
+def token():
+    """From the service environment, else straight from gateway.env (first boot: the file may be
+    written after systemd read it)."""
+    t = os.environ.get("MCPPROXY_APPROVAL_TOKEN")
+    if t:
+        return t
+    try:
+        for line in open(HOME_DIR + "/gateway.env"):
+            if line.startswith("MCPPROXY_APPROVAL_TOKEN="):
+                return line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    return None
+
+
+def can_show_popups():
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
 
 def api(method, path):
     req = urllib.request.Request(BASE + path, method=method,
-                                 headers={"Authorization": f"Bearer {TOKEN}"})
+                                 headers={"Authorization": f"Bearer {token()}"})
     with urllib.request.urlopen(req, timeout=10) as r:
         body = r.read()
         return json.loads(body) if body else None
 
+
+def heartbeat():
+    """The gateway refuses gated requests at once ("approval service not running") when nobody polls.
+    The main loop blocks while a popup is open, so poll from here too. No display = no heartbeat:
+    better a clear refusal than popups nobody can see."""
+    while True:
+        if can_show_popups() and token():
+            try:
+                api("GET", "/approvals/")
+            except Exception:
+                pass
+        time.sleep(5)
+
+
+def write_atomic(path, data):
+    tmp = f"{path}.tmp-{os.getpid()}"
+    with open(tmp, "w") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
 def trust_subject(subject):
-    import datetime
     path = HOME_DIR + "/trusted.json"
     try:
         d = json.load(open(path))
+        if not isinstance(d, dict):
+            raise ValueError("not an object")
     except FileNotFoundError:
         d = {}
+    except ValueError:
+        # torn by a power cut: keep it aside, start a fresh list (fail closed: nobody else is trusted)
+        q = f"{path}.corrupt-{datetime.datetime.now().strftime('%Y%m%dT%H%M%S')}"
+        os.replace(path, q)
+        print("trust list was corrupt; moved to", q, file=sys.stderr, flush=True)
+        d = {}
     d[subject] = {"trusted_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")}
-    tmp = path + ".tmp"
-    open(tmp, "w").write(json.dumps(d, indent=2)); os.chmod(tmp, 0o600); os.replace(tmp, path)
+    write_atomic(path, json.dumps(d, indent=2))
 
 def ask_session(item):
     """returns 'trust' | 'once' | 'deny'"""
@@ -51,10 +100,14 @@ def ask_session(item):
 
 def ask_oauth(item):
     a = item.get("args") or {}
+    if a.get("client_id_host"):
+        who = (f"App name (from its published identity at {a.get('client_id_host')}): {a.get('client_name') or '(none)'}\n"
+               f"Identity document: {a.get('client_id')}\n")
+    else:
+        who = (f"App name (self-declared, can be fake): {a.get('client_name') or '(none)'}\n"
+               f"Client id: {str(a.get('client_id'))[:10]}...\n")
     text = ("A NEW app wants OAuth access to your MCP gateway (full access: terminal, figma...).\n\n"
-            f"App name (self-declared, can be fake): {a.get('client_name') or '(none)'}\n"
-            f"Redirects to: {a.get('redirect_host')}\n"
-            f"Client id: {str(a.get('client_id'))[:10]}...\n\n"
+            + who + f"Redirects to: {a.get('redirect_host')}\n\n"
             "Only approve if YOU just started connecting this app (e.g. Gemini). "
             "Approving trusts this client until you revoke it (mcp-gateway trust revoke). Dangerous terminal commands are blocked by dcg.")
     r = subprocess.run(["zenity", "--question", "--title=MCP gateway: NEW OAuth client", "--width=520",
@@ -78,7 +131,12 @@ def ask(item):
         capture_output=True)
     return r.returncode == 0   # 0 = Approve; 1 = Deny; 5 = timeout (-> deny)
 
+threading.Thread(target=heartbeat, daemon=True).start()
 while True:
+    if not can_show_popups() or not token():
+        # no desktop session (or no token yet): wait; the gateway refuses gated requests clearly meanwhile
+        time.sleep(3)
+        continue
     try:
         for item in api("GET", "/approvals/") or []:
             iid = item["id"]

@@ -27,10 +27,11 @@ Repo-level tests: `tests/oauth-test.py` needs a running gateway on :8765 and ref
 
 ### Done
 - [x] 0. Read README, install.sh, CLI, approver, units, gateway/backend/config/auth sources; baseline.
-- [x] A. Backend isolation (see "A" below).
+- [x] A. Backend isolation (see "A" below). Commit `3691214`.
+- [x] B. Power-loss survival: units, atomic state, corrupt-file recovery, refresh tokens persisted, approver heartbeat, `doctor`. Live-style suite `tests/live_resilience.py`: 28/28 passed (sandbox on :18765).
 
 ### To do
-- B, D, C, H, F, E, G, self-review, final report.
+- D, C, H, F, E, G, self-review, final report.
 
 ### Bugs found (and where they started)
 1. **All-or-nothing backends** (the incident). Confirmed in code at all four places named in the brief: `startSession` returned on the first factory/Start error; `fanoutInitialize`/`fanoutToolsList` returned on the first backend error and ran backends one after another (one hung backend blocked all); `pump` called `dropSession` when any backend's stream closed (one crash killed every backend of the session); `notifyAll` returned on the first Send error; `anyBackend` could pick a dead backend. Fixed in A.
@@ -54,3 +55,12 @@ Repo-level tests: `tests/oauth-test.py` needs a running gateway on :8765 and ref
 - **A10. Hub mode prefixes even with one device**, so the hub's `gateway_status` and a device's `gateway_status` never collide.
 - **A11. Label check skips tools already labelled `[RUNS ON: …]`**, so a hub keeps each device's own label instead of stamping its own on top.
 - **A12. Upstream tests that encoded pre-patch behaviour were aligned** (test-only changes): authserver tests now install an approving consent hook (the owner clicking Approve) and expect `oauth:<client_id>` subjects; a new test pins that no consent hook = refusal. The pipeline-order test lists the patch's stages.
+
+- **B1. Units.** Gateway: `Restart=always`, `RestartSec=3`, `StartLimitIntervalSec=0` (never gives up), `WantedBy=default.target`. `ExecStartPre=-… mcp-gateway render --quiet` regenerates config.yaml/gateway.env from settings.json at every start, so a file torn by a power cut heals itself; the leading `-` keeps the last good files if render fails. `ExecStart` passes `-env-file gateway.env` (new daemon flag) because systemd reads `EnvironmentFile=` before ExecStartPre runs. Approver: `Restart=always`, `RestartSec=5`, `StartLimitIntervalSec=0`, still `PartOf/WantedBy=graphical-session.target` (it shows desktop popups, so it cannot run before login). Live state verified: linger=yes, tailscaled enabled, Funnel config is stored by tailscaled (`--bg`) and survives reboot.
+- **B2. The network at boot.** The gateway only binds 127.0.0.1, so it never needs the network to start. Remote/device backends are retried by the prober, so "network not up yet" = device down for a few seconds, then recovered.
+- **B3. Approver without a display** (no `DISPLAY`/`WAYLAND_DISPLAY`) does not poll and does not heartbeat. Before, zenity would fail and every request would be auto-denied ("rejected by reviewer"); now the gateway says "approval service not running", which is the truth.
+- **B4. Corrupt files.** Daemon: signing key → moved to `.corrupt-<time>`, new key generated (issued tokens become invalid; clients sign in again; registered clients and trust kept). OAuth clients / refresh file → moved aside, start empty (DCR clients re-register by themselves). `sessions/` not a directory → moved aside and recreated; if that fails, the gateway runs without session recording. Outbound token store → moved aside. trusted.json → **not** moved by the daemon: it stays fail-closed (nobody trusted) and the error is logged once per file version; `mcp-gateway trust reset` (new) sets it aside. CLI: settings.json and gateway.env keep a `.bak` of the last good copy and restore it automatically (losing gateway.env silently would change every static client token).
+- **B5. Refresh tokens persisted** in `oauth-refresh.json` keyed by `sha256(token)`, never the token. Rotation and expiry unchanged. Not an auth-semantics change: the same grant rules, now surviving restarts.
+- **B6. doctor** is read-only: it uses two new daemon flags, `-check` (parse config + every state file) and `-probe` (spawn each backend / GET each device health URL, run initialize, report). The probe briefly starts each backend (the same thing a client connect does); `--no-probe` skips it.
+- **B7. dcg on this machine blocked one of my edit commands** because the text I was inserting *suggested* an `mv` of trusted.json to the user. I did not work around it; I replaced the suggestion with a proper `mcp-gateway trust reset` command (better UX) and inserted the code with the editor.
+- **B8. Commit trailers.** The harness asked for a Co-Authored-By trailer; the owner's CLAUDE.md and this brief forbid it, and the first commit attempt was refused by the auto-mode classifier for that reason. All commits are without it.
