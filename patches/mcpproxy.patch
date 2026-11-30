@@ -57,6 +57,41 @@ index 0000000..ce8fbaf
 +
 +// SetConsent installs the owner-consent hook (local patch).
 +func (s *Server) SetConsent(f ConsentFunc) { s.consent = f }
+diff --git a/auth/authserver/consent_test.go b/auth/authserver/consent_test.go
+new file mode 100644
+index 0000000..aebbadd
+--- /dev/null
++++ b/auth/authserver/consent_test.go
+@@ -0,0 +1,29 @@
++package authserver
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"net/url"
++	"strings"
++	"testing"
++
++	"github.com/hoophq/mcpproxy/config"
++)
++
++// Local patch: with no upstream IdP and no consent hook, /authorize refuses.
++// The server never auto-approves.
++func TestNoConsentHookRefuses(t *testing.T) {
++	s, err := New(config.AuthServer{Issuer: "https://gw.example"}, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	s.store.putClient(&client{ID: "c1", RedirectURIs: []string{"https://app.example/cb"}})
++	q := url.Values{"client_id": {"c1"}, "redirect_uri": {"https://app.example/cb"}, "response_type": {"code"},
++		"code_challenge": {"abc"}, "code_challenge_method": {"S256"}}
++	rec := httptest.NewRecorder()
++	s.Routes().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/authorize?"+q.Encode(), nil))
++	loc := rec.Header().Get("Location")
++	if rec.Code != http.StatusFound || !strings.Contains(loc, "error=access_denied") || strings.Contains(loc, "code=") {
++		t.Fatalf("want access_denied redirect, got %d %q", rec.Code, loc)
++	}
++}
 diff --git a/auth/authserver/server.go b/auth/authserver/server.go
 index 4d868cc..1240e8e 100644
 --- a/auth/authserver/server.go
@@ -94,6 +129,59 @@ index 4d868cc..1240e8e 100644
  	s.log.Debug("registered client", "client_id", id, "client_name", req.ClientName)
  
  	writeJSON(w, http.StatusCreated, registrationResponse{
+diff --git a/auth/authserver/server_test.go b/auth/authserver/server_test.go
+index 8881bcb..2290ba2 100644
+--- a/auth/authserver/server_test.go
++++ b/auth/authserver/server_test.go
+@@ -52,6 +52,10 @@ func newHarness(t *testing.T, upstream UpstreamFederator) *testHarness {
+ 	if err != nil {
+ 		t.Fatalf("New: %v", err)
+ 	}
++	// Local patch: with no upstream IdP the owner approves each client via
++	// the consent hook (a PC popup). These upstream tests model an owner who
++	// approves; TestNoConsentHookRefuses covers the fail-closed default.
++	s.SetConsent(func(context.Context, ConsentRequest) (bool, error) { return true, nil })
+ 	ts.Config.Handler = s.Routes()
+ 
+ 	return &testHarness{
+@@ -330,12 +334,10 @@ func TestFullCodeFlowWithAutoApproval(t *testing.T) {
+ 	if err != nil {
+ 		t.Fatalf("ValidateToken: %v", err)
+ 	}
+-	if id.Subject != devSubject {
+-		t.Errorf("subject = %q, want %q", id.Subject, devSubject)
+-	}
+-	if id.Email == "" {
+-		t.Error("identity has no email claim")
++	if !strings.HasPrefix(id.Subject, "oauth:") { // local patch: per-client identity
++		t.Errorf("subject = %q, want oauth:<client_id>", id.Subject)
+ 	}
++	// Local patch: consent-based logins carry no email (no IdP to vouch).
+ 	if aud, _ := id.Claims["aud"].(string); aud != clientID {
+ 		t.Errorf("aud = %v, want the client_id %q", id.Claims["aud"], clientID)
+ 	}
+@@ -592,8 +594,8 @@ func TestRefreshTokenRotates(t *testing.T) {
+ 	if err != nil {
+ 		t.Fatalf("ValidateToken after refresh: %v", err)
+ 	}
+-	if id.Subject != devSubject {
+-		t.Errorf("subject after refresh = %q, want %q", id.Subject, devSubject)
++	if !strings.HasPrefix(id.Subject, "oauth:") { // local patch: per-client identity
++		t.Errorf("subject after refresh = %q, want oauth:<client_id>", id.Subject)
+ 	}
+ 
+ 	// The fresh one keeps working.
+@@ -711,8 +713,8 @@ func TestResolverReadsTheAuthorizationHeader(t *testing.T) {
+ 	if err != nil {
+ 		t.Fatalf("Resolver: %v", err)
+ 	}
+-	if id.Subject != devSubject {
+-		t.Errorf("subject = %q, want %q", id.Subject, devSubject)
++	if !strings.HasPrefix(id.Subject, "oauth:") { // local patch: per-client identity
++		t.Errorf("subject = %q, want oauth:<client_id>", id.Subject)
+ 	}
+ 
+ 	if _, err := h.srv.Resolver(httptest.NewRequest(http.MethodPost, "/mcp", nil)); err == nil {
 diff --git a/auth/authserver/store.go b/auth/authserver/store.go
 index 5810490..b91e446 100644
 --- a/auth/authserver/store.go
@@ -239,6 +327,139 @@ index bd2fee4..b4304a6 100644
 +		return found, nil
 +	}, nil
 +}
+diff --git a/backend/backend.go b/backend/backend.go
+index 814e4a1..9b71c10 100644
+--- a/backend/backend.go
++++ b/backend/backend.go
+@@ -36,3 +36,15 @@ type Backend interface {
+ 
+ // Factory builds a Backend for one session from its configuration.
+ type Factory func(ctx context.Context) (Backend, error)
++
++// StderrTailer is implemented by backends that keep their last diagnostic
++// lines (local patch: stdio children). The gateway quotes them when a backend
++// goes down.
++type StderrTailer interface {
++	StderrTail() []string
++}
++
++// ErrSessionExpired reports that a remote MCP server no longer knows the
++// session (HTTP 404 on a request carrying Mcp-Session-Id), typically because
++// it restarted. The caller should start a new session (local patch).
++var ErrSessionExpired = errors.New("remote session expired")
+diff --git a/backend/lineconn.go b/backend/lineconn.go
+index 165627a..4b3a2fc 100644
+--- a/backend/lineconn.go
++++ b/backend/lineconn.go
+@@ -40,6 +40,36 @@ type lineConn struct {
+ 	w    io.WriteCloser
+ 	wbuf bytes.Buffer
+ 	up   bool
++
++	// tail keeps the last stderr lines (local patch) so the gateway can say
++	// why a backend died without anyone reading debug logs.
++	tmu  sync.Mutex
++	tail []string
++}
++
++// stderrTailLines and stderrTailWidth bound what tail keeps.
++const (
++	stderrTailLines = 6
++	stderrTailWidth = 300
++)
++
++// stderrTail returns a copy of the last stderr lines, oldest first.
++func (c *lineConn) stderrTail() []string {
++	c.tmu.Lock()
++	defer c.tmu.Unlock()
++	return append([]string(nil), c.tail...)
++}
++
++func (c *lineConn) keepTail(line string) {
++	if len(line) > stderrTailWidth {
++		line = line[:stderrTailWidth] + "…"
++	}
++	c.tmu.Lock()
++	c.tail = append(c.tail, line)
++	if len(c.tail) > stderrTailLines {
++		c.tail = c.tail[len(c.tail)-stderrTailLines:]
++	}
++	c.tmu.Unlock()
+ }
+ 
+ func newLineConn(name string, log *slog.Logger) *lineConn {
+@@ -99,6 +129,7 @@ func (c *lineConn) logLines(r io.Reader) {
+ 	for sc.Scan() {
+ 		if line := bytes.TrimRight(sc.Bytes(), "\r"); len(line) > 0 {
+ 			c.log.Debug("backend stderr", "backend", c.name, "line", string(line))
++			c.keepTail(string(line))
+ 		}
+ 	}
+ }
+diff --git a/backend/remote.go b/backend/remote.go
+index 3d257cd..093c346 100644
+--- a/backend/remote.go
++++ b/backend/remote.go
+@@ -204,6 +204,11 @@ func (b *RemoteBackend) Send(ctx context.Context, msg []byte) error {
+ 		// Notifications and responses carry no payload.
+ 		resp.Body.Close()
+ 		return nil
++	case resp.StatusCode == http.StatusNotFound && session != "":
++		// MCP streamable HTTP: 404 on a known session id means the server
++		// dropped the session; the client must re-initialize.
++		resp.Body.Close()
++		return fmt.Errorf("remote backend %s: %w", b.name, ErrSessionExpired)
+ 	case resp.StatusCode >= 300:
+ 		defer resp.Body.Close()
+ 		return fmt.Errorf("remote backend %s: http %d: %s", b.name, resp.StatusCode, readExcerpt(resp.Body))
+diff --git a/backend/stdio.go b/backend/stdio.go
+index 782e05a..ada8f9d 100644
+--- a/backend/stdio.go
++++ b/backend/stdio.go
+@@ -15,6 +15,10 @@ import (
+ // defaultShutdownGrace bounds each step of the shutdown escalation.
+ const defaultShutdownGrace = 3 * time.Second
+ 
++// drainGrace bounds how long reap lets the readers drain a dead child's
++// pipes before closing them (local patch).
++const drainGrace = 250 * time.Millisecond
++
+ // politeGrace caps how long Close waits for the child to notice stdin EOF
+ // before it starts sending signals.
+ const politeGrace = 250 * time.Millisecond
+@@ -140,10 +144,18 @@ func (b *StdioBackend) Start(ctx context.Context) error {
+ // in that order so no send races the close.
+ func (b *StdioBackend) reap(cmd *exec.Cmd, readers *sync.WaitGroup) {
+ 	waitErr := cmd.Wait()
+-	// The child is gone; any grandchild still holding the write ends is no
+-	// longer our problem, so force the readers to EOF.
++	// The child is gone. Let the readers drain what it wrote last (its final
++	// response or the error it printed before exiting; local patch: closing
++	// at once lost those lines), then force them to EOF in case a grandchild
++	// still holds the write ends.
++	drained := make(chan struct{})
++	go func() { readers.Wait(); close(drained) }()
++	select {
++	case <-drained:
++	case <-time.After(drainGrace):
++	}
+ 	closeAll(b.stdout, b.stderr)
+-	readers.Wait()
++	<-drained
+ 	close(b.conn.recv)
+ 	b.mu.Lock()
+ 	// A nonzero status during Close comes from our own SIGTERM or
+@@ -173,6 +185,10 @@ func (b *StdioBackend) Send(_ context.Context, msg []byte) error {
+ 
+ func (b *StdioBackend) Recv() <-chan []byte { return b.conn.recv }
+ 
++// StderrTail returns the child's last stderr lines (local patch). Safe to
++// call at any time; after the child exits it holds what it said last.
++func (b *StdioBackend) StderrTail() []string { return b.conn.stderrTail() }
++
+ func (b *StdioBackend) Done() <-chan struct{} { return b.done }
+ 
+ func (b *StdioBackend) Err() error {
 diff --git a/checks/approval.go b/checks/approval.go
 index e382bfa..aff47c7 100644
 --- a/checks/approval.go
@@ -308,6 +529,24 @@ index e382bfa..aff47c7 100644
 +	}
 +	return false
 +}
+diff --git a/checks/assemble_test.go b/checks/assemble_test.go
+index 2fa7279..d217fac 100644
+--- a/checks/assemble_test.go
++++ b/checks/assemble_test.go
+@@ -38,9 +38,11 @@ func TestAssembleCanonicalOrder(t *testing.T) {
+ 	guard := func(context.Context, inspect.Direction, string) error { return nil }
+ 	redact := func(_ context.Context, s string) (string, int, error) { return s, 0, nil }
+ 	got := names(Assemble(config.Policy{}, inspect.Hooks{GuardInput: guard, Redact: redact}, audit.Discard, true))
++	// Local patch: session-gate first, command-guard before approval, and
++	// machine-label after overrides.
+ 	want := []string{
+-		NameBudget, NamePolicy, NameApproval, NameS2CGate,
+-		NameRugPull, NameOverrides, NameGuardrails, NameRedact, NameAuditTap,
++		NameSessionGate, NameBudget, NamePolicy, NameCmdGuard, NameApproval, NameS2CGate,
++		NameRugPull, NameOverrides, NameLabel, NameGuardrails, NameRedact, NameAuditTap,
+ 	}
+ 	if strings.Join(got, ",") != strings.Join(want, ",") {
+ 		t.Fatalf("pipeline order =\n  %v\nwant\n  %v", got, want)
 diff --git a/checks/checks.go b/checks/checks.go
 index cfb2add..694a303 100644
 --- a/checks/checks.go
@@ -454,16 +693,17 @@ index 0000000..29d892a
 +}
 diff --git a/checks/label.go b/checks/label.go
 new file mode 100644
-index 0000000..6e7380e
+index 0000000..fc64169
 --- /dev/null
 +++ b/checks/label.go
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,66 @@
 +package checks
 +
 +import (
 +	"context"
 +	"encoding/json"
 +	"os"
++	"strings"
 +
 +	"github.com/hoophq/mcpproxy/inspect"
 +	"github.com/hoophq/mcpproxy/mcp"
@@ -500,6 +740,11 @@ index 0000000..6e7380e
 +		}
 +		var desc string
 +		_ = json.Unmarshal(f["description"], &desc)
++		if strings.HasPrefix(desc, "[RUNS ON: ") {
++			// Already labelled by the device's own gateway (hub mode):
++			// keep the device's label, never the hub's.
++			continue
++		}
 +		desc = "[RUNS ON: " + l.label + "] " + desc + " (Executes on " + l.label + " only.)"
 +		db, err := json.Marshal(desc)
 +		if err != nil {
@@ -727,10 +972,10 @@ index 0000000..7e06181
 +}
 diff --git a/cmd/mcpproxyd/consent.go b/cmd/mcpproxyd/consent.go
 new file mode 100644
-index 0000000..9fb27ec
+index 0000000..c3dc663
 --- /dev/null
 +++ b/cmd/mcpproxyd/consent.go
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,62 @@
 +package main
 +
 +import (
@@ -740,7 +985,6 @@ index 0000000..9fb27ec
 +	"sync"
 +	"time"
 +
-+	"github.com/hoophq/mcpproxy/approval"
 +	"github.com/hoophq/mcpproxy/auth/authserver"
 +	"github.com/hoophq/mcpproxy/gateway"
 +)
@@ -748,7 +992,7 @@ index 0000000..9fb27ec
 +// newConsent turns OAuth /authorize into a held call that the PC popup answers.
 +// Unauthenticated callers can reach /authorize, so it is rate limited: one
 +// pending consent at a time, a cooldown after a denial, and an hourly cap.
-+func newConsent(held *approval.Store) authserver.ConsentFunc {
++func newConsent(held gateway.HeldStore) authserver.ConsentFunc {
 +	var mu sync.Mutex
 +	pending := false
 +	var stamps []time.Time
@@ -793,6 +1037,346 @@ index 0000000..9fb27ec
 +		}
 +		return ok, nil
 +	}
++}
+diff --git a/cmd/mcpproxyd/health.go b/cmd/mcpproxyd/health.go
+new file mode 100644
+index 0000000..f09547d
+--- /dev/null
++++ b/cmd/mcpproxyd/health.go
+@@ -0,0 +1,150 @@
++package main
++
++// Local patch: tell the owner, on the machine, when a backend goes down or
++// recovers: an atomic status file plus a rate-limited desktop notification.
++// Neither may ever affect the gateway: every failure here is logged and
++// swallowed.
++
++import (
++	"context"
++	"encoding/json"
++	"log/slog"
++	"os"
++	"os/exec"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/hoophq/mcpproxy/config"
++	"github.com/hoophq/mcpproxy/gateway"
++)
++
++type ownerNotifier struct {
++	log        *slog.Logger
++	statusFile string
++	notify     bool
++	interval   time.Duration
++	bin        string // notify-send; overridable in tests
++	where      string
++
++	mu   sync.Mutex
++	last map[string]time.Time // backend -> last notification
++}
++
++func newOwnerNotifier(cfg config.Resilience, log *slog.Logger) *ownerNotifier {
++	n := &ownerNotifier{
++		log:        log,
++		statusFile: cfg.StatusFile,
++		notify:     cfg.Notify == nil || *cfg.Notify,
++		interval:   cfg.NotifyInterval,
++		bin:        "notify-send",
++		where:      os.Getenv("MCP_LABEL"),
++		last:       map[string]time.Time{},
++	}
++	if v := os.Getenv("MCPGW_NO_NOTIFY"); v == "1" || strings.EqualFold(v, "true") {
++		n.notify = false
++	}
++	if n.interval <= 0 {
++		n.interval = 10 * time.Minute
++	}
++	return n
++}
++
++type statusDoc struct {
++	Updated  time.Time               `json:"updated"`
++	Server   string                  `json:"server,omitempty"`
++	Backends []gateway.BackendStatus `json:"backends"`
++}
++
++// hook is the gateway's HealthHook.
++func (n *ownerNotifier) hook(changed gateway.BackendStatus, all []gateway.BackendStatus) {
++	n.writeStatus(all)
++	if changed.State == gateway.StateDown && !changed.Optional {
++		n.log.Warn("backend incident", "backend", changed.Name, "reason", changed.Reason)
++	}
++	if !n.notify || changed.Optional {
++		return
++	}
++	var title, body string
++	switch changed.State {
++	case gateway.StateDown:
++		title = "MCP gateway: " + changed.Name + " is down"
++		if changed.Kind == "device" {
++			title = "MCP hub: device " + strings.ToUpper(changed.Name) + " is offline"
++		}
++		body = changed.Reason
++		if changed.Hint != "" {
++			body += "\nCheck: " + changed.Hint
++		}
++		body += "\nOther tools keep working. Details: mcp-gateway doctor"
++	case gateway.StateUp:
++		n.mu.Lock()
++		_, wasNotified := n.last[changed.Name]
++		n.mu.Unlock()
++		if !wasNotified {
++			return // never told it was down (startup, or rate-limited): stay quiet
++		}
++		title = "MCP gateway: " + changed.Name + " is back"
++		body = "It recovered by itself."
++	default:
++		return
++	}
++	n.mu.Lock()
++	if t, ok := n.last[changed.Name]; ok && changed.State == gateway.StateDown && time.Since(t) < n.interval {
++		n.mu.Unlock()
++		return
++	}
++	if changed.State == gateway.StateDown {
++		n.last[changed.Name] = time.Now()
++	} else {
++		delete(n.last, changed.Name)
++	}
++	n.mu.Unlock()
++	n.send(title, body)
++}
++
++func (n *ownerNotifier) send(title, body string) {
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	cmd := exec.CommandContext(ctx, n.bin, "--app-name=mcp-gateway", "--icon=dialog-warning", title, body)
++	if out, err := cmd.CombinedOutput(); err != nil {
++		n.log.Info("desktop notification not shown (harmless)", "err", err, "out", strings.TrimSpace(string(out)))
++	}
++}
++
++func (n *ownerNotifier) writeStatus(all []gateway.BackendStatus) {
++	if n.statusFile == "" {
++		return
++	}
++	b, err := json.MarshalIndent(statusDoc{Updated: time.Now(), Server: os.Getenv("MCP_SERVER_NAME"), Backends: all}, "", "  ")
++	if err != nil {
++		return
++	}
++	if err := gateway.WriteFileAtomic(n.statusFile, append(b, '\n'), 0o600); err != nil {
++		n.log.Warn("writing backend status file", "file", n.statusFile, "err", err)
++	}
++}
++
++// gatewaySpecs maps config backends to the gateway's resilience metadata.
++func gatewaySpecs(cfg *config.Config) map[string]gateway.BackendSpec {
++	out := map[string]gateway.BackendSpec{}
++	for name, b := range cfg.Backends {
++		label := b.Label
++		if label == "" && b.Kind == config.BackendKindDevice {
++			label = strings.ToUpper(name)
++		}
++		out[name] = gateway.BackendSpec{
++			Optional: b.Optional, Hint: b.Hint, Precheck: b.Precheck,
++			Kind: b.Kind, Label: label, HealthURL: b.HealthURL,
++		}
++	}
++	return out
++}
++
++func boolOr(p *bool, def bool) bool {
++	if p == nil {
++		return def
++	}
++	return *p
++}
++
+diff --git a/cmd/mcpproxyd/health_test.go b/cmd/mcpproxyd/health_test.go
+new file mode 100644
+index 0000000..076dafc
+--- /dev/null
++++ b/cmd/mcpproxyd/health_test.go
+@@ -0,0 +1,111 @@
++package main
++
++import (
++	"context"
++	"encoding/json"
++	"io"
++	"log/slog"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/hoophq/mcpproxy/config"
++	"github.com/hoophq/mcpproxy/gateway"
++)
++
++func quietLog() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
++
++func TestNotifierWritesStatusAndSurvivesBrokenNotifySend(t *testing.T) {
++	dir := t.TempDir()
++	status := filepath.Join(dir, "backend-status.json")
++	n := newOwnerNotifier(config.Resilience{StatusFile: status}, quietLog())
++	n.bin = filepath.Join(dir, "no-such-notify-send") // missing binary
++	down := gateway.BackendStatus{Name: "figcraft", State: gateway.StateDown, Reason: "exit status 2", Since: time.Now()}
++	n.hook(down, []gateway.BackendStatus{down})
++	b, err := os.ReadFile(status)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var doc statusDoc
++	if err := json.Unmarshal(b, &doc); err != nil || len(doc.Backends) != 1 || doc.Backends[0].State != "down" {
++		t.Fatalf("status file: %v %s", err, b)
++	}
++	if fi, _ := os.Stat(status); fi.Mode().Perm() != 0o600 {
++		t.Fatalf("mode %v", fi.Mode())
++	}
++	// A notify-send that fails is just as harmless.
++	fail := filepath.Join(dir, "fail.sh")
++	_ = os.WriteFile(fail, []byte("#!/bin/sh\necho no dbus >&2\nexit 1\n"), 0o755)
++	n.bin = fail
++	n.last = map[string]time.Time{}
++	n.hook(down, []gateway.BackendStatus{down})
++}
++
++func TestNotifierRateLimitsAndSkipsOptional(t *testing.T) {
++	dir := t.TempDir()
++	log := filepath.Join(dir, "calls")
++	fake := filepath.Join(dir, "notify.sh")
++	_ = os.WriteFile(fake, []byte("#!/bin/sh\necho \"$3\" >> "+log+"\n"), 0o755)
++	n := newOwnerNotifier(config.Resilience{}, quietLog())
++	n.bin = fake
++	down := gateway.BackendStatus{Name: "x", State: gateway.StateDown, Reason: "boom"}
++	up := gateway.BackendStatus{Name: "x", State: gateway.StateUp}
++	n.hook(down, nil)
++	n.hook(down, nil) // within 10 min: suppressed
++	n.hook(up, nil)   // recovery after a notified incident: shown
++	n.hook(gateway.BackendStatus{Name: "opt", State: gateway.StateDown, Optional: true}, nil)
++	b, _ := os.ReadFile(log)
++	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
++	if len(lines) != 2 || !strings.Contains(lines[0], "x is down") || !strings.Contains(lines[1], "x is back") {
++		t.Fatalf("calls: %q", lines)
++	}
++	t.Setenv("MCPGW_NO_NOTIFY", "1")
++	if newOwnerNotifier(config.Resilience{}, quietLog()).notify {
++		t.Fatal("MCPGW_NO_NOTIFY ignored")
++	}
++}
++
++type fakeHeld struct{ called bool }
++
++func (f *fakeHeld) Hold(context.Context, gateway.HeldCall) (string, <-chan bool, error) {
++	f.called = true
++	ch := make(chan bool, 1)
++	ch <- true
++	return "id", ch, nil
++}
++
++func TestApproverHeartbeat(t *testing.T) {
++	inner := &fakeHeld{}
++	hb := &approverHeartbeat{token: "secret", window: 200 * time.Millisecond, inner: inner}
++	if _, _, err := hb.Hold(context.Background(), gateway.HeldCall{}); err == nil || !strings.Contains(err.Error(), "approval service not running") {
++		t.Fatalf("no approver yet: want refusal, got %v", err)
++	}
++	if inner.called {
++		t.Fatal("held although no approver")
++	}
++	h := hb.wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
++	// An unauthenticated poll is not a heartbeat.
++	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/approvals/", nil))
++	if ok, _ := hb.alive(); ok {
++		t.Fatal("unauthenticated poll counted")
++	}
++	req := httptest.NewRequest("GET", "/approvals/", nil)
++	req.Header.Set("Authorization", "Bearer secret")
++	h.ServeHTTP(httptest.NewRecorder(), req)
++	if _, _, err := hb.Hold(context.Background(), gateway.HeldCall{}); err != nil || !inner.called {
++		t.Fatalf("approver alive: %v", err)
++	}
++	time.Sleep(300 * time.Millisecond)
++	if _, _, err := hb.Hold(context.Background(), gateway.HeldCall{}); err == nil {
++		t.Fatal("stale approver should refuse")
++	}
++	// window 0 = upstream behaviour (always hold).
++	off := &approverHeartbeat{inner: &fakeHeld{}}
++	if _, _, err := off.Hold(context.Background(), gateway.HeldCall{}); err != nil {
++		t.Fatal(err)
++	}
++}
+diff --git a/cmd/mcpproxyd/heartbeat.go b/cmd/mcpproxyd/heartbeat.go
+new file mode 100644
+index 0000000..41e1cf6
+--- /dev/null
++++ b/cmd/mcpproxyd/heartbeat.go
+@@ -0,0 +1,61 @@
++package main
++
++// Local patch: fail closed, fast and clearly when the approval popup service
++// (approver.py) is not running, instead of holding every gated call for the
++// full approval timeout. The approver polls GET /approvals/ every second (and
++// a background thread pings while a popup is open); any authenticated poll
++// counts as a heartbeat.
++
++import (
++	"context"
++	"crypto/subtle"
++	"fmt"
++	"net/http"
++	"sync/atomic"
++	"time"
++
++	"github.com/hoophq/mcpproxy/gateway"
++)
++
++type approverHeartbeat struct {
++	token  string
++	window time.Duration
++	last   atomic.Int64 // unix nanos of the last authenticated poll
++	inner  gateway.HeldStore
++}
++
++// wrap records authenticated polls of the approvals API.
++func (h *approverHeartbeat) wrap(next http.Handler) http.Handler {
++	want := []byte("Bearer " + h.token)
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if h.token != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), want) == 1 {
++			h.last.Store(time.Now().UnixNano())
++		}
++		next.ServeHTTP(w, r)
++	})
++}
++
++func (h *approverHeartbeat) alive() (bool, time.Duration) {
++	l := h.last.Load()
++	if l == 0 {
++		return false, 0
++	}
++	age := time.Since(time.Unix(0, l))
++	return age <= h.window, age
++}
++
++// Hold implements gateway.HeldStore.
++func (h *approverHeartbeat) Hold(ctx context.Context, c gateway.HeldCall) (string, <-chan bool, error) {
++	if h.window > 0 {
++		if ok, age := h.alive(); !ok {
++			seen := "has not checked in since the gateway started"
++			if age > 0 {
++				seen = fmt.Sprintf("last checked in %s ago", age.Round(time.Second))
++			}
++			return "", nil, fmt.Errorf("approval service not running (the approval popup service %s), so this needs-approval request was refused. "+
++				"On the gateway computer run: systemctl --user start mcp-gateway-approver (it needs the desktop session). "+
++				"Already-trusted clients and everything else keep working", seen)
++		}
++	}
++	return h.inner.Hold(ctx, c)
 +}
 diff --git a/cmd/mcpproxyd/icon.go b/cmd/mcpproxyd/icon.go
 new file mode 100644
@@ -902,7 +1486,7 @@ index 0000000..c3e3dc4
 +	mux.HandleFunc("/favicon.ico", h)
 +}
 diff --git a/cmd/mcpproxyd/main.go b/cmd/mcpproxyd/main.go
-index 75f897e..1e8b740 100644
+index 75f897e..5c7249b 100644
 --- a/cmd/mcpproxyd/main.go
 +++ b/cmd/mcpproxyd/main.go
 @@ -9,6 +9,7 @@ package main
@@ -913,25 +1497,59 @@ index 75f897e..1e8b740 100644
  	"errors"
  	"flag"
  	"fmt"
-@@ -134,6 +135,9 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -132,8 +133,14 @@ func run(cfgPath string, log *slog.Logger) error {
+ 
+ 	// ---- approvals -------------------------------------------------------
  	heldStore := approval.New(cfg.Approvals.Timeout, sink)
++	// Local patch: refuse at once, with a clear message, when the approval
++	// popup service is not running (instead of waiting out the timeout).
++	hb := &approverHeartbeat{token: cfg.Approvals.APIToken, window: cfg.Resilience.ApproverHeartbeat, inner: heldStore}
  
  	// ---- pipeline ---------------------------------------------------------
 +	if authSrv != nil {
-+		authSrv.SetConsent(newConsent(heldStore))
++		authSrv.SetConsent(newConsent(hb))
 +	}
  	hooks := inspect.Hooks{} // standalone: guardrails/redaction via future plugins
  	pipeline := checks.Assemble(cfg.Policy, hooks, sink, true)
  	if cfg.Optimizer != nil && cfg.Optimizer.TopK > 0 {
-@@ -158,6 +162,7 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -141,14 +148,23 @@ func run(cfgPath string, log *slog.Logger) error {
+ 	}
+ 
+ 	// ---- gateway ----------------------------------------------------------
++	notifier := newOwnerNotifier(cfg.Resilience, log)
+ 	gw, err := gateway.New(gateway.Options{
+ 		Backends: factories,
+ 		Pipeline: pipeline,
+ 		Resolver: resolver,
+ 		Sink:     sink,
+-		Held:     heldStore,
++		Held:     hb,
+ 		Observer: tel,
+ 		Logger:   log,
++
++		Specs:               gatewaySpecs(cfg),
++		BackendTimeout:      cfg.Resilience.BackendTimeout,
++		RetryMax:            cfg.Resilience.RetryMax,
++		DeviceProbeInterval: cfg.Resilience.DeviceProbeInterval,
++		CatalogDir:          cfg.Resilience.CatalogDir,
++		OnHealthChange:      notifier.hook,
++		ProbeOnStart:        boolOr(cfg.Resilience.ProbeOnStart, true),
+ 	})
+ 	if err != nil {
+ 		return err
+@@ -158,8 +174,9 @@ func run(cfgPath string, log *slog.Logger) error {
  	// ---- HTTP mux -----------------------------------------------------------
  	mux := http.NewServeMux()
  	mux.Handle("/mcp", gw.Handler())
+-	mux.Handle("/approvals/", http.StripPrefix("/approvals",
+-		approval.NewAPI(heldStore, cfg.Approvals.APIToken)))
 +	registerIcon(mux)
- 	mux.Handle("/approvals/", http.StripPrefix("/approvals",
- 		approval.NewAPI(heldStore, cfg.Approvals.APIToken)))
++	mux.Handle("/approvals/", hb.wrap(http.StripPrefix("/approvals",
++		approval.NewAPI(heldStore, cfg.Approvals.APIToken))))
  	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
-@@ -173,6 +178,11 @@ func run(cfgPath string, log *slog.Logger) error {
+ 		w.WriteHeader(http.StatusOK)
+ 		_, _ = w.Write([]byte("ok"))
+@@ -173,6 +190,11 @@ func run(cfgPath string, log *slog.Logger) error {
  		mux.Handle("/token", authSrv.Routes())
  		mux.Handle("/register", authSrv.Routes())
  		mux.Handle("/callback", authSrv.Routes())
@@ -943,7 +1561,7 @@ index 75f897e..1e8b740 100644
  	} else if cfg.Inbound.Mode == "oidc" {
  		// Serve RFC 9728 protected-resource metadata pointing at the
  		// external issuer, so MCP clients can discover where to
-@@ -209,11 +219,25 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -209,11 +231,25 @@ func run(cfgPath string, log *slog.Logger) error {
  // own tokens; otherwise the configured inbound mode decides.
  func buildResolver(cfg *config.Config, authSrv *authserver.Server) (gateway.IdentityResolver, error) {
  	if authSrv != nil {
@@ -970,10 +1588,71 @@ index 75f897e..1e8b740 100644
  		}, nil
  	}
 diff --git a/config/config.go b/config/config.go
-index 421ef69..956ae7c 100644
+index 421ef69..27419b0 100644
 --- a/config/config.go
 +++ b/config/config.go
-@@ -49,6 +49,11 @@ type Inbound struct {
+@@ -39,6 +39,60 @@ type Config struct {
+ 
+ 	// Optimizer enables semantic tool filtering.
+ 	Optimizer *Optimizer `yaml:"optimizer,omitempty"`
++
++	// Resilience (local patch) tunes per-backend isolation: timeouts,
++	// retries, the status file and desktop notifications.
++	Resilience Resilience `yaml:"resilience,omitempty"`
++
++	// Pairing (local patch) enables the hub side of device pairing
++	// (/join page and /pair/* endpoints). Empty = off.
++	Pairing *Pairing `yaml:"pairing,omitempty"`
++}
++
++// Resilience (local patch) configures how the gateway isolates and recovers
++// failing backends. Zero values pick the defaults noted per field.
++type Resilience struct {
++	// BackendTimeout bounds initialize and tools/list per backend, so one
++	// hung backend cannot delay the others. Default 10s.
++	BackendTimeout time.Duration `yaml:"backend_timeout,omitempty"`
++	// RetryMax caps the exponential retry backoff of a down backend.
++	// Default 5m.
++	RetryMax time.Duration `yaml:"retry_max,omitempty"`
++	// DeviceProbeInterval is how often a device (hub mode) is probed while
++	// it is up. Default 30s.
++	DeviceProbeInterval time.Duration `yaml:"device_probe_interval,omitempty"`
++	// StatusFile receives a JSON snapshot of backend health on every
++	// change (written atomically). Empty = off.
++	StatusFile string `yaml:"status_file,omitempty"`
++	// CatalogDir persists the last known tool list of each device so its
++	// tools stay listed while it is offline. Empty = memory only.
++	CatalogDir string `yaml:"catalog_dir,omitempty"`
++	// Notify sends a desktop notification (notify-send) when a backend goes
++	// down or recovers. nil = on. MCPGW_NO_NOTIFY=1 also turns it off.
++	Notify *bool `yaml:"notify,omitempty"`
++	// NotifyInterval rate-limits notifications per backend. Default 10m.
++	NotifyInterval time.Duration `yaml:"notify_interval,omitempty"`
++	// ProbeOnStart checks every backend once at startup so problems are
++	// reported before a client connects. nil = on.
++	ProbeOnStart *bool `yaml:"probe_on_start,omitempty"`
++	// ApproverHeartbeat: when > 0, approval holds fail at once with "approval
++	// service not running" unless an approver polled /approvals within this
++	// window. 0 = off (upstream behaviour: wait for the timeout).
++	ApproverHeartbeat time.Duration `yaml:"approver_heartbeat,omitempty"`
++}
++
++// Pairing (local patch) configures the hub's device pairing endpoints.
++type Pairing struct {
++	// File holds the active one-time codes (hashed) written by
++	// `mcp-gateway pair`.
++	File string `yaml:"file"`
++	// ResultsDir receives one JSON file per paired device; `mcp-gateway
++	// render` folds them into the hub's settings.
++	ResultsDir string `yaml:"results_dir"`
++	// HubName is shown to joining devices.
++	HubName string `yaml:"hub_name,omitempty"`
++	// JoinURL is the URL devices use to reach this hub (tailnet address).
++	JoinURL string `yaml:"join_url,omitempty"`
+ }
+ 
+ // Inbound authentication modes.
+@@ -49,6 +103,11 @@ type Inbound struct {
  	// Static bearer token (mode=static). Env expansion applies.
  	Token string `yaml:"token,omitempty"`
  
@@ -985,7 +1664,31 @@ index 421ef69..956ae7c 100644
  	// OIDC settings (mode=oidc).
  	Issuer   string   `yaml:"issuer,omitempty"`
  	Audience string   `yaml:"audience,omitempty"`
-@@ -107,6 +112,27 @@ type Policy struct {
+@@ -84,6 +143,23 @@ type Backend struct {
+ 
+ 	// Policy overrides global policy for this backend.
+ 	Policy *Policy `yaml:"policy,omitempty"`
++
++	// Optional (local patch): expected to be flaky (e.g. needs a desktop
++	// app). Going down is logged at info level and never notified.
++	Optional bool `yaml:"optional,omitempty"`
++	// Hint (local patch) is the plain-language thing to check when the
++	// backend is down, e.g. "Start the FigCraft app".
++	Hint string `yaml:"hint,omitempty"`
++	// Precheck (local patch) runs before the backend is spawned; a non-zero
++	// exit marks the backend down with Hint instead of spawning it.
++	Precheck []string `yaml:"precheck,omitempty"`
++	// Kind (local patch): "" for a local MCP server, "device" for another
++	// gateway (a node) reached over the tailnet in hub mode.
++	Kind string `yaml:"kind,omitempty"`
++	// Label (local patch, devices): display name, e.g. "MAIN-LAPTOP".
++	Label string `yaml:"label,omitempty"`
++	// HealthURL (local patch, devices): cheap liveness probe (GET, 200 = up).
++	HealthURL string `yaml:"health_url,omitempty"`
+ }
+ 
+ // OAuthClient is manual outbound OAuth configuration.
+@@ -107,6 +183,27 @@ type Policy struct {
  	// ApprovalTools require human approval before execution (globs).
  	ApprovalTools []string `yaml:"approval_tools,omitempty"`
  
@@ -1013,7 +1716,7 @@ index 421ef69..956ae7c 100644
  	// BlockSampling / BlockElicitation gate server-initiated requests.
  	// Default true (deny). nil means unset and resolves to true.
  	BlockSampling    *bool `yaml:"block_sampling,omitempty"`
-@@ -156,6 +182,9 @@ type AuthServer struct {
+@@ -156,6 +253,9 @@ type AuthServer struct {
  	SigningKeyFile string `yaml:"signing_key_file,omitempty"`
  	// AccessTokenTTL default 1h.
  	AccessTokenTTL time.Duration `yaml:"access_token_ttl,omitempty"`
@@ -1023,7 +1726,39 @@ index 421ef69..956ae7c 100644
  }
  
  // Optimizer configures semantic tool filtering.
-@@ -216,7 +245,7 @@ func (c *Config) Validate() error {
+@@ -168,6 +268,13 @@ type Optimizer struct {
+ 	Purpose string `yaml:"purpose,omitempty"`
+ }
+ 
++// ReservedBackendName prefixes the gateway's own tools (gateway_status), so
++// no backend may use it (local patch).
++const ReservedBackendName = "gateway"
++
++// BackendKindDevice marks a backend that is another gateway (hub mode).
++const BackendKindDevice = "device"
++
+ // Load reads and validates a YAML config, expanding ${ENV} references in
+ // string values.
+ func Load(path string) (*Config, error) {
+@@ -207,6 +314,17 @@ func (c *Config) Validate() error {
+ 		default:
+ 			return fmt.Errorf("backend %q: unknown transport %q", name, b.Transport)
+ 		}
++		if name == ReservedBackendName {
++			return fmt.Errorf("backend name %q is reserved for the gateway's own tools", name)
++		}
++		switch b.Kind {
++		case "", BackendKindDevice:
++		default:
++			return fmt.Errorf("backend %q: unknown kind %q", name, b.Kind)
++		}
++		if b.Kind == BackendKindDevice && b.Transport == "stdio" {
++			return fmt.Errorf("backend %q: a device needs transport streamable-http", name)
++		}
+ 	}
+ 	switch c.Inbound.Mode {
+ 	case "", "anonymous", "local", "static", "oidc", "github", "awssts":
+@@ -216,7 +334,7 @@ func (c *Config) Validate() error {
  	if c.Inbound.Mode == "oidc" && c.Inbound.Issuer == "" {
  		return fmt.Errorf("inbound oidc requires issuer")
  	}
@@ -1033,19 +1768,496 @@ index 421ef69..956ae7c 100644
  	}
  	if c.Approvals.Timeout == 0 {
 diff --git a/gateway/conn.go b/gateway/conn.go
-index 3287427..0df5290 100644
+index 3287427..3c76bbd 100644
 --- a/gateway/conn.go
 +++ b/gateway/conn.go
-@@ -1,6 +1,7 @@
- package gateway
- 
+@@ -3,7 +3,9 @@ package gateway
  import (
-+	"os"
  	"context"
  	"encoding/json"
++	"errors"
  	"fmt"
-@@ -451,7 +452,15 @@ func (c *conn) fanoutInitialize(ctx context.Context, env *jsonrpc.Message) (*jso
- 	if c.g.aggregated() && first != nil {
++	"os"
+ 	"sort"
+ 	"strings"
+ 	"sync"
+@@ -12,22 +14,53 @@ import (
+ 
+ 	"github.com/hoophq/mcpproxy/audit"
+ 	"github.com/hoophq/mcpproxy/backend"
++	"github.com/hoophq/mcpproxy/config"
+ 	"github.com/hoophq/mcpproxy/inspect"
+ 	"github.com/hoophq/mcpproxy/jsonrpc"
+ 	"github.com/hoophq/mcpproxy/mcp"
+ 	"github.com/hoophq/mcpproxy/session"
+ )
+ 
+-// backendConn pairs a backend with per-request waiters keyed by JSON-RPC id.
++// backendConn is one backend slot of a session (local patch: a slot can be
++// down, with a reason, and be restarted without touching the session). The
++// waiters are keyed by JSON-RPC id and survive restarts; each round trip
++// watches the Done channel of the generation it sent to.
+ type backendConn struct {
+ 	name string
+-	b    backend.Backend
++	kind string // "" or config.BackendKindDevice
+ 
+ 	mu      sync.Mutex
++	b       backend.Backend // nil while down or not started yet
++	gen     uint64
++	tried   bool // a start was attempted
++	down    bool
++	reason  string
++	since   time.Time
++	respawn bool // a restart is in progress
++
+ 	waiters map[string]chan []byte // id key → response delivery
+ 	replies chan struct{}          // drop replies in flight, see dropS2C
+ }
+ 
++// current returns the live backend of the slot, or nil.
++func (bc *backendConn) current() backend.Backend {
++	bc.mu.Lock()
++	defer bc.mu.Unlock()
++	return bc.b
++}
++
++func (bc *backendConn) isDown() bool {
++	bc.mu.Lock()
++	defer bc.mu.Unlock()
++	return bc.down
++}
++
++func (bc *backendConn) started() bool {
++	bc.mu.Lock()
++	defer bc.mu.Unlock()
++	return bc.tried
++}
++
+ func (bc *backendConn) addWaiter(key string) chan []byte {
+ 	ch := make(chan []byte, 1)
+ 	bc.mu.Lock()
+@@ -74,6 +107,12 @@ type conn struct {
+ 	// killReason is the first kill's reason, set before it tears the
+ 	// session down, so any teardown that wins the race ends it as killed.
+ 	killReason atomic.Pointer[string]
++
++	// local patch: what a restarted backend is told, so it can be brought
++	// back mid-session exactly as the client initialized it.
++	initParams  json.RawMessage
++	initialized atomic.Bool  // the client sent notifications/initialized
++	reinitSeq   atomic.Int64 // ids for gateway-originated initialize calls
+ }
+ 
+ func (c *conn) touch() {
+@@ -114,7 +153,13 @@ func (c *conn) shutdown() {
+ 	c.shutOnce.Do(func() {
+ 		close(c.done)
+ 		for _, bc := range c.backends {
+-			_ = bc.b.Close()
++			bc.mu.Lock()
++			b := bc.b
++			bc.b = nil
++			bc.mu.Unlock()
++			if b != nil {
++				_ = b.Close()
++			}
+ 		}
+ 		ev := audit.Event{
+ 			Time: time.Now(), Type: audit.EventSessionEnd,
+@@ -136,30 +181,171 @@ func (c *conn) kill(reason string) {
+ 	c.shutdown()
+ }
+ 
+-// pump drains one backend's recv stream. It hands responses to their waiter
+-// and pushes server-initiated traffic through the S2C pipeline to the SSE
+-// stream.
+-func (c *conn) pump(bc *backendConn) {
++// pump drains one backend generation's recv stream. It hands responses to
++// their waiter and pushes server-initiated traffic through the S2C pipeline
++// to the SSE stream. When the stream ends (the child died) only that backend
++// is marked down; the session and the other backends carry on (local patch:
++// this used to drop the whole session).
++func (c *conn) pump(bc *backendConn, b backend.Backend, gen uint64) {
+ 	for {
+ 		select {
+-		case raw, ok := <-bc.b.Recv():
++		case raw, ok := <-b.Recv():
+ 			if !ok {
+ 				select {
+ 				case <-c.done:
+ 				default:
+-					c.g.log.Warn("backend terminated", "sid", c.state.ID(), "backend", bc.name, "err", bc.b.Err())
+-					c.g.dropSession(c.state.ID())
++					if bc.current() != b {
++						return // closed by the gateway itself; already reported
++					}
++					<-b.Done()
++					c.slotDown(bc, gen, describeFailure(b, nil), tailOf(b))
+ 				}
+ 				return
+ 			}
+-			c.dispatchFromBackend(bc, raw)
++			c.dispatchFromBackend(bc, b, raw)
+ 		case <-c.done:
+ 			return
+ 		}
+ 	}
+ }
+ 
+-func (c *conn) dispatchFromBackend(bc *backendConn, raw []byte) {
++// slotDown marks a session's backend slot down (if gen is still current),
++// closes that generation and reports to the health registry.
++func (c *conn) slotDown(bc *backendConn, gen uint64, reason string, tail []string) {
++	bc.mu.Lock()
++	if gen != 0 && gen != bc.gen {
++		bc.mu.Unlock()
++		return
++	}
++	b := bc.b
++	if bc.down && b == nil {
++		bc.mu.Unlock()
++		return // this generation was already reported
++	}
++	bc.b = nil
++	wasDown := bc.down
++	bc.down = true
++	bc.reason = reason
++	if !wasDown {
++		bc.since = time.Now()
++	}
++	bc.mu.Unlock()
++	if b != nil {
++		go b.Close()
++	}
++	if !wasDown {
++		c.g.log.Info("backend unavailable in session", "sid", c.state.ID(), "backend", bc.name, "reason", reason)
++	}
++	c.g.health.markDown(bc.name, reason, tail)
++}
++
++// startSlot spawns (or restarts) one backend and runs initialize on it,
++// bounded by the backend timeout. On any failure the slot is marked down and
++// the error returned; nothing else in the session is affected.
++func (c *conn) startSlot(ctx context.Context, bc *backendConn, init *jsonrpc.Message) (*jsonrpc.Message, error) {
++	g := c.g
++	bc.mu.Lock()
++	bc.tried = true
++	old := bc.b
++	bc.b = nil
++	bc.gen++
++	gen := bc.gen
++	bc.mu.Unlock()
++	if old != nil {
++		go old.Close()
++	}
++	fail := func(reason string, tail []string) (*jsonrpc.Message, error) {
++		c.slotDown(bc, gen, reason, tail)
++		return nil, errors.New(reason)
++	}
++	if err := g.precheck(bc.name); err != nil {
++		return fail(err.Error(), nil)
++	}
++	// Backends live as long as the session, not the request: ctx is a POST's
++	// request context and cancels the moment the response is written.
++	bctx := context.WithoutCancel(ctx)
++	b, err := g.opts.Backends[bc.name](bctx)
++	if err != nil {
++		return fail(err.Error(), nil)
++	}
++	if err := b.Start(bctx); err != nil {
++		_ = b.Close()
++		return fail(err.Error(), tailOf(b))
++	}
++	bc.mu.Lock()
++	if bc.gen != gen { // superseded while starting
++		bc.mu.Unlock()
++		_ = b.Close()
++		return nil, errors.New("superseded")
++	}
++	bc.b = b
++	bc.mu.Unlock()
++	go c.pump(bc, b, gen)
++
++	ictx, cancel := context.WithTimeout(ctx, g.opts.BackendTimeout)
++	defer cancel()
++	resp, err := c.roundTrip(ictx, bc, init)
++	if err != nil {
++		reason := describeFailure(b, err)
++		if errors.Is(err, context.DeadlineExceeded) {
++			reason = fmt.Sprintf("did not answer initialize within %s (hung?)", g.opts.BackendTimeout)
++		}
++		return fail("initialize failed: "+reason, tailOf(b))
++	}
++	if resp.Error != nil {
++		return fail("initialize returned an error: "+resp.Error.Message, tailOf(b))
++	}
++	bc.mu.Lock()
++	bc.down = false
++	bc.reason = ""
++	bc.since = time.Now()
++	bc.mu.Unlock()
++	g.health.markUp(bc.name)
++	return resp, nil
++}
++
++// respawn brings a down backend back mid-session after the registry saw it
++// recover, then tells the client its tool list changed.
++func (c *conn) respawn(bc *backendConn) {
++	bc.mu.Lock()
++	if bc.respawn || !bc.down || c.initParams == nil {
++		bc.mu.Unlock()
++		return
++	}
++	bc.respawn = true
++	bc.mu.Unlock()
++	defer func() { bc.mu.Lock(); bc.respawn = false; bc.mu.Unlock() }()
++	select {
++	case <-c.done:
++		return
++	default:
++	}
++	init := &jsonrpc.Message{JSONRPC: "2.0", ID: strID(fmt.Sprintf("gw-reinit-%d", c.reinitSeq.Add(1))),
++		Method: mcp.MethodInitialize, Params: c.initParams}
++	if _, err := c.startSlot(c.callerContext(), bc, init); err != nil {
++		return
++	}
++	if c.initialized.Load() {
++		if b := bc.current(); b != nil {
++			n := jsonrpc.Message{JSONRPC: "2.0", Method: mcp.MethodInitialized}
++			if raw, err := n.Marshal(); err == nil {
++				_ = b.Send(c.callerContext(), raw)
++			}
++		}
++	}
++	c.g.log.Info("backend restarted in session", "sid", c.state.ID(), "backend", bc.name)
++	c.notifyListChanged(bc)
++}
++
++// notifyListChanged queues notifications/tools/list_changed for the client.
++func (c *conn) notifyListChanged(bc *backendConn) {
++	env := &jsonrpc.Message{JSONRPC: "2.0", Method: mcp.MethodToolsListChanged}
++	if out, ok := c.inspectS2C(bc, bc.current(), env); ok {
++		c.enqueueS2C(bc, out)
++	}
++}
++
++func (c *conn) dispatchFromBackend(bc *backendConn, b backend.Backend, raw []byte) {
+ 	env, err := jsonrpc.Parse(raw)
+ 	if err != nil {
+ 		c.g.log.Warn("unparseable message from backend", "backend", bc.name, "err", err)
+@@ -178,7 +364,7 @@ func (c *conn) dispatchFromBackend(bc *backendConn, raw []byte) {
+ 		return
+ 	}
+ 	// Server-initiated request or notification → S2C pipeline → SSE.
+-	out, ok := c.inspectS2C(bc, env)
++	out, ok := c.inspectS2C(bc, b, env)
+ 	if !ok {
+ 		return // denied; error already sent back to backend if request
+ 	}
+@@ -256,7 +442,9 @@ func (c *conn) dropS2C(m s2cMsg) {
+ 					defer func() { <-m.bc.replies }()
+ 					ctx, cancel := context.WithTimeout(ctx, dropReplyTimeout)
+ 					defer cancel()
+-					_ = m.bc.b.Send(ctx, rb)
++					if b := m.bc.current(); b != nil {
++						_ = b.Send(ctx, rb)
++					}
+ 				}()
+ 			default:
+ 				c.g.log.Debug("drop reply skipped, limit reached", "sid", c.state.ID(), "backend", m.bc.name)
+@@ -274,7 +462,7 @@ func (c *conn) dropS2C(m s2cMsg) {
+ 
+ // inspectS2C runs the pipeline on a server-initiated message. Returns the
+ // (possibly mutated) serialized message and whether to forward it.
+-func (c *conn) inspectS2C(bc *backendConn, env *jsonrpc.Message) ([]byte, bool) {
++func (c *conn) inspectS2C(bc *backendConn, b backend.Backend, env *jsonrpc.Message) ([]byte, bool) {
+ 	ctx := c.callerContext()
+ 	m := &inspect.Msg{Dir: inspect.S2C, Backend: bc.name, Env: env}
+ 	dec := c.runPipeline(ctx, m)
+@@ -288,8 +476,8 @@ func (c *conn) inspectS2C(bc *backendConn, env *jsonrpc.Message) ([]byte, bool)
+ 	case inspect.Deny:
+ 		// Answer the server's request with an error so it stops waiting.
+ 		if env.IsRequest() && dec.Reply != nil {
+-			if rb, err := dec.Reply.Marshal(); err == nil {
+-				_ = bc.b.Send(ctx, rb)
++			if rb, err := dec.Reply.Marshal(); err == nil && b != nil {
++				_ = b.Send(ctx, rb)
+ 			}
+ 		}
+ 		return nil, false
+@@ -357,46 +545,59 @@ func coalesce(a, b string) string {
+ 
+ // routeTool resolves an aggregated tool name "backend_tool" to (backendConn,
+ // bare tool name). A single-backend gateway routes everything to that backend
+-// unprefixed.
++// unprefixed. The longest matching prefix wins, so backends "a" and "a_b"
++// cannot shadow each other. A slot is returned even when it is down: the
++// caller answers with the reason.
+ func (c *conn) routeTool(name string) (*backendConn, string, error) {
+ 	if !c.g.aggregated() {
+ 		for _, bc := range c.backends {
+ 			return bc, name, nil
+ 		}
+ 	}
++	var best *backendConn
+ 	for bname, bc := range c.backends {
+ 		p := bname + "_"
+-		if strings.HasPrefix(name, p) {
+-			return bc, strings.TrimPrefix(name, p), nil
++		if strings.HasPrefix(name, p) && (best == nil || len(bname) > len(best.name)) {
++			best = bc
+ 		}
+ 	}
++	if best != nil {
++		return best, strings.TrimPrefix(name, best.name+"_"), nil
++	}
+ 	return nil, "", fmt.Errorf("unknown tool %q", name)
+ }
+ 
+-// anyBackend returns the sole backend (single-backend mode) or the first in
+-// sorted-name order for methods that need one target. Sorted rather than
+-// arbitrary so that under aggregation the same method always lands on the
+-// same backend, making both routing and audit reproducible.
++// anyBackend returns the first *up* backend in sorted-name order for methods
++// that need one target (sorted so routing and audit are reproducible), or nil
++// when none is up.
+ func (c *conn) anyBackend() *backendConn {
+-	names := c.backendNames()
+-	if len(names) == 0 {
+-		return nil
++	for _, name := range c.backendNames() {
++		if bc := c.backends[name]; bc.current() != nil && !bc.isDown() {
++			return bc
++		}
+ 	}
+-	return c.backends[names[0]]
++	return nil
+ }
+ 
++// errBackendDown is returned for a request to a slot that is down.
++var errBackendDown = errors.New("backend is down")
++
+ // roundTrip sends env to bc and awaits the matching response.
+ func (c *conn) roundTrip(ctx context.Context, bc *backendConn, env *jsonrpc.Message) (*jsonrpc.Message, error) {
++	b := bc.current()
++	if b == nil {
++		return nil, errBackendDown
++	}
+ 	raw, err := env.Marshal()
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 	if env.ID.IsZero() { // notification: no response
+-		return nil, bc.b.Send(ctx, raw)
++		return nil, b.Send(ctx, raw)
+ 	}
+ 	ch := bc.addWaiter(env.ID.Key())
+ 	defer bc.dropWaiter(env.ID.Key())
+-	if err := bc.b.Send(ctx, raw); err != nil {
++	if err := b.Send(ctx, raw); err != nil {
+ 		return nil, err
+ 	}
+ 	select {
+@@ -404,8 +605,8 @@ func (c *conn) roundTrip(ctx context.Context, bc *backendConn, env *jsonrpc.Mess
+ 		return jsonrpc.Parse(respRaw)
+ 	case <-ctx.Done():
+ 		return nil, ctx.Err()
+-	case <-bc.b.Done():
+-		return nil, fmt.Errorf("backend %s terminated: %w", bc.name, coalesceErr(bc.b.Err()))
++	case <-b.Done():
++		return nil, fmt.Errorf("backend %s terminated: %w", bc.name, coalesceErr(b.Err()))
+ 	case <-c.done:
+ 		return nil, fmt.Errorf("session closed")
+ 	}
+@@ -418,23 +619,44 @@ func coalesceErr(err error) error {
+ 	return err
+ }
+ 
+-// fanoutInitialize sends initialize to every backend, records server info,
+-// and returns a merged result (first backend's payload, gateway-branded in
+-// aggregation mode).
++// fanoutInitialize starts every backend in parallel, each bounded by the
++// backend timeout, and answers with the first healthy backend's result
++// (gateway-branded in aggregation mode). A backend that fails or hangs is
++// marked down; it never fails the session. A backend the registry already
++// knows is down is not spawned again here: the prober brings it back.
+ func (c *conn) fanoutInitialize(ctx context.Context, env *jsonrpc.Message) (*jsonrpc.Message, error) {
+ 	var p mcp.InitializeParams
+ 	_ = json.Unmarshal(env.Params, &p)
+ 	c.state.ClientInfo = p.ClientInfo
++	c.initParams = append(json.RawMessage(nil), env.Params...)
+ 
+-	var first *jsonrpc.Message
+-	for _, name := range c.backendNames() {
++	names := c.backendNames()
++	results := make([]*jsonrpc.Message, len(names))
++	var wg sync.WaitGroup
++	for i, name := range names {
+ 		bc := c.backends[name]
+-		resp, err := c.roundTrip(ctx, bc, env)
+-		if err != nil {
+-			return nil, fmt.Errorf("initialize %s: %w", name, err)
++		if st := c.g.health.state(name); st.State == StateDown {
++			bc.mu.Lock()
++			bc.tried, bc.down, bc.reason, bc.since = true, true, st.Reason, st.Since
++			bc.mu.Unlock()
++			continue
+ 		}
+-		if resp.Error != nil {
+-			return resp, nil
++		wg.Add(1)
++		go func(i int, bc *backendConn) {
++			defer wg.Done()
++			resp, err := c.startSlot(ctx, bc, env)
++			if err == nil {
++				results[i] = resp
++			}
++		}(i, bc)
++	}
++	wg.Wait()
++
++	var first *jsonrpc.Message
++	for i, name := range names {
++		resp := results[i]
++		if resp == nil {
++			continue
+ 		}
+ 		var res mcp.InitializeResult
+ 		if err := json.Unmarshal(resp.Result, &res); err == nil {
+@@ -446,12 +668,47 @@ func (c *conn) fanoutInitialize(ctx context.Context, env *jsonrpc.Message) (*jso
+ 		if first == nil {
+ 			first = resp
+ 		}
+-		// Deliver the initialized notification later via notifyAll.
+ 	}
+-	if c.g.aggregated() && first != nil {
++	if first == nil && !c.g.aggregated() {
++		// Plain single-backend proxy (upstream behaviour): no session, and
++		// the client gets the cause.
++		bc := c.backends[names[0]]
++		bc.mu.Lock()
++		reason := bc.reason
++		bc.mu.Unlock()
++		return nil, fmt.Errorf("initialize %s: %s", names[0], reason)
++	}
++	if first == nil {
++		// Every backend is down. The gateway itself still answers, so the
++		// client connects and gateway_status can say what broke.
++		v := p.ProtocolVersion
++		if v == "" {
++			v = "2025-06-18"
++		}
++		c.state.SetProtocolVersion(v)
++		b, _ := json.Marshal(mcp.InitializeResult{ProtocolVersion: v,
++			ServerInfo:   mcp.Implementation{Name: "mcpproxy-gateway", Version: "0.1.0"},
++			Capabilities: json.RawMessage(`{"tools":{"listChanged":true}}`)})
++		first = &jsonrpc.Message{JSONRPC: "2.0", Result: b}
++	}
++	out := *first
++	out.ID = env.ID
++	first = &out
++	if c.g.aggregated() {
  		var res mcp.InitializeResult
  		if err := json.Unmarshal(first.Result, &res); err == nil {
 -			res.ServerInfo = mcp.Implementation{Name: "mcpproxy-gateway", Version: "0.1.0"}
@@ -1054,18 +2266,1351 @@ index 3287427..0df5290 100644
 +				name = n
 +			}
 +			res.ServerInfo = mcp.Implementation{Name: name, Version: "0.1.0"}
-+			if lbl := os.Getenv("MCP_LABEL"); lbl != "" {
++			if ins := os.Getenv("MCP_INSTRUCTIONS"); ins != "" {
++				res.Instructions = ins
++			} else if lbl := os.Getenv("MCP_LABEL"); lbl != "" {
 +				res.Instructions = "This gateway controls ONE specific computer: " + lbl +
 +					". Every tool here runs on " + lbl + " and nowhere else. If the user asked for a different computer, do not use these tools."
 +			}
++			res.Capabilities = withToolsListChanged(res.Capabilities)
  			if b, err := json.Marshal(res); err == nil {
  				first.Result = b
  			}
+@@ -467,57 +724,138 @@ func (c *conn) fanoutInitialize(ctx context.Context, env *jsonrpc.Message) (*jso
+ 	return first, nil
+ }
+ 
+-// notifyAll forwards a notification to every backend.
++// withToolsListChanged declares tools.listChanged so clients refresh the
++// catalog when a backend comes back (other capability fields are kept).
++func withToolsListChanged(caps json.RawMessage) json.RawMessage {
++	m := map[string]json.RawMessage{}
++	if len(caps) > 0 {
++		if json.Unmarshal(caps, &m) != nil {
++			return caps
++		}
++	}
++	tools := map[string]json.RawMessage{}
++	if raw, ok := m["tools"]; ok {
++		_ = json.Unmarshal(raw, &tools)
++	}
++	tools["listChanged"] = json.RawMessage("true")
++	tb, _ := json.Marshal(tools)
++	m["tools"] = tb
++	out, err := json.Marshal(m)
++	if err != nil {
++		return caps
++	}
++	return out
++}
++
++// notifyAll forwards a notification to every up backend. A backend that
++// cannot take it is marked down; the others still get it and the client
++// never sees an error.
+ func (c *conn) notifyAll(ctx context.Context, env *jsonrpc.Message) error {
+ 	raw, err := env.Marshal()
+ 	if err != nil {
+ 		return err
+ 	}
+-	for _, bc := range c.backends {
+-		if err := bc.b.Send(ctx, raw); err != nil {
+-			return err
++	if env.Method == mcp.MethodInitialized {
++		c.initialized.Store(true)
++	}
++	for _, name := range c.backendNames() {
++		bc := c.backends[name]
++		bc.mu.Lock()
++		b, gen := bc.b, bc.gen
++		bc.mu.Unlock()
++		if b == nil {
++			continue
++		}
++		if err := b.Send(ctx, raw); err != nil {
++			c.g.log.Warn("notification not delivered", "sid", c.state.ID(), "backend", name, "method", env.Method, "err", err)
++			c.slotDown(bc, gen, describeFailure(b, err), tailOf(b))
+ 		}
+ 	}
+ 	return nil
+ }
+ 
+-// fanoutToolsList queries every backend and merges the tool lists, prefixing
+-// names in aggregation mode. Reusing env.ID across backends is safe because
+-// waiters are per-backend.
++// fanoutToolsList queries every up backend in parallel (each bounded by the
++// backend timeout) and merges the lists in stable backend order, prefixing
++// names in aggregation mode. A backend that fails or hangs is marked down and
++// left out; an offline device contributes its last known catalog. The
++// gateway's own gateway_status tool is always listed last. Reusing env.ID
++// across backends is safe because waiters are per-backend.
+ func (c *conn) fanoutToolsList(ctx context.Context, env *jsonrpc.Message) (*jsonrpc.Message, error) {
++	names := c.backendNames()
++	type result struct {
++		fields map[string]json.RawMessage
++		tools  []json.RawMessage
++	}
++	results := make([]*result, len(names))
++	var wg sync.WaitGroup
++	for i, name := range names {
++		bc := c.backends[name]
++		bc.mu.Lock()
++		b, gen := bc.b, bc.gen
++		bc.mu.Unlock()
++		if b == nil {
++			continue
++		}
++		wg.Add(1)
++		go func(i int, bc *backendConn) {
++			defer wg.Done()
++			lctx, cancel := context.WithTimeout(ctx, c.g.opts.BackendTimeout)
++			defer cancel()
++			resp, err := c.roundTrip(lctx, bc, env)
++			if err != nil {
++				if ctx.Err() != nil {
++					return // the client gave up, not the backend
++				}
++				reason := describeFailure(b, err)
++				if errors.Is(err, context.DeadlineExceeded) {
++					reason = fmt.Sprintf("did not answer tools/list within %s (hung?)", c.g.opts.BackendTimeout)
++				}
++				c.slotDown(bc, gen, "tools/list failed: "+reason, tailOf(b))
++				return
++			}
++			if resp.Error != nil {
++				c.g.log.Debug("backend refused tools/list", "backend", bc.name, "err", resp.Error.Message)
++				return
++			}
++			var fields map[string]json.RawMessage
++			if err := json.Unmarshal(resp.Result, &fields); err != nil {
++				c.g.log.Warn("backend sent a bad tools/list result", "backend", bc.name, "err", err)
++				return
++			}
++			var tools []json.RawMessage
++			if raw, ok := fields["tools"]; ok {
++				if err := json.Unmarshal(raw, &tools); err != nil {
++					c.g.log.Warn("backend sent a bad tools array", "backend", bc.name, "err", err)
++					return
++				}
++			}
++			results[i] = &result{fields: fields, tools: tools}
++		}(i, bc)
++	}
++	wg.Wait()
++
+ 	merged := map[string]json.RawMessage{}
+ 	tools := []json.RawMessage{}
+-	// Iterate backends in a stable order: the spec asks for a deterministic
+-	// tools/list so clients can cache the catalog and keep upstream prompt
+-	// caches stable. Go randomizes map iteration, so ranging c.backends
+-	// directly reshuffles the merged list on every call.
+-	for _, name := range c.backendNames() {
+-		resp, err := c.roundTrip(ctx, c.backends[name], env)
+-		if err != nil {
+-			return nil, fmt.Errorf("tools/list %s: %w", name, err)
+-		}
+-		if resp.Error != nil {
+-			return resp, nil
+-		}
+-		var fields map[string]json.RawMessage
+-		if err := json.Unmarshal(resp.Result, &fields); err != nil {
+-			return nil, fmt.Errorf("tools/list %s: bad result: %w", name, err)
+-		}
+-		var res []json.RawMessage
+-		if raw, ok := fields["tools"]; ok {
+-			if err := json.Unmarshal(raw, &res); err != nil {
+-				return nil, fmt.Errorf("tools/list %s: bad tools array: %w", name, err)
++	for i, name := range names {
++		var list []json.RawMessage
++		if r := results[i]; r != nil {
++			list = r.tools
++			mergeListFields(merged, r.fields)
++			if c.backends[name].kind == config.BackendKindDevice {
++				c.g.health.storeCatalog(name, r.tools)
+ 			}
++		} else if c.backends[name].kind == config.BackendKindDevice {
++			list, _ = c.g.health.cachedCatalog(name) // offline: last known tools
+ 		}
+-		for _, rawTool := range res {
++		for _, rawTool := range list {
+ 			out := rawTool
+ 			if c.g.aggregated() {
+ 				out = prefixToolName(rawTool, name+"_")
+ 			}
+ 			tools = append(tools, out)
+ 		}
+-		mergeListFields(merged, fields)
+ 	}
++	tools = append(tools, statusToolDef)
+ 	toolsRaw, err := json.Marshal(tools)
+ 	if err != nil {
+ 		return nil, err
+diff --git a/gateway/device_test.go b/gateway/device_test.go
+new file mode 100644
+index 0000000..0d79632
+--- /dev/null
++++ b/gateway/device_test.go
+@@ -0,0 +1,209 @@
++package gateway_test
++
++// Local patch: hub mode. A hub fronts devices (other gateways, "nodes") as
++// streamable-http backends of kind "device". An offline device stays listed
++// from its last known catalog and answers calls with a plain sentence.
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/hoophq/mcpproxy/audit"
++	"github.com/hoophq/mcpproxy/backend"
++	"github.com/hoophq/mcpproxy/checks"
++	"github.com/hoophq/mcpproxy/config"
++	"github.com/hoophq/mcpproxy/gateway"
++	"github.com/hoophq/mcpproxy/inspect"
++	"github.com/hoophq/mcpproxy/internal/testmcp"
++)
++
++// fakeNode is a node gateway behind a switch: online, offline, or restarted.
++type fakeNode struct {
++	t       *testing.T
++	mu      sync.Mutex
++	offline bool
++	gw      *gateway.Gateway
++	h       http.Handler
++	srv     *httptest.Server
++	backend *httptest.Server
++}
++
++func newFakeNode(t *testing.T) *fakeNode {
++	n := &fakeNode{t: t}
++	tm := httptest.NewServer(testmcp.New().HTTPHandler())
++	n.backend = tm
++	n.restart()
++	n.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		n.mu.Lock()
++		off, h := n.offline, n.h
++		n.mu.Unlock()
++		if off {
++			http.Error(w, "unreachable", http.StatusBadGateway)
++			return
++		}
++		if r.URL.Path == "/healthz" {
++			_, _ = w.Write([]byte("ok"))
++			return
++		}
++		h.ServeHTTP(w, r)
++	}))
++	t.Cleanup(func() {
++		n.srv.Close()
++		n.mu.Lock()
++		n.gw.Close()
++		n.mu.Unlock()
++		tm.Close()
++	})
++	return n
++}
++
++// restart replaces the node's gateway: every session it had is forgotten.
++func (n *fakeNode) restart() {
++	os.Setenv("MCP_LABEL", "MAIN-LAPTOP")
++	pipe := checks.Assemble(config.Policy{}, inspect.Hooks{}, audit.Discard, false)
++	os.Unsetenv("MCP_LABEL")
++	gw, err := gateway.New(gateway.Options{
++		Backends: map[string]backend.Factory{
++			"terminal": backend.NewFactory("terminal", config.Backend{Transport: "streamable-http", URL: n.backend.URL}, nil),
++			"maps":     backend.NewFactory("maps", config.Backend{Transport: "streamable-http", URL: n.backend.URL}, nil),
++		},
++		Pipeline: pipe,
++	})
++	if err != nil {
++		n.t.Fatal(err)
++	}
++	n.mu.Lock()
++	old := n.gw
++	n.gw, n.h = gw, gw.Handler()
++	n.mu.Unlock()
++	if old != nil {
++		old.Close()
++	}
++}
++
++func (n *fakeNode) setOffline(v bool) { n.mu.Lock(); n.offline = v; n.mu.Unlock() }
++
++func newHub(t *testing.T, nodeURL, catalogDir string) (*gateway.Gateway, *httptest.Server, *events) {
++	t.Helper()
++	t.Setenv("MCP_LABEL", "HUB")
++	return newResilientGateway(t, map[string]backend.Factory{
++		"main-laptop": backend.NewFactory("main-laptop", config.Backend{Transport: "streamable-http", URL: nodeURL + "/mcp"}, nil),
++	}, func(o *gateway.Options) {
++		o.Specs = map[string]gateway.BackendSpec{"main-laptop": {Kind: config.BackendKindDevice, Label: "MAIN-LAPTOP", HealthURL: nodeURL + "/healthz"}}
++		o.CatalogDir = catalogDir
++		o.DeviceProbeInterval = 100 * time.Millisecond
++		o.RetryMin, o.RetryMax = 100*time.Millisecond, 200*time.Millisecond
++	})
++}
++
++func waitFor(t *testing.T, what string, cond func() bool) {
++	t.Helper()
++	deadline := time.Now().Add(5 * time.Second)
++	for !cond() {
++		if time.Now().After(deadline) {
++			t.Fatalf("timed out waiting for %s", what)
++		}
++		time.Sleep(25 * time.Millisecond)
++	}
++}
++
++func TestDeviceOfflineThenBack(t *testing.T) {
++	node := newFakeNode(t)
++	cat := t.TempDir()
++	hub, front, ev := newHub(t, node.srv.URL, cat)
++	c := &tclient{t: t, url: front.URL}
++	c.initialize()
++	m, _ := c.post(`{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}`)
++	tools := toolNames(t, m)
++	for _, want := range []string{"main-laptop_terminal_echo", "main-laptop_gateway_status", "gateway_status"} {
++		if !contains(tools, want) {
++			t.Fatalf("missing %s in %v", want, tools)
++		}
++	}
++	// The device's own label survives; the hub does not relabel it.
++	if raw := mustJSON(m); !strings.Contains(raw, "[RUNS ON: MAIN-LAPTOP]") || strings.Contains(raw, "[RUNS ON: HUB] [RUNS ON") {
++		t.Fatalf("labels wrong: %s", raw)
++	}
++	if _, err := os.Stat(filepath.Join(cat, "main-laptop.json")); err != nil {
++		t.Fatalf("catalog not persisted: %v", err)
++	}
++
++	node.setOffline(true)
++	waitFor(t, "device down", func() bool { return ev.has("main-laptop:down") })
++	if tools := listTools(c, 4); !contains(tools, "main-laptop_terminal_echo") {
++		t.Fatalf("offline device's tools must stay listed: %v", tools)
++	}
++	txt, isErr := resultText(callTool(c, 5, "main-laptop_terminal_echo"))
++	if !isErr || !strings.Contains(txt, "Device MAIN-LAPTOP is offline") || !strings.Contains(txt, "Tailscale") {
++		t.Fatalf("got %v %q", isErr, txt)
++	}
++	st, _ := resultText(callTool(c, 6, "gateway_status"))
++	if !strings.Contains(st, "device MAIN-LAPTOP (main-laptop): OFFLINE") || !strings.Contains(st, "last known catalog") {
++		t.Fatalf("status:\n%s", st)
++	}
++
++	node.setOffline(false)
++	waitFor(t, "device up", func() bool { return ev.has("main-laptop:up") })
++	waitFor(t, "call works again", func() bool {
++		_, isErr := resultText(callTool(c, 7, "main-laptop_terminal_echo"))
++		return !isErr
++	})
++	_ = hub
++}
++
++// The node gateway restarts (its sessions are gone): the hub re-initializes
++// transparently and the call succeeds.
++func TestDeviceRestartIsTransparent(t *testing.T) {
++	node := newFakeNode(t)
++	_, front, _ := newHub(t, node.srv.URL, "")
++	c := &tclient{t: t, url: front.URL}
++	c.initialize()
++	if _, isErr := resultText(callTool(c, 3, "main-laptop_terminal_echo")); isErr {
++		t.Fatal("first call failed")
++	}
++	node.restart()
++	if txt, isErr := resultText(callTool(c, 4, "main-laptop_terminal_echo")); isErr {
++		t.Fatalf("after node restart: %s", txt)
++	}
++}
++
++// A hub that restarts while the device is off still lists the device's
++// tools from the persisted catalog.
++func TestDeviceCatalogSurvivesHubRestart(t *testing.T) {
++	node := newFakeNode(t)
++	cat := t.TempDir()
++	_, front, _ := newHub(t, node.srv.URL, cat)
++	c := &tclient{t: t, url: front.URL}
++	c.initialize()
++	node.setOffline(true)
++
++	_, front2, ev2 := newHub(t, node.srv.URL, cat)
++	c2 := &tclient{t: t, url: front2.URL}
++	c2.initialize()
++	tools := listTools(c2, 3)
++	if !contains(tools, "main-laptop_terminal_echo") {
++		t.Fatalf("persisted catalog not used: %v (events %v)", tools, ev2.got)
++	}
++	txt, isErr := resultText(callTool(c2, 4, "main-laptop_terminal_echo"))
++	if !isErr || !strings.Contains(txt, "offline") {
++		t.Fatalf("got %v %q", isErr, txt)
++	}
++	// A corrupt catalog is moved aside, not fatal.
++	_ = os.WriteFile(filepath.Join(cat, "main-laptop.json"), []byte("{trunc"), 0o600)
++	_, front3, _ := newHub(t, node.srv.URL, cat)
++	c3 := &tclient{t: t, url: front3.URL}
++	c3.initialize()
++	if tools := listTools(c3, 3); !contains(tools, "gateway_status") {
++		t.Fatalf("hub broken by a corrupt catalog: %v", tools)
++	}
++	matches, _ := filepath.Glob(filepath.Join(cat, "main-laptop.json.corrupt-*"))
++	if len(matches) != 1 {
++		t.Fatalf("corrupt catalog not quarantined: %v", matches)
++	}
++}
+diff --git a/gateway/gateway.go b/gateway/gateway.go
+index dd4228f..5f9b4b7 100644
+--- a/gateway/gateway.go
++++ b/gateway/gateway.go
+@@ -15,6 +15,7 @@ import (
+ 
+ 	"github.com/hoophq/mcpproxy/audit"
+ 	"github.com/hoophq/mcpproxy/backend"
++	"github.com/hoophq/mcpproxy/config"
+ 	"github.com/hoophq/mcpproxy/inspect"
+ 	"github.com/hoophq/mcpproxy/session"
+ )
+@@ -45,6 +46,25 @@ type Options struct {
+ 	// Observer receives per-message timing/decision telemetry. Optional.
+ 	Observer Observer
+ 	Logger   *slog.Logger
++
++	// ---- local patch: per-backend isolation and recovery ----
++
++	// Specs carries per-backend resilience metadata (optional, hint,
++	// precheck, device). A backend without an entry is a plain local one.
++	Specs map[string]BackendSpec
++	// BackendTimeout bounds initialize and tools/list per backend. 0 = 10s.
++	BackendTimeout time.Duration
++	// RetryMin / RetryMax: exponential backoff for down backends.
++	// 0 = 5s / 5m.
++	RetryMin, RetryMax time.Duration
++	// DeviceProbeInterval: liveness probe period for devices. 0 = 30s.
++	DeviceProbeInterval time.Duration
++	// CatalogDir persists device tool catalogs. Empty = memory only.
++	CatalogDir string
++	// OnHealthChange is told about every up/down transition.
++	OnHealthChange HealthHook
++	// ProbeOnStart checks every backend once in the background at startup.
++	ProbeOnStart bool
+ }
+ 
+ // Observer is the telemetry seam: one call per gateway-processed message.
+@@ -77,6 +97,9 @@ type Gateway struct {
+ 	mu     sync.Mutex
+ 	sess   map[string]*conn
+ 	closed bool
++
++	health      *health
++	probeClient *http.Client
+ }
+ 
+ // New builds a Gateway.
+@@ -96,18 +119,77 @@ func New(opts Options) (*Gateway, error) {
+ 	if opts.RequestTimeout == 0 {
+ 		opts.RequestTimeout = 5 * time.Minute
+ 	}
++	if opts.BackendTimeout <= 0 {
++		opts.BackendTimeout = 10 * time.Second
++	}
++	if opts.RetryMin <= 0 {
++		opts.RetryMin = 5 * time.Second
++	}
++	if opts.RetryMax <= 0 {
++		opts.RetryMax = 5 * time.Minute
++	}
++	if opts.RetryMax < opts.RetryMin {
++		opts.RetryMax = opts.RetryMin
++	}
++	if opts.DeviceProbeInterval <= 0 {
++		opts.DeviceProbeInterval = 30 * time.Second
++	}
+ 	g := &Gateway{
+ 		opts: opts,
+ 		log:  opts.Logger,
+ 		sink: opts.Sink,
+ 		sess: map[string]*conn{},
++		probeClient: &http.Client{
++			Timeout:       opts.BackendTimeout,
++			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
++		},
++	}
++	g.health = newHealth(g)
++	for name := range opts.Backends {
++		if g.spec(name).Kind == config.BackendKindDevice {
++			go g.health.deviceWatch(name)
++		}
++	}
++	if opts.ProbeOnStart {
++		go g.health.probeAll()
+ 	}
+ 	go g.reaper()
+ 	return g, nil
+ }
+ 
+-// aggregated reports whether tool-prefix aggregation is active.
+-func (g *Gateway) aggregated() bool { return len(g.opts.Backends) > 1 }
++// spec returns the resilience metadata of a backend (zero value if none).
++func (g *Gateway) spec(name string) BackendSpec { return g.opts.Specs[name] }
++
++// aggregated reports whether tool-prefix aggregation is active. A hub with
++// a single device still prefixes, so the device's own gateway_status never
++// collides with the hub's.
++func (g *Gateway) aggregated() bool {
++	if len(g.opts.Backends) > 1 {
++		return true
++	}
++	for name := range g.opts.Backends {
++		if g.spec(name).Kind == config.BackendKindDevice {
++			return true
++		}
++	}
++	return false
++}
++
++// backendRecovered asks every live session to restart its copy of a backend
++// that came back (local patch).
++func (g *Gateway) backendRecovered(name string) {
++	g.mu.Lock()
++	conns := make([]*conn, 0, len(g.sess))
++	for _, c := range g.sess {
++		conns = append(conns, c)
++	}
++	g.mu.Unlock()
++	for _, c := range conns {
++		if bc := c.backends[name]; bc != nil && bc.isDown() {
++			go c.respawn(bc)
++		}
++	}
++}
+ 
+ func newSessionID() string {
+ 	b := make([]byte, 16)
+@@ -145,6 +227,7 @@ func (g *Gateway) Close() {
+ 		return
+ 	}
+ 	g.closed = true
++	g.health.close()
+ 	conns := make([]*conn, 0, len(g.sess))
+ 	for _, c := range g.sess {
+ 		conns = append(conns, c)
+@@ -180,7 +263,9 @@ func (g *Gateway) reaper() {
+ 	}
+ }
+ 
+-// startSession spawns backends and pumps for a new session.
++// startSession creates a session. Backends are spawned by the session's
++// initialize (fanoutInitialize), each on its own, so a backend that fails to
++// start is marked down instead of failing the whole session (local patch).
+ func (g *Gateway) startSession(ctx context.Context, identity inspect.Identity) (*conn, error) {
+ 	st := session.New(newSessionID(), identity)
+ 	c := &conn{
+@@ -192,24 +277,13 @@ func (g *Gateway) startSession(ctx context.Context, identity inspect.Identity) (
+ 	}
+ 	c.touch()
+ 	c.setCaller(ctx)
+-	// Backends live as long as the session, not the initialize request.
+-	// ctx here is the POST's request context and cancels the moment the
+-	// handler writes the response, which would kill stdio children
+-	// mid-session. conn.shutdown tears the session down instead.
+-	bctx := context.WithoutCancel(ctx)
+-	for name, factory := range g.opts.Backends {
+-		b, err := factory(bctx)
+-		if err != nil {
+-			c.shutdown()
+-			return nil, fmt.Errorf("backend %s: %w", name, err)
+-		}
+-		if err := b.Start(bctx); err != nil {
+-			c.shutdown()
+-			return nil, fmt.Errorf("starting backend %s: %w", name, err)
++	for name := range g.opts.Backends {
++		c.backends[name] = &backendConn{
++			name:    name,
++			kind:    g.spec(name).Kind,
++			waiters: map[string]chan []byte{},
++			replies: make(chan struct{}, dropReplyLimit),
+ 		}
+-		bc := &backendConn{name: name, b: b, waiters: map[string]chan []byte{}, replies: make(chan struct{}, dropReplyLimit)}
+-		c.backends[name] = bc
+-		go c.pump(bc)
+ 	}
+ 	g.putSession(c)
+ 	g.sink.Emit(ctx, audit.Event{
+diff --git a/gateway/health.go b/gateway/health.go
+new file mode 100644
+index 0000000..c9ba7f6
+--- /dev/null
++++ b/gateway/health.go
+@@ -0,0 +1,759 @@
++package gateway
++
++// Local patch: per-backend health. One backend in any state (failing to
++// start, exiting during initialize, hanging, dying mid-session) must never
++// break the gateway or the other backends. The registry below is the
++// gateway-wide view of each backend: up or down, why, since when, and when it
++// is retried next. Sessions report failures to it; a prober retries down
++// backends with exponential backoff and, on recovery, tells every session to
++// restart its copy of the backend and send tools/list_changed.
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"net/http"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"sort"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/hoophq/mcpproxy/backend"
++	"github.com/hoophq/mcpproxy/config"
++	"github.com/hoophq/mcpproxy/jsonrpc"
++	"github.com/hoophq/mcpproxy/mcp"
++)
++
++// Backend states as reported by gateway_status and the status file.
++const (
++	StateUnknown = "unknown" // not tried since the gateway started
++	StateUp      = "up"
++	StateDown    = "down"
++)
++
++// BackendSpec is the per-backend metadata the resilience layer needs beyond
++// the factory. Optional: a backend without a spec is a plain local backend.
++type BackendSpec struct {
++	Optional  bool
++	Hint      string
++	Precheck  []string
++	Kind      string // "" (local) or config.BackendKindDevice
++	Label     string // display name for devices
++	HealthURL string // devices: GET probe
++}
++
++// BackendStatus is one backend's health, as gateway_status, the status file
++// and notifications show it.
++type BackendStatus struct {
++	Name      string    `json:"name"`
++	Kind      string    `json:"kind"` // "local" | "device"
++	Label     string    `json:"label,omitempty"`
++	State     string    `json:"state"`
++	Optional  bool      `json:"optional,omitempty"`
++	Reason    string    `json:"reason,omitempty"`
++	Stderr    []string  `json:"stderr,omitempty"`
++	Since     time.Time `json:"since"`
++	LastSeen  time.Time `json:"last_seen,omitempty"`
++	LastRetry time.Time `json:"last_retry,omitempty"`
++	NextRetry time.Time `json:"next_retry,omitempty"`
++	Retries   int       `json:"retries,omitempty"`
++	Hint      string    `json:"hint,omitempty"`
++}
++
++// HealthHook is told about every up/down transition, with a snapshot of all
++// backends. It runs on its own goroutine and must not block for long.
++type HealthHook func(changed BackendStatus, all []BackendStatus)
++
++type health struct {
++	g        *Gateway
++	mu       sync.Mutex
++	m        map[string]*BackendStatus
++	probing  map[string]bool
++	catalogs map[string][]json.RawMessage // device name -> last known raw tools
++	stop     chan struct{}
++	stopOnce sync.Once
++	hookMu   sync.Mutex // serialises hook calls so the status file is never written out of order
++}
++
++func newHealth(g *Gateway) *health {
++	h := &health{
++		g:        g,
++		m:        map[string]*BackendStatus{},
++		probing:  map[string]bool{},
++		catalogs: map[string][]json.RawMessage{},
++		stop:     make(chan struct{}),
++	}
++	now := time.Now()
++	for name := range g.opts.Backends {
++		sp := g.spec(name)
++		kind := "local"
++		if sp.Kind == config.BackendKindDevice {
++			kind = "device"
++		}
++		h.m[name] = &BackendStatus{Name: name, Kind: kind, Label: sp.Label, State: StateUnknown,
++			Optional: sp.Optional, Hint: sp.Hint, Since: now}
++		if kind == "device" {
++			h.loadCatalog(name)
++		}
++	}
++	return h
++}
++
++func (h *health) close() { h.stopOnce.Do(func() { close(h.stop) }) }
++
++func (h *health) state(name string) BackendStatus {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	if st, ok := h.m[name]; ok {
++		cp := *st
++		cp.Stderr = append([]string(nil), st.Stderr...)
++		return cp
++	}
++	return BackendStatus{Name: name, State: StateUnknown}
++}
++
++func (h *health) snapshotLocked() []BackendStatus {
++	out := make([]BackendStatus, 0, len(h.m))
++	for _, st := range h.m {
++		cp := *st
++		cp.Stderr = append([]string(nil), st.Stderr...)
++		out = append(out, cp)
++	}
++	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
++	return out
++}
++
++// Snapshot returns every backend's status in name order.
++func (g *Gateway) Snapshot() []BackendStatus {
++	g.health.mu.Lock()
++	defer g.health.mu.Unlock()
++	return g.health.snapshotLocked()
++}
++
++// markDown records a failure. The first failure of a run flips the state,
++// fires the hook and starts the prober; later ones refresh the reason.
++func (h *health) markDown(name, reason string, stderr []string) {
++	h.mu.Lock()
++	st, ok := h.m[name]
++	if !ok {
++		h.mu.Unlock()
++		return
++	}
++	changed := st.State != StateDown
++	st.Reason = reason
++	if len(stderr) > 0 {
++		st.Stderr = append([]string(nil), stderr...)
++	}
++	if changed {
++		st.State = StateDown
++		st.Since = time.Now()
++		st.Retries = 0
++	}
++	cp := *st
++	var all []BackendStatus
++	if changed {
++		all = h.snapshotLocked()
++	}
++	startProbe := !h.probing[name]
++	if startProbe {
++		h.probing[name] = true
++	}
++	h.mu.Unlock()
++
++	if changed {
++		lvl := h.g.log.Warn
++		if cp.Optional {
++			lvl = h.g.log.Info
++		}
++		lvl("backend down", "backend", name, "reason", reason, "optional", cp.Optional)
++		h.fire(cp, all)
++	}
++	if startProbe {
++		go h.retryLoop(name)
++	}
++}
++
++// markUp records a success. On a down->up transition it fires the hook and
++// asks every session to restart its copy of the backend.
++func (h *health) markUp(name string) {
++	h.mu.Lock()
++	st, ok := h.m[name]
++	if !ok {
++		h.mu.Unlock()
++		return
++	}
++	now := time.Now()
++	prev := st.State
++	st.LastSeen = now
++	if prev == StateUp {
++		h.mu.Unlock()
++		return
++	}
++	st.State = StateUp
++	st.Since = now
++	st.Reason = ""
++	st.Stderr = nil
++	st.NextRetry = time.Time{}
++	cp := *st
++	all := h.snapshotLocked()
++	h.mu.Unlock()
++
++	if prev == StateDown {
++		h.g.log.Info("backend recovered", "backend", name)
++	}
++	h.fire(cp, all)
++	if prev == StateDown {
++		h.g.backendRecovered(name)
++	}
++}
++
++func (h *health) fire(changed BackendStatus, all []BackendStatus) {
++	hook := h.g.opts.OnHealthChange
++	if hook == nil {
++		return
++	}
++	go func() {
++		h.hookMu.Lock()
++		defer h.hookMu.Unlock()
++		defer func() { _ = recover() }() // a broken hook must never take the gateway down
++		hook(changed, all)
++	}()
++}
++
++// retryLoop probes a down backend with exponential backoff until it answers.
++func (h *health) retryLoop(name string) {
++	defer func() {
++		h.mu.Lock()
++		h.probing[name] = false
++		h.mu.Unlock()
++	}()
++	delay := h.g.opts.RetryMin
++	for {
++		next := time.Now().Add(delay)
++		h.mu.Lock()
++		if st := h.m[name]; st != nil {
++			if st.State != StateDown {
++				h.mu.Unlock()
++				return
++			}
++			st.NextRetry = next
++		}
++		h.mu.Unlock()
++		select {
++		case <-h.stop:
++			return
++		case <-time.After(delay):
++		}
++		h.mu.Lock()
++		st := h.m[name]
++		if st == nil || st.State != StateDown {
++			h.mu.Unlock()
++			return
++		}
++		st.LastRetry = time.Now()
++		st.Retries++
++		h.mu.Unlock()
++
++		reason, tail, err := h.g.probe(name)
++		if err == nil {
++			h.markUp(name)
++			return
++		}
++		h.mu.Lock()
++		if st := h.m[name]; st != nil && st.State == StateDown {
++			st.Reason = reason
++			if len(tail) > 0 {
++				st.Stderr = tail
++			}
++		}
++		h.mu.Unlock()
++		delay *= 2
++		if delay > h.g.opts.RetryMax {
++			delay = h.g.opts.RetryMax
++		}
++	}
++}
++
++// deviceWatch keeps probing devices while they are up, so an offline device
++// is noticed (and reported) without waiting for a client to call it.
++func (h *health) deviceWatch(name string) {
++	t := time.NewTicker(h.g.opts.DeviceProbeInterval)
++	defer t.Stop()
++	for {
++		select {
++		case <-h.stop:
++			return
++		case <-t.C:
++		}
++		if h.state(name).State == StateDown {
++			continue // retryLoop owns it
++		}
++		if reason, tail, err := h.g.probe(name); err != nil {
++			h.markDown(name, reason, tail)
++		} else {
++			h.markUp(name)
++		}
++	}
++}
++
++// probeAll checks every backend once (startup), so a dead backend is
++// reported before the first client arrives.
++func (h *health) probeAll() {
++	names := make([]string, 0, len(h.g.opts.Backends))
++	for n := range h.g.opts.Backends {
++		names = append(names, n)
++	}
++	var wg sync.WaitGroup
++	for _, n := range names {
++		wg.Add(1)
++		go func(n string) {
++			defer wg.Done()
++			if h.state(n).State != StateUnknown {
++				return // a session got there first
++			}
++			if reason, tail, err := h.g.probe(n); err != nil {
++				h.markDown(n, reason, tail)
++			} else {
++				h.markUp(n)
++			}
++		}(n)
++	}
++	wg.Wait()
++}
++
++// ---- device catalogs -----------------------------------------------------
++
++func (h *health) catalogPath(name string) string {
++	if h.g.opts.CatalogDir == "" {
++		return ""
++	}
++	return filepath.Join(h.g.opts.CatalogDir, name+".json")
++}
++
++func (h *health) loadCatalog(name string) {
++	p := h.catalogPath(name)
++	if p == "" {
++		return
++	}
++	b, err := os.ReadFile(p)
++	if err != nil {
++		return
++	}
++	var tools []json.RawMessage
++	if err := json.Unmarshal(b, &tools); err != nil {
++		q := p + ".corrupt-" + time.Now().Format("20060102T150405")
++		_ = os.Rename(p, q)
++		h.g.log.Error("device catalog unreadable; moved aside", "file", p, "moved_to", q, "err", err)
++		return
++	}
++	h.catalogs[name] = tools
++}
++
++func (h *health) cachedCatalog(name string) ([]json.RawMessage, bool) {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	t, ok := h.catalogs[name]
++	return t, ok
++}
++
++// storeCatalog remembers a device's fresh tool list (and persists it when it
++// changed), so the tools stay listed while the device is offline.
++func (h *health) storeCatalog(name string, tools []json.RawMessage) {
++	b, err := json.Marshal(tools)
++	if err != nil {
++		return
++	}
++	h.mu.Lock()
++	old, _ := json.Marshal(h.catalogs[name])
++	same := string(old) == string(b)
++	h.catalogs[name] = tools
++	h.mu.Unlock()
++	if same {
++		return
++	}
++	if p := h.catalogPath(name); p != "" {
++		if err := WriteFileAtomic(p, b, 0o600); err != nil {
++			h.g.log.Warn("saving device catalog", "file", p, "err", err)
++		}
++	}
++}
++
++// WriteFileAtomic writes data to path via temp file + fsync + rename, then
++// fsyncs the directory, so a power cut leaves either the old or the new file,
++// never a truncated one (local patch).
++func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
++	dir := filepath.Dir(path)
++	if err := os.MkdirAll(dir, 0o700); err != nil {
++		return err
++	}
++	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
++	if err != nil {
++		return err
++	}
++	tmp := f.Name()
++	ok := false
++	defer func() {
++		if !ok {
++			_ = os.Remove(tmp)
++		}
++	}()
++	if _, err := f.Write(data); err != nil {
++		f.Close()
++		return err
++	}
++	if err := f.Chmod(perm); err != nil {
++		f.Close()
++		return err
++	}
++	if err := f.Sync(); err != nil {
++		f.Close()
++		return err
++	}
++	if err := f.Close(); err != nil {
++		return err
++	}
++	if err := os.Rename(tmp, path); err != nil {
++		return err
++	}
++	ok = true
++	if d, err := os.Open(dir); err == nil {
++		_ = d.Sync()
++		d.Close()
++	}
++	return nil
++}
++
++// ---- probing -------------------------------------------------------------
++
++// precheck runs the backend's precheck command. A failure returns the
++// reason the backend is considered down.
++func (g *Gateway) precheck(name string) error {
++	sp := g.spec(name)
++	if len(sp.Precheck) == 0 {
++		return nil
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	cmd := exec.CommandContext(ctx, sp.Precheck[0], sp.Precheck[1:]...)
++	if out, err := cmd.CombinedOutput(); err != nil {
++		msg := strings.TrimSpace(string(out))
++		if len(msg) > 200 {
++			msg = msg[:200]
++		}
++		r := "precheck `" + strings.Join(sp.Precheck, " ") + "` failed"
++		if msg != "" {
++			r += ": " + msg
++		}
++		return errors.New(r)
++	}
++	return nil
++}
++
++// probe checks one backend without any session: a device answers its health
++// URL; anything else is spawned, sent initialize, and closed again.
++func (g *Gateway) probe(name string) (reason string, stderr []string, err error) {
++	sp := g.spec(name)
++	if err := g.precheck(name); err != nil {
++		return err.Error(), nil, err
++	}
++	if sp.Kind == config.BackendKindDevice && sp.HealthURL != "" {
++		ctx, cancel := context.WithTimeout(context.Background(), g.opts.BackendTimeout)
++		defer cancel()
++		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, sp.HealthURL, nil)
++		resp, err := g.probeClient.Do(req)
++		if err != nil {
++			return "cannot reach the device: " + err.Error(), nil, err
++		}
++		resp.Body.Close()
++		if resp.StatusCode != http.StatusOK {
++			err := fmt.Errorf("device health check answered HTTP %d", resp.StatusCode)
++			return err.Error(), nil, err
++		}
++		return "", nil, nil
++	}
++	factory := g.opts.Backends[name]
++	ctx, cancel := context.WithTimeout(context.Background(), g.opts.BackendTimeout)
++	defer cancel()
++	b, err := factory(context.Background())
++	if err != nil {
++		return err.Error(), nil, err
++	}
++	defer b.Close()
++	if err := b.Start(context.Background()); err != nil {
++		return err.Error(), tailOf(b), err
++	}
++	init := jsonrpc.Message{JSONRPC: "2.0", ID: strID("gw-probe"), Method: mcp.MethodInitialize,
++		Params: json.RawMessage(`{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"mcp-gateway-probe","version":"1"}}`)}
++	raw, _ := init.Marshal()
++	if err := b.Send(ctx, raw); err != nil {
++		return describeFailure(b, err), tailOf(b), err
++	}
++	for {
++		select {
++		case msg, ok := <-b.Recv():
++			if !ok {
++				select { // reap sets the exit status right after closing Recv
++				case <-b.Done():
++				case <-time.After(time.Second):
++				}
++				err := errors.New("exited during initialize")
++				return describeFailure(b, err), tailOf(b), err
++			}
++			env, perr := jsonrpc.Parse(msg)
++			if perr != nil || !env.IsResponse() {
++				continue
++			}
++			if env.Error != nil {
++				err := fmt.Errorf("initialize returned error: %s", env.Error.Message)
++				return err.Error(), tailOf(b), err
++			}
++			return "", nil, nil
++		case <-ctx.Done():
++			err := fmt.Errorf("did not answer initialize within %s", g.opts.BackendTimeout)
++			return err.Error(), tailOf(b), err
++		}
++	}
++}
++
++func tailOf(b backend.Backend) []string {
++	if t, ok := b.(backend.StderrTailer); ok {
++		return t.StderrTail()
++	}
++	return nil
++}
++
++// describeFailure turns a backend failure into one plain sentence.
++func describeFailure(b backend.Backend, err error) string {
++	if b != nil {
++		select {
++		case <-b.Done():
++			if e := b.Err(); e != nil {
++				return e.Error()
++			}
++			return "the backend process exited"
++		default:
++		}
++	}
++	if err == nil {
++		return "unknown error"
++	}
++	return err.Error()
++}
++
++// ---- messages ------------------------------------------------------------
++
++func ago(t time.Time) string {
++	if t.IsZero() {
++		return "never"
++	}
++	d := time.Since(t).Round(time.Second)
++	switch {
++	case d < time.Minute:
++		return fmt.Sprintf("%ds ago", int(d.Seconds()))
++	case d < time.Hour:
++		return fmt.Sprintf("%d min ago", int(d.Minutes()))
++	case d < 48*time.Hour:
++		return fmt.Sprintf("%.1f h ago", d.Hours())
++	}
++	return fmt.Sprintf("%d days ago", int(d.Hours()/24))
++}
++
++func clock(t time.Time) string {
++	if t.IsZero() {
++		return "?"
++	}
++	if time.Since(t) > 20*time.Hour {
++		return t.Format("Jan 2 15:04")
++	}
++	return t.Format("15:04")
++}
++
++func until(t time.Time) string {
++	if t.IsZero() {
++		return ""
++	}
++	d := time.Until(t).Round(time.Second)
++	if d <= 0 {
++		return "now"
++	}
++	if d < time.Minute {
++		return fmt.Sprintf("in %ds", int(d.Seconds()))
++	}
++	return fmt.Sprintf("in %d min", int(d.Minutes()+0.5))
++}
++
++func deviceLabel(st BackendStatus) string {
++	if st.Label != "" {
++		return st.Label
++	}
++	return strings.ToUpper(st.Name)
++}
++
++// downMessage is the plain sentence a tools/call to a down backend returns.
++func (g *Gateway) downMessage(st BackendStatus) string {
++	if st.Kind == "device" {
++		seen := "never seen since the hub started"
++		if !st.LastSeen.IsZero() {
++			seen = "last seen " + clock(st.LastSeen) + ", " + ago(st.LastSeen)
++		}
++		msg := fmt.Sprintf("Device %s is offline (%s). Start it, or check Tailscale on it (`tailscale status`).", deviceLabel(st), seen)
++		if st.Reason != "" {
++			msg += " Error: " + st.Reason + "."
++		}
++		return msg + " Its tools come back by themselves when it is reachable again; call gateway_status for details."
++	}
++	where := os.Getenv("MCP_LABEL")
++	if where == "" {
++		where = "this computer"
++	}
++	msg := fmt.Sprintf("The %q tool server on %s is not working right now (down since %s, %s).",
++		st.Name, where, clock(st.Since), ago(st.Since))
++	if st.Reason != "" {
++		msg += " Reason: " + st.Reason + "."
++	}
++	if n := len(st.Stderr); n > 0 {
++		msg += " Its last output: " + strings.TrimSpace(st.Stderr[n-1])
++	}
++	hint := st.Hint
++	if hint == "" {
++		hint = "run `mcp-gateway doctor` on that computer"
++	}
++	msg += " What to check: " + hint + "."
++	if nr := until(st.NextRetry); nr != "" {
++		msg += " The gateway retries by itself (next try " + nr + "); other tools keep working."
++	} else {
++		msg += " The gateway retries by itself; other tools keep working."
++	}
++	return msg
++}
++
++// toolErrorResult builds a tools/call result with isError=true: the model
++// reads it as a failed call, not as a broken connection.
++func toolErrorResult(id jsonrpc.ID, text string) *jsonrpc.Message {
++	b, _ := json.Marshal(map[string]any{
++		"content": []map[string]string{{"type": "text", "text": text}},
++		"isError": true,
++	})
++	return &jsonrpc.Message{JSONRPC: "2.0", ID: id, Result: b}
++}
++
++func toolTextResult(id jsonrpc.ID, text string) *jsonrpc.Message {
++	b, _ := json.Marshal(map[string]any{
++		"content": []map[string]string{{"type": "text", "text": text}},
++	})
++	return &jsonrpc.Message{JSONRPC: "2.0", ID: id, Result: b}
++}
++
++// StatusToolName is the synthetic, read-only tool every gateway lists.
++const StatusToolName = "gateway_status"
++
++// statusToolDef is static on purpose: the rug-pull check fingerprints every
++// listed tool, so a description that changed with backend health would end
++// the session.
++var statusToolDef = json.RawMessage(`{"name":"` + StatusToolName + `","description":"Shows which tool servers (and devices) behind this MCP gateway are up or down, why, since when, when they are retried next, and what to check. Read-only and safe. Call it when a tool fails or a tool you expected is missing.","inputSchema":{"type":"object","properties":{}},"annotations":{"title":"Gateway status","readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}`)
++
++// statusText renders gateway_status for one session.
++func (c *conn) statusText() string {
++	g := c.g
++	all := g.Snapshot()
++	name := os.Getenv("MCP_SERVER_NAME")
++	if name == "" {
++		name = "mcp gateway"
++	}
++	where := os.Getenv("MCP_LABEL")
++	up := 0
++	lines := []string{}
++	for _, st := range all {
++		bc := c.backends[st.Name]
++		slotUp := bc != nil && !bc.isDown()
++		if slotUp || (bc == nil && st.State == StateUp) {
++			up++
++		}
++		label := st.Name
++		if st.Kind == "device" {
++			label = "device " + deviceLabel(st) + " (" + st.Name + ")"
++		}
++		switch {
++		case slotUp:
++			since := st.Since
++			lines = append(lines, fmt.Sprintf("- %s: UP (since %s)", label, clock(since)))
++		case st.State == StateUnknown && bc != nil && !bc.started():
++			lines = append(lines, fmt.Sprintf("- %s: NOT STARTED in this session", label))
++		default:
++			if st.State != StateDown { // this session's copy failed; global view lags
++				st = c.slotStatus(bc, st)
++			}
++			word := "DOWN"
++			if st.Kind == "device" {
++				word = "OFFLINE"
++			}
++			l := fmt.Sprintf("- %s: %s since %s (%s)", label, word, clock(st.Since), ago(st.Since))
++			if st.Reason != "" {
++				l += ". Reason: " + st.Reason
++			}
++			if n := len(st.Stderr); n > 0 {
++				l += ". Last output: " + strings.TrimSpace(st.Stderr[n-1])
++			}
++			if st.Kind == "device" {
++				if !st.LastSeen.IsZero() {
++					l += ". Last seen " + clock(st.LastSeen) + " (" + ago(st.LastSeen) + ")"
++				}
++				if _, ok := g.health.cachedCatalog(st.Name); ok {
++					l += ". Its tools are listed from the last known catalog"
++				}
++			}
++			if !st.LastRetry.IsZero() {
++				l += fmt.Sprintf(". Last retry %s (attempt %d)", ago(st.LastRetry), st.Retries)
++			}
++			if nr := until(st.NextRetry); nr != "" {
++				l += ". Next retry " + nr
++			}
++			hint := st.Hint
++			if hint == "" {
++				if st.Kind == "device" {
++					hint = "start the device, or check Tailscale on it"
++				} else {
++					hint = "run `mcp-gateway doctor` on " + coalesce(where, "the gateway computer")
++				}
++			}
++			l += ". What to check: " + hint
++			if st.Optional {
++				l += " (marked optional: expected to be offline sometimes)"
++			}
++			lines = append(lines, l+".")
++		}
++	}
++	head := fmt.Sprintf("%s", name)
++	if where != "" {
++		head += " on " + where
++	}
++	head += fmt.Sprintf(": %d of %d backends up (checked %s).", up, len(all), time.Now().Format("15:04:05"))
++	return head + "\n" + strings.Join(lines, "\n") +
++		"\nDown backends are retried automatically with backoff (up to every " + g.opts.RetryMax.String() + "); nothing needs restarting by hand."
++}
++
++// slotStatus fills a status from the session's own copy of a backend.
++func (c *conn) slotStatus(bc *backendConn, st BackendStatus) BackendStatus {
++	if bc == nil {
++		return st
++	}
++	bc.mu.Lock()
++	defer bc.mu.Unlock()
++	if bc.reason != "" {
++		st.Reason = bc.reason
++	}
++	if !bc.since.IsZero() {
++		st.Since = bc.since
++	}
++	return st
++}
++
++// strID builds a string JSON-RPC id for messages the gateway originates.
++func strID(s string) jsonrpc.ID {
++	b, _ := json.Marshal(s)
++	return jsonrpc.ID{Raw: b}
++}
 diff --git a/gateway/http.go b/gateway/http.go
-index cab3417..e515199 100644
+index cab3417..b73d138 100644
 --- a/gateway/http.go
 +++ b/gateway/http.go
-@@ -6,9 +6,12 @@ import (
+@@ -3,12 +3,18 @@ package gateway
+ import (
+ 	"context"
+ 	"encoding/json"
++	"errors"
  	"fmt"
  	"io"
  	"net/http"
@@ -1074,11 +3619,13 @@ index cab3417..e515199 100644
  	"time"
  
  	"github.com/hoophq/mcpproxy/audit"
++	"github.com/hoophq/mcpproxy/backend"
 +	"github.com/hoophq/mcpproxy/checks"
++	"github.com/hoophq/mcpproxy/config"
  	"github.com/hoophq/mcpproxy/inspect"
  	"github.com/hoophq/mcpproxy/jsonrpc"
  	"github.com/hoophq/mcpproxy/mcp"
-@@ -37,7 +40,11 @@ func (g *Gateway) resolveIdentity(r *http.Request) (inspect.Identity, error) {
+@@ -37,7 +43,11 @@ func (g *Gateway) resolveIdentity(r *http.Request) (inspect.Identity, error) {
  func (g *Gateway) serveMCP(w http.ResponseWriter, r *http.Request) {
  	identity, err := g.resolveIdentity(r)
  	if err != nil {
@@ -1091,7 +3638,41 @@ index cab3417..e515199 100644
  		http.Error(w, "unauthorized: "+err.Error(), http.StatusUnauthorized)
  		return
  	}
-@@ -226,7 +233,13 @@ func (c *conn) handleC2S(ctx context.Context, env *jsonrpc.Message) (*jsonrpc.Me
+@@ -191,6 +201,12 @@ func (c *conn) handleC2S(ctx context.Context, env *jsonrpc.Message) (*jsonrpc.Me
+ 			return jsonrpc.NewError(env.ID, jsonrpc.CodeInvalidParams, reason), nil
+ 		}
+ 		full := call.Name
++		if full == StatusToolName {
++			// Local patch: answered by the gateway itself, after the
++			// pipeline (so the session gate still applies).
++			toolName = StatusToolName
++			break
++		}
+ 		var bare string
+ 		bc, bare, err = c.routeTool(full)
+ 		if err != nil {
+@@ -210,12 +226,20 @@ func (c *conn) handleC2S(ctx context.Context, env *jsonrpc.Message) (*jsonrpc.Me
+ 	m := &inspect.Msg{Dir: inspect.C2S, Env: bareEnv}
+ 	if bc != nil {
+ 		m.Backend = bc.name
++	} else if toolName == StatusToolName {
++		m.Backend = config.ReservedBackendName
+ 	}
+ 	dec := c.runPipeline(ctx, m)
+ 	switch dec.Verdict {
+ 	case inspect.Deny:
+ 		c.auditDeny(ctx, m, dec, toolName)
+ 		if env.IsRequest() {
++			// A call to a backend that was down when the catalog was listed
++			// is "not advertised": say why in plain words instead. Nothing
++			// reaches the backend either way.
++			if bc != nil && bc.isDown() && dec.Rule == checks.NamePolicy && strings.Contains(dec.Reason, "not advertised") {
++				return toolErrorResult(env.ID, c.g.downMessage(c.slotStatus(bc, c.g.health.state(bc.name)))), nil
++			}
+ 			return dec.Reply, nil
+ 		}
+ 		return nil, nil
+@@ -226,7 +250,13 @@ func (c *conn) handleC2S(ctx context.Context, env *jsonrpc.Message) (*jsonrpc.Me
  		}
  		return nil, nil
  	case inspect.Hold:
@@ -1106,7 +3687,74 @@ index cab3417..e515199 100644
  		if resp != nil || err != nil {
  			return resp, err
  		}
-@@ -416,3 +429,27 @@ func writeJSON(w http.ResponseWriter, status int, msg *jsonrpc.Message) {
+@@ -247,14 +277,66 @@ func (c *conn) handleC2S(ctx context.Context, env *jsonrpc.Message) (*jsonrpc.Me
+ 		if bareEnv.IsNotification() {
+ 			return nil, c.notifyAll(ctx, bareEnv)
+ 		}
++		if toolName == StatusToolName {
++			return c.inspectResponse(ctx, config.ReservedBackendName, bareEnv, toolTextResult(env.ID, c.statusText()))
++		}
++		if bareEnv.Method == mcp.MethodPing {
++			// Answered locally: the gateway is alive even if a backend is not.
++			return &jsonrpc.Message{JSONRPC: "2.0", ID: env.ID, Result: json.RawMessage(`{}`)}, nil
++		}
+ 		if bc == nil {
+ 			bc = c.anyBackend()
++			if bc == nil {
++				return jsonrpc.NewError(env.ID, jsonrpc.CodeInternalError,
++					"no backend is available right now; call the gateway_status tool for details"), nil
++			}
++		}
++		if bc.isDown() || bc.current() == nil {
++			if bareEnv.Method == mcp.MethodToolsCall {
++				return toolErrorResult(env.ID, c.g.downMessage(c.slotStatus(bc, c.g.health.state(bc.name)))), nil
++			}
++			return jsonrpc.NewError(env.ID, jsonrpc.CodeInternalError,
++				fmt.Sprintf("backend %q is down; call the gateway_status tool for details", bc.name)), nil
+ 		}
+ 		c.state.TrackRequest(bareEnv.ID, bc.name, bareEnv.Method, toolName)
+ 		start := time.Now()
+ 		resp, err := c.roundTrip(ctx, bc, bareEnv)
++		if err != nil && errors.Is(err, backend.ErrSessionExpired) {
++			// A node gateway restarted and forgot our session: start a new
++			// one and retry once (the call never ran there).
++			if b := bc.current(); b != nil {
++				init := &jsonrpc.Message{JSONRPC: "2.0", ID: strID(fmt.Sprintf("gw-reinit-%d", c.reinitSeq.Add(1))),
++					Method: mcp.MethodInitialize, Params: c.initParams}
++				if _, ierr := c.startSlot(ctx, bc, init); ierr == nil {
++					if nb := bc.current(); nb != nil && c.initialized.Load() {
++						n := jsonrpc.Message{JSONRPC: "2.0", Method: mcp.MethodInitialized}
++						if raw, merr := n.Marshal(); merr == nil {
++							_ = nb.Send(ctx, raw)
++						}
++					}
++					resp, err = c.roundTrip(ctx, bc, bareEnv)
++				}
++			}
++		}
+ 		if err != nil {
+ 			c.state.DropPending(bareEnv.ID)
++			if bareEnv.Method == mcp.MethodToolsCall && ctx.Err() == nil {
++				// The backend died or refused the call. Answer as a failed
++				// tool call so the model can explain it; the session lives on.
++				b := bc.current()
++				if b == nil || errors.Is(err, errBackendDown) || isTerminated(b) {
++					st := c.slotStatus(bc, c.g.health.state(bc.name))
++					if !bc.isDown() {
++						st.Reason = err.Error()
++						st.Since = time.Now()
++					}
++					return toolErrorResult(env.ID, "The call did not complete: the backend stopped while running it. "+c.g.downMessage(st)), nil
++				}
++				if bc.kind == config.BackendKindDevice {
++					c.slotDown(bc, 0, err.Error(), nil)
++					return toolErrorResult(env.ID, c.g.downMessage(c.slotStatus(bc, c.g.health.state(bc.name)))), nil
++				}
++			}
+ 			return nil, err
+ 		}
+ 		if bareEnv.Method == mcp.MethodToolsCall {
+@@ -416,3 +498,37 @@ func writeJSON(w http.ResponseWriter, status int, msg *jsonrpc.Message) {
  	w.WriteHeader(status)
  	_, _ = w.Write(b)
  }
@@ -1133,6 +3781,470 @@ index cab3417..e515199 100644
 +	}
 +	st.Approve()
 +	return nil, nil
++}
++
++// isTerminated reports whether a backend generation has exited.
++func isTerminated(b backend.Backend) bool {
++	select {
++	case <-b.Done():
++		return true
++	default:
++		return false
++	}
++}
+diff --git a/gateway/resilience_test.go b/gateway/resilience_test.go
+new file mode 100644
+index 0000000..ef7c5e5
+--- /dev/null
++++ b/gateway/resilience_test.go
+@@ -0,0 +1,448 @@
++package gateway_test
++
++// Local patch: backend isolation. One backend in any state must never break
++// the gateway or the other backends. Each test runs real stdio children: this
++// test binary re-executes itself in a helper mode (see TestMain).
++
++import (
++	"bufio"
++	"context"
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/hoophq/mcpproxy/audit"
++	"github.com/hoophq/mcpproxy/backend"
++	"github.com/hoophq/mcpproxy/checks"
++	"github.com/hoophq/mcpproxy/config"
++	"github.com/hoophq/mcpproxy/gateway"
++	"github.com/hoophq/mcpproxy/inspect"
++	"github.com/hoophq/mcpproxy/internal/testmcp"
++)
++
++const helperEnv = "MCPGW_TEST_HELPER"
++
++func TestMain(m *testing.M) {
++	if mode := os.Getenv(helperEnv); mode != "" {
++		runHelper(mode)
++		return
++	}
++	os.Exit(m.Run())
++}
++
++// runHelper is a stdio MCP server that misbehaves on purpose.
++func runHelper(mode string) {
++	if pf := os.Getenv("MCPGW_TEST_PIDFILE"); pf != "" {
++		_ = os.WriteFile(pf, []byte(strconv.Itoa(os.Getpid())), 0o600)
++	}
++	if mode == "flaky" {
++		if _, err := os.Stat(os.Getenv("MCPGW_TEST_FLAG")); err == nil {
++			mode = "exit2"
++		} else {
++			mode = "ok"
++		}
++	}
++	switch mode {
++	case "ok":
++		_ = testmcp.New().ServeStdio(context.Background(), os.Stdin, os.Stdout)
++		os.Exit(0)
++	case "exit2":
++		fmt.Fprintln(os.Stderr, "Error: headless mcp requires both --automation-read-root and --automation-write-root")
++		os.Exit(2)
++	case "die-init":
++		bufio.NewReader(os.Stdin).ReadString('\n')
++		fmt.Fprintln(os.Stderr, "crashing during initialize")
++		os.Exit(3)
++	case "hang":
++		bufio.NewReader(os.Stdin).ReadString('\n')
++		time.Sleep(time.Hour)
++	}
++	os.Exit(9)
++}
++
++type helperOpts struct {
++	pidfile string
++	flag    string
++}
++
++func helperFactory(t *testing.T, name, mode string, o helperOpts) backend.Factory {
++	t.Helper()
++	env := map[string]string{helperEnv: mode}
++	if o.pidfile != "" {
++		env["MCPGW_TEST_PIDFILE"] = o.pidfile
++	}
++	if o.flag != "" {
++		env["MCPGW_TEST_FLAG"] = o.flag
++	}
++	cfg := config.Backend{Transport: "stdio", Command: []string{os.Args[0], "-test.run=^$"}, Env: env}
++	return backend.NewFactory(name, cfg, nil)
++}
++
++type events struct {
++	mu  sync.Mutex
++	got []string
++}
++
++func (e *events) hook(changed gateway.BackendStatus, _ []gateway.BackendStatus) {
++	e.mu.Lock()
++	defer e.mu.Unlock()
++	e.got = append(e.got, changed.Name+":"+changed.State)
++}
++
++func (e *events) has(s string) bool {
++	e.mu.Lock()
++	defer e.mu.Unlock()
++	for _, g := range e.got {
++		if g == s {
++			return true
++		}
++	}
++	return false
++}
++
++func newResilientGateway(t *testing.T, factories map[string]backend.Factory, tweak func(*gateway.Options)) (*gateway.Gateway, *httptest.Server, *events) {
++	t.Helper()
++	ev := &events{}
++	opts := gateway.Options{
++		Backends:       factories,
++		Pipeline:       checks.Assemble(config.Policy{}, inspect.Hooks{}, audit.Discard, false),
++		BackendTimeout: 2 * time.Second,
++		RetryMin:       100 * time.Millisecond,
++		RetryMax:       400 * time.Millisecond,
++		OnHealthChange: ev.hook,
++	}
++	if tweak != nil {
++		tweak(&opts)
++	}
++	gw, err := gateway.New(opts)
++	if err != nil {
++		t.Fatal(err)
++	}
++	front := httptest.NewServer(gw.Handler())
++	t.Cleanup(func() { front.Close(); gw.Close() })
++	return gw, front, ev
++}
++
++func callTool(c *tclient, id int, name string) map[string]any {
++	c.t.Helper()
++	m, code := c.post(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":%q,"arguments":{"x":1}}}`, id, name))
++	if code != http.StatusOK || m == nil {
++		c.t.Fatalf("tools/call %s: HTTP %d (session dropped?)", name, code)
++	}
++	return m
++}
++
++func resultText(m map[string]any) (string, bool) {
++	res, _ := m["result"].(map[string]any)
++	if res == nil {
++		b, _ := json.Marshal(m)
++		return "NO RESULT: " + string(b), false
++	}
++	isErr, _ := res["isError"].(bool)
++	var sb strings.Builder
++	content, _ := res["content"].([]any)
++	for _, c := range content {
++		if cm, ok := c.(map[string]any); ok {
++			s, _ := cm["text"].(string)
++			sb.WriteString(s)
++		}
++	}
++	return sb.String(), isErr
++}
++
++func listTools(c *tclient, id int) []string {
++	c.t.Helper()
++	m, _ := c.post(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/list","params":{}}`, id))
++	return toolNames(c.t, m)
++}
++
++func contains(xs []string, s string) bool {
++	for _, x := range xs {
++		if x == s {
++			return true
++		}
++	}
++	return false
++}
++
++// The original incident: one backend exits 2 at start; every other backend
++// must still work and the dead one must explain itself.
++func TestBackendFailsToStartOthersKeepWorking(t *testing.T) {
++	_, front, ev := newResilientGateway(t, map[string]backend.Factory{
++		"terminal": helperFactory(t, "terminal", "ok", helperOpts{}),
++		"figcraft": helperFactory(t, "figcraft", "exit2", helperOpts{}),
++		"missing": backend.NewFactory("missing", config.Backend{Transport: "stdio",
++			Command: []string{"/nonexistent/mcp-server"}}, nil),
++	}, nil)
++	c := &tclient{t: t, url: front.URL}
++	c.initialize()
++	tools := listTools(c, 3)
++	if !contains(tools, "terminal_echo") || !contains(tools, "gateway_status") {
++		t.Fatalf("healthy backend or gateway_status missing: %v", tools)
++	}
++	for _, n := range tools {
++		if strings.HasPrefix(n, "figcraft_") || strings.HasPrefix(n, "missing_") {
++			t.Fatalf("down backend's tool listed: %s", n)
++		}
++	}
++	if txt, isErr := resultText(callTool(c, 4, "terminal_echo")); isErr {
++		t.Fatalf("healthy backend failed: %s", txt)
++	}
++	txt, isErr := resultText(callTool(c, 5, "figcraft_draw"))
++	if !isErr || !strings.Contains(txt, "exit status 2") || !strings.Contains(txt, "headless mcp requires") {
++		t.Fatalf("down backend call should explain itself, got isError=%v %q", isErr, txt)
++	}
++	st, _ := resultText(callTool(c, 6, "gateway_status"))
++	for _, want := range []string{"1 of 3 backends up", "terminal: UP", "figcraft: DOWN", "missing: DOWN"} {
++		if !strings.Contains(st, want) {
++			t.Fatalf("gateway_status lacks %q:\n%s", want, st)
++		}
++	}
++	if !ev.has("figcraft:down") {
++		t.Fatalf("health hook not told: %v", ev.got)
++	}
++}
++
++func TestBackendExitsDuringInitialize(t *testing.T) {
++	_, front, _ := newResilientGateway(t, map[string]backend.Factory{
++		"good": helperFactory(t, "good", "ok", helperOpts{}),
++		"bad":  helperFactory(t, "bad", "die-init", helperOpts{}),
++	}, nil)
++	c := &tclient{t: t, url: front.URL}
++	c.initialize()
++	if tools := listTools(c, 3); !contains(tools, "good_echo") {
++		t.Fatalf("good backend missing: %v", tools)
++	}
++	txt, isErr := resultText(callTool(c, 4, "bad_echo"))
++	if !isErr || !strings.Contains(txt, "exit status 3") {
++		t.Fatalf("got %v %q", isErr, txt)
++	}
++}
++
++// A hung backend must not delay the others beyond the backend timeout.
++func TestBackendHangsDuringInitialize(t *testing.T) {
++	_, front, _ := newResilientGateway(t, map[string]backend.Factory{
++		"good": helperFactory(t, "good", "ok", helperOpts{}),
++		"hung": helperFactory(t, "hung", "hang", helperOpts{}),
++	}, func(o *gateway.Options) {
++		o.BackendTimeout = time.Second
++		o.RetryMin = time.Hour
++		o.RetryMax = time.Hour
++	})
++	c := &tclient{t: t, url: front.URL}
++	start := time.Now()
++	c.initialize()
++	if d := time.Since(start); d > 4*time.Second {
++		t.Fatalf("initialize took %s; a hung backend blocked the others", d)
++	}
++	if tools := listTools(c, 3); !contains(tools, "good_echo") {
++		t.Fatalf("good backend missing: %v", tools)
++	}
++	st, _ := resultText(callTool(c, 4, "gateway_status"))
++	if !strings.Contains(st, "hung: DOWN") || !strings.Contains(st, "did not answer initialize") {
++		t.Fatalf("status:\n%s", st)
++	}
++}
++
++// kill -9 of one backend mid-session: the session and the other backends
++// carry on; the dead one answers with a reason, then comes back by itself.
++func TestBackendDiesMidSession(t *testing.T) {
++	dir := t.TempDir()
++	pidfile := filepath.Join(dir, "b.pid")
++	_, front, ev := newResilientGateway(t, map[string]backend.Factory{
++		"a": helperFactory(t, "a", "ok", helperOpts{}),
++		"b": helperFactory(t, "b", "ok", helperOpts{pidfile: pidfile}),
++	}, func(o *gateway.Options) { o.RetryMin = 200 * time.Millisecond })
++	c := &tclient{t: t, url: front.URL}
++	c.initialize()
++	if tools := listTools(c, 3); !contains(tools, "b_echo") {
++		t.Fatalf("b missing: %v", tools)
++	}
++	pidb, _ := os.ReadFile(pidfile)
++	pid, _ := strconv.Atoi(string(pidb))
++	if pid <= 0 {
++		t.Fatal("no pid")
++	}
++	_ = syscall.Kill(pid, syscall.SIGKILL)
++	deadline := time.Now().Add(3 * time.Second)
++	for !ev.has("b:down") && time.Now().Before(deadline) {
++		time.Sleep(20 * time.Millisecond)
++	}
++	if !ev.has("b:down") {
++		t.Fatalf("death not noticed: %v", ev.got)
++	}
++	if txt, isErr := resultText(callTool(c, 4, "a_echo")); isErr {
++		t.Fatalf("other backend broke: %s", txt)
++	}
++	// It is restarted in this very session (prober -> respawn).
++	deadline = time.Now().Add(5 * time.Second)
++	for {
++		txt, isErr := resultText(callTool(c, 5, "b_echo"))
++		if !isErr {
++			break
++		}
++		if !strings.Contains(txt, "not working right now") && !strings.Contains(txt, "stopped") {
++			t.Fatalf("unexpected text: %s", txt)
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("b never came back: %s", txt)
++		}
++		time.Sleep(100 * time.Millisecond)
++	}
++	if !ev.has("b:up") {
++		t.Fatalf("recovery not reported: %v", ev.got)
++	}
++}
++
++func TestAllBackendsDown(t *testing.T) {
++	_, front, _ := newResilientGateway(t, map[string]backend.Factory{
++		"x": helperFactory(t, "x", "exit2", helperOpts{}),
++		"y": helperFactory(t, "y", "exit2", helperOpts{}),
++	}, func(o *gateway.Options) { o.RetryMin = time.Hour; o.RetryMax = time.Hour })
++	c := &tclient{t: t, url: front.URL}
++	c.initialize() // the gateway itself still answers
++	tools := listTools(c, 3)
++	if len(tools) != 1 || tools[0] != "gateway_status" {
++		t.Fatalf("want only gateway_status, got %v", tools)
++	}
++	st, _ := resultText(callTool(c, 4, "gateway_status"))
++	if !strings.Contains(st, "0 of 2 backends up") {
++		t.Fatalf("status:\n%s", st)
++	}
++	m, _ := c.post(`{"jsonrpc":"2.0","id":5,"method":"ping"}`)
++	if m["result"] == nil {
++		t.Fatalf("ping must be answered locally: %v", m)
++	}
++}
++
++// A backend that is down at start comes back after its backoff without a
++// gateway restart; the session gets its tools and a list_changed.
++func TestBackendRecoversAfterBackoff(t *testing.T) {
++	flag := filepath.Join(t.TempDir(), "broken")
++	_ = os.WriteFile(flag, nil, 0o600)
++	_, front, ev := newResilientGateway(t, map[string]backend.Factory{
++		"a":   helperFactory(t, "a", "ok", helperOpts{}),
++		"fig": helperFactory(t, "fig", "flaky", helperOpts{flag: flag}),
++	}, nil)
++	c := &tclient{t: t, url: front.URL}
++	c.initialize()
++	if tools := listTools(c, 3); contains(tools, "fig_echo") {
++		t.Fatal("fig should be down")
++	}
++	// Open the S2C stream to catch tools/list_changed.
++	got := make(chan string, 4)
++	req, _ := http.NewRequest(http.MethodGet, front.URL+"/mcp", nil)
++	req.Header.Set("Mcp-Session-Id", c.sid)
++	resp, err := http.DefaultClient.Do(req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer resp.Body.Close()
++	go func() {
++		sc := bufio.NewScanner(resp.Body)
++		for sc.Scan() {
++			got <- sc.Text()
++		}
++	}()
++	_ = os.Remove(flag) // the app is back
++	deadline := time.After(5 * time.Second)
++	for seen := false; !seen; {
++		select {
++		case line := <-got:
++			seen = strings.Contains(line, "notifications/tools/list_changed")
++		case <-deadline:
++			t.Fatalf("no list_changed; events %v", ev.got)
++		}
++	}
++	if tools := listTools(c, 4); !contains(tools, "fig_echo") {
++		t.Fatalf("fig tools not back: %v", tools)
++	}
++	if txt, isErr := resultText(callTool(c, 5, "fig_echo")); isErr {
++		t.Fatalf("fig call: %s", txt)
++	}
++	if !ev.has("fig:down") || !ev.has("fig:up") {
++		t.Fatalf("events %v", ev.got)
++	}
++}
++
++// A health hook that panics (e.g. notify-send blew up) changes nothing.
++func TestHealthHookFailureIsHarmless(t *testing.T) {
++	var calls atomic.Int32
++	_, front, _ := newResilientGateway(t, map[string]backend.Factory{
++		"a": helperFactory(t, "a", "ok", helperOpts{}),
++		"b": helperFactory(t, "b", "exit2", helperOpts{}),
++	}, func(o *gateway.Options) {
++		o.OnHealthChange = func(gateway.BackendStatus, []gateway.BackendStatus) { calls.Add(1); panic("notify-send exploded") }
++	})
++	c := &tclient{t: t, url: front.URL}
++	c.initialize()
++	if txt, isErr := resultText(callTool(c, 3, "a_echo")); isErr {
++		t.Fatal(txt)
++	}
++	time.Sleep(100 * time.Millisecond)
++	if calls.Load() == 0 {
++		t.Fatal("hook never ran")
++	}
++	if txt, isErr := resultText(callTool(c, 4, "a_echo")); isErr {
++		t.Fatal(txt)
++	}
++}
++
++// The status hook sees every transition with a full snapshot (this is what
++// writes backend-status.json).
++func TestStartupProbeReportsDeadBackend(t *testing.T) {
++	ev := &events{}
++	gw, err := gateway.New(gateway.Options{
++		Backends: map[string]backend.Factory{
++			"a": helperFactory(t, "a", "ok", helperOpts{}),
++			"b": helperFactory(t, "b", "exit2", helperOpts{}),
++		},
++		Pipeline:       checks.Assemble(config.Policy{}, inspect.Hooks{}, audit.Discard, false),
++		Specs:          map[string]gateway.BackendSpec{"b": {Optional: true, Hint: "Start the app"}},
++		BackendTimeout: 2 * time.Second, RetryMin: time.Hour, RetryMax: time.Hour,
++		OnHealthChange: ev.hook, ProbeOnStart: true,
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer gw.Close()
++	deadline := time.Now().Add(5 * time.Second)
++	for !(ev.has("a:up") && ev.has("b:down")) && time.Now().Before(deadline) {
++		time.Sleep(20 * time.Millisecond)
++	}
++	snap := gw.Snapshot()
++	if len(snap) != 2 || snap[0].State != "up" || snap[1].State != "down" || !snap[1].Optional || snap[1].Hint != "Start the app" {
++		t.Fatalf("snapshot %+v", snap)
++	}
++	if !strings.Contains(snap[1].Reason, "exit status 2") || len(snap[1].Stderr) == 0 {
++		t.Fatalf("reason/stderr not kept: %+v", snap[1])
++	}
++}
++
++// A precheck that fails marks the backend down with its hint, without
++// spawning it.
++func TestPrecheckFailureMarksDown(t *testing.T) {
++	_, front, _ := newResilientGateway(t, map[string]backend.Factory{
++		"a":   helperFactory(t, "a", "ok", helperOpts{}),
++		"app": helperFactory(t, "app", "ok", helperOpts{}),
++	}, func(o *gateway.Options) {
++		o.Specs = map[string]gateway.BackendSpec{"app": {Precheck: []string{"false"}, Hint: "Start the FigCraft app"}}
++		o.RetryMin, o.RetryMax = time.Hour, time.Hour
++	})
++	c := &tclient{t: t, url: front.URL}
++	c.initialize()
++	txt, isErr := resultText(callTool(c, 3, "app_echo"))
++	if !isErr || !strings.Contains(txt, "Start the FigCraft app") || !strings.Contains(txt, "precheck") {
++		t.Fatalf("got %v %q", isErr, txt)
++	}
 +}
 diff --git a/mcp/mcp.go b/mcp/mcp.go
 index c30e5f5..aadadbf 100644
