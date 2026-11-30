@@ -1,3 +1,27 @@
+diff --git a/approval/store.go b/approval/store.go
+index a309753..8f3d31f 100644
+--- a/approval/store.go
++++ b/approval/store.go
+@@ -261,7 +261,10 @@ type PendingView struct {
+ 	Tool    string          `json:"tool,omitempty"`
+ 	Args    json.RawMessage `json:"args,omitempty"`
+ 	Rule    string          `json:"rule,omitempty"`
+-	Created time.Time       `json:"created"`
++	// Device (local patch) names the computer the call would run on, so
++	// the popup can say it.
++	Device  string    `json:"device,omitempty"`
++	Created time.Time `json:"created"`
+ 	// Age is how long the call has been waiting. The wire form is
+ 	// age_seconds, because a raw time.Duration marshals to nanoseconds.
+ 	Age        time.Duration `json:"-"`
+@@ -315,6 +318,7 @@ func (e *entry) view(now time.Time) PendingView {
+ 		Backend:    e.call.Backend,
+ 		Tool:       e.call.Tool,
+ 		Rule:       e.call.Rule,
++		Device:     e.call.Device,
+ 		Created:    e.created,
+ 		Age:        age,
+ 		AgeSeconds: age.Seconds(),
 diff --git a/auth/authserver/authorize.go b/auth/authserver/authorize.go
 index 4af08a9..bc94e54 100644
 --- a/auth/authserver/authorize.go
@@ -2419,10 +2443,10 @@ index 0000000..1bb3527
 +}
 diff --git a/cmd/mcpproxyd/check.go b/cmd/mcpproxyd/check.go
 new file mode 100644
-index 0000000..2f81486
+index 0000000..eacccf1
 --- /dev/null
 +++ b/cmd/mcpproxyd/check.go
-@@ -0,0 +1,185 @@
+@@ -0,0 +1,194 @@
 +package main
 +
 +// Local patch: offline checks used by `mcp-gateway doctor` and by systemd.
@@ -2534,6 +2558,15 @@ index 0000000..2f81486
 +		jsonFile("refresh tokens", a.RefreshFile)
 +	}
 +	jsonFile("trust list", cfg.Policy.SessionTrustFile)
++	if m := cfg.MultiDevice; m != nil {
++		state := "off"
++		if multiDeviceOn(cfg) {
++			state = "on"
++		}
++		add("multi-device", nil, state)
++		jsonFile("device scopes", m.ScopeFile)
++		jsonFile("sticky devices", m.StickyFile)
++	}
 +	if cfg.WALDir != "" {
 +		fi, err := os.Stat(cfg.WALDir)
 +		if err == nil && !fi.IsDir() {
@@ -2610,16 +2643,17 @@ index 0000000..2f81486
 +}
 diff --git a/cmd/mcpproxyd/consent.go b/cmd/mcpproxyd/consent.go
 new file mode 100644
-index 0000000..7f57932
+index 0000000..193c56c
 --- /dev/null
 +++ b/cmd/mcpproxyd/consent.go
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,68 @@
 +package main
 +
 +import (
 +	"context"
 +	"encoding/json"
 +	"errors"
++	"os"
 +	"sync"
 +	"time"
 +
@@ -2667,7 +2701,7 @@ index 0000000..7f57932
 +		}
 +		_, ch, err := held.Hold(ctx, gateway.HeldCall{
 +			Session: "oauth", User: user, Backend: "gateway",
-+			Tool: "oauth-consent", Args: args, Rule: "oauth-consent",
++			Tool: "oauth-consent", Args: args, Rule: "oauth-consent", Device: os.Getenv("MCP_LABEL"),
 +		})
 +		if err != nil {
 +			return false, err
@@ -2679,6 +2713,552 @@ index 0000000..7f57932
 +			mu.Unlock()
 +		}
 +		return ok, nil
++	}
++}
+diff --git a/cmd/mcpproxyd/devices.go b/cmd/mcpproxyd/devices.go
+new file mode 100644
+index 0000000..0838d8d
+--- /dev/null
++++ b/cmd/mcpproxyd/devices.go
+@@ -0,0 +1,269 @@
++package main
++
++// Local patch: the daemon side of multi-device mode.
++//
++//   POST /device/ask     (every gateway; called by its hub) shows "Use THIS
++//                        computer?" on this computer through its own approval
++//                        popup service and answers accept / decline / timeout
++//                        / unavailable. Only the hub's credential (the static
++//                        client hub-<hub> created by `mcp-gateway join`) may
++//                        call it.
++//   POST /device/report  (hub) takes a device's device_whoami code, watchdog
++//                        hint or proxy sighting. The device proves who it is
++//                        with the same secret the hub uses to reach it (the
++//                        token it handed the hub at join time); the hub
++//                        itself uses its own local token. No new secrets.
++//
++// Both paths are served on the tailnet port (tailscale serve), never on the
++// public Funnel.
++
++import (
++	"context"
++	"crypto/subtle"
++	"encoding/json"
++	"fmt"
++	"io"
++	"log/slog"
++	"net/http"
++	"os"
++	"strings"
++	"time"
++
++	"github.com/hoophq/mcpproxy/config"
++	"github.com/hoophq/mcpproxy/gateway"
++)
++
++// multiDeviceOn resolves `multidevice.enabled`: explicit true/false, or
++// absent = on when 2+ devices are paired to this hub. The hub's own tools do
++// not count here, so a hub with one device keeps working exactly as before;
++// once on, the hub's own tools are one more device.
++func multiDeviceOn(cfg *config.Config) bool {
++	if cfg.MultiDevice == nil {
++		return false
++	}
++	if cfg.MultiDevice.Enabled != nil {
++		return *cfg.MultiDevice.Enabled
++	}
++	devices := 0
++	for _, b := range cfg.Backends {
++		if b.Kind == config.BackendKindDevice {
++			devices++
++		}
++	}
++	return devices >= 2
++}
++
++func buildMultiDevice(cfg *config.Config, ask gateway.DeviceAsker) *gateway.MultiDeviceOptions {
++	if !multiDeviceOn(cfg) {
++		return nil
++	}
++	m := cfg.MultiDevice
++	sticky := m.StickyTTL
++	if sticky == 0 {
++		sticky = 4 * time.Hour
++	}
++	return &gateway.MultiDeviceOptions{
++		HubDevice: m.HubDevice, HubLabel: m.HubLabel,
++		ScopeFile: m.ScopeFile, StickyFile: m.StickyFile,
++		ScopeIdle: m.ScopeIdle, StickyTTL: sticky,
++		PickerTimeout: m.PickerTimeout, CodeTTL: m.CodeTTL, HintAge: m.HintAge,
++		FirstCall: m.FirstCall,
++		Footer:    boolOr(m.Footer, true), Watchdog: boolOr(m.Watchdog, true), Resume: boolOr(m.Resume, true),
++		HintHigh: m.HintHigh, HintLow: m.HintLow,
++		Ask: ask,
++	}
++}
++
++// askRequest is the body of POST /device/ask.
++type askRequest struct {
++	Kind     string `json:"kind"` // gateway.AskPick | gateway.AskAdd
++	From     string `json:"from,omitempty"`
++	TimeoutS int    `json:"timeout_s"`
++}
++
++type askResponse struct {
++	Answer string `json:"answer"`
++	Detail string `json:"detail,omitempty"`
++}
++
++func clampTimeout(s int) time.Duration {
++	switch {
++	case s < 5:
++		s = 5
++	case s > 300:
++		s = 300
++	}
++	return time.Duration(s) * time.Second
++}
++
++func cleanText(s string, n int) string {
++	s = strings.Map(func(r rune) rune {
++		if r < 32 || r == 127 {
++			return ' '
++		}
++		return r
++	}, s)
++	if len(s) > n {
++		s = s[:n]
++	}
++	return strings.TrimSpace(s)
++}
++
++// askHere shows the question on THIS computer's popup service and waits.
++// held is the heartbeat-wrapped store, so a missing popup service answers
++// "unavailable" at once instead of waiting out the timeout.
++func askHere(ctx context.Context, held gateway.HeldStore, user, kind, from string, timeout time.Duration) (gateway.AskAnswer, string) {
++	if kind != gateway.AskPick && kind != gateway.AskAdd {
++		return gateway.AnswerUnavailable, "unknown question"
++	}
++	ctx, cancel := context.WithTimeout(ctx, timeout)
++	defer cancel()
++	args, _ := json.Marshal(map[string]any{"from": cleanText(from, 120), "timeout_s": int(timeout / time.Second)})
++	_, ch, err := held.Hold(ctx, gateway.HeldCall{
++		Session: "device-" + kind, User: user, Backend: "gateway",
++		Tool: "device-" + kind, Args: args, Rule: "device-" + kind, Device: os.Getenv("MCP_LABEL"),
++	})
++	if err != nil {
++		return gateway.AnswerUnavailable, err.Error()
++	}
++	select {
++	case ok := <-ch:
++		switch {
++		case ok:
++			return gateway.AnswerAccept, ""
++		case ctx.Err() != nil:
++			return gateway.AnswerTimeout, ""
++		default:
++			return gateway.AnswerDecline, ""
++		}
++	case <-ctx.Done():
++		return gateway.AnswerTimeout, ""
++	}
++}
++
++// handleDeviceAsk serves POST /device/ask (node side).
++func handleDeviceAsk(resolve gateway.IdentityResolver, held gateway.HeldStore, log *slog.Logger) http.HandlerFunc {
++	return func(w http.ResponseWriter, r *http.Request) {
++		id, err := resolve(r)
++		if err != nil || !strings.HasPrefix(id.Subject, "client:hub-") {
++			http.Error(w, "only this computer's hub may ask", http.StatusForbidden)
++			return
++		}
++		var req askRequest
++		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
++			http.Error(w, "bad request", http.StatusBadRequest)
++			return
++		}
++		a, detail := askHere(r.Context(), held, id.Subject, req.Kind, req.From, clampTimeout(req.TimeoutS))
++		log.Info("device question answered", "kind", req.Kind, "answer", string(a))
++		w.Header().Set("Content-Type", "application/json")
++		_ = json.NewEncoder(w).Encode(askResponse{Answer: string(a), Detail: detail})
++	}
++}
++
++// deviceAsker is the hub's DeviceAsker: its own popup for the hub device,
++// POST /device/ask for every other device.
++func deviceAsker(cfg *config.Config, held gateway.HeldStore, hubDevice func() string, log *slog.Logger) gateway.DeviceAsker {
++	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
++	return func(ctx context.Context, dev string, q gateway.AskRequest) (gateway.AskAnswer, string) {
++		if dev == hubDevice() {
++			return askHere(ctx, held, "hub", q.Kind, q.FromLabel, q.Timeout)
++		}
++		b, ok := cfg.Backends[dev]
++		if !ok || b.Kind != config.BackendKindDevice {
++			return gateway.AnswerUnavailable, "unknown device"
++		}
++		base := strings.TrimSuffix(strings.TrimSuffix(b.URL, "/"), "/mcp")
++		body, _ := json.Marshal(askRequest{Kind: q.Kind, From: q.FromLabel, TimeoutS: int(q.Timeout / time.Second)})
++		rctx, cancel := context.WithTimeout(ctx, q.Timeout+10*time.Second)
++		defer cancel()
++		req, err := http.NewRequestWithContext(rctx, http.MethodPost, base+"/device/ask", strings.NewReader(string(body)))
++		if err != nil {
++			return gateway.AnswerUnavailable, err.Error()
++		}
++		req.Header.Set("Content-Type", "application/json")
++		for k, v := range b.Headers {
++			req.Header.Set(k, v)
++		}
++		resp, err := client.Do(req)
++		if err != nil {
++			if ctx.Err() != nil {
++				return gateway.AnswerTimeout, "" // another computer answered first, or time ran out
++			}
++			return gateway.AnswerUnavailable, "cannot reach it: " + err.Error()
++		}
++		defer resp.Body.Close()
++		if resp.StatusCode == http.StatusNotFound {
++			return gateway.AnswerUnavailable, "that computer runs an older gateway without device popups; update it (./install.sh)"
++		}
++		if resp.StatusCode != http.StatusOK {
++			return gateway.AnswerUnavailable, fmt.Sprintf("it answered HTTP %d", resp.StatusCode)
++		}
++		var ar askResponse
++		if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&ar); err != nil {
++			return gateway.AnswerUnavailable, "bad answer"
++		}
++		switch a := gateway.AskAnswer(ar.Answer); a {
++		case gateway.AnswerAccept, gateway.AnswerDecline, gateway.AnswerTimeout, gateway.AnswerUnavailable:
++			return a, ar.Detail
++		}
++		return gateway.AnswerUnavailable, "unknown answer"
++	}
++}
++
++// reportBody is POST /device/report. Unknown fields are refused, so a
++// device can never send more than this (privacy: numbers and signal names,
++// a session code, nothing else).
++type reportBody struct {
++	Device  string   `json:"device,omitempty"` // optional cross-check
++	Kind    string   `json:"kind"`
++	Code    string   `json:"code,omitempty"`
++	Score   float64  `json:"score,omitempty"`
++	Signals []string `json:"signals,omitempty"`
++	OS      string   `json:"os,omitempty"`
++}
++
++// reportingDevice finds the device a bearer token belongs to.
++func reportingDevice(cfg *config.Config, gw *gateway.Gateway, auth string) string {
++	if !strings.HasPrefix(auth, "Bearer ") || len(auth) < len("Bearer ")+16 {
++		return ""
++	}
++	for name, b := range cfg.Backends {
++		if b.Kind != config.BackendKindDevice {
++			continue
++		}
++		if h := b.Headers["Authorization"]; h != "" && subtle.ConstantTimeCompare([]byte(h), []byte(auth)) == 1 {
++			return name
++		}
++	}
++	if hub := gw.HubDevice(); hub != "" && cfg.Inbound.Token != "" &&
++		subtle.ConstantTimeCompare([]byte("Bearer "+cfg.Inbound.Token), []byte(auth)) == 1 {
++		return hub
++	}
++	return ""
++}
++
++func handleDeviceReport(cfg *config.Config, gw *gateway.Gateway, log *slog.Logger) http.HandlerFunc {
++	return func(w http.ResponseWriter, r *http.Request) {
++		dev := reportingDevice(cfg, gw, r.Header.Get("Authorization"))
++		if dev == "" {
++			http.Error(w, "unknown device credential", http.StatusUnauthorized)
++			return
++		}
++		var body reportBody
++		dec := json.NewDecoder(io.LimitReader(r.Body, 4096))
++		dec.DisallowUnknownFields()
++		if err := dec.Decode(&body); err != nil {
++			http.Error(w, "bad report (only kind, code, score, signals, os, device are accepted)", http.StatusBadRequest)
++			return
++		}
++		if body.Device != "" && body.Device != dev {
++			log.Warn("device report names another device; refused", "credential_of", dev)
++			http.Error(w, "this credential belongs to another device", http.StatusForbidden)
++			return
++		}
++		msg, ok := gw.DeviceReport(dev, gateway.Report{Kind: body.Kind, Code: body.Code, Score: body.Score, Signals: body.Signals, OS: body.OS})
++		w.Header().Set("Content-Type", "application/json")
++		_ = json.NewEncoder(w).Encode(map[string]any{"ok": ok, "message": msg, "device": dev})
++	}
++}
+diff --git a/cmd/mcpproxyd/devices_test.go b/cmd/mcpproxyd/devices_test.go
+new file mode 100644
+index 0000000..adb3caa
+--- /dev/null
++++ b/cmd/mcpproxyd/devices_test.go
+@@ -0,0 +1,265 @@
++package main
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/hoophq/mcpproxy/approval"
++	"github.com/hoophq/mcpproxy/backend"
++	"github.com/hoophq/mcpproxy/config"
++	"github.com/hoophq/mcpproxy/gateway"
++	"github.com/hoophq/mcpproxy/inspect"
++)
++
++func bptr(b bool) *bool { return &b }
++
++func TestMultiDeviceAutoSwitch(t *testing.T) {
++	dev := config.Backend{Transport: "streamable-http", URL: "http://x/mcp", Kind: config.BackendKindDevice}
++	local := config.Backend{Transport: "stdio", Command: []string{"x"}}
++	cases := []struct {
++		name string
++		cfg  config.Config
++		want bool
++	}{
++		{"no block = off (today)", config.Config{Backends: map[string]config.Backend{"a": dev, "b": dev}}, false},
++		{"one device, no local", config.Config{MultiDevice: &config.MultiDevice{}, Backends: map[string]config.Backend{"a": dev}}, false},
++		{"standalone only", config.Config{MultiDevice: &config.MultiDevice{}, Backends: map[string]config.Backend{"t": local}}, false},
++		{"one device + hub's own tools stays as before", config.Config{MultiDevice: &config.MultiDevice{}, Backends: map[string]config.Backend{"a": dev, "t": local}}, false},
++		{"two devices + hub's own tools", config.Config{MultiDevice: &config.MultiDevice{}, Backends: map[string]config.Backend{"a": dev, "b": dev, "t": local}}, true},
++		{"two devices", config.Config{MultiDevice: &config.MultiDevice{}, Backends: map[string]config.Backend{"a": dev, "b": dev}}, true},
++		{"explicit off", config.Config{MultiDevice: &config.MultiDevice{Enabled: bptr(false)}, Backends: map[string]config.Backend{"a": dev, "b": dev}}, false},
++		{"explicit on", config.Config{MultiDevice: &config.MultiDevice{Enabled: bptr(true)}, Backends: map[string]config.Backend{"a": dev}}, true},
++	}
++	for _, c := range cases {
++		if got := multiDeviceOn(&c.cfg); got != c.want {
++			t.Errorf("%s: got %v", c.name, got)
++		}
++	}
++	if buildMultiDevice(&config.Config{}, nil) != nil {
++		t.Fatal("no multidevice block must give nil options")
++	}
++}
++
++// nodeWithApprover runs POST /device/ask on a fake node whose "approver"
++// answers every held item with the given verdict after a delay.
++func nodeWithApprover(t *testing.T, verdict string, delay time.Duration, alive bool) (*httptest.Server, *approval.Store) {
++	t.Helper()
++	store := approval.New(time.Minute, nil)
++	hb := &approverHeartbeat{token: "appr", window: time.Minute, inner: store}
++	if alive {
++		hb.last.Store(time.Now().UnixNano())
++	}
++	resolve := func(r *http.Request) (inspect.Identity, error) {
++		switch r.Header.Get("Authorization") {
++		case "Bearer hub-token":
++			return inspect.Identity{Subject: "client:hub-home"}, nil
++		case "Bearer other-token":
++			return inspect.Identity{Subject: "client:claude-code"}, nil
++		}
++		return inspect.Identity{}, fmt.Errorf("no")
++	}
++	mux := http.NewServeMux()
++	mux.HandleFunc("POST /device/ask", handleDeviceAsk(resolve, hb, quietLogger()))
++	srv := httptest.NewServer(mux)
++	t.Cleanup(srv.Close)
++	if verdict != "" {
++		go func() {
++			deadline := time.Now().Add(5 * time.Second)
++			for time.Now().Before(deadline) {
++				for _, p := range store.List() {
++					time.Sleep(delay)
++					_ = store.Resolve(p.ID, verdict == "approve")
++					return
++				}
++				time.Sleep(10 * time.Millisecond)
++			}
++		}()
++	}
++	return srv, store
++}
++
++func postAsk(t *testing.T, url, token, body string) (int, askResponse) {
++	t.Helper()
++	req, _ := http.NewRequest(http.MethodPost, url+"/device/ask", strings.NewReader(body))
++	req.Header.Set("Authorization", "Bearer "+token)
++	resp, err := http.DefaultClient.Do(req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer resp.Body.Close()
++	var ar askResponse
++	b, _ := io.ReadAll(resp.Body)
++	_ = json.Unmarshal(b, &ar)
++	return resp.StatusCode, ar
++}
++
++func TestDeviceAskOnlyTheHubMayAsk(t *testing.T) {
++	srv, store := nodeWithApprover(t, "approve", 0, true)
++	if code, _ := postAsk(t, srv.URL, "other-token", `{"kind":"pick","timeout_s":5}`); code != http.StatusForbidden {
++		t.Fatalf("a non-hub client got %d", code)
++	}
++	if code, _ := postAsk(t, srv.URL, "nope", `{"kind":"pick","timeout_s":5}`); code != http.StatusForbidden {
++		t.Fatalf("no credential got %d", code)
++	}
++	if len(store.List()) != 0 {
++		t.Fatal("a refused ask created a popup")
++	}
++}
++
++func TestDeviceAskAnswers(t *testing.T) {
++	srv, _ := nodeWithApprover(t, "approve", 20*time.Millisecond, true)
++	if _, ar := postAsk(t, srv.URL, "hub-token", `{"kind":"pick","timeout_s":5}`); ar.Answer != "accept" {
++		t.Fatalf("approve -> %v", ar)
++	}
++	srv, _ = nodeWithApprover(t, "reject", 20*time.Millisecond, true)
++	if _, ar := postAsk(t, srv.URL, "hub-token", `{"kind":"add","from":"LAPTOP-A","timeout_s":5}`); ar.Answer != "decline" {
++		t.Fatalf("reject -> %v", ar)
++	}
++	srv, _ = nodeWithApprover(t, "", 0, false)
++	start := time.Now()
++	if _, ar := postAsk(t, srv.URL, "hub-token", `{"kind":"pick","timeout_s":30}`); ar.Answer != "unavailable" || !strings.Contains(ar.Detail, "approval service not running") {
++		t.Fatalf("no approver -> %v", ar)
++	}
++	if time.Since(start) > 2*time.Second {
++		t.Fatal("a missing approver must answer at once")
++	}
++	if _, ar := postAsk(t, srv.URL, "hub-token", `{"kind":"rm -rf","timeout_s":5}`); ar.Answer != "unavailable" {
++		t.Fatalf("unknown kind -> %v", ar)
++	}
++}
++
++func TestDeviceAskItemNamesTheDeviceAndClosesOnCancel(t *testing.T) {
++	t.Setenv("MCP_LABEL", "LAPTOP-B")
++	srv, store := nodeWithApprover(t, "", 0, true)
++	ctx, cancel := context.WithCancel(context.Background())
++	done := make(chan struct{})
++	go func() {
++		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/device/ask", strings.NewReader(`{"kind":"pick","timeout_s":30}`))
++		req.Header.Set("Authorization", "Bearer hub-token")
++		if resp, err := http.DefaultClient.Do(req); err == nil {
++			resp.Body.Close()
++		}
++		close(done)
++	}()
++	var items []approval.PendingView
++	for i := 0; i < 100 && len(items) == 0; i++ {
++		time.Sleep(10 * time.Millisecond)
++		items = store.List()
++	}
++	if len(items) != 1 || items[0].Device != "LAPTOP-B" || items[0].Tool != "device-pick" {
++		t.Fatalf("popup item: %+v", items)
++	}
++	cancel() // the hub got an Accept elsewhere: this popup must go away
++	<-done
++	for i := 0; i < 100 && len(store.List()) != 0; i++ {
++		time.Sleep(10 * time.Millisecond)
++	}
++	if len(store.List()) != 0 {
++		t.Fatal("cancelled question still pending (popup would stay open)")
++	}
++}
++
++func TestHubAskerReachesNodeAndHandlesOldNodes(t *testing.T) {
++	node, _ := nodeWithApprover(t, "approve", 10*time.Millisecond, true)
++	old := httptest.NewServer(http.NotFoundHandler())
++	defer old.Close()
++	cfg := &config.Config{Backends: map[string]config.Backend{
++		"laptop-a": {Transport: "streamable-http", Kind: config.BackendKindDevice, URL: node.URL + "/mcp", Headers: map[string]string{"Authorization": "Bearer hub-token"}},
++		"laptop-b": {Transport: "streamable-http", Kind: config.BackendKindDevice, URL: old.URL + "/mcp"},
++	}}
++	ask := deviceAsker(cfg, nil, func() string { return "hub" }, quietLogger())
++	if a, d := ask(context.Background(), "laptop-a", gateway.AskRequest{Kind: gateway.AskPick, Timeout: 5 * time.Second}); a != gateway.AnswerAccept {
++		t.Fatalf("node: %v %s", a, d)
++	}
++	if a, d := ask(context.Background(), "laptop-b", gateway.AskRequest{Kind: gateway.AskPick, Timeout: 5 * time.Second}); a != gateway.AnswerUnavailable || !strings.Contains(d, "older gateway") {
++		t.Fatalf("old node: %v %s", a, d)
++	}
++	if a, _ := ask(context.Background(), "nope", gateway.AskRequest{Kind: gateway.AskPick, Timeout: time.Second}); a != gateway.AnswerUnavailable {
++		t.Fatal("unknown device")
++	}
++}
++
++func reportHub(t *testing.T) (*config.Config, *httptest.Server) {
++	t.Helper()
++	cfg := &config.Config{
++		Inbound: config.Inbound{Mode: "static", Token: "local-admin-token-0123456789"},
++		Backends: map[string]config.Backend{
++			"laptop-a": {Transport: "streamable-http", Kind: config.BackendKindDevice, URL: "http://127.0.0.1:1/mcp",
++				Headers: map[string]string{"Authorization": "Bearer device-a-token-0123456789"}},
++			"terminal": {Transport: "stdio", Command: []string{"true"}},
++		},
++		MultiDevice: &config.MultiDevice{HubDevice: "home", Enabled: bptr(true)},
++	}
++	gw, err := gateway.New(gateway.Options{
++		Backends: map[string]backend.Factory{
++			"laptop-a": backend.NewFactory("laptop-a", cfg.Backends["laptop-a"], nil),
++			"terminal": backend.NewFactory("terminal", cfg.Backends["terminal"], nil),
++		},
++		Specs:       gatewaySpecs(cfg),
++		Logger:      quietLogger(),
++		MultiDevice: buildMultiDevice(cfg, nil),
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(gw.Close)
++	mux := http.NewServeMux()
++	mux.HandleFunc("POST /device/report", handleDeviceReport(cfg, gw, quietLogger()))
++	srv := httptest.NewServer(mux)
++	t.Cleanup(srv.Close)
++	return cfg, srv
++}
++
++func postReport(t *testing.T, url, auth, body string) (int, map[string]any) {
++	t.Helper()
++	req, _ := http.NewRequest(http.MethodPost, url+"/device/report", strings.NewReader(body))
++	if auth != "" {
++		req.Header.Set("Authorization", auth)
++	}
++	resp, err := http.DefaultClient.Do(req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer resp.Body.Close()
++	var m map[string]any
++	b, _ := io.ReadAll(resp.Body)
++	_ = json.Unmarshal(b, &m)
++	return resp.StatusCode, m
++}
++
++func TestDeviceReportAuthAndSchema(t *testing.T) {
++	_, srv := reportHub(t)
++	if code, _ := postReport(t, srv.URL, "Bearer wrong-token-0123456789", `{"kind":"hint","score":0.5}`); code != http.StatusUnauthorized {
++		t.Fatalf("wrong token: %d", code)
++	}
++	if code, _ := postReport(t, srv.URL, "", `{"kind":"hint","score":0.5}`); code != http.StatusUnauthorized {
++		t.Fatalf("no token: %d", code)
++	}
++	code, m := postReport(t, srv.URL, "Bearer device-a-token-0123456789", `{"kind":"hint","score":0.5,"signals":["ai-connection"],"os":"linux"}`)
++	if code != 200 || m["ok"] != true || m["device"] != "laptop-a" {
++		t.Fatalf("device report: %d %v", code, m)
++	}
++	// Privacy: anything beyond the fixed fields is refused, e.g. a URL.
++	if code, _ := postReport(t, srv.URL, "Bearer device-a-token-0123456789", `{"kind":"hint","score":0.5,"url":"https://claude.ai/chat/x"}`); code != http.StatusBadRequest {
++		t.Fatalf("extra field accepted: %d", code)
++	}
++	if code, _ := postReport(t, srv.URL, "Bearer device-a-token-0123456789", `{"kind":"hint","score":0.5,"device":"home"}`); code != http.StatusForbidden {
++		t.Fatalf("device mismatch accepted: %d", code)
++	}
++	// The hub itself reports with its own local token.
++	code, m = postReport(t, srv.URL, "Bearer local-admin-token-0123456789", `{"kind":"hint","score":0.2}`)
++	if code != 200 || m["device"] != "home" {
++		t.Fatalf("hub report: %d %v", code, m)
++	}
++	code, m = postReport(t, srv.URL, "Bearer device-a-token-0123456789", `{"kind":"whoami","code":"123456"}`)
++	if code != 200 || m["ok"] != false || !strings.Contains(fmt.Sprint(m["message"]), "not valid") {
++		t.Fatalf("bad code: %d %v", code, m)
 +	}
 +}
 diff --git a/cmd/mcpproxyd/health.go b/cmd/mcpproxyd/health.go
@@ -3133,7 +3713,7 @@ index 0000000..5e828b8
 +	mux.HandleFunc("/favicon.ico", h)
 +}
 diff --git a/cmd/mcpproxyd/main.go b/cmd/mcpproxyd/main.go
-index 75f897e..77be217 100644
+index 75f897e..4cf4bb6 100644
 --- a/cmd/mcpproxyd/main.go
 +++ b/cmd/mcpproxyd/main.go
 @@ -9,6 +9,7 @@ package main
@@ -3144,7 +3724,15 @@ index 75f897e..77be217 100644
  	"errors"
  	"flag"
  	"fmt"
-@@ -29,6 +30,7 @@ import (
+@@ -16,6 +17,7 @@ import (
+ 	"net/http"
+ 	"os"
+ 	"os/signal"
++	"strings"
+ 	"syscall"
+ 	"time"
+ 
+@@ -29,6 +31,7 @@ import (
  	"github.com/hoophq/mcpproxy/config"
  	"github.com/hoophq/mcpproxy/gateway"
  	"github.com/hoophq/mcpproxy/inspect"
@@ -3152,7 +3740,7 @@ index 75f897e..77be217 100644
  	"github.com/hoophq/mcpproxy/optimizer"
  	"github.com/hoophq/mcpproxy/telemetry"
  	"github.com/hoophq/mcpproxy/wal"
-@@ -42,12 +44,39 @@ func main() {
+@@ -42,12 +45,39 @@ func main() {
  	cfgPath := flag.String("config", "config.yaml", "path to YAML config")
  	debug := flag.Bool("debug", false, "debug logging")
  	showVersion := flag.Bool("version", false, "print version and exit")
@@ -3192,7 +3780,7 @@ index 75f897e..77be217 100644
  
  	lvl := slog.LevelInfo
  	if *debug {
-@@ -74,11 +103,20 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -74,11 +104,20 @@ func run(cfgPath string, log *slog.Logger) error {
  	// ---- audit sinks --------------------------------------------------
  	sinks := audit.MultiSink{newLogSink(log)}
  	if cfg.WALDir != "" {
@@ -3215,7 +3803,7 @@ index 75f897e..77be217 100644
  	}
  	var sink audit.Sink = sinks
  
-@@ -132,8 +170,14 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -132,8 +171,14 @@ func run(cfgPath string, log *slog.Logger) error {
  
  	// ---- approvals -------------------------------------------------------
  	heldStore := approval.New(cfg.Approvals.Timeout, sink)
@@ -3230,11 +3818,18 @@ index 75f897e..77be217 100644
  	hooks := inspect.Hooks{} // standalone: guardrails/redaction via future plugins
  	pipeline := checks.Assemble(cfg.Policy, hooks, sink, true)
  	if cfg.Optimizer != nil && cfg.Optimizer.TopK > 0 {
-@@ -141,14 +185,24 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -141,25 +186,60 @@ func run(cfgPath string, log *slog.Logger) error {
  	}
  
  	// ---- gateway ----------------------------------------------------------
 +	notifier := newOwnerNotifier(cfg.Resilience, log)
++	var gwRef *gateway.Gateway // set below; the asker only runs after start
++	asker := deviceAsker(cfg, hb, func() string {
++		if gwRef == nil {
++			return ""
++		}
++		return gwRef.HubDevice()
++	}, log)
  	gw, err := gateway.New(gateway.Options{
  		Backends: factories,
  		Pipeline: pipeline,
@@ -3253,15 +3848,31 @@ index 75f897e..77be217 100644
 +		OnHealthChange:      notifier.hook,
 +		ProbeOnStart:        boolOr(cfg.Resilience.ProbeOnStart, true),
 +		AllowNoBackends:     cfg.Pairing != nil,
++
++		MultiDevice: buildMultiDevice(cfg, asker),
++		Trace:       gateway.TraceOptions{Dir: cfg.Trace.Dir, MaxBytes: cfg.Trace.MaxBytes},
  	})
  	if err != nil {
  		return err
-@@ -158,8 +212,12 @@ func run(cfgPath string, log *slog.Logger) error {
+ 	}
++	gwRef = gw
+ 	defer gw.Close()
++	if gw.MultiDeviceOn() {
++		log.Info("multi-device on", "devices", len(gw.Devices()), "hub_device", gw.HubDevice())
++	}
+ 
  	// ---- HTTP mux -----------------------------------------------------------
  	mux := http.NewServeMux()
  	mux.Handle("/mcp", gw.Handler())
 -	mux.Handle("/approvals/", http.StripPrefix("/approvals",
 -		approval.NewAPI(heldStore, cfg.Approvals.APIToken)))
++	// Local patch: device popups for this computer's hub, and (hub with
++	// multi-device on) scoped connector URLs and device reports.
++	mux.HandleFunc("POST /device/ask", handleDeviceAsk(resolver, hb, log))
++	if gw.MultiDeviceOn() {
++		mux.Handle("/mcp/", gw.Handler())
++		mux.HandleFunc("POST /device/report", handleDeviceReport(cfg, gw, log))
++	}
 +	registerIcon(mux)
 +	mux.Handle("/approvals/", hb.wrap(http.StripPrefix("/approvals",
 +		approval.NewAPI(heldStore, cfg.Approvals.APIToken))))
@@ -3271,7 +3882,7 @@ index 75f897e..77be217 100644
  	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
  		w.WriteHeader(http.StatusOK)
  		_, _ = w.Write([]byte("ok"))
-@@ -173,6 +231,14 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -173,6 +253,24 @@ func run(cfgPath string, log *slog.Logger) error {
  		mux.Handle("/token", authSrv.Routes())
  		mux.Handle("/register", authSrv.Routes())
  		mux.Handle("/callback", authSrv.Routes())
@@ -3283,10 +3894,20 @@ index 75f897e..77be217 100644
 +		mux.HandleFunc("/.well-known/oauth-protected-resource", prm)
 +		// RFC 9728 §3.1: the path-suffixed form for the /mcp resource.
 +		mux.HandleFunc("/.well-known/oauth-protected-resource/mcp", prm)
++		if gw.MultiDeviceOn() {
++			// Scoped connector URLs (/mcp/d/<device>, /mcp/all) are
++			// resources of their own: the metadata must name them exactly.
++			mux.HandleFunc("/.well-known/oauth-protected-resource/mcp/", func(w http.ResponseWriter, r *http.Request) {
++				w.Header().Set("Content-Type", "application/json")
++				_ = json.NewEncoder(w).Encode(map[string]any{
++					"resource":              authSrv.Issuer() + strings.TrimPrefix(r.URL.Path, "/.well-known/oauth-protected-resource"),
++					"authorization_servers": []string{authSrv.Issuer()}})
++			})
++		}
  	} else if cfg.Inbound.Mode == "oidc" {
  		// Serve RFC 9728 protected-resource metadata pointing at the
  		// external issuer, so MCP clients can discover where to
-@@ -188,7 +254,7 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -188,7 +286,7 @@ func run(cfgPath string, log *slog.Logger) error {
  	}
  	errCh := make(chan error, 1)
  	go func() { errCh <- srv.ListenAndServe() }()
@@ -3295,7 +3916,7 @@ index 75f897e..77be217 100644
  
  	select {
  	case <-ctx.Done():
-@@ -209,11 +275,25 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -209,11 +307,25 @@ func run(cfgPath string, log *slog.Logger) error {
  // own tokens; otherwise the configured inbound mode decides.
  func buildResolver(cfg *config.Config, authSrv *authserver.Server) (gateway.IdentityResolver, error) {
  	if authSrv != nil {
@@ -3321,7 +3942,7 @@ index 75f897e..77be217 100644
  			return authSrv.ValidateToken(r.Context(), tok)
  		}, nil
  	}
-@@ -252,7 +332,22 @@ func buildOutboundDeps(cfg *config.Config, authSrv *authserver.Server, log *slog
+@@ -252,7 +364,22 @@ func buildOutboundDeps(cfg *config.Config, authSrv *authserver.Server, log *slog
  	}
  	store, err := outbound.NewFileStore(stateDir+"/tokens.enc", stateDir+"/tokens.key")
  	if err != nil {
@@ -3893,7 +4514,7 @@ index 0000000..a98371f
 +	}
 +}
 diff --git a/config/config.go b/config/config.go
-index 421ef69..eff9de6 100644
+index 421ef69..1f65edd 100644
 --- a/config/config.go
 +++ b/config/config.go
 @@ -15,6 +15,10 @@ import (
@@ -3907,7 +4528,7 @@ index 421ef69..eff9de6 100644
  	// Inbound selects how callers authenticate to the gateway.
  	Inbound Inbound `yaml:"inbound"`
  
-@@ -39,6 +43,60 @@ type Config struct {
+@@ -39,6 +43,119 @@ type Config struct {
  
  	// Optimizer enables semantic tool filtering.
  	Optimizer *Optimizer `yaml:"optimizer,omitempty"`
@@ -3919,6 +4540,65 @@ index 421ef69..eff9de6 100644
 +	// Pairing (local patch) enables the hub side of device pairing
 +	// (/join page and /pair/* endpoints). Empty = off.
 +	Pairing *Pairing `yaml:"pairing,omitempty"`
++
++	// MultiDevice (local patch) turns on device scoping for a hub that
++	// fronts several computers. Absent = off (today's behaviour).
++	MultiDevice *MultiDevice `yaml:"multidevice,omitempty"`
++
++	// Trace (local patch) is the debug session trace (`mcp-gateway debug
++	// trace on|off|show`). It writes only while the flag file in Dir holds
++	// a future expiry time. Empty Dir = no tracing possible.
++	Trace Trace `yaml:"trace,omitempty"`
++}
++
++// MultiDevice (local patch) configures device scoping on a hub. Device
++// scoping is a seatbelt against running a command on the wrong computer by
++// mistake; it is not a security boundary.
++type MultiDevice struct {
++	// Enabled: true, false, or absent = on when 2+ devices are paired to
++	// the hub (the hub's own tools do not count for this switch).
++	Enabled *bool `yaml:"enabled,omitempty"`
++	// HubDevice is the id of the hub itself as a device (its own local
++	// backends). Empty = the hub is not a device.
++	HubDevice string `yaml:"hub_device,omitempty"`
++	// HubLabel is the hub device's display name.
++	HubLabel string `yaml:"hub_label,omitempty"`
++	// ScopeFile persists per-session scopes; StickyFile the last device
++	// chosen per sign-in. Empty = memory only.
++	ScopeFile  string `yaml:"scope_file,omitempty"`
++	StickyFile string `yaml:"sticky_file,omitempty"`
++	// ScopeIdle expires a session scope unused this long. Default 12h.
++	ScopeIdle time.Duration `yaml:"scope_idle,omitempty"`
++	// StickyTTL: how long the last chosen device is suggested to a new chat
++	// of the same sign-in. Default 4h. 0 in YAML = default; negative = off.
++	StickyTTL time.Duration `yaml:"sticky_ttl,omitempty"`
++	// PickerTimeout: how long the "use THIS computer?" popups wait. 60s.
++	PickerTimeout time.Duration `yaml:"picker_timeout,omitempty"`
++	// FirstCall: "popup" (default) holds the first call while the popups
++	// are open; "code" answers at once with the session code and leaves
++	// the popups open in the background.
++	FirstCall string `yaml:"first_call,omitempty"`
++	// CodeTTL: lifetime of a device_whoami session code. Default 60s.
++	CodeTTL time.Duration `yaml:"code_ttl,omitempty"`
++	// Footer adds "Ran on X. Allowed in this chat: ..." to results. nil = on.
++	Footer *bool `yaml:"footer,omitempty"`
++	// Watchdog hint thresholds (scores 0..1) and freshness. A clear winner
++	// needs >= HintHigh while every other device stays below HintLow.
++	// Defaults 0.7 / 0.3 / 2m. Watchdog: false ignores hints entirely.
++	Watchdog *bool         `yaml:"watchdog,omitempty"`
++	HintHigh float64       `yaml:"hint_high,omitempty"`
++	HintLow  float64       `yaml:"hint_low,omitempty"`
++	HintAge  time.Duration `yaml:"hint_age,omitempty"`
++	// Resume re-creates a session the hub forgot (restart, idle reaper)
++	// when its persisted scope matches the caller. nil = on.
++	Resume *bool `yaml:"resume,omitempty"`
++}
++
++// Trace (local patch): debug session trace.
++type Trace struct {
++	Dir string `yaml:"dir,omitempty"`
++	// MaxBytes caps the trace file (rotated once to .1). Default 5 MiB.
++	MaxBytes int64 `yaml:"max_bytes,omitempty"`
 +}
 +
 +// Resilience (local patch) configures how the gateway isolates and recovers
@@ -3968,7 +4648,7 @@ index 421ef69..eff9de6 100644
  }
  
  // Inbound authentication modes.
-@@ -49,6 +107,11 @@ type Inbound struct {
+@@ -49,6 +166,11 @@ type Inbound struct {
  	// Static bearer token (mode=static). Env expansion applies.
  	Token string `yaml:"token,omitempty"`
  
@@ -3980,7 +4660,7 @@ index 421ef69..eff9de6 100644
  	// OIDC settings (mode=oidc).
  	Issuer   string   `yaml:"issuer,omitempty"`
  	Audience string   `yaml:"audience,omitempty"`
-@@ -84,6 +147,23 @@ type Backend struct {
+@@ -84,6 +206,23 @@ type Backend struct {
  
  	// Policy overrides global policy for this backend.
  	Policy *Policy `yaml:"policy,omitempty"`
@@ -4004,7 +4684,7 @@ index 421ef69..eff9de6 100644
  }
  
  // OAuthClient is manual outbound OAuth configuration.
-@@ -107,6 +187,27 @@ type Policy struct {
+@@ -107,6 +246,27 @@ type Policy struct {
  	// ApprovalTools require human approval before execution (globs).
  	ApprovalTools []string `yaml:"approval_tools,omitempty"`
  
@@ -4032,7 +4712,7 @@ index 421ef69..eff9de6 100644
  	// BlockSampling / BlockElicitation gate server-initiated requests.
  	// Default true (deny). nil means unset and resolves to true.
  	BlockSampling    *bool `yaml:"block_sampling,omitempty"`
-@@ -156,6 +257,24 @@ type AuthServer struct {
+@@ -156,6 +316,24 @@ type AuthServer struct {
  	SigningKeyFile string `yaml:"signing_key_file,omitempty"`
  	// AccessTokenTTL default 1h.
  	AccessTokenTTL time.Duration `yaml:"access_token_ttl,omitempty"`
@@ -4057,7 +4737,7 @@ index 421ef69..eff9de6 100644
  }
  
  // Optimizer configures semantic tool filtering.
-@@ -168,6 +287,13 @@ type Optimizer struct {
+@@ -168,6 +346,13 @@ type Optimizer struct {
  	Purpose string `yaml:"purpose,omitempty"`
  }
  
@@ -4071,7 +4751,7 @@ index 421ef69..eff9de6 100644
  // Load reads and validates a YAML config, expanding ${ENV} references in
  // string values.
  func Load(path string) (*Config, error) {
-@@ -191,7 +317,8 @@ func (c *Config) Validate() error {
+@@ -191,7 +376,8 @@ func (c *Config) Validate() error {
  	if c.Listen == "" {
  		c.Listen = "127.0.0.1:8000"
  	}
@@ -4081,7 +4761,7 @@ index 421ef69..eff9de6 100644
  		return fmt.Errorf("at least one backend is required")
  	}
  	for name, b := range c.Backends {
-@@ -207,6 +334,17 @@ func (c *Config) Validate() error {
+@@ -207,6 +393,17 @@ func (c *Config) Validate() error {
  		default:
  			return fmt.Errorf("backend %q: unknown transport %q", name, b.Transport)
  		}
@@ -4099,7 +4779,7 @@ index 421ef69..eff9de6 100644
  	}
  	switch c.Inbound.Mode {
  	case "", "anonymous", "local", "static", "oidc", "github", "awssts":
-@@ -216,7 +354,7 @@ func (c *Config) Validate() error {
+@@ -216,7 +413,7 @@ func (c *Config) Validate() error {
  	if c.Inbound.Mode == "oidc" && c.Inbound.Issuer == "" {
  		return fmt.Errorf("inbound oidc requires issuer")
  	}
@@ -4109,7 +4789,7 @@ index 421ef69..eff9de6 100644
  	}
  	if c.Approvals.Timeout == 0 {
 diff --git a/gateway/conn.go b/gateway/conn.go
-index 3287427..3c76bbd 100644
+index 3287427..f3daed5 100644
 --- a/gateway/conn.go
 +++ b/gateway/conn.go
 @@ -3,7 +3,9 @@ package gateway
@@ -4617,7 +5297,7 @@ index 3287427..3c76bbd 100644
  			if b, err := json.Marshal(res); err == nil {
  				first.Result = b
  			}
-@@ -467,57 +724,138 @@ func (c *conn) fanoutInitialize(ctx context.Context, env *jsonrpc.Message) (*jso
+@@ -467,57 +724,180 @@ func (c *conn) fanoutInitialize(ctx context.Context, env *jsonrpc.Message) (*jso
  	return first, nil
  }
  
@@ -4748,18 +5428,57 @@ index 3287427..3c76bbd 100644
 -		resp, err := c.roundTrip(ctx, c.backends[name], env)
 -		if err != nil {
 -			return nil, fmt.Errorf("tools/list %s: %w", name, err)
--		}
++	if md := c.g.md; md != nil {
++		// Multi-device (local patch): one set of names with a device
++		// argument instead of one prefixed copy per device.
++		per := map[string][]json.RawMessage{}
++		hub := ""
++		for _, d := range md.devs {
++			if d.Hub {
++				hub = d.ID
++			}
+ 		}
 -		if resp.Error != nil {
 -			return resp, nil
--		}
++		for i, name := range names {
++			bc := c.backends[name]
++			var list []json.RawMessage
++			if r := results[i]; r != nil {
++				list = r.tools
++				mergeListFields(merged, r.fields)
++				if bc.kind == config.BackendKindDevice {
++					c.g.health.storeCatalog(name, r.tools)
++				}
++			} else if bc.kind == config.BackendKindDevice {
++				list, _ = c.g.health.cachedCatalog(name)
++			}
++			if bc.kind == config.BackendKindDevice {
++				per[name] = list
++				continue
++			}
++			for _, rawTool := range list {
++				per[hub] = append(per[hub], prefixToolName(rawTool, name+"_"))
++			}
+ 		}
 -		var fields map[string]json.RawMessage
 -		if err := json.Unmarshal(resp.Result, &fields); err != nil {
 -			return nil, fmt.Errorf("tools/list %s: bad result: %w", name, err)
--		}
++		tools = append(md.unifiedTools(per), statusToolDef)
++		toolsRaw, err := json.Marshal(tools)
++		if err != nil {
++			return nil, err
++		}
++		merged["tools"] = toolsRaw
++		b, err := json.Marshal(merged)
++		if err != nil {
++			return nil, err
+ 		}
 -		var res []json.RawMessage
 -		if raw, ok := fields["tools"]; ok {
 -			if err := json.Unmarshal(raw, &res); err != nil {
 -				return nil, fmt.Errorf("tools/list %s: bad tools array: %w", name, err)
++		return &jsonrpc.Message{JSONRPC: "2.0", ID: env.ID, Result: b}, nil
++	}
 +	for i, name := range names {
 +		var list []json.RawMessage
 +		if r := results[i]; r != nil {
@@ -5049,8 +5768,1878 @@ index 0000000..2c86090
 +		t.Fatalf("device tool label: %q", labels["main-laptop_terminal_echo"])
 +	}
 +}
+diff --git a/gateway/devices.go b/gateway/devices.go
+new file mode 100644
+index 0000000..6b131f3
+--- /dev/null
++++ b/gateway/devices.go
+@@ -0,0 +1,1340 @@
++package gateway
++
++// Local patch: several computers behind one hub ("multi-device").
++//
++// When it is on, the hub shows ONE set of tool names (the names the devices
++// themselves use) and every device tool takes an optional `device` argument.
++// Each MCP session (one chat) has a scope: the devices it may use and the
++// current one. A call runs only when its device is clear:
++//
++//   - `device` given: it must be allowed in this chat, else a plain refusal.
++//   - no `device`: the current device, or the only allowed one; with several
++//     allowed and none current, a plain refusal that lists them.
++//   - no device chosen yet: a scoped connector URL / X-Device header, the
++//     last device of the same sign-in (sticky), a clear watchdog winner, a
++//     popup on every online device, or a session code for device_whoami.
++//     Nothing runs until one of those picked a device.
++//
++// It never falls back to another device on its own. Every result ends with
++// a footer naming where it ran. This is a seatbelt against running a command
++// on the wrong computer by mistake, NOT a security boundary: anyone with
++// access to the hub can name any device.
++
++import (
++	"context"
++	"crypto/rand"
++	"encoding/json"
++	"fmt"
++	"log/slog"
++	"math/big"
++	"os"
++	"regexp"
++	"slices"
++	"sort"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/hoophq/mcpproxy/config"
++	"github.com/hoophq/mcpproxy/inspect"
++	"github.com/hoophq/mcpproxy/jsonrpc"
++)
++
++// MultiDeviceOptions configures device scoping (resolved by the daemon).
++type MultiDeviceOptions struct {
++	HubDevice, HubLabel   string
++	ScopeFile, StickyFile string
++	ScopeIdle             time.Duration // default 12h
++	StickyTTL             time.Duration // <= 0: off
++	PickerTimeout         time.Duration // default 60s
++	CodeTTL               time.Duration // default 60s
++	HintAge               time.Duration // default 2m
++	FirstCall             string        // "popup" (default) or "code"
++	Footer                bool
++	Watchdog              bool
++	Resume                bool
++	HintHigh, HintLow     float64 // default 0.7 / 0.3
++	// Ask shows "use THIS computer?" on one device and returns the answer.
++	// nil: no popups can be shown (every choice falls back to the chat).
++	Ask DeviceAsker
++}
++
++// Ask kinds.
++const (
++	AskPick = "pick" // a new chat wants a device: "Use THIS computer?"
++	AskAdd  = "add"  // a chat wants one more device: "Allow THIS computer too?"
++)
++
++// AskRequest is what the hub asks one device.
++type AskRequest struct {
++	Kind      string
++	FromLabel string // AskAdd: the device the chat already uses ("" = none)
++	Timeout   time.Duration
++}
++
++// AskAnswer is a device's answer.
++type AskAnswer string
++
++const (
++	AnswerAccept      AskAnswer = "accept"
++	AnswerDecline     AskAnswer = "decline"
++	AnswerTimeout     AskAnswer = "timeout"
++	AnswerUnavailable AskAnswer = "unavailable" // no popup could be shown there
++)
++
++// DeviceAsker asks one device; detail explains AnswerUnavailable.
++type DeviceAsker func(ctx context.Context, device string, req AskRequest) (answer AskAnswer, detail string)
++
++// Device is one computer behind the hub.
++type Device struct {
++	ID      string `json:"id"`
++	Label   string `json:"label"`
++	Backend string `json:"backend,omitempty"` // device backend; "" for the hub itself
++	Hub     bool   `json:"hub,omitempty"`
++}
++
++// Hint is a device's watchdog report: how likely it is that the user is
++// chatting with an AI on it right now (0..1). A hint never runs anything by
++// itself; it can only pick the default device.
++type Hint struct {
++	Score   float64   `json:"score"`
++	Signals []string  `json:"signals,omitempty"`
++	OS      string    `json:"os,omitempty"`
++	Source  string    `json:"source"` // "watchdog" | "proxy"
++	At      time.Time `json:"at"`
++}
++
++// Hub-local tools of multi-device mode.
++const (
++	toolDevicesList   = "devices_list"
++	toolDevicesUse    = "devices_use"
++	toolDevicesAdd    = "devices_add"
++	toolDevicesRemove = "devices_remove"
++	// A device's own gateway_status, under a name that cannot collide with
++	// the hub's.
++	toolDeviceStatus = "device_gateway_status"
++	deviceArg        = "device"
++)
++
++func isDeviceAdminTool(name string) bool {
++	switch name {
++	case toolDevicesList, toolDevicesUse, toolDevicesAdd, toolDevicesRemove:
++		return true
++	}
++	return false
++}
++
++var deviceToolDefs = []json.RawMessage{
++	json.RawMessage(`{"name":"` + toolDevicesList + `","description":"Lists the computers this hub can run tools on, which ones are online, and which ones this chat may use (and the current one). Read-only and safe. Call it whenever you are not sure where a tool will run.","inputSchema":{"type":"object","properties":{}},"annotations":{"title":"Devices","readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}`),
++	json.RawMessage(`{"name":"` + toolDevicesUse + `","description":"Makes a computer the current one for this chat, so tools run there when you do not pass device. Use the name the user gave you; never guess. If that computer is not allowed in this chat yet and the chat already uses another one, a popup on it asks the user first.","inputSchema":{"type":"object","properties":{"device":{"type":"string","description":"Name of the computer, as devices_list shows it."}},"required":["device"]},"annotations":{"title":"Use device","readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}`),
++	json.RawMessage(`{"name":"` + toolDevicesAdd + `","description":"Allows one more computer in this chat. A popup on that computer asks the user to accept; nothing changes if they do not.","inputSchema":{"type":"object","properties":{"device":{"type":"string","description":"Name of the computer, as devices_list shows it."}},"required":["device"]},"annotations":{"title":"Add device","readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}`),
++	json.RawMessage(`{"name":"` + toolDevicesRemove + `","description":"Stops this chat from using a computer.","inputSchema":{"type":"object","properties":{"device":{"type":"string","description":"Name of the computer, as devices_list shows it."}},"required":["device"]},"annotations":{"title":"Remove device","readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}`),
++}
++
++type pendingCode struct {
++	sid     string
++	expires time.Time
++}
++
++type pickRun struct {
++	done  chan struct{}
++	ended time.Time
++	note  string // why nothing was chosen (plain words)
++	code  string
++}
++
++type multiDevice struct {
++	g      *Gateway
++	opts   MultiDeviceOptions
++	devs   []Device // sorted by label
++	byID   map[string]Device
++	scopes *scopeStore
++	sticky *stickyStore
++	log    *slog.Logger
++	now    func() time.Time
++
++	mu      sync.Mutex
++	hints   map[string]Hint
++	codes   map[string]pendingCode // code -> session
++	picks   map[string]*pickRun    // session key -> latest picker
++	waiters map[string][]chan struct{}
++}
++
++func newMultiDevice(g *Gateway, o MultiDeviceOptions) *multiDevice {
++	if o.ScopeIdle <= 0 {
++		o.ScopeIdle = 12 * time.Hour
++	}
++	if o.PickerTimeout <= 0 {
++		o.PickerTimeout = 60 * time.Second
++	}
++	if o.CodeTTL <= 0 {
++		o.CodeTTL = 60 * time.Second
++	}
++	if o.HintAge <= 0 {
++		o.HintAge = 2 * time.Minute
++	}
++	if o.HintHigh <= 0 {
++		o.HintHigh = 0.7
++	}
++	if o.HintLow <= 0 {
++		o.HintLow = 0.3
++	}
++	if o.FirstCall != "code" {
++		o.FirstCall = "popup"
++	}
++	md := &multiDevice{g: g, opts: o, byID: map[string]Device{}, log: g.log, now: time.Now,
++		hints: map[string]Hint{}, codes: map[string]pendingCode{}, picks: map[string]*pickRun{},
++		waiters: map[string][]chan struct{}{}}
++	hasLocal := false
++	for name := range g.opts.Backends {
++		if g.spec(name).Kind == config.BackendKindDevice {
++			l := g.spec(name).Label
++			if l == "" {
++				l = strings.ToUpper(name)
++			}
++			md.add(Device{ID: name, Label: l, Backend: name})
++		} else {
++			hasLocal = true
++		}
++	}
++	if hasLocal {
++		// The hub's own backends make the hub a device too.
++		id := o.HubDevice
++		if id == "" {
++			id = "hub"
++		}
++		if _, clash := md.byID[id]; clash {
++			id += "-hub"
++		}
++		l := o.HubLabel
++		if l == "" {
++			l = strings.ToUpper(id)
++		}
++		md.add(Device{ID: id, Label: l, Hub: true})
++	}
++	sort.Slice(md.devs, func(i, j int) bool { return md.devs[i].Label < md.devs[j].Label })
++	md.scopes = newScopeStore(o.ScopeFile, o.ScopeIdle, g.log)
++	md.sticky = newStickyStore(o.StickyFile, o.StickyTTL, g.log)
++	return md
++}
++
++func (md *multiDevice) add(d Device) {
++	md.devs = append(md.devs, d)
++	md.byID[d.ID] = d
++}
++
++// Devices returns the registry (for status pages and tests).
++func (g *Gateway) Devices() []Device {
++	if g.md == nil {
++		return nil
++	}
++	return slices.Clone(g.md.devs)
++}
++
++var nonAlnum = regexp.MustCompile(`[^a-z0-9]+`)
++
++func normName(s string) string { return nonAlnum.ReplaceAllString(strings.ToLower(s), "") }
++
++// lookup finds a device by id or display name, ignoring case, spaces and
++// dashes ("Laptop 1" = "laptop-1" = "LAPTOP-1").
++func (md *multiDevice) lookup(name string) (Device, bool) {
++	n := normName(name)
++	if n == "" {
++		return Device{}, false
++	}
++	for _, d := range md.devs {
++		if normName(d.ID) == n || normName(d.Label) == n {
++			return d, true
++		}
++	}
++	return Device{}, false
++}
++
++func (md *multiDevice) label(id string) string {
++	if d, ok := md.byID[id]; ok {
++		return d.Label
++	}
++	return id
++}
++
++func (md *multiDevice) labels(ids []string) string {
++	out := make([]string, 0, len(ids))
++	for _, id := range ids {
++		out = append(out, md.label(id))
++	}
++	return strings.Join(out, ", ")
++}
++
++func (md *multiDevice) allIDs() []string {
++	out := make([]string, 0, len(md.devs))
++	for _, d := range md.devs {
++		out = append(out, d.ID)
++	}
++	return out
++}
++
++// online reports whether a device can take calls now (unknown counts as
++// online: it is probed and answers for itself).
++func (md *multiDevice) online(id string) (bool, BackendStatus) {
++	d, ok := md.byID[id]
++	if !ok {
++		return false, BackendStatus{}
++	}
++	if d.Hub {
++		return true, BackendStatus{State: StateUp}
++	}
++	st := md.g.health.state(d.Backend)
++	return st.State != StateDown, st
++}
++
++// ---- request scope (connector URL / X-Device header) -----------------------
++
++// reqScope is what one HTTP request says about devices: nil ids = no limit.
++type reqScope struct {
++	limited bool
++	ids     []string
++	how     string // "url" | "header"
++	path    string
++}
++
++// requestScope reads /mcp/d/<id>, /mcp/all and X-Device. ok=false means the
++// URL names no known device (the request is refused).
++func (md *multiDevice) requestScope(path, header string) (rs reqScope, ok bool) {
++	rs.path = "/mcp"
++	switch {
++	case path == "/mcp" || path == "/mcp/":
++	case path == "/mcp/all":
++		rs.path, rs.how = "/mcp/all", "url"
++		rs.limited, rs.ids = true, md.allIDs()
++	case strings.HasPrefix(path, "/mcp/d/"):
++		d, found := md.lookup(strings.TrimPrefix(path, "/mcp/d/"))
++		if !found {
++			return rs, false
++		}
++		rs.path, rs.how = "/mcp/d/"+d.ID, "url"
++		rs.limited, rs.ids = true, []string{d.ID}
++	default:
++		return rs, false
++	}
++	if header = strings.TrimSpace(header); header != "" {
++		d, found := md.lookup(header)
++		if !found {
++			md.log.Info("X-Device header names no registered device; ignored", "value", trimFor(header, 40))
++			return rs, true
++		}
++		if rs.limited {
++			rs.ids = intersect(rs.ids, []string{d.ID})
++		} else {
++			rs.limited, rs.ids = true, []string{d.ID}
++		}
++		rs.how = "header"
++	}
++	return rs, true
++}
++
++func trimFor(s string, n int) string {
++	s = strings.Map(func(r rune) rune {
++		if r < 32 || r == 127 {
++			return -1
++		}
++		return r
++	}, s)
++	if len(s) > n {
++		return s[:n]
++	}
++	return s
++}
++
++func intersect(a, b []string) []string {
++	out := []string{}
++	for _, x := range a {
++		if slices.Contains(b, x) {
++			out = append(out, x)
++		}
++	}
++	return out
++}
++
++// effectiveCap: the session's cap narrowed by this request (never widened).
++func (md *multiDevice) effectiveCap(sc *Scope, rs reqScope) []string {
++	cp := md.allIDs()
++	if sc != nil && len(sc.Cap) > 0 {
++		cp = intersect(cp, sc.Cap)
++	}
++	if rs.limited {
++		cp = intersect(cp, rs.ids)
++	}
++	return cp
++}
++
++// onInitialize records a new session's scope.
++func (md *multiDevice) onInitialize(sid string, id inspect.Identity, rs reqScope, init json.RawMessage, proto string) {
++	md.scopes.update(sid, whoKey(id), func(s *Scope) {
++		s.Init = slices.Clone(init)
++		s.Proto = proto
++		if rs.limited {
++			s.Cap = slices.Clone(rs.ids)
++			if len(rs.ids) == 1 || rs.path == "/mcp/all" {
++				s.Allowed = slices.Clone(rs.ids)
++				s.How = rs.how
++				if len(rs.ids) == 1 {
++					s.Current = rs.ids[0]
++				}
++			}
++		}
++	})
++}
++
++// ---- routing a device tool call --------------------------------------------
++
++// routed is the outcome of choosing a device for one tools/call.
++type routed struct {
++	dev      Device
++	bc       *backendConn
++	bare     string
++	env      *jsonrpc.Message // device argument removed, name rewritten
++	status   bool             // device_gateway_status of the hub itself
++	refusal  string           // non-empty: nothing runs, this sentence is the result
++	decision string           // for the trace
++}
++
++// splitDeviceArg removes the device argument from a tools/call.
++func splitDeviceArg(env *jsonrpc.Message, bare string) (*jsonrpc.Message, string) {
++	var params map[string]json.RawMessage
++	if err := json.Unmarshal(env.Params, &params); err != nil {
++		return env, ""
++	}
++	dev := ""
++	if raw, ok := params["arguments"]; ok {
++		var args map[string]json.RawMessage
++		if json.Unmarshal(raw, &args) == nil {
++			if v, ok := args[deviceArg]; ok {
++				_ = json.Unmarshal(v, &dev)
++				delete(args, deviceArg)
++				if b, err := json.Marshal(args); err == nil {
++					params["arguments"] = b
++				}
++			}
++		}
++	}
++	nb, _ := json.Marshal(bare)
++	params["name"] = nb
++	pb, err := json.Marshal(params)
++	if err != nil {
++		return env, dev
++	}
++	clone := *env
++	clone.Params = pb
++	return &clone, dev
++}
++
++// route picks the device for a call (it may show popups) and resolves the
++// backend that runs it.
++func (md *multiDevice) route(ctx context.Context, c *conn, env *jsonrpc.Message, tool string, rs reqScope) routed {
++	sid := c.state.ID()
++	newEnv, want := splitDeviceArg(env, tool)
++	sc := md.scopes.get(sid)
++	if sc == nil {
++		sc = md.scopes.update(sid, whoKey(c.state.Identity()), nil)
++	}
++	md.scopes.touch(sid)
++	capIDs := md.effectiveCap(sc, rs)
++	allowed := intersect(sc.Allowed, capIDs)
++	var target string
++	switch {
++	case strings.TrimSpace(want) != "":
++		d, ok := md.lookup(want)
++		if !ok {
++			return routed{refusal: fmt.Sprintf("Nothing ran: there is no computer called %q. The computers are: %s. Call devices_list to see them.",
++				trimFor(want, 60), md.labels(md.allIDs())), decision: "refused:unknown-device"}
++		}
++		if !slices.Contains(capIDs, d.ID) {
++			return routed{refusal: fmt.Sprintf("Nothing ran: this connector is limited to %s, so %s cannot be used from this chat.",
++				nonEmpty(md.labels(capIDs), "no computer"), d.Label), decision: "refused:outside-connector"}
++		}
++		if !slices.Contains(allowed, d.ID) {
++			if len(allowed) == 0 {
++				return routed{refusal: md.noDeviceYet(sid, capIDs, ""), decision: "refused:no-device-yet"}
++			}
++			return routed{refusal: fmt.Sprintf("Nothing ran: %s is not allowed in this chat. Allowed: %s. "+
++				"To use %s too, call devices_add with device %q (a popup on %s asks the user first).",
++				d.Label, md.labels(allowed), d.Label, d.Label, d.Label), decision: "refused:not-allowed"}
++		}
++		target = d.ID
++	case sc.Current != "" && slices.Contains(allowed, sc.Current):
++		target = sc.Current
++	case len(allowed) == 1:
++		target = allowed[0]
++	case len(allowed) > 1:
++		return routed{refusal: fmt.Sprintf("Nothing ran: this chat may use several computers (%s) and none is current. "+
++			"Ask the user which one, then pass device (for example device %q) or call devices_use.",
++			md.labels(allowed), md.label(allowed[0])), decision: "refused:ambiguous"}
++	default:
++		dev, refusal := md.choose(ctx, c, capIDs)
++		if refusal != "" {
++			return routed{refusal: refusal, decision: "refused:not-chosen"}
++		}
++		target = dev
++	}
++	d := md.byID[target]
++	r := routed{dev: d, env: newEnv, decision: "ran:" + d.ID}
++	if d.Hub {
++		if tool == toolDeviceStatus {
++			r.status = true
++			return r
++		}
++		bc, bare, err := c.routeLocalTool(tool)
++		if err != nil {
++			return routed{refusal: fmt.Sprintf("Nothing ran: %s has no tool called %q.%s", d.Label, tool, md.whereElse(tool)),
++				decision: "refused:no-such-tool"}
++		}
++		r.bc, r.bare = bc, bare
++		r.env, _ = splitDeviceArg(env, bare)
++		return r
++	}
++	bare := tool
++	if tool == toolDeviceStatus {
++		bare = StatusToolName
++	}
++	if cat, ok := md.g.health.cachedCatalog(d.Backend); ok && !catalogHas(cat, bare) {
++		return routed{refusal: fmt.Sprintf("Nothing ran: %s has no tool called %q.%s", d.Label, tool, md.whereElse(tool)),
++			decision: "refused:no-such-tool"}
++	}
++	r.bc, r.bare = c.backends[d.Backend], bare
++	r.env, _ = splitDeviceArg(env, bare)
++	return r
++}
++
++func nonEmpty(s, def string) string {
++	if s == "" {
++		return def
++	}
++	return s
++}
++
++func catalogHas(cat []json.RawMessage, name string) bool {
++	for _, raw := range cat {
++		if rawToolName(raw) == name {
++			return true
++		}
++	}
++	return false
++}
++
++func rawToolName(raw json.RawMessage) string {
++	var t struct {
++		Name string `json:"name"`
++	}
++	_ = json.Unmarshal(raw, &t)
++	return t.Name
++}
++
++// whereElse names the devices that do have a tool.
++func (md *multiDevice) whereElse(tool string) string {
++	var has []string
++	for _, d := range md.devs {
++		if d.Hub {
++			continue
++		}
++		cat, _ := md.g.health.cachedCatalog(d.Backend)
++		name := tool
++		if tool == toolDeviceStatus {
++			name = StatusToolName
++		}
++		if catalogHas(cat, name) {
++			has = append(has, d.Label)
++		}
++	}
++	if len(has) == 0 {
++		return ""
++	}
++	return " It exists on: " + strings.Join(has, ", ") + "."
++}
++
++// routeLocalTool routes a hub-local tool name among the hub's own backends
++// (never to a device backend).
++func (c *conn) routeLocalTool(name string) (*backendConn, string, error) {
++	var best *backendConn
++	for bname, bc := range c.backends {
++		if bc.kind == config.BackendKindDevice {
++			continue
++		}
++		if strings.HasPrefix(name, bname+"_") && (best == nil || len(bname) > len(best.name)) {
++			best = bc
++		}
++	}
++	if best == nil {
++		return nil, "", fmt.Errorf("unknown tool %q", name)
++	}
++	return best, strings.TrimPrefix(name, best.name+"_"), nil
++}
++
++// ---- choosing a device for a chat that has none ----------------------------
++
++// choose picks the device of a chat with none chosen yet, or explains why
++// nothing runs.
++func (md *multiDevice) choose(ctx context.Context, c *conn, capIDs []string) (string, string) {
++	sid := c.state.ID()
++	who := whoKey(c.state.Identity())
++	if len(capIDs) == 0 {
++		return "", "Nothing ran: no computer is available through this connector (its URL or X-Device header names a computer this hub does not have, or two different ones)."
++	}
++	if len(capIDs) == 1 {
++		md.bind(sid, who, capIDs[0], "single", false)
++		return capIDs[0], ""
++	}
++	var eligible []string
++	for _, id := range capIDs {
++		if ok, _ := md.online(id); ok {
++			eligible = append(eligible, id)
++		}
++	}
++	if len(eligible) == 0 {
++		return "", "Nothing ran: none of your computers is online right now (" + md.offlineList(capIDs) + "). Ask the user to start the one they want."
++	}
++	stickyDev, _, hasSticky := md.sticky.get(who)
++	hasSticky = hasSticky && slices.Contains(eligible, stickyDev)
++	if hasSticky && !md.otherMoreActive(stickyDev, eligible) {
++		md.bind(sid, who, stickyDev, "sticky", false)
++		return stickyDev, ""
++	}
++	// The sticky device and the watchdog disagree: ask, never guess.
++	if !hasSticky && md.opts.Watchdog {
++		if w := md.clearWinner(eligible); w != "" {
++			md.bind(sid, who, w, "watchdog", false)
++			return w, ""
++		}
++	}
++	return md.pick(ctx, c, capIDs, eligible)
++}
++
++func (md *multiDevice) offlineList(ids []string) string {
++	var out []string
++	for _, id := range ids {
++		_, st := md.online(id)
++		seen := "never seen since the hub started"
++		if !st.LastSeen.IsZero() {
++			seen = "last seen " + clock(st.LastSeen)
++		}
++		out = append(out, md.label(id)+": "+seen)
++	}
++	return strings.Join(out, "; ")
++}
++
++// bind makes dev the chat's current device (and allowed) and remembers it
++// for the sign-in. keepOthers=false replaces the allowed set.
++func (md *multiDevice) bind(sid, who, dev, how string, keepOthers bool) *Scope {
++	sc := md.scopes.update(sid, who, func(s *Scope) {
++		if !keepOthers {
++			s.Allowed = nil
++		}
++		if !slices.Contains(s.Allowed, dev) {
++			s.Allowed = append(s.Allowed, dev)
++		}
++		s.Current = dev
++		s.How = how
++		s.Announced = false
++	})
++	md.sticky.set(who, dev)
++	md.mu.Lock()
++	ws := md.waiters[sidKey(sid)]
++	delete(md.waiters, sidKey(sid))
++	for code, pc := range md.codes {
++		if pc.sid == sid {
++			delete(md.codes, code) // the chat has a device: its code is spent
++		}
++	}
++	md.mu.Unlock()
++	for _, w := range ws {
++		close(w)
++	}
++	md.log.Info("device chosen for a chat", "session", sidKey(sid)[:12], "device", dev, "how", how)
++	return sc
++}
++
++// boundWaiter is closed when the chat gets a device.
++func (md *multiDevice) boundWaiter(sid string) chan struct{} {
++	ch := make(chan struct{})
++	md.mu.Lock()
++	md.waiters[sidKey(sid)] = append(md.waiters[sidKey(sid)], ch)
++	md.mu.Unlock()
++	return ch
++}
++
++// ---- watchdog hints ----------------------------------------------------------
++
++// SetHint stores a device's watchdog report (see Report).
++func (md *multiDevice) setHint(dev string, h Hint) {
++	md.mu.Lock()
++	defer md.mu.Unlock()
++	if old, ok := md.hints[dev]; ok && h.Source == "watchdog" && old.Source == "proxy" && md.now().Sub(old.At) < 30*time.Second {
++		// A fresh proxy sighting outranks the periodic watchdog score.
++		if h.Score < old.Score {
++			h.Score = old.Score
++			h.Signals = append(slices.Clone(h.Signals), "proxy-recent")
++		}
++	}
++	h.At = md.now()
++	md.hints[dev] = h
++}
++
++func (md *multiDevice) hint(dev string) (Hint, bool) {
++	md.mu.Lock()
++	defer md.mu.Unlock()
++	h, ok := md.hints[dev]
++	if !ok || md.now().Sub(h.At) > md.opts.HintAge {
++		return Hint{}, false
++	}
++	return h, true
++}
++
++// clearWinner returns the one device whose fresh score is high while every
++// other eligible device is low; "" when unsure (then the popup decides).
++func (md *multiDevice) clearWinner(eligible []string) string {
++	winner := ""
++	for _, id := range eligible {
++		h, _ := md.hint(id)
++		switch {
++		case h.Score >= md.opts.HintHigh:
++			if winner != "" {
++				return ""
++			}
++			winner = id
++		case h.Score >= md.opts.HintLow:
++			return "" // a second plausible device: ask instead of guessing
++		}
++	}
++	return winner
++}
++
++// otherMoreActive: another device looks clearly more active than d.
++func (md *multiDevice) otherMoreActive(d string, eligible []string) bool {
++	if !md.opts.Watchdog {
++		return false
++	}
++	hd, _ := md.hint(d)
++	for _, id := range eligible {
++		if id == d {
++			continue
++		}
++		if h, ok := md.hint(id); ok && h.Score >= md.opts.HintHigh && h.Score > hd.Score {
++			return true
++		}
++	}
++	return false
++}
++
++// ---- picker popups and session codes ----------------------------------------
++
++func randomCode() string {
++	n, err := rand.Int(rand.Reader, big.NewInt(1_000_000))
++	if err != nil {
++		return ""
++	}
++	return fmt.Sprintf("%06d", n.Int64())
++}
++
++// newCode issues a fresh single-use code for the session (any older code of
++// the same session stops working).
++func (md *multiDevice) newCode(sid string) string {
++	md.mu.Lock()
++	defer md.mu.Unlock()
++	now := md.now()
++	for code, pc := range md.codes {
++		if pc.sid == sid || now.After(pc.expires) {
++			delete(md.codes, code)
++		}
++	}
++	for i := 0; i < 20; i++ {
++		code := randomCode()
++		if _, used := md.codes[code]; code != "" && !used {
++			md.codes[code] = pendingCode{sid: sid, expires: now.Add(md.opts.CodeTTL)}
++			return code
++		}
++	}
++	return ""
++}
++
++// noDeviceYet is the sentence for a chat without a device when no popup is
++// running (or it ended without an answer).
++func (md *multiDevice) noDeviceYet(sid string, capIDs []string, note string) string {
++	code := md.newCode(sid)
++	names := md.labels(capIDs)
++	s := "No device chosen yet for this chat, so nothing ran."
++	if note != "" {
++		s += " " + note
++	}
++	if code != "" {
++		s += fmt.Sprintf(" Session code %s: if you have a tool named device_whoami, call it now with this code, then try again.", code)
++	}
++	s += fmt.Sprintf(" Otherwise ask the user which computer to use (%s), then call devices_use with their answer and try again.", names)
++	return s
++}
++
++// pick shows "Use THIS computer?" on every eligible device (one picker per
++// chat at a time) and waits for the first Accept, a device_whoami report or
++// the timeout. Nothing is chosen on a timeout (fail closed).
++func (md *multiDevice) pick(ctx context.Context, c *conn, capIDs, eligible []string) (string, string) {
++	sid := c.state.ID()
++	key := sidKey(sid)
++	md.mu.Lock()
++	run := md.picks[key]
++	if run != nil {
++		select {
++		case <-run.done:
++			// The last picker ended without a choice. Do not pop up again
++			// right away when the AI retries without asking the user.
++			if md.now().Sub(run.ended) < 15*time.Second {
++				note := run.note
++				md.mu.Unlock()
++				return "", md.noDeviceYet(sid, capIDs, note)
++			}
++			run = nil
++		default:
++		}
++	}
++	started := false
++	if run == nil {
++		run = &pickRun{done: make(chan struct{})}
++		md.picks[key] = run
++		started = true
++	}
++	md.mu.Unlock()
++	if started {
++		// Registered before the popups start, so a device_whoami report that
++		// arrives at once still ends the wait.
++		go md.runPick(c, run, eligible, md.boundWaiter(sid))
++	}
++	if md.opts.FirstCall == "code" {
++		return "", md.noDeviceYet(sid, capIDs, fmt.Sprintf("A popup \"Use THIS computer?\" is showing on %s; the user can also click Accept there.", md.labels(eligible)))
++	}
++	select {
++	case <-run.done:
++	case <-ctx.Done():
++		return "", md.noDeviceYet(sid, capIDs, "The request ended before anyone answered the popup.")
++	}
++	if sc := md.scopes.get(sid); sc != nil && sc.Current != "" && slices.Contains(capIDs, sc.Current) {
++		return sc.Current, ""
++	}
++	md.mu.Lock()
++	note := run.note
++	md.mu.Unlock()
++	return "", md.noDeviceYet(sid, capIDs, note)
++}
++
++func (md *multiDevice) runPick(c *conn, run *pickRun, eligible []string, bound chan struct{}) {
++	sid := c.state.ID()
++	who := whoKey(c.state.Identity())
++	ctx, cancel := context.WithTimeout(context.Background(), md.opts.PickerTimeout)
++	defer cancel()
++	type ans struct {
++		dev    string
++		a      AskAnswer
++		detail string
++	}
++	answers := make(chan ans, len(eligible))
++	asked := 0
++	if md.opts.Ask != nil {
++		for _, id := range eligible {
++			asked++
++			go func(id string) {
++				a, detail := md.opts.Ask(ctx, id, AskRequest{Kind: AskPick, Timeout: md.opts.PickerTimeout})
++				answers <- ans{id, a, detail}
++			}(id)
++		}
++	}
++	note := ""
++	declined, unavailable := []string{}, []string{}
++	finish := func(n string) {
++		md.mu.Lock()
++		run.note = n
++		run.ended = md.now()
++		md.mu.Unlock()
++		close(run.done)
++	}
++	if asked == 0 {
++		finish("No popup can be shown on any computer.")
++		return
++	}
++	for got := 0; got < asked; {
++		select {
++		case <-bound:
++			finish("") // device_whoami or devices_use chose it meanwhile
++			return
++		case <-ctx.Done():
++			note = "Nobody answered the popup in time."
++			got = asked
++		case a := <-answers:
++			got++
++			switch a.a {
++			case AnswerAccept:
++				if sc := md.scopes.get(sid); sc != nil && sc.Current != "" {
++					md.log.Info("late popup answer ignored: the chat already has a device", "device", a.dev)
++					finish("")
++					return
++				}
++				md.bind(sid, who, a.dev, "picker", false)
++				finish("")
++				return // cancel() closes the other popups
++			case AnswerDecline:
++				declined = append(declined, a.dev)
++			default:
++				unavailable = append(unavailable, a.dev)
++				md.log.Info("device popup could not be shown", "device", a.dev, "answer", string(a.a), "detail", a.detail)
++			}
++		}
++	}
++	if note == "" {
++		switch {
++		case len(declined) > 0 && len(unavailable) == 0:
++			note = "The user answered \"Not this one\" on " + md.labels(declined) + "."
++		case len(declined) > 0:
++			note = "The user answered \"Not this one\" on " + md.labels(declined) + ", and no popup could be shown on " + md.labels(unavailable) + "."
++		default:
++			note = "No popup could be shown on " + md.labels(unavailable) + "."
++		}
++	}
++	finish(note)
++}
++
++// Report is what a device sends the hub about itself (`/device/report`).
++type Report struct {
++	Kind    string   `json:"kind"` // "whoami" | "hint" | "proxy"
++	Code    string   `json:"code,omitempty"`
++	Score   float64  `json:"score,omitempty"`
++	Signals []string `json:"signals,omitempty"`
++	OS      string   `json:"os,omitempty"`
++}
++
++var signalRe = regexp.MustCompile(`^[a-z0-9_.:-]{1,40}$`)
++var codeRe = regexp.MustCompile(`^[0-9]{6}$`)
++
++// DeviceReport handles a report from an authenticated device. It returns a
++// plain sentence for the reporter. Codes are never logged.
++func (g *Gateway) DeviceReport(device string, r Report) (string, bool) {
++	md := g.md
++	if md == nil {
++		return "This hub does not have multi-device mode on, so there is nothing to report to.", false
++	}
++	d, ok := md.byID[device]
++	if !ok {
++		return "This hub does not know this computer.", false
++	}
++	switch r.Kind {
++	case "whoami":
++		code := strings.TrimSpace(r.Code)
++		md.mu.Lock()
++		pc, found := md.codes[code]
++		valid := found && codeRe.MatchString(code) && md.now().Before(pc.expires)
++		if found {
++			delete(md.codes, code) // single use, even when expired
++		}
++		md.mu.Unlock()
++		if !valid {
++			md.log.Info("device_whoami: code rejected (wrong, expired or already used)", "device", device)
++			return "That session code is not valid (wrong, expired after " + md.opts.CodeTTL.String() +
++				", or already used). Ask the user which computer to use, then call devices_use.", false
++		}
++		sc := md.scopes.get(pc.sid)
++		if sc == nil {
++			return "That chat has ended. Nothing changed.", false
++		}
++		capIDs := md.effectiveCap(sc, reqScope{})
++		if !slices.Contains(capIDs, d.ID) {
++			return "This chat's connector cannot use " + d.Label + ". Nothing changed.", false
++		}
++		if sc.Current != "" && sc.Current != d.ID {
++			return "This chat already uses " + md.label(sc.Current) + " (chosen before your code arrived). Nothing changed.", false
++		}
++		md.bind(pc.sid, sc.Who, d.ID, "whoami", false)
++		return "Done: this chat now runs its tools on " + d.Label + ". Try the call again.", true
++	case "hint", "proxy":
++		if r.Score < 0 || r.Score > 1 {
++			return "score must be between 0 and 1", false
++		}
++		h := Hint{Score: r.Score, Source: "watchdog", OS: trimFor(r.OS, 20)}
++		if r.Kind == "proxy" {
++			h.Source, h.Score = "proxy", 1
++			h.Signals = []string{"proxy:tool-call-seen"}
++		}
++		for _, s := range r.Signals {
++			if signalRe.MatchString(s) && len(h.Signals) < 12 {
++				h.Signals = append(h.Signals, s)
++			}
++		}
++		md.setHint(d.ID, h)
++		return "ok", true
++	}
++	return "unknown report kind", false
++}
++
++// ---- footer ------------------------------------------------------------------
++
++func (md *multiDevice) footer(sid string, dev Device) string {
++	if !md.opts.Footer {
++		return ""
++	}
++	sc := md.scopes.get(sid)
++	if sc == nil {
++		return "Ran on " + dev.Label + "."
++	}
++	why := ""
++	if !sc.Announced && sc.Current == dev.ID {
++		switch sc.How {
++		case "sticky":
++			why = " (the computer this sign-in used last; if that is wrong, ask the user and call devices_use)"
++		case "watchdog":
++			why = " (it looked like your active computer; if that is wrong, ask the user and call devices_use)"
++		case "picker":
++			why = " (chosen on the popup there)"
++		case "whoami":
++			why = " (reported by device_whoami on that computer)"
++		case "url":
++			why = " (this connector is for " + dev.Label + ")"
++		case "header":
++			why = " (set by this connector's X-Device header)"
++		}
++		md.scopes.update(sid, sc.Who, func(s *Scope) { s.Announced = true })
++	}
++	allowed := sc.Allowed
++	if len(allowed) == 0 {
++		allowed = []string{dev.ID}
++	}
++	return fmt.Sprintf("Ran on %s%s. Allowed in this chat: %s.", dev.Label, why, md.labels(allowed))
++}
++
++// withFooter appends the footer to a tools/call result (not to JSON-RPC
++// errors).
++func withFooter(resp *jsonrpc.Message, text string) *jsonrpc.Message {
++	if resp == nil || resp.Result == nil || text == "" {
++		return resp
++	}
++	var res map[string]json.RawMessage
++	if json.Unmarshal(resp.Result, &res) != nil {
++		return resp
++	}
++	var content []json.RawMessage
++	if raw, ok := res["content"]; ok {
++		if json.Unmarshal(raw, &content) != nil {
++			return resp
++		}
++	}
++	item, _ := json.Marshal(map[string]string{"type": "text", "text": "\n" + text})
++	content = append(content, item)
++	cb, err := json.Marshal(content)
++	if err != nil {
++		return resp
++	}
++	res["content"] = cb
++	b, err := json.Marshal(res)
++	if err != nil {
++		return resp
++	}
++	out := *resp
++	out.Result = b
++	return &out
++}
++
++// ---- unified catalog -----------------------------------------------------------
++
++var runsOnPrefix = regexp.MustCompile(`^\[RUNS ON: [^\]]*\] `)
++var runsOnSuffix = regexp.MustCompile(` \(Executes on [^)]* only\.\)$`)
++
++// unifiedTools merges the devices' catalogs into one set of names, each with
++// an optional device argument, then appends the hub's own tools.
++func (md *multiDevice) unifiedTools(perDevice map[string][]json.RawMessage) []json.RawMessage {
++	type entry struct {
++		def  map[string]json.RawMessage
++		devs []string
++	}
++	merged := map[string]*entry{}
++	for _, d := range md.devs {
++		for _, raw := range perDevice[d.ID] {
++			var f map[string]json.RawMessage
++			if json.Unmarshal(raw, &f) != nil {
++				continue
++			}
++			var name string
++			if json.Unmarshal(f["name"], &name) != nil || name == "" {
++				continue
++			}
++			if name == StatusToolName {
++				name = toolDeviceStatus
++			}
++			e := merged[name]
++			if e == nil {
++				e = &entry{def: f}
++				merged[name] = e
++			}
++			e.devs = append(e.devs, d.ID)
++		}
++		if d.Hub {
++			e := merged[toolDeviceStatus]
++			if e == nil {
++				e = &entry{def: map[string]json.RawMessage{}}
++				merged[toolDeviceStatus] = e
++			}
++			e.devs = append(e.devs, d.ID)
++		}
++	}
++	all := md.labels(md.allIDs())
++	enum, _ := json.Marshal(md.allIDs())
++	names := make([]string, 0, len(merged))
++	for n := range merged {
++		names = append(names, n)
++	}
++	sort.Strings(names)
++	out := make([]json.RawMessage, 0, len(names)+len(deviceToolDefs)+1)
++	for _, n := range names {
++		e := merged[n]
++		f := e.def
++		var desc string
++		_ = json.Unmarshal(f["description"], &desc)
++		desc = runsOnSuffix.ReplaceAllString(runsOnPrefix.ReplaceAllString(desc, ""), "")
++		if n == toolDeviceStatus {
++			desc = "Shows which tool servers on one computer are up or down, and why. Read-only and safe."
++			f["inputSchema"] = json.RawMessage(`{"type":"object","properties":{}}`)
++		}
++		desc = "[RUNS ON: the computer chosen for this chat, one of: " + all + "] " + desc +
++			" Pass device to choose the computer; without it, it runs on this chat's current computer. The result says where it ran."
++		nb, _ := json.Marshal(n)
++		db, _ := json.Marshal(desc)
++		f["name"], f["description"] = nb, db
++		f["inputSchema"] = withDeviceProperty(f["inputSchema"], enum, all)
++		if b, err := json.Marshal(f); err == nil {
++			out = append(out, b)
++		}
++	}
++	out = append(out, deviceToolDefs...)
++	return out
++}
++
++// withDeviceProperty adds the optional device property to a tool schema.
++func withDeviceProperty(schema json.RawMessage, enum []byte, all string) json.RawMessage {
++	s := map[string]json.RawMessage{}
++	if len(schema) > 0 && json.Unmarshal(schema, &s) != nil {
++		return schema
++	}
++	if _, ok := s["type"]; !ok {
++		s["type"] = json.RawMessage(`"object"`)
++	}
++	props := map[string]json.RawMessage{}
++	if raw, ok := s["properties"]; ok && json.Unmarshal(raw, &props) != nil {
++		return schema
++	}
++	if _, clash := props[deviceArg]; clash {
++		return schema // the tool has its own "device" argument: leave it alone
++	}
++	desc, _ := json.Marshal("Which computer to run on (" + all + "). Optional when this chat uses one computer.")
++	props[deviceArg] = json.RawMessage(`{"type":"string","enum":` + string(enum) + `,"description":` + string(desc) + `}`)
++	pb, _ := json.Marshal(props)
++	s["properties"] = pb
++	out, err := json.Marshal(s)
++	if err != nil {
++		return schema
++	}
++	return out
++}
++
++// ---- the hub's own device tools -------------------------------------------------
++
++func toolArg(env *jsonrpc.Message, key string) string {
++	var p struct {
++		Arguments map[string]json.RawMessage `json:"arguments"`
++	}
++	_ = json.Unmarshal(env.Params, &p)
++	var v string
++	_ = json.Unmarshal(p.Arguments[key], &v)
++	return strings.TrimSpace(v)
++}
++
++// adminTool answers devices_list / devices_use / devices_add / devices_remove.
++func (md *multiDevice) adminTool(ctx context.Context, c *conn, tool string, env *jsonrpc.Message, rs reqScope) (string, bool) {
++	sid := c.state.ID()
++	who := whoKey(c.state.Identity())
++	sc := md.scopes.get(sid)
++	if sc == nil {
++		sc = md.scopes.update(sid, who, nil)
++	}
++	capIDs := md.effectiveCap(sc, rs)
++	if tool == toolDevicesList {
++		return md.listText(sid, capIDs), false
++	}
++	name := toolArg(env, deviceArg)
++	d, ok := md.lookup(name)
++	if !ok {
++		return fmt.Sprintf("Nothing changed: there is no computer called %q. The computers are: %s.", trimFor(name, 60), md.labels(md.allIDs())), true
++	}
++	if !slices.Contains(capIDs, d.ID) {
++		return fmt.Sprintf("Nothing changed: this connector is limited to %s, so %s cannot be used from this chat.", nonEmpty(md.labels(capIDs), "no computer"), d.Label), true
++	}
++	allowed := intersect(sc.Allowed, capIDs)
++	switch tool {
++	case toolDevicesRemove:
++		md.scopes.update(sid, who, func(s *Scope) {
++			s.Allowed = slices.DeleteFunc(s.Allowed, func(x string) bool { return x == d.ID })
++			if s.Current == d.ID {
++				s.Current = ""
++			}
++		})
++		return d.Label + " is no longer allowed in this chat.\n\n" + md.listText(sid, capIDs), false
++	case toolDevicesUse:
++		if slices.Contains(allowed, d.ID) {
++			md.bind(sid, who, d.ID, "chat", true)
++			return "This chat now runs its tools on " + d.Label + " unless you pass another device.\n\n" + md.listText(sid, capIDs), false
++		}
++		if len(allowed) == 0 {
++			// The chat has no device yet and the user named one in the chat:
++			// the fallback that works in every app (no popup needed).
++			if on, _ := md.online(d.ID); !on {
++				return "Nothing changed: " + d.Label + " is offline (" + md.offlineList([]string{d.ID}) + ").", true
++			}
++			md.bind(sid, who, d.ID, "chat", false)
++			return "This chat now runs its tools on " + d.Label + ".\n\n" + md.listText(sid, capIDs), false
++		}
++		fallthrough
++	case toolDevicesAdd:
++		if slices.Contains(allowed, d.ID) {
++			return d.Label + " is already allowed in this chat.\n\n" + md.listText(sid, capIDs), false
++		}
++		if on, _ := md.online(d.ID); !on {
++			return "Nothing changed: " + d.Label + " is offline (" + md.offlineList([]string{d.ID}) + ").", true
++		}
++		if md.opts.Ask == nil {
++			return "Nothing changed: no popup can be shown to confirm " + d.Label + ". Start a new chat and name it there, or use a connector for it.", true
++		}
++		from := md.labels(allowed)
++		a, detail := md.opts.Ask(ctx, d.ID, AskRequest{Kind: AskAdd, FromLabel: from, Timeout: md.opts.PickerTimeout})
++		switch a {
++		case AnswerAccept:
++			if tool == toolDevicesUse {
++				md.bind(sid, who, d.ID, "add", true)
++				return "The user allowed " + d.Label + " on the popup. This chat now runs its tools there unless you pass another device.\n\n" + md.listText(sid, capIDs), false
++			}
++			md.scopes.update(sid, who, func(s *Scope) {
++				if !slices.Contains(s.Allowed, d.ID) {
++					s.Allowed = append(s.Allowed, d.ID)
++				}
++			})
++			return "The user allowed " + d.Label + " in this chat on the popup.\n\n" + md.listText(sid, capIDs), false
++		case AnswerDecline:
++			return "Nothing changed: the user answered \"Not this one\" on " + d.Label + ".", true
++		case AnswerTimeout:
++			return "Nothing changed: nobody answered the popup on " + d.Label + " in time.", true
++		default:
++			md.log.Info("device popup could not be shown", "device", d.ID, "detail", detail)
++			return "Nothing changed: no popup could be shown on " + d.Label + ".", true
++		}
++	}
++	return "unknown tool", true
++}
++
++// listText is devices_list: the whole current state, every time, so the AI
++// can always rediscover it.
++func (md *multiDevice) listText(sid string, capIDs []string) string {
++	sc := md.scopes.get(sid)
++	var b strings.Builder
++	fmt.Fprintf(&b, "Computers on this hub (%d):\n", len(md.devs))
++	for _, d := range md.devs {
++		on, st := md.online(d.ID)
++		state := "online"
++		switch {
++		case d.Hub:
++			state = "online (this is the hub itself)"
++		case !on:
++			state = "OFFLINE"
++			if !st.LastSeen.IsZero() {
++				state += " (last seen " + clock(st.LastSeen) + ", " + ago(st.LastSeen) + ")"
++			}
++		case st.State == StateUnknown:
++			state = "not checked yet"
++		}
++		line := fmt.Sprintf("- %s (id %s): %s", d.Label, d.ID, state)
++		if h, ok := md.hint(d.ID); ok && h.OS != "" {
++			line += ", " + h.OS
++		}
++		if sc != nil {
++			switch {
++			case sc.Current == d.ID:
++				line += ". CURRENT computer of this chat"
++			case slices.Contains(sc.Allowed, d.ID):
++				line += ". Allowed in this chat"
++			}
++		}
++		if !slices.Contains(capIDs, d.ID) {
++			line += ". Not available through this connector"
++		}
++		b.WriteString(line + ".\n")
++	}
++	switch {
++	case sc == nil || len(sc.Allowed) == 0:
++		b.WriteString("This chat has no computer yet. Ask the user which one to use, then call devices_use.")
++	case sc.Current == "":
++		b.WriteString("This chat may use " + md.labels(sc.Allowed) + "; none is current, so pass device on every call or call devices_use.")
++	default:
++		b.WriteString("Tools run on " + md.label(sc.Current) + " unless you pass device. Allowed in this chat: " + md.labels(sc.Allowed) + ".")
++	}
++	b.WriteString("\nTo switch, call devices_use with the computer's name; to allow one more, devices_add (a popup on it asks the user).")
++	return b.String()
++}
++
++// statusLines is the multi-device part of gateway_status (counts only).
++func (md *multiDevice) statusLines() string {
++	total, bound := md.scopes.count()
++	var parts []string
++	for _, d := range md.devs {
++		on, _ := md.online(d.ID)
++		s := d.Label + " online"
++		if !on {
++			s = d.Label + " OFFLINE"
++		}
++		if h, ok := md.hint(d.ID); ok {
++			s += fmt.Sprintf(" (activity hint %.1f from its %s, %s)", h.Score, h.Source, ago(h.At))
++		} else {
++			s += " (no activity hint)"
++		}
++		parts = append(parts, s)
++	}
++	trace := "off"
++	if md.g.tr.enabled() {
++		trace = "ON (mcp-gateway debug trace show)"
++	}
++	return fmt.Sprintf("Multi-device: on. Computers: %s. Chats with a device scope: %d (%d with a computer chosen). "+
++		"Debug trace: %s. Device scoping is a seatbelt against using the wrong computer by mistake, not a security boundary.",
++		strings.Join(parts, ", "), total, bound, trace)
++}
++
++// deviceLabelFor names the computer a call to backend would run on: a
++// device's label, else this gateway's own machine label (MCP_LABEL).
++func (g *Gateway) deviceLabelFor(backend string) string {
++	if sp := g.spec(backend); sp.Kind == config.BackendKindDevice {
++		if sp.Label != "" {
++			return sp.Label
++		}
++		return strings.ToUpper(backend)
++	}
++	if g.md != nil {
++		for _, d := range g.md.devs {
++			if d.Hub {
++				return d.Label
++			}
++		}
++	}
++	return os.Getenv("MCP_LABEL")
++}
++
++// HubDevice returns the id of the hub itself as a device ("" = none).
++func (g *Gateway) HubDevice() string {
++	if g.md == nil {
++		return ""
++	}
++	for _, d := range g.md.devs {
++		if d.Hub {
++			return d.ID
++		}
++	}
++	return ""
++}
++
++// MultiDeviceOn reports whether device scoping is active.
++func (g *Gateway) MultiDeviceOn() bool { return g.md != nil }
+diff --git a/gateway/devscope.go b/gateway/devscope.go
+new file mode 100644
+index 0000000..98e624c
+--- /dev/null
++++ b/gateway/devscope.go
+@@ -0,0 +1,381 @@
++package gateway
++
++// Local patch: per-session device scope and the per-sign-in sticky device.
++//
++// A scope says which devices one MCP session (one chat) may use and which one
++// is current. It is keyed by the SHA-256 of the Mcp-Session-Id, never the id
++// itself, and bound to a hash of the caller's identity, so the file on disk
++// lets nobody use a session. Both files are written atomically; a damaged
++// file is moved aside (.corrupt-<time>) and the store starts empty, which
++// only means a chat is asked again which device to use (fail closed).
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"log/slog"
++	"os"
++	"slices"
++	"sync"
++	"time"
++
++	"github.com/hoophq/mcpproxy/inspect"
++	"github.com/hoophq/mcpproxy/internal/atomicfile"
++	"github.com/hoophq/mcpproxy/jsonrpc"
++	"github.com/hoophq/mcpproxy/mcp"
++)
++
++// Scope is one session's device scope.
++type Scope struct {
++	// Allowed devices (ids). Empty = no device chosen yet.
++	Allowed []string `json:"allowed,omitempty"`
++	// Current is the device a call without a `device` argument runs on.
++	Current string `json:"current,omitempty"`
++	// Cap narrows what the session may ever use (scoped connector URL or
++	// X-Device header). Empty = every registered device.
++	Cap []string `json:"cap,omitempty"`
++	// How the current device was chosen: picker, whoami, chat, sticky,
++	// watchdog, url, header, single, add.
++	How string `json:"how,omitempty"`
++	// Announced is false until a result footer has said how the device was
++	// chosen (the first footer explains an automatic choice).
++	Announced bool `json:"announced,omitempty"`
++	// Who is the hash of the identity that opened the session.
++	Who string `json:"who"`
++	// Init is the client's initialize params, kept so a forgotten session
++	// can be re-created exactly (Resume).
++	Init  json.RawMessage `json:"init,omitempty"`
++	Proto string          `json:"proto,omitempty"`
++
++	Created time.Time `json:"created"`
++	Used    time.Time `json:"used"`
++}
++
++func (s *Scope) clone() *Scope {
++	c := *s
++	c.Allowed = slices.Clone(s.Allowed)
++	c.Cap = slices.Clone(s.Cap)
++	c.Init = slices.Clone(s.Init)
++	return &c
++}
++
++// sidKey hashes a session id for storage and logs.
++func sidKey(sid string) string {
++	sum := sha256.Sum256([]byte("mcpgw-session\x00" + sid))
++	return hex.EncodeToString(sum[:])
++}
++
++// whoKey hashes the caller identity a scope is bound to.
++func whoKey(id inspect.Identity) string {
++	sum := sha256.Sum256([]byte("mcpgw-who\x00" + id.Subject + "\x00" + id.Key))
++	return hex.EncodeToString(sum[:])
++}
++
++// persistEvery bounds how often a mere "used" timestamp is written.
++const persistEvery = 5 * time.Minute
++
++type scopeFile struct {
++	Version int               `json:"version"`
++	Scopes  map[string]*Scope `json:"scopes"`
++}
++
++type scopeStore struct {
++	path string
++	idle time.Duration
++	log  *slog.Logger
++	now  func() time.Time
++
++	mu    sync.Mutex
++	m     map[string]*Scope
++	saved map[string]time.Time // key -> Used value last written
++}
++
++func newScopeStore(path string, idle time.Duration, log *slog.Logger) *scopeStore {
++	s := &scopeStore{path: path, idle: idle, log: log, now: time.Now,
++		m: map[string]*Scope{}, saved: map[string]time.Time{}}
++	s.load()
++	return s
++}
++
++func (s *scopeStore) load() {
++	if s.path == "" {
++		return
++	}
++	b, err := os.ReadFile(s.path)
++	if errors.Is(err, os.ErrNotExist) {
++		return
++	}
++	var f scopeFile
++	if err == nil {
++		err = json.Unmarshal(b, &f)
++	}
++	if err != nil {
++		q, qerr := atomicfile.Quarantine(s.path)
++		s.log.Error("device scope file unreadable; moved aside, chats will be asked again which device to use",
++			"file", s.path, "moved_to", q, "err", err, "move_err", qerr)
++		return
++	}
++	now := s.now()
++	for k, v := range f.Scopes {
++		if v == nil || (s.idle > 0 && now.Sub(v.Used) > s.idle) {
++			continue
++		}
++		s.m[k] = v
++		s.saved[k] = v.Used
++	}
++}
++
++// saveLocked writes the whole store. Callers hold s.mu.
++func (s *scopeStore) saveLocked() {
++	if s.path == "" {
++		return
++	}
++	b, err := json.Marshal(scopeFile{Version: 1, Scopes: s.m})
++	if err != nil {
++		return
++	}
++	if err := atomicfile.Write(s.path, b, 0o600); err != nil {
++		s.log.Warn("saving device scopes", "file", s.path, "err", err)
++		return
++	}
++	for k, v := range s.m {
++		s.saved[k] = v.Used
++	}
++}
++
++// get returns a copy of the session's scope, or nil.
++func (s *scopeStore) get(sid string) *Scope {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	v := s.m[sidKey(sid)]
++	if v == nil {
++		return nil
++	}
++	if s.idle > 0 && s.now().Sub(v.Used) > s.idle {
++		delete(s.m, sidKey(sid))
++		s.saveLocked()
++		return nil
++	}
++	return v.clone()
++}
++
++// update applies fn to the session's scope (creating it with who when
++// missing) and persists the result. It returns a copy.
++func (s *scopeStore) update(sid, who string, fn func(*Scope)) *Scope {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	k := sidKey(sid)
++	v := s.m[k]
++	now := s.now()
++	if v == nil {
++		v = &Scope{Who: who, Created: now}
++		s.m[k] = v
++	}
++	if fn != nil {
++		fn(v)
++	}
++	v.Used = now
++	s.saveLocked()
++	return v.clone()
++}
++
++// touch marks the scope used; it is written at most every persistEvery.
++func (s *scopeStore) touch(sid string) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	k := sidKey(sid)
++	v := s.m[k]
++	if v == nil {
++		return
++	}
++	v.Used = s.now()
++	if v.Used.Sub(s.saved[k]) >= persistEvery {
++		s.saveLocked()
++	}
++}
++
++func (s *scopeStore) drop(sid string) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	k := sidKey(sid)
++	if _, ok := s.m[k]; !ok {
++		return
++	}
++	delete(s.m, k)
++	delete(s.saved, k)
++	s.saveLocked()
++}
++
++// sweep drops scopes idle for longer than the idle limit.
++func (s *scopeStore) sweep() {
++	if s.idle <= 0 {
++		return
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	now := s.now()
++	n := 0
++	for k, v := range s.m {
++		if now.Sub(v.Used) > s.idle {
++			delete(s.m, k)
++			delete(s.saved, k)
++			n++
++		}
++	}
++	if n > 0 {
++		s.saveLocked()
++	}
++}
++
++// count reports active scopes (numbers only: no ids leave the store).
++func (s *scopeStore) count() (total, bound int) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	for _, v := range s.m {
++		total++
++		if len(v.Allowed) > 0 {
++			bound++
++		}
++	}
++	return
++}
++
++// ---- sticky device per sign-in --------------------------------------------
++
++type sticky struct {
++	Device string    `json:"device"`
++	At     time.Time `json:"at"`
++}
++
++type stickyStore struct {
++	path string
++	ttl  time.Duration
++	log  *slog.Logger
++	now  func() time.Time
++
++	mu    sync.Mutex
++	m     map[string]sticky // who -> device
++	saved map[string]time.Time
++}
++
++func newStickyStore(path string, ttl time.Duration, log *slog.Logger) *stickyStore {
++	s := &stickyStore{path: path, ttl: ttl, log: log, now: time.Now, m: map[string]sticky{}, saved: map[string]time.Time{}}
++	if path == "" || ttl <= 0 {
++		return s
++	}
++	b, err := os.ReadFile(path)
++	if errors.Is(err, os.ErrNotExist) {
++		return s
++	}
++	var m map[string]sticky
++	if err == nil {
++		err = json.Unmarshal(b, &m)
++	}
++	if err != nil {
++		q, qerr := atomicfile.Quarantine(path)
++		log.Error("sticky device file unreadable; moved aside", "file", path, "moved_to", q, "err", err, "move_err", qerr)
++		return s
++	}
++	for k, v := range m {
++		if s.now().Sub(v.At) <= ttl {
++			s.m[k] = v
++			s.saved[k] = v.At
++		}
++	}
++	return s
++}
++
++func (s *stickyStore) saveLocked() {
++	if s.path == "" {
++		return
++	}
++	b, err := json.Marshal(s.m)
++	if err != nil {
++		return
++	}
++	if err := atomicfile.Write(s.path, b, 0o600); err != nil {
++		s.log.Warn("saving sticky devices", "file", s.path, "err", err)
++		return
++	}
++	for k, v := range s.m {
++		s.saved[k] = v.At
++	}
++}
++
++// get returns the sign-in's last device while it is fresh.
++func (s *stickyStore) get(who string) (string, time.Time, bool) {
++	if s.ttl <= 0 {
++		return "", time.Time{}, false
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	v, ok := s.m[who]
++	if !ok || s.now().Sub(v.At) > s.ttl {
++		return "", time.Time{}, false
++	}
++	return v.Device, v.At, true
++}
++
++// set records the sign-in's device; a refresh of the same device is
++// written at most every persistEvery.
++func (s *stickyStore) set(who, device string) {
++	if s.ttl <= 0 || who == "" || device == "" {
++		return
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	now := s.now()
++	old, had := s.m[who]
++	s.m[who] = sticky{Device: device, At: now}
++	for k, v := range s.m {
++		if now.Sub(v.At) > s.ttl {
++			delete(s.m, k)
++		}
++	}
++	if !had || old.Device != device || now.Sub(s.saved[who]) >= persistEvery {
++		s.saveLocked()
++	}
++}
++
++// resumeSession re-creates a session the hub forgot (restart, power loss,
++// idle reaper) when its device scope is still on file and the caller is the
++// identity that opened it (local patch, multi-device only). The client keeps
++// its session id and its chat keeps its device. The re-created session runs
++// the client's own initialize again and lists tools through the normal
++// pipeline, so the session gate applies exactly as for a new session (an
++// untrusted caller gets the popup again). Returns nil when it cannot resume
++// (the caller then answers 404 as before).
++func (g *Gateway) resumeSession(ctx context.Context, sid string, identity inspect.Identity) *conn {
++	sc := g.md.scopes.get(sid)
++	if sc == nil || len(sc.Init) == 0 || sc.Who != whoKey(identity) {
++		return nil
++	}
++	g.resumeMu.Lock()
++	defer g.resumeMu.Unlock()
++	if c := g.getSession(sid); c != nil {
++		return g.sessionFor(sid, identity) // a concurrent request resumed it
++	}
++	c, err := g.startSessionID(ctx, sid, identity)
++	if err != nil {
++		return nil
++	}
++	rctx, cancel := context.WithTimeout(ctx, g.opts.RequestTimeout)
++	defer cancel()
++	init := &jsonrpc.Message{JSONRPC: "2.0", ID: strID("gw-resume-init"), Method: mcp.MethodInitialize, Params: sc.Init}
++	resp, err := c.handleC2S(rctx, init)
++	if err != nil || resp == nil || resp.Error != nil {
++		g.removeSession(sid)
++		return nil
++	}
++	_, _ = c.handleC2S(rctx, &jsonrpc.Message{JSONRPC: "2.0", Method: mcp.MethodInitialized})
++	list := &jsonrpc.Message{JSONRPC: "2.0", ID: strID("gw-resume-list"), Method: mcp.MethodToolsList}
++	lr, err := c.handleC2S(rctx, list)
++	if err != nil || lr == nil || lr.Error != nil {
++		g.removeSession(sid)
++		return nil
++	}
++	g.log.Info("session resumed with its device scope", "session", sidKey(sid)[:12])
++	return c
++}
+diff --git a/gateway/devscope_internal_test.go b/gateway/devscope_internal_test.go
+new file mode 100644
+index 0000000..d29fe3e
+--- /dev/null
++++ b/gateway/devscope_internal_test.go
+@@ -0,0 +1,131 @@
++package gateway
++
++import (
++	"io"
++	"log/slog"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++)
++
++func quietLog() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
++
++func TestScopeStoreExpiryAndSweep(t *testing.T) {
++	p := filepath.Join(t.TempDir(), "scopes.json")
++	s := newScopeStore(p, time.Hour, quietLog())
++	now := time.Now()
++	s.now = func() time.Time { return now }
++	s.update("sid-1", "who", func(sc *Scope) { sc.Allowed = []string{"a"}; sc.Current = "a" })
++	s.update("sid-2", "who", nil)
++	if sc := s.get("sid-1"); sc == nil || sc.Current != "a" {
++		t.Fatalf("got %+v", sc)
++	}
++	if total, bound := s.count(); total != 2 || bound != 1 {
++		t.Fatalf("count %d %d", total, bound)
++	}
++	now = now.Add(2 * time.Hour)
++	if s.get("sid-1") != nil {
++		t.Fatal("idle scope must expire on read")
++	}
++	s.sweep()
++	if total, _ := s.count(); total != 0 {
++		t.Fatal("sweep left an idle scope")
++	}
++	// Reloading drops expired entries too.
++	s2 := newScopeStore(p, time.Hour, quietLog())
++	if total, _ := s2.count(); total != 0 {
++		t.Fatal("expired scope came back from disk")
++	}
++}
++
++func TestScopeStorePersistsAndHashesIDs(t *testing.T) {
++	p := filepath.Join(t.TempDir(), "scopes.json")
++	s := newScopeStore(p, time.Hour, quietLog())
++	s.update("the-session-id", "who", func(sc *Scope) { sc.Allowed = []string{"b"}; sc.Current = "b" })
++	b, _ := os.ReadFile(p)
++	if strings.Contains(string(b), "the-session-id") {
++		t.Fatal("raw session id on disk")
++	}
++	s2 := newScopeStore(p, time.Hour, quietLog())
++	if sc := s2.get("the-session-id"); sc == nil || sc.Current != "b" || sc.Who != "who" {
++		t.Fatalf("not persisted: %+v", sc)
++	}
++	s2.drop("the-session-id")
++	if newScopeStore(p, time.Hour, quietLog()).get("the-session-id") != nil {
++		t.Fatal("drop not persisted")
++	}
++}
++
++func TestScopeTouchIsRateLimited(t *testing.T) {
++	p := filepath.Join(t.TempDir(), "scopes.json")
++	s := newScopeStore(p, time.Hour, quietLog())
++	now := time.Now()
++	s.now = func() time.Time { return now }
++	s.update("sid", "who", nil)
++	st1, _ := os.Stat(p)
++	now = now.Add(time.Minute)
++	s.touch("sid")
++	st2, _ := os.Stat(p)
++	if !st2.ModTime().Equal(st1.ModTime()) {
++		t.Fatal("a touch within 5 minutes must not rewrite the file")
++	}
++	now = now.Add(6 * time.Minute)
++	time.Sleep(10 * time.Millisecond)
++	s.touch("sid")
++	if newScopeStore(p, time.Hour, quietLog()).get("sid") == nil {
++		t.Fatal("touch lost the scope")
++	}
++}
++
++func TestStickyStoreTTLAndCorruptFile(t *testing.T) {
++	dir := t.TempDir()
++	p := filepath.Join(dir, "sticky.json")
++	s := newStickyStore(p, time.Hour, quietLog())
++	now := time.Now()
++	s.now = func() time.Time { return now }
++	s.set("who", "laptop-b")
++	if d, _, ok := s.get("who"); !ok || d != "laptop-b" {
++		t.Fatal("sticky not set")
++	}
++	if d, _, ok := newStickyStore(p, time.Hour, quietLog()).get("who"); !ok || d != "laptop-b" {
++		t.Fatal("sticky not persisted")
++	}
++	now = now.Add(2 * time.Hour)
++	if _, _, ok := s.get("who"); ok {
++		t.Fatal("sticky must expire")
++	}
++	if err := os.WriteFile(p, []byte("{not json"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	s3 := newStickyStore(p, time.Hour, quietLog())
++	if _, _, ok := s3.get("who"); ok {
++		t.Fatal("corrupt sticky file must start empty")
++	}
++	if m, _ := filepath.Glob(p + ".corrupt-*"); len(m) != 1 {
++		t.Fatalf("corrupt sticky file not set aside: %v", m)
++	}
++	off := newStickyStore(p, -1, quietLog())
++	off.set("who", "x")
++	if _, _, ok := off.get("who"); ok {
++		t.Fatal("negative TTL = off")
++	}
++}
++
++func TestNormNameMatching(t *testing.T) {
++	md := &multiDevice{byID: map[string]Device{}}
++	md.add(Device{ID: "laptop-1", Label: "Laptop 1"})
++	md.add(Device{ID: "win-pc", Label: "GAMING PC"})
++	for in, want := range map[string]string{"Laptop 1": "laptop-1", "LAPTOP-1": "laptop-1", "laptop1": "laptop-1", "gaming pc": "win-pc", "win_pc": "win-pc"} {
++		if d, ok := md.lookup(in); !ok || d.ID != want {
++			t.Fatalf("%q -> %v %v", in, d, ok)
++		}
++	}
++	if _, ok := md.lookup(""); ok {
++		t.Fatal("empty name matched")
++	}
++	if _, ok := md.lookup("laptop 2"); ok {
++		t.Fatal("wrong device matched")
++	}
++}
 diff --git a/gateway/gateway.go b/gateway/gateway.go
-index dd4228f..265ff89 100644
+index dd4228f..6bd4ff0 100644
 --- a/gateway/gateway.go
 +++ b/gateway/gateway.go
 @@ -15,6 +15,7 @@ import (
@@ -5061,7 +7650,7 @@ index dd4228f..265ff89 100644
  	"github.com/hoophq/mcpproxy/inspect"
  	"github.com/hoophq/mcpproxy/session"
  )
-@@ -45,6 +46,29 @@ type Options struct {
+@@ -45,6 +46,35 @@ type Options struct {
  	// Observer receives per-message timing/decision telemetry. Optional.
  	Observer Observer
  	Logger   *slog.Logger
@@ -5088,16 +7677,36 @@ index dd4228f..265ff89 100644
 +	// before its first device is paired). It still answers initialize and
 +	// lists gateway_status.
 +	AllowNoBackends bool
++
++	// MultiDevice turns on device scoping (local patch). nil = off: tool
++	// names, arguments and results are exactly as without it.
++	MultiDevice *MultiDeviceOptions
++	// Trace is the debug session trace (local patch).
++	Trace TraceOptions
  }
  
  // Observer is the telemetry seam: one call per gateway-processed message.
-@@ -77,11 +101,14 @@ type Gateway struct {
+@@ -67,6 +97,9 @@ type HeldCall struct {
+ 	Tool    string
+ 	Args    []byte
+ 	Rule    string
++	// Device (local patch) is the display name of the computer the call
++	// would run on (the device's label, else this gateway's MCP_LABEL).
++	Device string
+ }
+ 
+ // Gateway is the shared front for all sessions.
+@@ -77,11 +110,18 @@ type Gateway struct {
  	mu     sync.Mutex
  	sess   map[string]*conn
  	closed bool
 +
 +	health      *health
 +	probeClient *http.Client
++
++	md       *multiDevice // nil = multi-device off
++	tr       *tracer
++	resumeMu sync.Mutex // one session resume at a time
  }
  
  // New builds a Gateway.
@@ -5107,7 +7716,7 @@ index dd4228f..265ff89 100644
  		return nil, fmt.Errorf("gateway requires at least one backend")
  	}
  	if opts.Sink == nil {
-@@ -96,18 +123,87 @@ func New(opts Options) (*Gateway, error) {
+@@ -96,18 +136,91 @@ func New(opts Options) (*Gateway, error) {
  	if opts.RequestTimeout == 0 {
  		opts.RequestTimeout = 5 * time.Minute
  	}
@@ -5137,6 +7746,10 @@ index dd4228f..265ff89 100644
 +		},
 +	}
 +	g.health = newHealth(g)
++	g.tr = newTracer(opts.Trace, opts.Logger)
++	if opts.MultiDevice != nil {
++		g.md = newMultiDevice(g, *opts.MultiDevice)
++	}
 +	for name := range opts.Backends {
 +		if g.spec(name).Kind == config.BackendKindDevice {
 +			go g.health.deviceWatch(name)
@@ -5197,7 +7810,25 @@ index dd4228f..265ff89 100644
  
  func newSessionID() string {
  	b := make([]byte, 16)
-@@ -145,6 +241,7 @@ func (g *Gateway) Close() {
+@@ -127,7 +240,17 @@ func (g *Gateway) putSession(c *conn) {
+ 	g.sess[c.state.ID()] = c
+ }
+ 
++// dropSession ends a session for good (DELETE, kill, failed initialize):
++// its device scope goes too, so a killed session can never be resumed.
+ func (g *Gateway) dropSession(id string) {
++	if g.md != nil {
++		g.md.scopes.drop(id)
++	}
++	g.removeSession(id)
++}
++
++// removeSession ends a session but keeps its device scope.
++func (g *Gateway) removeSession(id string) {
+ 	g.mu.Lock()
+ 	c := g.sess[id]
+ 	delete(g.sess, id)
+@@ -145,6 +268,7 @@ func (g *Gateway) Close() {
  		return
  	}
  	g.closed = true
@@ -5205,7 +7836,13 @@ index dd4228f..265ff89 100644
  	conns := make([]*conn, 0, len(g.sess))
  	for _, c := range g.sess {
  		conns = append(conns, c)
-@@ -180,7 +277,9 @@ func (g *Gateway) reaper() {
+@@ -177,12 +301,23 @@ func (g *Gateway) reaper() {
+ 			g.log.Info("reaping idle session", "sid", c.state.ID())
+ 			c.shutdown()
+ 		}
++		if g.md != nil {
++			g.md.scopes.sweep()
++		}
  	}
  }
  
@@ -5214,9 +7851,18 @@ index dd4228f..265ff89 100644
 +// initialize (fanoutInitialize), each on its own, so a backend that fails to
 +// start is marked down instead of failing the whole session (local patch).
  func (g *Gateway) startSession(ctx context.Context, identity inspect.Identity) (*conn, error) {
- 	st := session.New(newSessionID(), identity)
+-	st := session.New(newSessionID(), identity)
++	return g.startSessionID(ctx, newSessionID(), identity)
++}
++
++// startSessionID creates a session with a given id (a resumed session keeps
++// the id its client already holds).
++func (g *Gateway) startSessionID(ctx context.Context, id string, identity inspect.Identity) (*conn, error) {
++	st := session.New(id, identity)
  	c := &conn{
-@@ -192,24 +291,13 @@ func (g *Gateway) startSession(ctx context.Context, identity inspect.Identity) (
+ 		g:        g,
+ 		state:    st,
+@@ -192,24 +327,13 @@ func (g *Gateway) startSession(ctx context.Context, identity inspect.Identity) (
  	}
  	c.touch()
  	c.setCaller(ctx)
@@ -5249,10 +7895,10 @@ index dd4228f..265ff89 100644
  	g.sink.Emit(ctx, audit.Event{
 diff --git a/gateway/health.go b/gateway/health.go
 new file mode 100644
-index 0000000..db13ba2
+index 0000000..be6fb25
 --- /dev/null
 +++ b/gateway/health.go
-@@ -0,0 +1,797 @@
+@@ -0,0 +1,801 @@
 +package gateway
 +
 +// Local patch: per-backend health. One backend in any state (failing to
@@ -6025,8 +8671,12 @@ index 0000000..db13ba2
 +		head += " on " + where
 +	}
 +	head += fmt.Sprintf(": %d of %d backends up (checked %s).", up, len(all), time.Now().Format("15:04:05"))
-+	return head + "\n" + strings.Join(lines, "\n") +
++	out := head + "\n" + strings.Join(lines, "\n") +
 +		"\nDown backends are retried automatically with backoff (up to every " + g.opts.RetryMax.String() + "); nothing needs restarting by hand."
++	if g.md != nil {
++		out += "\n" + g.md.statusLines()
++	}
++	return out
 +}
 +
 +// slotStatus fills a status from the session's own copy of a backend.
@@ -6051,7 +8701,7 @@ index 0000000..db13ba2
 +	return jsonrpc.ID{Raw: b}
 +}
 diff --git a/gateway/http.go b/gateway/http.go
-index cab3417..b73d138 100644
+index cab3417..743fc6b 100644
 --- a/gateway/http.go
 +++ b/gateway/http.go
 @@ -3,12 +3,18 @@ package gateway
@@ -6073,23 +8723,208 @@ index cab3417..b73d138 100644
  	"github.com/hoophq/mcpproxy/inspect"
  	"github.com/hoophq/mcpproxy/jsonrpc"
  	"github.com/hoophq/mcpproxy/mcp"
-@@ -37,7 +43,11 @@ func (g *Gateway) resolveIdentity(r *http.Request) (inspect.Identity, error) {
+@@ -24,6 +30,7 @@ const maxBodyBytes = 16 << 20
+ func (g *Gateway) Handler() http.Handler {
+ 	mux := http.NewServeMux()
+ 	mux.HandleFunc("/mcp", g.serveMCP)
++	mux.HandleFunc("/mcp/", g.serveMCP) // multi-device scoped URLs; 404 otherwise
+ 	return mux
+ }
+ 
+@@ -34,16 +41,59 @@ func (g *Gateway) resolveIdentity(r *http.Request) (inspect.Identity, error) {
+ 	return g.opts.Resolver(r)
+ }
+ 
++type reqScopeKey struct{}
++
++func reqScopeFrom(ctx context.Context) reqScope {
++	rs, _ := ctx.Value(reqScopeKey{}).(reqScope)
++	return rs
++}
++
  func (g *Gateway) serveMCP(w http.ResponseWriter, r *http.Request) {
++	if g.tr.enabled() {
++		rec := g.tr.begin(r)
++		sr := &statusRecorder{ResponseWriter: w}
++		w = sr
++		*r = *r.WithContext(context.WithValue(r.Context(), traceKey{}, rec))
++		defer func() {
++			rec.Status = sr.status
++			g.tr.write(rec)
++		}()
++	}
++	if r.URL.Path != "/mcp" {
++		// /mcp/d/<device> and /mcp/all exist only in multi-device mode.
++		if g.md == nil {
++			http.NotFound(w, r)
++			return
++		}
++	}
++	if g.md != nil {
++		rs, ok := g.md.requestScope(r.URL.Path, r.Header.Get("X-Device"))
++		if !ok {
++			http.Error(w, "no such device on this hub (see the URLs that `mcp-gateway connect` prints)", http.StatusNotFound)
++			return
++		}
++		*r = *r.WithContext(context.WithValue(r.Context(), reqScopeKey{}, rs))
++	}
  	identity, err := g.resolveIdentity(r)
  	if err != nil {
 -		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
 +		wa := `Bearer error="invalid_token"`
 +		if pub := os.Getenv("MCP_PUBLIC_URL"); pub != "" {
-+			wa += `, resource_metadata="` + strings.TrimSuffix(pub, "/") + `/.well-known/oauth-protected-resource"`
++			prm := "/.well-known/oauth-protected-resource"
++			if r.URL.Path != "/mcp" {
++				prm += r.URL.Path // RFC 9728 path-suffixed form for a scoped URL
++			}
++			wa += `, resource_metadata="` + strings.TrimSuffix(pub, "/") + prm + `"`
 +		}
 +		w.Header().Set("WWW-Authenticate", wa)
  		http.Error(w, "unauthorized: "+err.Error(), http.StatusUnauthorized)
  		return
  	}
-@@ -191,6 +201,12 @@ func (c *conn) handleC2S(ctx context.Context, env *jsonrpc.Message) (*jsonrpc.Me
+ 	if identity.Subject == "" {
+ 		identity.Subject = "anonymous"
+ 	}
++	if rec := traceFrom(r.Context()); rec != nil {
++		rec.Who = hashPrefix(whoKey(identity))
++	}
+ 	switch r.Method {
+ 	case http.MethodPost:
+ 		g.handlePost(w, r, identity)
+@@ -120,6 +170,18 @@ func (g *Gateway) handlePost(w http.ResponseWriter, r *http.Request, identity in
+ 	}
+ 
+ 	sid := r.Header.Get(sessionHeader)
++	rec := traceFrom(r.Context())
++	if rec != nil {
++		rec.Method = env.Method
++		if env.Method == mcp.MethodInitialize {
++			var p mcp.InitializeParams
++			_ = json.Unmarshal(env.Params, &p)
++			rec.Client = trimFor(p.ClientInfo.Name+"/"+p.ClientInfo.Version, 80)
++			rec.Proto = trimFor(p.ProtocolVersion, 20)
++		} else {
++			rec.Proto = trimFor(r.Header.Get("Mcp-Protocol-Version"), 20)
++		}
++	}
+ 	var c *conn
+ 	if env.Method == mcp.MethodInitialize {
+ 		c, err = g.startSession(r.Context(), identity)
+@@ -133,6 +195,9 @@ func (g *Gateway) handlePost(w http.ResponseWriter, r *http.Request, identity in
+ 			return
+ 		}
+ 		c = g.sessionFor(sid, identity)
++		if c == nil && g.md != nil && g.md.opts.Resume && g.getSession(sid) == nil {
++			c = g.resumeSession(r.Context(), sid, identity)
++		}
+ 		if c == nil {
+ 			http.Error(w, "unknown session", http.StatusNotFound)
+ 			return
+@@ -152,6 +217,12 @@ func (g *Gateway) handlePost(w http.ResponseWriter, r *http.Request, identity in
+ 	if env.Method == mcp.MethodInitialize {
+ 		if err == nil && resp != nil && resp.Error == nil {
+ 			w.Header().Set(sessionHeader, c.state.ID())
++			if rec != nil {
++				rec.NewSession = hashPrefix(c.state.ID())
++			}
++			if g.md != nil {
++				g.md.onInitialize(c.state.ID(), identity, reqScopeFrom(r.Context()), env.Params, c.state.ProtocolVersion())
++			}
+ 		} else {
+ 			g.dropSession(c.state.ID())
+ 		}
+@@ -173,13 +244,82 @@ func (g *Gateway) handlePost(w http.ResponseWriter, r *http.Request, identity in
+ }
+ 
+ // handleC2S routes one client message through the pipeline and to backends.
++// In multi-device mode a device tool call first passes the session gate, then
++// gets its device (route), and its result gets the "Ran on ..." footer.
+ func (c *conn) handleC2S(ctx context.Context, env *jsonrpc.Message) (*jsonrpc.Message, error) {
++	md := c.g.md
++	if md == nil || env.Method != mcp.MethodToolsCall {
++		return c.dispatch(ctx, env, nil)
++	}
++	call, err := mcp.ParseToolCall(env.Params)
++	if err != nil || call.Name == StatusToolName || isDeviceAdminTool(call.Name) {
++		return c.dispatch(ctx, env, nil)
++	}
++	// An unapproved chat must not see device names or raise device popups.
++	if resp, err := c.gateOnly(ctx, env, call.Name); resp != nil || err != nil {
++		return resp, err
++	}
++	r := md.route(ctx, c, env, call.Name, reqScopeFrom(ctx))
++	traceDecision(ctx, r.decision)
++	if r.refusal != "" {
++		c.g.sink.Emit(ctx, audit.Event{
++			Time: time.Now(), Type: audit.EventToolDenied, Session: c.state.ID(),
++			User: c.state.Identity().Subject, Tool: call.Name, Rule: "device-scope", Reason: r.decision,
++		})
++		return toolErrorResult(env.ID, r.refusal), nil
++	}
++	resp, err := c.dispatch(ctx, env, &r)
++	if err == nil && resp != nil {
++		resp = withFooter(resp, md.footer(c.state.ID(), r.dev))
++	}
++	return resp, err
++}
++
++// gateOnly runs just the session-gate stage of the pipeline (local patch).
++func (c *conn) gateOnly(ctx context.Context, env *jsonrpc.Message, tool string) (*jsonrpc.Message, error) {
++	for _, chk := range c.g.opts.Pipeline {
++		if chk.Name() != checks.NameSessionGate {
++			continue
++		}
++		m := &inspect.Msg{Dir: inspect.C2S, Env: env, Backend: config.ReservedBackendName}
++		dec := chk.Inspect(ctx, c.state, m)
++		switch dec.Verdict {
++		case inspect.Allow:
++			return nil, nil
++		case inspect.Hold:
++			dec.Rule = coalesce(dec.Rule, chk.Name())
++			return c.holdSessionGate(ctx, m, dec, tool)
++		case inspect.Kill:
++			c.kill(dec.Reason)
++			return jsonrpc.NewError(env.ID, jsonrpc.CodePolicyDenied, dec.Reason), nil
++		default:
++			dec.Rule = coalesce(dec.Rule, chk.Name())
++			c.auditDeny(ctx, m, dec, tool)
++			if dec.Reply != nil {
++				return dec.Reply, nil
++			}
++			return jsonrpc.NewError(env.ID, jsonrpc.CodePolicyDenied, dec.Reason), nil
++		}
++	}
++	return nil, nil
++}
++
++// dispatch is the message path proper; pre carries a device call's routing.
++func (c *conn) dispatch(ctx context.Context, env *jsonrpc.Message, pre *routed) (*jsonrpc.Message, error) {
+ 	// Resolve routing before inspection so checks see backend + bare tool.
+ 	var bc *backendConn
+ 	bareEnv := env
+ 	toolName := ""
+ 	switch env.Method {
+ 	case mcp.MethodToolsCall:
++		if pre != nil {
++			if pre.status {
++				toolName = StatusToolName // the hub's own device_gateway_status
++				break
++			}
++			bc, toolName, bareEnv = pre.bc, pre.bare, pre.env
++			break
++		}
+ 		call, err := mcp.ParseToolCall(env.Params)
+ 		if err != nil {
+ 			reason := "invalid tools/call params: " + err.Error()
+@@ -191,6 +331,16 @@ func (c *conn) handleC2S(ctx context.Context, env *jsonrpc.Message) (*jsonrpc.Me
  			return jsonrpc.NewError(env.ID, jsonrpc.CodeInvalidParams, reason), nil
  		}
  		full := call.Name
++		if c.g.md != nil && isDeviceAdminTool(full) {
++			toolName = full // answered by the hub itself, after the pipeline
++			break
++		}
 +		if full == StatusToolName {
 +			// Local patch: answered by the gateway itself, after the
 +			// pipeline (so the session gate still applies).
@@ -6099,11 +8934,11 @@ index cab3417..b73d138 100644
  		var bare string
  		bc, bare, err = c.routeTool(full)
  		if err != nil {
-@@ -210,12 +226,20 @@ func (c *conn) handleC2S(ctx context.Context, env *jsonrpc.Message) (*jsonrpc.Me
+@@ -210,12 +360,20 @@ func (c *conn) handleC2S(ctx context.Context, env *jsonrpc.Message) (*jsonrpc.Me
  	m := &inspect.Msg{Dir: inspect.C2S, Env: bareEnv}
  	if bc != nil {
  		m.Backend = bc.name
-+	} else if toolName == StatusToolName {
++	} else if toolName == StatusToolName || (c.g.md != nil && isDeviceAdminTool(toolName)) {
 +		m.Backend = config.ReservedBackendName
  	}
  	dec := c.runPipeline(ctx, m)
@@ -6120,7 +8955,7 @@ index cab3417..b73d138 100644
  			return dec.Reply, nil
  		}
  		return nil, nil
-@@ -226,7 +250,13 @@ func (c *conn) handleC2S(ctx context.Context, env *jsonrpc.Message) (*jsonrpc.Me
+@@ -226,7 +384,13 @@ func (c *conn) handleC2S(ctx context.Context, env *jsonrpc.Message) (*jsonrpc.Me
  		}
  		return nil, nil
  	case inspect.Hold:
@@ -6135,12 +8970,20 @@ index cab3417..b73d138 100644
  		if resp != nil || err != nil {
  			return resp, err
  		}
-@@ -247,14 +277,66 @@ func (c *conn) handleC2S(ctx context.Context, env *jsonrpc.Message) (*jsonrpc.Me
+@@ -247,14 +411,74 @@ func (c *conn) handleC2S(ctx context.Context, env *jsonrpc.Message) (*jsonrpc.Me
  		if bareEnv.IsNotification() {
  			return nil, c.notifyAll(ctx, bareEnv)
  		}
-+		if toolName == StatusToolName {
++		if toolName == StatusToolName && bc == nil {
 +			return c.inspectResponse(ctx, config.ReservedBackendName, bareEnv, toolTextResult(env.ID, c.statusText()))
++		}
++		if bc == nil && c.g.md != nil && isDeviceAdminTool(toolName) {
++			text, isErr := c.g.md.adminTool(ctx, c, toolName, bareEnv, reqScopeFrom(ctx))
++			res := toolTextResult(env.ID, text)
++			if isErr {
++				res = toolErrorResult(env.ID, text)
++			}
++			return c.inspectResponse(ctx, config.ReservedBackendName, bareEnv, res)
 +		}
 +		if bareEnv.Method == mcp.MethodPing {
 +			// Answered locally: the gateway is alive even if a backend is not.
@@ -6202,7 +9045,15 @@ index cab3417..b73d138 100644
  			return nil, err
  		}
  		if bareEnv.Method == mcp.MethodToolsCall {
-@@ -416,3 +498,37 @@ func writeJSON(w http.ResponseWriter, status int, msg *jsonrpc.Message) {
+@@ -297,6 +521,7 @@ func (c *conn) holdForApproval(ctx context.Context, m *inspect.Msg, dec inspect.
+ 	id, resolved, err := held.Hold(ctx, HeldCall{
+ 		Session: c.state.ID(), User: c.state.Identity().Subject,
+ 		Backend: m.Backend, Tool: tool, Args: m.Env.Params, Rule: dec.Rule,
++		Device: c.g.deviceLabelFor(m.Backend),
+ 	})
+ 	if err != nil {
+ 		return nil, err
+@@ -416,3 +641,37 @@ func writeJSON(w http.ResponseWriter, status int, msg *jsonrpc.Message) {
  	w.WriteHeader(status)
  	_, _ = w.Write(b)
  }
@@ -6238,6 +9089,1006 @@ index cab3417..b73d138 100644
 +		return true
 +	default:
 +		return false
++	}
++}
+diff --git a/gateway/multidevice_test.go b/gateway/multidevice_test.go
+new file mode 100644
+index 0000000..dad9583
+--- /dev/null
++++ b/gateway/multidevice_test.go
+@@ -0,0 +1,994 @@
++package gateway_test
++
++// Local patch: multi-device mode. A hub fronts several fake node gateways on
++// one machine; every node counts the tool calls that reached it, so each
++// test can prove which computer a call ran on (and that the others got
++// nothing).
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"log/slog"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"regexp"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/hoophq/mcpproxy/audit"
++	"github.com/hoophq/mcpproxy/backend"
++	"github.com/hoophq/mcpproxy/checks"
++	"github.com/hoophq/mcpproxy/config"
++	"github.com/hoophq/mcpproxy/gateway"
++	"github.com/hoophq/mcpproxy/inspect"
++	"github.com/hoophq/mcpproxy/internal/testmcp"
++)
++
++// mdNode is a node gateway (terminal + maps) that counts tools/call.
++type mdNode struct {
++	name    string
++	calls   atomic.Int64
++	offline atomic.Bool
++	gw      *gateway.Gateway
++	srv     *httptest.Server
++	mu      sync.Mutex
++	h       http.Handler
++}
++
++func newMDNode(t *testing.T, name string) *mdNode {
++	t.Helper()
++	n := &mdNode{name: name}
++	inner := testmcp.New().HTTPHandler()
++	tm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		b, _ := io.ReadAll(r.Body)
++		if bytes.Contains(b, []byte(`"tools/call"`)) {
++			n.calls.Add(1)
++		}
++		r.Body = io.NopCloser(bytes.NewReader(b))
++		inner.ServeHTTP(w, r)
++	}))
++	t.Setenv("MCP_LABEL", strings.ToUpper(name))
++	pipe := checks.Assemble(config.Policy{}, inspect.Hooks{}, audit.Discard, false)
++	os.Unsetenv("MCP_LABEL")
++	gw, err := gateway.New(gateway.Options{
++		Backends: map[string]backend.Factory{
++			"terminal": backend.NewFactory("terminal", config.Backend{Transport: "streamable-http", URL: tm.URL}, nil),
++			"maps":     backend.NewFactory("maps", config.Backend{Transport: "streamable-http", URL: tm.URL}, nil),
++		},
++		Pipeline: pipe,
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	n.gw, n.h = gw, gw.Handler()
++	n.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if n.offline.Load() {
++			http.Error(w, "unreachable", http.StatusBadGateway)
++			return
++		}
++		if r.URL.Path == "/healthz" {
++			_, _ = w.Write([]byte("ok"))
++			return
++		}
++		n.h.ServeHTTP(w, r)
++	}))
++	t.Cleanup(func() { n.srv.Close(); gw.Close(); tm.Close() })
++	return n
++}
++
++// fakeAsk answers device popups per device.
++type fakeAsk struct {
++	mu      sync.Mutex
++	answers map[string]func(ctx context.Context) gateway.AskAnswer
++	asked   []string
++}
++
++func (f *fakeAsk) ask(ctx context.Context, dev string, req gateway.AskRequest) (gateway.AskAnswer, string) {
++	f.mu.Lock()
++	f.asked = append(f.asked, req.Kind+":"+dev)
++	fn := f.answers[dev]
++	f.mu.Unlock()
++	if fn == nil {
++		return gateway.AnswerUnavailable, "no approver"
++	}
++	return fn(ctx), ""
++}
++
++func (f *fakeAsk) count() int { f.mu.Lock(); defer f.mu.Unlock(); return len(f.asked) }
++
++func after(d time.Duration, a gateway.AskAnswer) func(context.Context) gateway.AskAnswer {
++	return func(ctx context.Context) gateway.AskAnswer {
++		select {
++		case <-time.After(d):
++			return a
++		case <-ctx.Done():
++			return gateway.AnswerTimeout
++		}
++	}
++}
++
++type mdHub struct {
++	gw    *gateway.Gateway
++	front *httptest.Server
++	ask   *fakeAsk
++	nodes map[string]*mdNode
++	logs  *syncBuf
++}
++
++type syncBuf struct {
++	mu sync.Mutex
++	b  bytes.Buffer
++}
++
++func (s *syncBuf) Write(p []byte) (int, error) { s.mu.Lock(); defer s.mu.Unlock(); return s.b.Write(p) }
++func (s *syncBuf) String() string              { s.mu.Lock(); defer s.mu.Unlock(); return s.b.String() }
++
++// newMDHub builds a hub over the given nodes with multi-device on.
++func newMDHub(t *testing.T, nodes []*mdNode, tweak func(*gateway.Options, *gateway.MultiDeviceOptions)) *mdHub {
++	t.Helper()
++	h := &mdHub{ask: &fakeAsk{answers: map[string]func(context.Context) gateway.AskAnswer{}}, nodes: map[string]*mdNode{}, logs: &syncBuf{}}
++	factories := map[string]backend.Factory{}
++	specs := map[string]gateway.BackendSpec{}
++	for _, n := range nodes {
++		h.nodes[n.name] = n
++		factories[n.name] = backend.NewFactory(n.name, config.Backend{Transport: "streamable-http", URL: n.srv.URL + "/mcp"}, nil)
++		specs[n.name] = gateway.BackendSpec{Kind: config.BackendKindDevice, Label: strings.ToUpper(n.name), HealthURL: n.srv.URL + "/healthz"}
++	}
++	t.Setenv("MCP_LABEL", "HUB")
++	mo := &gateway.MultiDeviceOptions{Footer: true, Watchdog: true, Resume: true, StickyTTL: time.Hour,
++		PickerTimeout: 2 * time.Second, Ask: h.ask.ask}
++	opts := gateway.Options{
++		Backends: factories,
++		Specs:    specs,
++		Pipeline: checks.Assemble(config.Policy{}, inspect.Hooks{}, audit.Discard, false),
++		Resolver: func(r *http.Request) (inspect.Identity, error) {
++			u := r.Header.Get("X-Test-User")
++			if u == "" {
++				u = "owner"
++			}
++			return inspect.Identity{Subject: "client:" + u}, nil
++		},
++		BackendTimeout:      2 * time.Second,
++		RetryMin:            100 * time.Millisecond,
++		RetryMax:            200 * time.Millisecond,
++		DeviceProbeInterval: 100 * time.Millisecond,
++		Logger:              slog.New(slog.NewTextHandler(h.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
++		MultiDevice:         mo,
++	}
++	if tweak != nil {
++		tweak(&opts, mo)
++	}
++	gw, err := gateway.New(opts)
++	if err != nil {
++		t.Fatal(err)
++	}
++	h.gw = gw
++	h.front = httptest.NewServer(gw.Handler())
++	t.Cleanup(func() { h.front.Close(); gw.Close() })
++	return h
++}
++
++// mdClient is an MCP client on a chosen connector path.
++type mdClient struct {
++	t      *testing.T
++	url    string // full URL incl. path
++	sid    string
++	user   string
++	header map[string]string
++	n      int
++}
++
++func (h *mdHub) client(t *testing.T, path string) *mdClient {
++	return &mdClient{t: t, url: h.front.URL + path, header: map[string]string{}}
++}
++
++func (c *mdClient) post(body string) (map[string]any, int) {
++	c.t.Helper()
++	req, _ := http.NewRequest(http.MethodPost, c.url, strings.NewReader(body))
++	req.Header.Set("Content-Type", "application/json")
++	if c.sid != "" {
++		req.Header.Set("Mcp-Session-Id", c.sid)
++	}
++	if c.user != "" {
++		req.Header.Set("X-Test-User", c.user)
++	}
++	for k, v := range c.header {
++		req.Header.Set(k, v)
++	}
++	resp, err := http.DefaultClient.Do(req)
++	if err != nil {
++		c.t.Fatalf("post: %v", err)
++	}
++	defer resp.Body.Close()
++	if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" {
++		c.sid = sid
++	}
++	b, _ := io.ReadAll(resp.Body)
++	if resp.StatusCode >= 400 || len(bytes.TrimSpace(b)) == 0 {
++		return nil, resp.StatusCode
++	}
++	var m map[string]any
++	if err := json.Unmarshal(b, &m); err != nil {
++		c.t.Fatalf("bad response %q", b)
++	}
++	return m, resp.StatusCode
++}
++
++func (c *mdClient) init() {
++	c.t.Helper()
++	m, code := c.post(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"t","version":"0"},"capabilities":{}}}`)
++	if code != 200 || m["result"] == nil {
++		c.t.Fatalf("initialize: %d %v", code, m)
++	}
++	c.post(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
++	c.post(`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`)
++}
++
++func (c *mdClient) call(tool string, args map[string]any) (string, bool) {
++	c.t.Helper()
++	c.n++
++	if args == nil {
++		args = map[string]any{}
++	}
++	ab, _ := json.Marshal(args)
++	m, code := c.post(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":%q,"arguments":%s}}`, 100+c.n, tool, ab))
++	if code != 200 || m == nil {
++		c.t.Fatalf("tools/call %s: HTTP %d", tool, code)
++	}
++	return resultText(m)
++}
++
++func (c *mdClient) list() []map[string]any {
++	c.t.Helper()
++	m, _ := c.post(`{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}`)
++	res, _ := m["result"].(map[string]any)
++	raw, _ := res["tools"].([]any)
++	var out []map[string]any
++	for _, x := range raw {
++		out = append(out, x.(map[string]any))
++	}
++	return out
++}
++
++func waitOnline(t *testing.T, h *mdHub) {
++	t.Helper()
++	waitFor(t, "devices up", func() bool {
++		for _, st := range h.gw.Snapshot() {
++			if st.Kind == "device" && st.State != gateway.StateUp {
++				return false
++			}
++		}
++		return true
++	})
++}
++
++func twoNodes(t *testing.T) []*mdNode {
++	return []*mdNode{newMDNode(t, "laptop-a"), newMDNode(t, "laptop-b")}
++}
++
++func calls(h *mdHub) string {
++	return fmt.Sprintf("a=%d b=%d", h.nodes["laptop-a"].calls.Load(), h.nodes["laptop-b"].calls.Load())
++}
++
++func TestMDUnifiedToolList(t *testing.T) {
++	h := newMDHub(t, twoNodes(t), nil)
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	c.init()
++	tools := c.list()
++	names := map[string]map[string]any{}
++	for _, tl := range tools {
++		names[tl["name"].(string)] = tl
++	}
++	for _, want := range []string{"terminal_echo", "maps_echo", "device_gateway_status", "devices_list", "devices_use", "devices_add", "devices_remove", "gateway_status"} {
++		if names[want] == nil {
++			t.Fatalf("missing %s in %v", want, keys(names))
++		}
++	}
++	for n := range names {
++		if strings.HasPrefix(n, "laptop-a_") || strings.HasPrefix(n, "laptop-b_") {
++			t.Fatalf("per-device prefixed name %s must not be listed in multi-device mode", n)
++		}
++	}
++	echo := names["terminal_echo"]
++	desc := echo["description"].(string)
++	if !strings.Contains(desc, "LAPTOP-A, LAPTOP-B") || strings.Count(desc, "[RUNS ON:") != 1 {
++		t.Fatalf("description must name the computers once: %q", desc)
++	}
++	props := echo["inputSchema"].(map[string]any)["properties"].(map[string]any)
++	dev, ok := props["device"].(map[string]any)
++	if !ok || fmt.Sprint(dev["enum"]) != "[laptop-a laptop-b]" {
++		t.Fatalf("device argument missing or wrong: %v", props)
++	}
++	if req, _ := echo["inputSchema"].(map[string]any)["required"].([]any); contains(anyStrings(req), "device") {
++		t.Fatal("device must stay optional")
++	}
++}
++
++func keys(m map[string]map[string]any) []string {
++	var out []string
++	for k := range m {
++		out = append(out, k)
++	}
++	return out
++}
++
++func anyStrings(xs []any) []string {
++	var out []string
++	for _, x := range xs {
++		out = append(out, fmt.Sprint(x))
++	}
++	return out
++}
++
++func TestMDScopedURLRunsOnThatDeviceOnly(t *testing.T) {
++	h := newMDHub(t, twoNodes(t), nil)
++	waitOnline(t, h)
++	c := h.client(t, "/mcp/d/laptop-a")
++	c.init()
++	text, isErr := c.call("terminal_echo", nil)
++	if isErr || !strings.Contains(text, "Ran on LAPTOP-A (this connector is for LAPTOP-A). Allowed in this chat: LAPTOP-A.") {
++		t.Fatalf("want run on A with footer, got err=%v %q", isErr, text)
++	}
++	// A foreign device is refused and never reached.
++	text, isErr = c.call("terminal_echo", map[string]any{"device": "Laptop B"})
++	if !isErr || !strings.Contains(text, "limited to LAPTOP-A") {
++		t.Fatalf("want refusal, got %q", text)
++	}
++	if got := calls(h); got != "a=1 b=0" {
++		t.Fatalf("calls %s", got)
++	}
++	if h.ask.count() != 0 {
++		t.Fatal("a scoped URL must never show a picker")
++	}
++	// A URL naming no device is a 404, before any session exists.
++	bad := h.client(t, "/mcp/d/nope")
++	if _, code := bad.post(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`); code != http.StatusNotFound {
++		t.Fatalf("unknown device URL: %d", code)
++	}
++}
++
++func TestMDAllURLNeedsDeviceWhenSeveral(t *testing.T) {
++	h := newMDHub(t, twoNodes(t), nil)
++	waitOnline(t, h)
++	c := h.client(t, "/mcp/all")
++	c.init()
++	text, isErr := c.call("terminal_echo", nil)
++	if !isErr || !strings.Contains(text, "Nothing ran") || !strings.Contains(text, "LAPTOP-A, LAPTOP-B") || !strings.Contains(text, "Ask the user") {
++		t.Fatalf("want ambiguity refusal, got %q", text)
++	}
++	text, isErr = c.call("terminal_echo", map[string]any{"device": "laptop-b"})
++	if isErr || !strings.Contains(text, "Ran on LAPTOP-B") {
++		t.Fatalf("want run on B, got %q", text)
++	}
++	// The device argument never reaches the device's tool.
++	if strings.Contains(text, `"device"`) {
++		t.Fatalf("device argument leaked to the backend: %q", text)
++	}
++	if got := calls(h); got != "a=0 b=1" {
++		t.Fatalf("calls %s", got)
++	}
++}
++
++func TestMDHeaderNarrowsNeverWidens(t *testing.T) {
++	h := newMDHub(t, twoNodes(t), nil)
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	c.header["X-Device"] = "LAPTOP B"
++	c.init()
++	if text, isErr := c.call("terminal_echo", nil); isErr || !strings.Contains(text, "Ran on LAPTOP-B (set by this connector's X-Device header)") {
++		t.Fatalf("header scope: %q", text)
++	}
++	// URL says A, header says B: nothing is available (narrowing only).
++	both := h.client(t, "/mcp/d/laptop-a")
++	both.header["X-Device"] = "laptop-b"
++	both.init()
++	if text, isErr := both.call("terminal_echo", nil); !isErr || !strings.Contains(text, "no computer is available") {
++		t.Fatalf("conflicting scope must refuse: %q", text)
++	}
++	// An unknown header value is ignored (logged), not trusted.
++	u := h.client(t, "/mcp/d/laptop-a")
++	u.header["X-Device"] = "somebody-else"
++	u.init()
++	if text, isErr := u.call("terminal_echo", nil); isErr || !strings.Contains(text, "Ran on LAPTOP-A") {
++		t.Fatalf("unknown header must be ignored: %q", text)
++	}
++	if !strings.Contains(h.logs.String(), "X-Device header names no registered device; ignored") {
++		t.Fatal("unknown header not logged")
++	}
++	if got := calls(h); got != "a=1 b=1" {
++		t.Fatalf("calls %s", got)
++	}
++}
++
++func TestMDPickerFirstAcceptWins(t *testing.T) {
++	h := newMDHub(t, twoNodes(t), nil)
++	h.ask.answers["laptop-a"] = after(300*time.Millisecond, gateway.AnswerAccept)
++	h.ask.answers["laptop-b"] = after(50*time.Millisecond, gateway.AnswerAccept)
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	c.init()
++	text, isErr := c.call("terminal_echo", nil)
++	if isErr || !strings.Contains(text, "Ran on LAPTOP-B (chosen on the popup there)") {
++		t.Fatalf("want B (first accept), got %q", text)
++	}
++	time.Sleep(400 * time.Millisecond) // A's late Accept arrives now: harmless
++	text, _ = c.call("terminal_echo", nil)
++	if !strings.Contains(text, "Ran on LAPTOP-B. Allowed in this chat: LAPTOP-B.") {
++		t.Fatalf("late click changed the device: %q", text)
++	}
++	if got := calls(h); got != "a=0 b=2" {
++		t.Fatalf("calls %s", got)
++	}
++}
++
++func TestMDPickerTimeoutFailsClosed(t *testing.T) {
++	h := newMDHub(t, twoNodes(t), func(_ *gateway.Options, mo *gateway.MultiDeviceOptions) {
++		mo.PickerTimeout = 300 * time.Millisecond
++	})
++	block := func(ctx context.Context) gateway.AskAnswer { <-ctx.Done(); return gateway.AnswerTimeout }
++	h.ask.answers["laptop-a"], h.ask.answers["laptop-b"] = block, block
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	c.init()
++	text, isErr := c.call("terminal_echo", nil)
++	for _, want := range []string{"No device chosen yet for this chat, so nothing ran.", "Nobody answered the popup in time.",
++		"Session code", "device_whoami", "ask the user which computer to use (LAPTOP-A, LAPTOP-B)", "devices_use"} {
++		if !isErr || !strings.Contains(text, want) {
++			t.Fatalf("missing %q in %q", want, text)
++		}
++	}
++	if got := calls(h); got != "a=0 b=0" {
++		t.Fatalf("nothing may run on a timeout: %s", got)
++	}
++	// Retrying at once does not pop up again (the AI must ask the user).
++	n := h.ask.count()
++	c.call("terminal_echo", nil)
++	if h.ask.count() != n {
++		t.Fatal("immediate retry raised new popups")
++	}
++}
++
++func TestMDAllDeclinedSaysSo(t *testing.T) {
++	h := newMDHub(t, twoNodes(t), nil)
++	h.ask.answers["laptop-a"] = after(10*time.Millisecond, gateway.AnswerDecline)
++	h.ask.answers["laptop-b"] = after(20*time.Millisecond, gateway.AnswerDecline)
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	c.init()
++	text, _ := c.call("terminal_echo", nil)
++	if !strings.Contains(text, `The user answered "Not this one" on`) {
++		t.Fatalf("got %q", text)
++	}
++	if got := calls(h); got != "a=0 b=0" {
++		t.Fatalf("calls %s", got)
++	}
++}
++
++func TestMDSingleDeviceNeverPrompts(t *testing.T) {
++	h := newMDHub(t, []*mdNode{newMDNode(t, "laptop-a")}, nil)
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	c.init()
++	if text, isErr := c.call("terminal_echo", nil); isErr || !strings.Contains(text, "Ran on LAPTOP-A") {
++		t.Fatalf("got %q", text)
++	}
++	if h.ask.count() != 0 {
++		t.Fatal("one registered device must never show a picker")
++	}
++}
++
++func TestMDNoPopupPossibleGivesAskInChatText(t *testing.T) {
++	h := newMDHub(t, twoNodes(t), func(_ *gateway.Options, mo *gateway.MultiDeviceOptions) { mo.Ask = nil })
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	c.init()
++	start := time.Now()
++	text, isErr := c.call("terminal_echo", nil)
++	if !isErr || !strings.Contains(text, "No popup can be shown on any computer.") || !strings.Contains(text, "LAPTOP-A, LAPTOP-B") {
++		t.Fatalf("got %q", text)
++	}
++	if time.Since(start) > time.Second {
++		t.Fatal("with no popup possible the answer must come at once")
++	}
++	// The user answered in the chat: devices_use binds without a popup.
++	if text, isErr := c.call("devices_use", map[string]any{"device": "Laptop A"}); isErr || !strings.Contains(text, "now runs its tools on LAPTOP-A") {
++		t.Fatalf("devices_use: %q", text)
++	}
++	if text, _ := c.call("terminal_echo", nil); !strings.Contains(text, "Ran on LAPTOP-A") {
++		t.Fatalf("got %q", text)
++	}
++}
++
++func TestMDNotAllowedDeviceNeedsDevicesAdd(t *testing.T) {
++	h := newMDHub(t, twoNodes(t), nil)
++	h.ask.answers["laptop-a"] = after(10*time.Millisecond, gateway.AnswerAccept)
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	c.init()
++	c.call("terminal_echo", nil) // picker: A
++	text, isErr := c.call("terminal_echo", map[string]any{"device": "laptop-b"})
++	if !isErr || !strings.Contains(text, "LAPTOP-B is not allowed in this chat") || !strings.Contains(text, "devices_add") {
++		t.Fatalf("got %q", text)
++	}
++	if got := calls(h); got != "a=1 b=0" {
++		t.Fatalf("calls %s", got)
++	}
++	// devices_add shows a popup on B; Accept adds it, A stays current.
++	h.ask.answers["laptop-b"] = after(10*time.Millisecond, gateway.AnswerAccept)
++	if text, isErr := c.call("devices_add", map[string]any{"device": "laptop-b"}); isErr || !strings.Contains(text, "allowed LAPTOP-B") {
++		t.Fatalf("devices_add: %q", text)
++	}
++	if text, _ := c.call("terminal_echo", nil); !strings.Contains(text, "Ran on LAPTOP-A. Allowed in this chat: LAPTOP-A, LAPTOP-B.") {
++		t.Fatalf("got %q", text)
++	}
++	if text, _ := c.call("terminal_echo", map[string]any{"device": "LAPTOP-B"}); !strings.Contains(text, "Ran on LAPTOP-B") {
++		t.Fatalf("got %q", text)
++	}
++	list, _ := c.call("devices_list", nil)
++	for _, want := range []string{"LAPTOP-A (id laptop-a): online. CURRENT computer of this chat", "LAPTOP-B (id laptop-b): online. Allowed in this chat", "Tools run on LAPTOP-A unless you pass device"} {
++		if !strings.Contains(list, want) {
++			t.Fatalf("devices_list missing %q:\n%s", want, list)
++		}
++	}
++	c.call("devices_remove", map[string]any{"device": "laptop-a"})
++	if text, _ := c.call("terminal_echo", nil); !strings.Contains(text, "Ran on LAPTOP-B") {
++		t.Fatalf("after removing A the only allowed device is B: %q", text)
++	}
++	if got := calls(h); got != "a=2 b=2" {
++		t.Fatalf("calls %s", got)
++	}
++}
++
++func TestMDStickyDefaultAndExpiry(t *testing.T) {
++	h := newMDHub(t, twoNodes(t), func(_ *gateway.Options, mo *gateway.MultiDeviceOptions) { mo.StickyTTL = 500 * time.Millisecond })
++	h.ask.answers["laptop-b"] = after(10*time.Millisecond, gateway.AnswerAccept)
++	waitOnline(t, h)
++	c1 := h.client(t, "/mcp")
++	c1.init()
++	c1.call("terminal_echo", nil) // picker: B
++	asked := h.ask.count()
++	c2 := h.client(t, "/mcp")
++	c2.init()
++	text, _ := c2.call("terminal_echo", nil)
++	if !strings.Contains(text, "Ran on LAPTOP-B (the computer this sign-in used last") {
++		t.Fatalf("sticky default not used: %q", text)
++	}
++	if h.ask.count() != asked {
++		t.Fatal("sticky default must not pop up")
++	}
++	// Another sign-in gets no sticky default.
++	other := h.client(t, "/mcp")
++	other.user = "someone-else"
++	other.init()
++	other.call("terminal_echo", nil)
++	if h.ask.count() == asked {
++		t.Fatal("a different sign-in must be asked")
++	}
++	asked = h.ask.count()
++	time.Sleep(600 * time.Millisecond) // sticky expired
++	c3 := h.client(t, "/mcp")
++	c3.init()
++	c3.call("terminal_echo", nil)
++	if h.ask.count() == asked {
++		t.Fatal("expired sticky must ask again")
++	}
++}
++
++func TestMDStickyReasksWhenAnotherDeviceIsMoreActive(t *testing.T) {
++	h := newMDHub(t, twoNodes(t), nil)
++	h.ask.answers["laptop-b"] = after(10*time.Millisecond, gateway.AnswerAccept)
++	h.ask.answers["laptop-a"] = after(50*time.Millisecond, gateway.AnswerAccept)
++	waitOnline(t, h)
++	c1 := h.client(t, "/mcp")
++	c1.init()
++	c1.call("terminal_echo", nil) // B
++	h.gw.DeviceReport("laptop-a", gateway.Report{Kind: "hint", Score: 0.9, Signals: []string{"ai-connection-busy"}})
++	asked := h.ask.count()
++	c2 := h.client(t, "/mcp")
++	c2.init()
++	c2.call("terminal_echo", nil)
++	if h.ask.count() == asked {
++		t.Fatal("sticky B but A clearly more active: must re-ask with the popup")
++	}
++}
++
++func TestMDWatchdogClearWinnerAndTie(t *testing.T) {
++	h := newMDHub(t, twoNodes(t), nil)
++	h.ask.answers["laptop-a"] = after(10*time.Millisecond, gateway.AnswerAccept)
++	waitOnline(t, h)
++	h.gw.DeviceReport("laptop-b", gateway.Report{Kind: "hint", Score: 0.95})
++	h.gw.DeviceReport("laptop-a", gateway.Report{Kind: "hint", Score: 0.1})
++	c := h.client(t, "/mcp")
++	c.user = "w1"
++	c.init()
++	text, _ := c.call("terminal_echo", nil)
++	if !strings.Contains(text, "Ran on LAPTOP-B (it looked like your active computer") || h.ask.count() != 0 {
++		t.Fatalf("clear winner: %q asked=%d", text, h.ask.count())
++	}
++	// Two plausible devices: the watchdog never decides, the popup does.
++	h.gw.DeviceReport("laptop-a", gateway.Report{Kind: "hint", Score: 0.5})
++	c2 := h.client(t, "/mcp")
++	c2.user = "w2"
++	c2.init()
++	text, _ = c2.call("terminal_echo", nil)
++	if h.ask.count() == 0 || !strings.Contains(text, "Ran on LAPTOP-A (chosen on the popup there)") {
++		t.Fatalf("tie must use the popup: %q", text)
++	}
++}
++
++func TestMDHintPayloadIsValidated(t *testing.T) {
++	h := newMDHub(t, twoNodes(t), nil)
++	if _, ok := h.gw.DeviceReport("laptop-a", gateway.Report{Kind: "hint", Score: 3}); ok {
++		t.Fatal("score > 1 accepted")
++	}
++	if _, ok := h.gw.DeviceReport("nobody", gateway.Report{Kind: "hint", Score: 0.5}); ok {
++		t.Fatal("unknown device accepted")
++	}
++	h.gw.DeviceReport("laptop-a", gateway.Report{Kind: "hint", Score: 0.5, Signals: []string{"ok-signal", "https://claude.ai/chat/secret", strings.Repeat("x", 80)}})
++	c := h.client(t, "/mcp")
++	c.init()
++	if st, _ := c.call("gateway_status", nil); strings.Contains(st, "secret") {
++		t.Fatal("a URL-like signal must be dropped")
++	}
++}
++
++var codeRe = regexp.MustCompile(`Session code ([0-9]{6})`)
++
++func TestMDWhoamiHandshake(t *testing.T) {
++	h := newMDHub(t, twoNodes(t), func(_ *gateway.Options, mo *gateway.MultiDeviceOptions) {
++		mo.Ask = nil
++		mo.CodeTTL = 400 * time.Millisecond
++	})
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	c.init()
++	text, _ := c.call("terminal_echo", nil)
++	m := codeRe.FindStringSubmatch(text)
++	if m == nil {
++		t.Fatalf("no session code in %q", text)
++	}
++	code := m[1]
++	other := h.client(t, "/mcp")
++	other.user = "other"
++	other.init()
++	otherText, _ := other.call("terminal_echo", nil)
++
++	if msg, ok := h.gw.DeviceReport("laptop-b", gateway.Report{Kind: "whoami", Code: "000000"}); ok || !strings.Contains(msg, "not valid") {
++		t.Fatalf("wrong code accepted: %q", msg)
++	}
++	if msg, ok := h.gw.DeviceReport("laptop-b", gateway.Report{Kind: "whoami", Code: code}); !ok || !strings.Contains(msg, "LAPTOP-B") {
++		t.Fatalf("good code refused: %q", msg)
++	}
++	if text, _ := c.call("terminal_echo", nil); !strings.Contains(text, "Ran on LAPTOP-B (reported by device_whoami on that computer)") {
++		t.Fatalf("got %q", text)
++	}
++	// Single use: a replay is refused.
++	if _, ok := h.gw.DeviceReport("laptop-a", gateway.Report{Kind: "whoami", Code: code}); ok {
++		t.Fatal("replayed code accepted")
++	}
++	// The code bound only its own session: the other chat still has none.
++	if text, isErr := other.call("terminal_echo", nil); !isErr || !strings.Contains(text, "No device chosen yet") {
++		t.Fatalf("other session must be unaffected: %q", text)
++	}
++	// Expiry.
++	om := codeRe.FindStringSubmatch(otherText)
++	time.Sleep(500 * time.Millisecond)
++	fresh, _ := other.call("terminal_echo", nil)
++	fm := codeRe.FindStringSubmatch(fresh)
++	time.Sleep(500 * time.Millisecond)
++	if _, ok := h.gw.DeviceReport("laptop-a", gateway.Report{Kind: "whoami", Code: fm[1]}); ok {
++		t.Fatal("expired code accepted")
++	}
++	for _, cd := range []string{code, om[1], fm[1]} {
++		if strings.Contains(h.logs.String(), cd) {
++			t.Fatalf("a session code appears in the log")
++		}
++	}
++	if got := calls(h); got != "a=0 b=1" {
++		t.Fatalf("calls %s", got)
++	}
++}
++
++func TestMDWhoamiEndsAPopupWait(t *testing.T) {
++	h := newMDHub(t, twoNodes(t), func(_ *gateway.Options, mo *gateway.MultiDeviceOptions) {
++		mo.FirstCall = "code"
++		mo.PickerTimeout = 5 * time.Second
++	})
++	block := func(ctx context.Context) gateway.AskAnswer { <-ctx.Done(); return gateway.AnswerTimeout }
++	h.ask.answers["laptop-a"], h.ask.answers["laptop-b"] = block, block
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	c.init()
++	start := time.Now()
++	text, _ := c.call("terminal_echo", nil)
++	if time.Since(start) > time.Second || !strings.Contains(text, `A popup "Use THIS computer?" is showing on LAPTOP-A, LAPTOP-B`) {
++		t.Fatalf("code mode must answer at once: %q", text)
++	}
++	code := codeRe.FindStringSubmatch(text)[1]
++	if _, ok := h.gw.DeviceReport("laptop-a", gateway.Report{Kind: "whoami", Code: code}); !ok {
++		t.Fatal("code refused")
++	}
++	if text, _ := c.call("terminal_echo", nil); !strings.Contains(text, "Ran on LAPTOP-A") {
++		t.Fatalf("got %q", text)
++	}
++}
++
++func TestMDOfflineDeviceAnswer(t *testing.T) {
++	nodes := twoNodes(t)
++	h := newMDHub(t, nodes, nil)
++	waitOnline(t, h)
++	c := h.client(t, "/mcp/d/laptop-a")
++	c.init()
++	c.call("terminal_echo", nil)
++	nodes[0].offline.Store(true)
++	waitFor(t, "A offline", func() bool {
++		for _, st := range h.gw.Snapshot() {
++			if st.Name == "laptop-a" {
++				return st.State == gateway.StateDown
++			}
++		}
++		return false
++	})
++	text, isErr := c.call("terminal_echo", nil)
++	if !isErr || !strings.Contains(text, "Device LAPTOP-A is offline (last seen") || !strings.Contains(text, "Ran on LAPTOP-A") {
++		t.Fatalf("got %q", text)
++	}
++	if got := calls(h); got != "a=1 b=0" {
++		t.Fatalf("never fall back to another device: %s", got)
++	}
++	// A picker never offers an offline device: only B is asked.
++	h.ask.answers["laptop-b"] = after(10*time.Millisecond, gateway.AnswerAccept)
++	h.ask.answers["laptop-a"] = after(10*time.Millisecond, gateway.AnswerAccept)
++	p := h.client(t, "/mcp")
++	p.user = "p"
++	p.init()
++	p.call("terminal_echo", nil)
++	h.ask.mu.Lock()
++	asked := strings.Join(h.ask.asked, ",")
++	h.ask.mu.Unlock()
++	if asked != "pick:laptop-b" {
++		t.Fatalf("offline device was asked: %s", asked)
++	}
++}
++
++func TestMDHubRestartKeepsScopes(t *testing.T) {
++	nodes := twoNodes(t)
++	dir := t.TempDir()
++	files := func(_ *gateway.Options, mo *gateway.MultiDeviceOptions) {
++		mo.ScopeFile, mo.StickyFile = filepath.Join(dir, "scopes.json"), filepath.Join(dir, "sticky.json")
++		mo.StickyTTL = -1 // prove it is the scope, not the sticky default
++	}
++	h := newMDHub(t, nodes, files)
++	h.ask.answers["laptop-b"] = after(10*time.Millisecond, gateway.AnswerAccept)
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	c.init()
++	c.call("terminal_echo", nil) // picker: B
++	sid := c.sid
++	if b, _ := os.ReadFile(filepath.Join(dir, "scopes.json")); strings.Contains(string(b), sid) {
++		t.Fatal("the scope file must not contain the session id")
++	}
++	if st, _ := os.Stat(filepath.Join(dir, "scopes.json")); st.Mode().Perm() != 0o600 {
++		t.Fatalf("scope file mode %v", st.Mode().Perm())
++	}
++	h.front.Close()
++	h.gw.Close()
++
++	h2 := newMDHub(t, nodes, files) // the "restarted" hub, same files, nobody to click
++	waitOnline(t, h2)
++	c.url = h2.front.URL + "/mcp"
++	text, isErr := c.call("terminal_echo", nil)
++	if isErr || !strings.Contains(text, "Ran on LAPTOP-B") || c.sid != sid {
++		t.Fatalf("scope lost across restart: %q (sid kept=%v)", text, c.sid == sid)
++	}
++	if h2.ask.count() != 0 {
++		t.Fatal("a resumed chat must not be asked again")
++	}
++	// Another sign-in cannot take over the session id.
++	thief := &mdClient{t: t, url: h2.front.URL + "/mcp", sid: sid, user: "thief", header: map[string]string{}}
++	if _, code := thief.post(`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"terminal_echo","arguments":{}}}`); code != http.StatusNotFound {
++		t.Fatalf("another identity resumed the session: HTTP %d", code)
++	}
++}
++
++func TestMDCorruptScopeFileIsQuarantined(t *testing.T) {
++	dir := t.TempDir()
++	p := filepath.Join(dir, "scopes.json")
++	if err := os.WriteFile(p, []byte(`{"version":1,"scopes":{tor`), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	h := newMDHub(t, twoNodes(t), func(_ *gateway.Options, mo *gateway.MultiDeviceOptions) { mo.ScopeFile = p })
++	matches, _ := filepath.Glob(p + ".corrupt-*")
++	if len(matches) != 1 {
++		t.Fatalf("corrupt file not set aside: %v", matches)
++	}
++	waitOnline(t, h)
++	c := h.client(t, "/mcp/d/laptop-a")
++	c.init()
++	if text, isErr := c.call("terminal_echo", nil); isErr || !strings.Contains(text, "Ran on LAPTOP-A") {
++		t.Fatalf("gateway must keep working: %q", text)
++	}
++	if b, err := os.ReadFile(p); err != nil || !json.Valid(b) {
++		t.Fatal("a fresh scope file was not written")
++	}
++}
++
++func TestMDKilledDeviceDoesNotFreezeOtherChats(t *testing.T) {
++	nodes := twoNodes(t)
++	h := newMDHub(t, nodes, nil)
++	waitOnline(t, h)
++	a := h.client(t, "/mcp/d/laptop-a")
++	a.init()
++	b := h.client(t, "/mcp/d/laptop-b")
++	b.init()
++	done := make(chan string, 1)
++	go func() {
++		text, _ := a.call("terminal_slow", map[string]any{"ms": 3000})
++		done <- text
++	}()
++	time.Sleep(200 * time.Millisecond)
++	nodes[0].srv.CloseClientConnections()
++	nodes[0].offline.Store(true)
++	start := time.Now()
++	for i := 0; i < 3; i++ {
++		if text, isErr := b.call("terminal_echo", nil); isErr || !strings.Contains(text, "Ran on LAPTOP-B") {
++			t.Fatalf("B chat broken while A died: %q", text)
++		}
++	}
++	if time.Since(start) > 2*time.Second {
++		t.Fatal("B's calls were slowed by A dying")
++	}
++	select {
++	case text := <-done:
++		if !strings.Contains(text, "LAPTOP-A") {
++			t.Fatalf("A's call should fail with a sentence naming A: %q", text)
++		}
++	case <-time.After(10 * time.Second):
++		t.Fatal("A's interrupted call never returned")
++	}
++}
++
++func TestMDConcurrentSessionsDoNotInterfere(t *testing.T) {
++	h := newMDHub(t, twoNodes(t), nil)
++	waitOnline(t, h)
++	var wg sync.WaitGroup
++	errs := make(chan string, 40)
++	for i := 0; i < 4; i++ {
++		for _, dev := range []string{"laptop-a", "laptop-b"} {
++			wg.Add(1)
++			go func(dev string) {
++				defer wg.Done()
++				c := h.client(t, "/mcp/d/"+dev)
++				c.init()
++				for j := 0; j < 5; j++ {
++					if text, isErr := c.call("terminal_echo", nil); isErr || !strings.Contains(text, "Ran on "+strings.ToUpper(dev)) {
++						errs <- text
++					}
++				}
++			}(dev)
++		}
++	}
++	wg.Wait()
++	close(errs)
++	for e := range errs {
++		t.Fatalf("cross-talk: %q", e)
++	}
++	if got := calls(h); got != "a=20 b=20" {
++		t.Fatalf("calls %s", got)
++	}
++}
++
++func TestMDFooterOff(t *testing.T) {
++	h := newMDHub(t, twoNodes(t), func(_ *gateway.Options, mo *gateway.MultiDeviceOptions) { mo.Footer = false })
++	waitOnline(t, h)
++	c := h.client(t, "/mcp/d/laptop-a")
++	c.init()
++	if text, _ := c.call("terminal_echo", nil); strings.Contains(text, "Ran on") {
++		t.Fatalf("footer must be off: %q", text)
++	}
++}
++
++func TestMDUnknownToolAndUnknownDevice(t *testing.T) {
++	h := newMDHub(t, twoNodes(t), nil)
++	waitOnline(t, h)
++	c := h.client(t, "/mcp/d/laptop-a")
++	c.init()
++	if text, isErr := c.call("terminal_echo", map[string]any{"device": "the-moon"}); !isErr || !strings.Contains(text, `there is no computer called "the-moon"`) {
++		t.Fatalf("got %q", text)
++	}
++	if text, isErr := c.call("terminal_nope", nil); !isErr || (!strings.Contains(text, "no tool called") && !strings.Contains(text, "not advertised")) {
++		t.Fatalf("got %q", text)
++	}
++	if got := calls(h); got != "a=0 b=0" {
++		t.Fatalf("calls %s", got)
++	}
++}
++
++// An untrusted chat (session gate pending) can neither see device names nor
++// raise "use this computer?" popups: the gate comes first.
++func TestMDSessionGateComesBeforeDevicePopups(t *testing.T) {
++	h := newMDHub(t, twoNodes(t), func(o *gateway.Options, _ *gateway.MultiDeviceOptions) {
++		o.Pipeline = checks.Assemble(config.Policy{SessionApproval: true}, inspect.Hooks{}, audit.Discard, false)
++	})
++	h.ask.answers["laptop-a"] = after(10*time.Millisecond, gateway.AnswerAccept)
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	c.post(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"t","version":"0"},"capabilities":{}}}`)
++	m, _ := c.post(`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"terminal_echo","arguments":{}}}`)
++	b, _ := json.Marshal(m)
++	if h.ask.count() != 0 || strings.Contains(string(b), "LAPTOP") {
++		t.Fatalf("gate must come first: asked=%d %s", h.ask.count(), b)
++	}
++}
++
++func TestMDTraceWritesOnlyAllowedFields(t *testing.T) {
++	dir := t.TempDir()
++	h := newMDHub(t, twoNodes(t), func(o *gateway.Options, _ *gateway.MultiDeviceOptions) { o.Trace = gateway.TraceOptions{Dir: dir} })
++	waitOnline(t, h)
++	c := h.client(t, "/mcp/d/laptop-a")
++	c.header["Authorization"] = "Bearer super-secret-token"
++	c.header["Cookie"] = "session=cookie-secret"
++	c.header["User-Agent"] = "test-agent/1"
++	c.init()
++	c.call("terminal_echo", nil)
++	if _, err := os.Stat(filepath.Join(dir, gateway.TraceFile)); err == nil {
++		t.Fatal("trace written while off")
++	}
++	_ = os.WriteFile(filepath.Join(dir, gateway.TraceFlag), []byte(time.Now().Add(time.Hour).Format(time.RFC3339)), 0o600)
++	time.Sleep(2100 * time.Millisecond) // flag re-read every 2 s
++	c2 := h.client(t, "/mcp/d/laptop-a")
++	c2.header["Authorization"] = "Bearer super-secret-token"
++	c2.header["Cookie"] = "session=cookie-secret"
++	c2.header["User-Agent"] = "test-agent/1"
++	c2.init()
++	c2.call("terminal_echo", nil)
++	b, err := os.ReadFile(filepath.Join(dir, gateway.TraceFile))
++	if err != nil {
++		t.Fatal(err)
++	}
++	s := string(b)
++	for _, bad := range []string{"super-secret-token", "cookie-secret", c2.sid} {
++		if strings.Contains(s, bad) {
++			t.Fatalf("trace leaks %q", bad)
++		}
++	}
++	for _, want := range []string{`"method":"initialize"`, `"client":"t/0"`, `"Authorization"`, `"User-Agent":"test-agent/1"`, `"decision":"ran:laptop-a"`, `"new_session":"`} {
++		if !strings.Contains(s, want) {
++			t.Fatalf("trace missing %s:\n%s", want, s)
++		}
++	}
++	if st, _ := os.Stat(filepath.Join(dir, gateway.TraceFile)); st.Mode().Perm() != 0o600 {
++		t.Fatalf("trace mode %v", st.Mode().Perm())
++	}
++}
++
++// With multi-device off a scoped URL does not exist and names stay prefixed.
++func TestMDOffIsUnchanged(t *testing.T) {
++	h := newMDHub(t, twoNodes(t), func(o *gateway.Options, _ *gateway.MultiDeviceOptions) { o.MultiDevice = nil })
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	c.init()
++	var names []string
++	for _, tl := range c.list() {
++		names = append(names, tl["name"].(string))
++	}
++	if !contains(names, "laptop-a_terminal_echo") || contains(names, "devices_list") || contains(names, "terminal_echo") {
++		t.Fatalf("names changed with multi-device off: %v", names)
++	}
++	text, _ := c.call("laptop-a_terminal_echo", nil)
++	if strings.Contains(text, "Ran on") {
++		t.Fatal("no footer with multi-device off")
++	}
++	if _, code := h.client(t, "/mcp/d/laptop-a").post(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`); code != http.StatusNotFound {
++		t.Fatalf("scoped URL must not exist with multi-device off: %d", code)
 +	}
 +}
 diff --git a/gateway/resilience_test.go b/gateway/resilience_test.go
@@ -6730,6 +10581,215 @@ index 0000000..f6072c9
 +		t.Fatalf("got %v", tools)
 +	}
 +}
+diff --git a/gateway/trace.go b/gateway/trace.go
+new file mode 100644
+index 0000000..2e3b9f5
+--- /dev/null
++++ b/gateway/trace.go
+@@ -0,0 +1,203 @@
++package gateway
++
++// Local patch: debug session trace (`mcp-gateway debug trace on|off|show`).
++//
++// Off unless <dir>/trace-on holds an expiry time in the future (the CLI
++// writes now+24h). Then every MCP request appends one JSON line to
++// <dir>/session-trace.jsonl (mode 600, size-capped, rotated once to .1):
++// time, a 6-character hash prefix of the session id (never the id), a hash
++// prefix of the sign-in, the JSON-RPC method, initialize clientInfo and
++// protocol version, the NAMES of the request headers, the values of only
++// User-Agent and X-Device, and the device decision. Never Authorization,
++// cookies or any other value. When the flag has expired and the trace is
++// older than 24 hours, the trace files are deleted.
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"log/slog"
++	"net/http"
++	"os"
++	"path/filepath"
++	"sort"
++	"strings"
++	"sync"
++	"time"
++)
++
++// TraceOptions configures the debug trace. Empty Dir = no trace possible.
++type TraceOptions struct {
++	Dir      string
++	MaxBytes int64 // default 5 MiB
++}
++
++// TraceFile / TraceFlag are the file names inside TraceOptions.Dir.
++const (
++	TraceFile = "session-trace.jsonl"
++	TraceFlag = "trace-on"
++)
++
++var traceValueHeaders = map[string]bool{"User-Agent": true, "X-Device": true}
++
++type tracer struct {
++	opts TraceOptions
++	log  *slog.Logger
++
++	mu        sync.Mutex
++	checked   time.Time
++	on        bool
++	lastPrune time.Time
++}
++
++func newTracer(o TraceOptions, log *slog.Logger) *tracer {
++	if o.MaxBytes <= 0 {
++		o.MaxBytes = 5 << 20
++	}
++	return &tracer{opts: o, log: log}
++}
++
++// enabled re-reads the flag file at most every 2 seconds.
++func (t *tracer) enabled() bool {
++	if t == nil || t.opts.Dir == "" {
++		return false
++	}
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	now := time.Now()
++	if now.Sub(t.checked) < 2*time.Second {
++		return t.on
++	}
++	t.checked = now
++	t.on = false
++	b, err := os.ReadFile(filepath.Join(t.opts.Dir, TraceFlag))
++	if err == nil {
++		if until, perr := time.Parse(time.RFC3339, strings.TrimSpace(string(b))); perr == nil && now.Before(until) {
++			t.on = true
++		}
++	}
++	if !t.on && now.Sub(t.lastPrune) > time.Hour {
++		t.lastPrune = now
++		t.pruneLocked(now)
++	}
++	return t.on
++}
++
++// pruneLocked deletes trace files older than 24h once tracing is off.
++func (t *tracer) pruneLocked(now time.Time) {
++	for _, f := range []string{TraceFile, TraceFile + ".1"} {
++		p := filepath.Join(t.opts.Dir, f)
++		if st, err := os.Stat(p); err == nil && now.Sub(st.ModTime()) > 24*time.Hour {
++			_ = os.Remove(p)
++		}
++	}
++}
++
++// TraceRecord is one trace line.
++type TraceRecord struct {
++	Time       string            `json:"t"`
++	HTTP       string            `json:"http"`
++	Path       string            `json:"path"`
++	Status     int               `json:"status"`
++	Session    string            `json:"session,omitempty"`     // hash prefix of the request's Mcp-Session-Id
++	NewSession string            `json:"new_session,omitempty"` // hash prefix of the id handed out by initialize
++	Who        string            `json:"who,omitempty"`         // hash prefix of the sign-in
++	Method     string            `json:"method,omitempty"`
++	Client     string            `json:"client,omitempty"` // initialize clientInfo "name/version"
++	Proto      string            `json:"proto,omitempty"`
++	Headers    []string          `json:"headers"`
++	Values     map[string]string `json:"values,omitempty"`
++	Decision   string            `json:"decision,omitempty"`
++}
++
++func hashPrefix(s string) string {
++	if s == "" {
++		return ""
++	}
++	sum := sha256.Sum256([]byte(s))
++	return hex.EncodeToString(sum[:])[:6]
++}
++
++type traceKey struct{}
++
++func traceFrom(ctx context.Context) *TraceRecord {
++	r, _ := ctx.Value(traceKey{}).(*TraceRecord)
++	return r
++}
++
++// traceDecision notes the device decision of the current request.
++func traceDecision(ctx context.Context, d string) {
++	if r := traceFrom(ctx); r != nil && d != "" {
++		r.Decision = d
++	}
++}
++
++func (t *tracer) begin(r *http.Request) *TraceRecord {
++	rec := &TraceRecord{HTTP: r.Method, Path: r.URL.Path, Session: hashPrefix(r.Header.Get(sessionHeader))}
++	for k := range r.Header {
++		rec.Headers = append(rec.Headers, k)
++		if traceValueHeaders[k] {
++			if rec.Values == nil {
++				rec.Values = map[string]string{}
++			}
++			rec.Values[k] = trimFor(r.Header.Get(k), 160)
++		}
++	}
++	sort.Strings(rec.Headers)
++	return rec
++}
++
++func (t *tracer) write(rec *TraceRecord) {
++	rec.Time = time.Now().UTC().Format(time.RFC3339Nano)
++	b, err := json.Marshal(rec)
++	if err != nil {
++		return
++	}
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	if err := os.MkdirAll(t.opts.Dir, 0o700); err != nil {
++		return
++	}
++	p := filepath.Join(t.opts.Dir, TraceFile)
++	if st, err := os.Stat(p); err == nil && st.Size()+int64(len(b)) > t.opts.MaxBytes {
++		_ = os.Rename(p, p+".1")
++	}
++	f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
++	if err != nil {
++		t.log.Warn("trace: cannot write", "file", p, "err", err)
++		return
++	}
++	_ = f.Chmod(0o600)
++	_, _ = f.Write(append(b, '\n'))
++	_ = f.Close()
++}
++
++// statusRecorder captures the HTTP status for the trace.
++type statusRecorder struct {
++	http.ResponseWriter
++	status int
++}
++
++func (s *statusRecorder) WriteHeader(code int) {
++	if s.status == 0 {
++		s.status = code
++	}
++	s.ResponseWriter.WriteHeader(code)
++}
++
++func (s *statusRecorder) Write(b []byte) (int, error) {
++	if s.status == 0 {
++		s.status = http.StatusOK
++	}
++	return s.ResponseWriter.Write(b)
++}
++
++func (s *statusRecorder) Flush() {
++	if f, ok := s.ResponseWriter.(http.Flusher); ok {
++		f.Flush()
++	}
++}
++
++// TraceOn reports whether the debug trace is currently writing.
++func (g *Gateway) TraceOn() bool { return g.tr.enabled() }
 diff --git a/internal/atomicfile/atomicfile.go b/internal/atomicfile/atomicfile.go
 new file mode 100644
 index 0000000..7050b1c
