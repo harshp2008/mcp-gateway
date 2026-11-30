@@ -205,6 +205,8 @@ install_dcg() {
 install_files() {
   install -m 755 "$REPO_DIR/bin/mcp-gateway" "$HOME_DIR/bin/mcp-gateway"
   install -m 644 "$REPO_DIR/gateway/approver.py" "$HOME_DIR/approver.py"
+  install -m 644 "$REPO_DIR/gateway/devwatch.py" "$HOME_DIR/devwatch.py"
+  if [ -f "$REPO_DIR/gateway/devwatch_proxy.py" ]; then install -m 644 "$REPO_DIR/gateway/devwatch_proxy.py" "$HOME_DIR/devwatch_proxy.py"; fi
   mkdir -p "$HOME_DIR/app/tests" "$HOME_DIR/app/extension"
   cp -r "$REPO_DIR/tests/." "$HOME_DIR/app/tests/"
   cp -r "$REPO_DIR/extension/." "$HOME_DIR/app/extension/"

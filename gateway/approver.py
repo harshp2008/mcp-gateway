@@ -1,9 +1,18 @@
 #!/usr/bin/env python3
-"""Local approval popup for mcpproxy: polls /approvals/, asks via zenity, approves/rejects."""
-import datetime, json, os, subprocess, sys, threading, time, urllib.request
+"""Local approval popup for mcpproxy: polls /approvals/, asks the owner, approves/rejects.
+
+Every popup names this computer (title and text), so you can never approve the wrong machine by accident.
+Popups: client access (session gate), new OAuth app, a tool call needing approval, and (multi-device)
+"A new chat wants to use a device. Use THIS computer?" / "Allow THIS computer too?".
+A popup whose question is gone (another computer answered first, or the chat stopped waiting) closes by
+itself; a click that arrives too late changes nothing and says so.
+Linux: zenity. Windows: a PowerShell window (written but NOT tested on a real Windows machine).
+"""
+import datetime, json, os, shutil, subprocess, sys, threading, time, urllib.error, urllib.request
 
 HOME_DIR = os.environ.get("MCPGW_HOME", os.path.expanduser("~/.mcp-gateway"))
 BASE = os.environ.get("MCPGW_URL", "http://127.0.0.1:8765")
+IS_WINDOWS = sys.platform.startswith("win")
 seen = set()
 
 
@@ -14,7 +23,7 @@ def token():
     if t:
         return t
     try:
-        for line in open(HOME_DIR + "/gateway.env"):
+        for line in open(os.path.join(HOME_DIR, "gateway.env")):
             if line.startswith("MCPPROXY_APPROVAL_TOKEN="):
                 return line.split("=", 1)[1].strip().strip('"')
     except OSError:
@@ -23,6 +32,8 @@ def token():
 
 
 def can_show_popups():
+    if IS_WINDOWS:
+        return True     # the Scheduled Task runs in the logged-in user's desktop session
     return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
 
@@ -32,6 +43,19 @@ def api(method, path):
     with urllib.request.urlopen(req, timeout=10) as r:
         body = r.read()
         return json.loads(body) if body else None
+
+
+def this_computer():
+    """This machine's display name (MCP_LABEL from gateway.env), used when an item names none."""
+    lab = os.environ.get("MCP_LABEL")
+    if not lab:
+        try:
+            for line in open(os.path.join(HOME_DIR, "gateway.env")):
+                if line.startswith("MCP_LABEL="):
+                    lab = line.split("=", 1)[1].strip().strip('"')
+        except OSError:
+            pass
+    return (lab or "this computer").split(" (hostname")[0]
 
 
 def heartbeat():
@@ -58,7 +82,7 @@ def write_atomic(path, data):
 
 
 def trust_subject(subject):
-    path = HOME_DIR + "/trusted.json"
+    path = os.path.join(HOME_DIR, "trusted.json")
     try:
         d = json.load(open(path))
         if not isinstance(d, dict):
@@ -74,31 +98,126 @@ def trust_subject(subject):
     d[subject] = {"trusted_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")}
     write_atomic(path, json.dumps(d, indent=2))
 
-def ask_session(item):
+
+# ---------------------------------------------------------------- popups (one interface, one class per OS)
+class Popup:
+    """ask() shows a question and returns 'ok', 'extra', 'cancel', 'timeout' or 'gone' (closed because the
+    question disappeared). still_pending() is polled every second while the popup is open."""
+
+    def command(self, title, text, ok, cancel, extra, timeout):
+        raise NotImplementedError
+
+    def result(self, returncode, stdout, extra):
+        raise NotImplementedError
+
+    def ask(self, title, text, ok, cancel, extra=None, timeout=280, still_pending=None):
+        p = subprocess.Popen(self.command(title, text, ok, cancel, extra, timeout),
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        while p.poll() is None:
+            time.sleep(1)
+            if still_pending is not None and p.poll() is None and not still_pending():
+                p.terminate()
+                try:
+                    p.wait(5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                return "gone"
+        out = p.stdout.read() if p.stdout else ""
+        return self.result(p.returncode, out, extra)
+
+
+class ZenityPopup(Popup):
+    def command(self, title, text, ok, cancel, extra, timeout):
+        cmd = ["zenity", "--question", f"--title={title}", "--width=520", f"--ok-label={ok}",
+               f"--cancel-label={cancel}", f"--timeout={int(timeout)}", "--no-markup", f"--text={text}"]
+        if extra:
+            cmd.append(f"--extra-button={extra}")
+        return cmd
+
+    def result(self, rc, out, extra):
+        if rc == 0:
+            return "ok"
+        if extra and extra in (out or ""):
+            return "extra"
+        return "timeout" if rc == 5 else "cancel"
+
+
+# PowerShell: a small topmost window with up to three buttons and a countdown (WinForms, no modules needed).
+# The text arrives base64-encoded so no quoting in it can break the script. Written for Windows, NOT tested
+# on a real Windows machine.
+WIN_POPUP_PS = r"""
+param([string]$t64,[string]$b64,[string]$ok,[string]$cancel,[string]$extra,[int]$secs)
+Add-Type -AssemblyName System.Windows.Forms
+$enc=[System.Text.Encoding]::UTF8
+$f=New-Object System.Windows.Forms.Form
+$f.Text=$enc.GetString([Convert]::FromBase64String($t64)); $f.TopMost=$true; $f.Width=560; $f.Height=330
+$f.StartPosition='CenterScreen'; $f.FormBorderStyle='FixedDialog'; $f.MaximizeBox=$false
+$l=New-Object System.Windows.Forms.Label; $l.Text=$enc.GetString([Convert]::FromBase64String($b64))
+$l.SetBounds(15,15,515,220); $f.Controls.Add($l)
+$script:r='timeout'
+function Btn($txt,$val,$x){ $b=New-Object System.Windows.Forms.Button; $b.Text=$txt; $b.SetBounds($x,245,160,30)
+  $b.Add_Click({ $script:r=$val; $f.Close() }.GetNewClosure()); $f.Controls.Add($b) }
+Btn $ok 'ok' 15
+if($extra -ne ''){ Btn $extra 'extra' 185 }
+Btn $cancel 'cancel' 355
+$tm=New-Object System.Windows.Forms.Timer; $tm.Interval=[Math]::Max(1,$secs)*1000
+$tm.Add_Tick({ $script:r='timeout'; $f.Close() }); $tm.Start()
+[void]$f.ShowDialog(); Write-Output $script:r
+"""
+
+
+class WindowsPopup(Popup):
+    def command(self, title, text, ok, cancel, extra, timeout):
+        import base64
+        b = lambda s: base64.b64encode(s.encode("utf-8")).decode()
+        return ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+                "& {" + WIN_POPUP_PS + "}", b(title), b(text), ok, cancel, extra or "", str(int(timeout))]
+
+    def result(self, rc, out, extra):
+        word = (out or "").strip().splitlines()[-1:] or ["cancel"]
+        return word[0] if word[0] in ("ok", "extra", "cancel", "timeout") else "cancel"
+
+
+def popup():
+    return WindowsPopup() if IS_WINDOWS else ZenityPopup()
+
+
+def notify(title, text):
+    """A short desktop note (never blocks). Linux: notify-send. Elsewhere: the log only."""
+    print(f"note: {title}: {text}", flush=True)
+    if not IS_WINDOWS and shutil.which("notify-send"):
+        subprocess.run(["notify-send", "-a", "MCP gateway", title, text], capture_output=True)
+
+
+# ---------------------------------------------------------------- the questions
+def pending_check(iid):
+    def still():
+        try:
+            return any(x.get("id") == iid for x in (api("GET", "/approvals/") or []))
+        except Exception:
+            return True     # gateway briefly unreachable: keep the popup
+    return still
+
+
+def ask_session(item, dev, still):
     """returns 'trust' | 'once' | 'deny'"""
     client = (item.get("rule") or "").partition("|")[2] or "unknown client"
     subject = str(item.get("user"))
     can_trust = subject.startswith("client:")
-    text = (f"Allow this client to use the MCP gateway?\n\n"
+    text = (f"Allow this client to use the MCP gateway on {dev}?\n\n"
             f"Credential: {subject}\nClient says it is: {client}\n"
             f"Session: {str(item.get('session'))[:8]}\n\n"
             + ("'Trust this client' lets this credential in without asking again until you revoke it "
                "(mcp-gateway trust revoke). Dangerous terminal commands are blocked by dcg."
                if can_trust else "This shared token cannot be trusted permanently; allowing for 1 hour."))
-    cmd = ["zenity", "--question", "--title=MCP gateway: client access", "--width=500",
-           "--cancel-label=Deny", "--timeout=280", "--no-markup", f"--text={text}"]
     if can_trust:
-        cmd += ["--ok-label=Trust this client", "--extra-button=Allow 1 hour"]
-    else:
-        cmd += ["--ok-label=Allow 1 hour"]
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    if r.returncode == 0:
-        return "trust" if can_trust else "once"
-    if "Allow 1 hour" in r.stdout:
-        return "once"
-    return "deny"
+        r = popup().ask(f"{dev}: MCP gateway client access", text, "Trust this client", "Deny", "Allow 1 hour", 280, still)
+        return {"ok": "trust", "extra": "once"}.get(r, "deny")
+    r = popup().ask(f"{dev}: MCP gateway client access", text, "Allow 1 hour", "Deny", None, 280, still)
+    return "once" if r == "ok" else "deny"
 
-def ask_oauth(item):
+
+def ask_oauth(item, dev, still):
     a = item.get("args") or {}
     if a.get("client_id_host"):
         who = (f"App name (from its published identity at {a.get('client_id_host')}): {a.get('client_name') or '(none)'}\n"
@@ -111,49 +230,115 @@ def ask_oauth(item):
                  f"(mcp-gateway trust revoke {item.get('user')}). Any other account of the same app asks again.")
     else:
         scope = "Approving trusts this client until you revoke it (mcp-gateway trust revoke)."
-    text = ("A NEW app wants OAuth access to your MCP gateway (full access: terminal, figma...).\n\n"
+    text = (f"A NEW app wants OAuth access to the MCP gateway on {dev} (full access: terminal, figma...).\n\n"
             + who + f"Redirects to: {a.get('redirect_host')}\n\n"
             "Only approve if YOU just started connecting this app (e.g. Gemini). "
             + scope + " Dangerous terminal commands are blocked by dcg.")
-    r = subprocess.run(["zenity", "--question", "--title=MCP gateway: NEW OAuth client", "--width=520",
-                        "--ok-label=Approve & trust", "--cancel-label=Deny", "--timeout=280",
-                        "--no-markup", f"--text={text}"], capture_output=True)
-    return "trust" if r.returncode == 0 else "deny"
+    r = popup().ask(f"{dev}: MCP gateway NEW OAuth client", text, "Approve & trust", "Deny", None, 280, still)
+    return "trust" if r == "ok" else "deny"
 
-def ask(item):
-    if item.get("tool") == "oauth-consent":
-        return ask_oauth(item)
-    if str(item.get("rule", "")).startswith("session-gate"):
-        return ask_session(item)   # 'trust' | 'once' | 'deny'
+
+def ask_device(item, dev, still):
+    """Multi-device: 'Use THIS computer?' (pick) or 'Allow THIS computer too?' (add). True = accept."""
+    a = item.get("args") or {}
+    secs = int(a.get("timeout_s") or 60)
+    if item.get("tool") == "device-add":
+        frm = a.get("from") or "another computer"
+        text = (f"A chat that already uses {frm} wants to also run tools on THIS computer ({dev}).\n\n"
+                f"Allow {dev} in that chat?\n\n"
+                f"Click \"Allow {dev}\" only if you asked the AI to use {dev}. If you did not, click \"Not this one\": "
+                "nothing changes.")
+        r = popup().ask(f"{dev}: allow this computer too?", text, f"Allow {dev}", "Not this one", None, secs, still)
+    else:
+        text = ("A new chat wants to run tools on one of your computers.\n\n"
+                f"Use THIS computer ({dev}) for it?\n\n"
+                f"Click \"Use this computer\" only if you are chatting on {dev} right now. If you are on another "
+                "computer, click \"Not this one\" here (or answer the same question there). Nothing runs until one "
+                f"computer is chosen; this question closes by itself after {secs} seconds.")
+        r = popup().ask(f"{dev}: use THIS computer for a new chat?", text, "Use this computer", "Not this one", None, secs, still)
+    if r == "gone":
+        return "gone"
+    return r == "ok"
+
+
+def ask_tool(item, dev, still):
     args = json.dumps(item.get("args"), indent=2, ensure_ascii=False)
     if len(args) > 1500:
         args = args[:1500] + "\n…(truncated)"
-    text = f"Tool: {item.get('tool')}\nCaller: {item.get('user')}\n\nArguments:\n{args}"
-    r = subprocess.run(
-        ["zenity", "--question", "--title=MCP gateway approval", "--width=520",
-         "--ok-label=Approve", "--cancel-label=Deny", "--timeout=280",
-         "--no-markup", f"--text={text}"],
-        capture_output=True)
-    return r.returncode == 0   # 0 = Approve; 1 = Deny; 5 = timeout (-> deny)
+    text = f"{dev} wants to run: {item.get('tool')}\n\nComputer: {dev}\nCaller: {item.get('user')}\n\nArguments:\n{args}"
+    r = popup().ask(f"{dev} wants to run: {item.get('tool')}", text, "Approve", "Deny", None, 280, still)
+    return "gone" if r == "gone" else r == "ok"
 
-threading.Thread(target=heartbeat, daemon=True).start()
-while True:
-    if not can_show_popups() or not token():
-        # no desktop session (or no token yet): wait; the gateway refuses gated requests clearly meanwhile
-        time.sleep(3)
-        continue
+
+def ask(item):
+    dev = (item.get("device") or "").split(" (hostname")[0] or this_computer()
+    still = pending_check(item["id"])
+    tool = item.get("tool") or ""
+    if tool == "oauth-consent":
+        return ask_oauth(item, dev, still)
+    if tool in ("device-pick", "device-add"):
+        return ask_device(item, dev, still)
+    if str(item.get("rule", "")).startswith("session-gate"):
+        return ask_session(item, dev, still)   # 'trust' | 'once' | 'deny'
+    return ask_tool(item, dev, still)
+
+
+def answer(item, res):
+    iid = item["id"]
+    if res == "gone":
+        print(time.strftime("%F %T"), iid, item.get("tool") or item.get("rule"), "CLOSED (question gone)", flush=True)
+        return
+    ok = res in (True, "trust", "once")
     try:
-        for item in api("GET", "/approvals/") or []:
-            iid = item["id"]
-            if iid in seen:
-                continue
-            seen.add(iid)
-            res = ask(item)
-            if res == "trust":
-                trust_subject(str(item.get("user")))
-            ok = res in (True, "trust", "once")
-            api("POST", f"/approvals/{iid}/{'approve' if ok else 'reject'}")
-            print(time.strftime("%F %T"), iid, item.get("tool") or item.get("rule"), res if isinstance(res, str) else ("APPROVED" if ok else "DENIED"), flush=True)
-    except Exception as e:
-        print("err:", e, file=sys.stderr, flush=True)
-    time.sleep(1)
+        api("POST", f"/approvals/{iid}/{'approve' if ok else 'reject'}")
+    except urllib.error.HTTPError as e:
+        if e.code in (404, 409):
+            if ok and item.get("tool") in ("device-pick", "device-add"):
+                notify("Too late", "Another computer was already chosen for that chat, or it stopped waiting. Nothing ran here.")
+            print(time.strftime("%F %T"), iid, "answer arrived too late (already resolved); nothing changed", flush=True)
+            return
+        raise
+    if res == "trust":
+        trust_subject(str(item.get("user")))
+    print(time.strftime("%F %T"), iid, item.get("tool") or item.get("rule"), res if isinstance(res, str) else ("APPROVED" if ok else "DENIED"), flush=True)
+
+
+# ---------------------------------------------------------------- the activity hint (multi-device)
+def devwatch_runner():
+    """Keeps `mcp-gateway devwatch run` going (Linux, multi-device only). It exits by itself when there is
+    nothing to do (no hub, watchdog off); then it is retried every 10 minutes."""
+    cli = os.path.join(HOME_DIR, "bin", "mcp-gateway")
+    if IS_WINDOWS or os.environ.get("MCPGW_NO_DEVWATCH") or not os.path.exists(cli):
+        return
+    while True:
+        start = time.time()
+        try:
+            subprocess.run([sys.executable, "-I", cli, "devwatch", "run"], stdout=subprocess.DEVNULL,
+                           env=dict(os.environ, MCPGW_HOME=HOME_DIR))
+        except OSError as e:
+            print("devwatch:", e, file=sys.stderr, flush=True)
+        time.sleep(600 if time.time() - start < 30 else 60)
+
+
+def main():
+    threading.Thread(target=heartbeat, daemon=True).start()
+    threading.Thread(target=devwatch_runner, daemon=True).start()
+    while True:
+        if not can_show_popups() or not token():
+            # no desktop session (or no token yet): wait; the gateway refuses gated requests clearly meanwhile
+            time.sleep(3)
+            continue
+        try:
+            for item in api("GET", "/approvals/") or []:
+                iid = item["id"]
+                if iid in seen:
+                    continue
+                seen.add(iid)
+                answer(item, ask(item))
+        except Exception as e:
+            print("err:", e, file=sys.stderr, flush=True)
+        time.sleep(1)
+
+
+if __name__ == "__main__":
+    main()

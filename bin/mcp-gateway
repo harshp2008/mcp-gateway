@@ -198,7 +198,14 @@ def render(quiet=False):
         env["MCP_PUBLIC_URL"] = s["public_url"]
     else:
         env.pop("MCP_PUBLIC_URL", None)
-    if s.get("devices"):
+    if md_enabled(s):
+        env["MCP_INSTRUCTIONS"] = (
+            f"This is a hub ({name.upper()}) that fronts several computers: {', '.join(md_labels(s))}. "
+            "Every tool has ONE name and an optional `device` argument. A chat uses one computer unless the user "
+            "asks for another: never guess the computer. If a tool result says no computer is chosen yet, ask the "
+            "user which one (or call device_whoami if you have it). Every result ends with \"Ran on <computer>\". "
+            "Call devices_list to see the computers and which one this chat uses.")
+    elif s.get("devices"):
         env["MCP_INSTRUCTIONS"] = (
             f"This is a hub ({name.upper()}) that fronts several computers. Every tool name starts with the device it "
             "runs on and its description says [RUNS ON: <device>]. Use only the tools of the computer the user asked "
@@ -256,6 +263,8 @@ def render(quiet=False):
               f"  clients_file: {HOME}/oauth-clients.json", f"  refresh_file: {HOME}/oauth-refresh.json",
               "  access_token_ttl: 12h"]
         y += auth_extra_yaml(s)
+    y += multidevice_yaml(s, name)
+    y += ["", "trace:", f"  dir: {HOME}/debug"]
     if has_role(s, "hub"):
         y += ["", "pairing:", f"  codes_dir: {PAIR_CODES}", f"  results_dir: {PAIR_RESULTS}",
               f"  hub_name: {q(name)}",
@@ -263,6 +272,79 @@ def render(quiet=False):
     write_env(env)
     write_atomic(CFG, "\n".join(y) + "\n")
     return s
+
+
+# ---------------------------------------------------------------- multi-device settings
+# settings.json "multidevice": {...}. Every key is optional; these are the defaults.
+MD_DEFAULTS = {
+    "enabled": "auto",        # "auto" = on when 2+ devices are paired to this hub; true / false to force
+    "footer": True,           # "Ran on <computer>. Allowed in this chat: ..." under every result
+    "picker_seconds": 60,     # how long the "Use THIS computer?" popups wait (no answer = nothing runs)
+    "first_call": "popup",    # "popup": hold the first call while the popups are open; "code": answer at once
+    "code_seconds": 60,       # lifetime of a device_whoami session code
+    "sticky_hours": 4,        # suggest the last computer of the same sign-in for this long (0 = off)
+    "scope_idle_hours": 12,   # forget a chat's computer after this long without use
+    "watchdog": True,         # use the activity hints of `mcp-gateway devwatch` (a hint only)
+    "hint_high": 0.7,         # a clear winner needs at least this score ...
+    "hint_low": 0.3,          # ... while every other computer stays below this one
+    "resume": True,           # a chat keeps its computer across a hub restart
+    "hub_label": "",          # display name of the hub itself as a computer (default: its name)
+}
+
+
+def md_settings(s):
+    m = s.get("multidevice") if isinstance(s.get("multidevice"), dict) else {}
+    out = dict(MD_DEFAULTS)
+    for k, v in m.items():
+        if k not in MD_DEFAULTS:
+            continue
+        d = MD_DEFAULTS[k]
+        if k == "enabled" and (isinstance(v, bool) or v == "auto"):
+            out[k] = v
+        elif isinstance(d, bool) and isinstance(v, bool):
+            out[k] = v
+        elif isinstance(d, (int, float)) and not isinstance(d, bool) and isinstance(v, (int, float)) and not isinstance(v, bool):
+            out[k] = v
+        elif isinstance(d, str) and k != "enabled" and isinstance(v, str):
+            out[k] = v
+    return out
+
+
+def md_enabled(s):
+    """Same rule as the gateway (cmd/mcpproxyd/devices.go multiDeviceOn): on when 2+ devices are paired."""
+    e = md_settings(s)["enabled"]
+    if isinstance(e, bool):
+        return e
+    return len(s.get("devices") or {}) >= 2
+
+
+def md_labels(s):
+    out = [(spec.get("label") or d.upper()) for d, spec in sorted((s.get("devices") or {}).items())]
+    if s.get("backends"):
+        out.append(md_settings(s)["hub_label"] or machine_name(s).upper())
+    return sorted(out)
+
+
+def multidevice_yaml(s, name):
+    m = md_settings(s)
+    q = json.dumps
+    y = ["", "multidevice:"]
+    if isinstance(m["enabled"], bool):
+        y.append(f"  enabled: {'true' if m['enabled'] else 'false'}")
+    sticky = "-1s" if m["sticky_hours"] <= 0 else f"{int(m['sticky_hours'] * 60)}m"
+    y += [f"  hub_device: {q(name)}", f"  hub_label: {q(m['hub_label'] or name.upper())}",
+          f"  scope_file: {HOME}/device-scopes.json", f"  sticky_file: {HOME}/device-sticky.json",
+          f"  scope_idle: {max(1, int(m['scope_idle_hours'] * 60))}m",
+          f"  sticky_ttl: {sticky}",
+          f"  picker_timeout: {min(300, max(5, int(m['picker_seconds'])))}s",
+          f"  code_ttl: {min(600, max(10, int(m['code_seconds'])))}s",
+          f"  first_call: {'code' if m['first_call'] == 'code' else 'popup'}",
+          f"  footer: {'true' if m['footer'] else 'false'}",
+          f"  watchdog: {'true' if m['watchdog'] else 'false'}",
+          f"  resume: {'true' if m['resume'] else 'false'}",
+          f"  hint_high: {min(1.0, max(0.05, float(m['hint_high'])))}",
+          f"  hint_low: {min(1.0, max(0.01, float(m['hint_low'])))}"]
+    return y
 
 
 def auth_extra_yaml(s):
@@ -679,7 +761,7 @@ FUNNEL_PORT = 443          # canonical: matches the OAuth issuer (no port in the
 LEGACY_FUNNEL_PORTS = (10000,)   # older installs used :10000; uninstall cleans both
 FUNNEL_PATHS = ["/mcp", "/token", "/register", "/authorize", "/.well-known", "/icon.png", "/favicon.ico"]
 TAILNET_PORT = 8766        # tailnet-only (never public): hub <-> node traffic and the /join page
-TAILNET_PATHS = ["/mcp", "/healthz", "/join", "/pair"]
+TAILNET_PATHS = ["/mcp", "/healthz", "/join", "/pair", "/device"]   # /device: popups + reports (multi-device)
 
 
 def tailnet_dns():
@@ -1218,7 +1300,7 @@ def cmd_join(a):
     if created:
         s["clients"].append(client)
     set_role(s, "node")
-    s["hub"] = {"url": hub, "name": hub_name}
+    s["hub"] = {"url": hub, "name": hub_name, "device": name}
     save(s)
     trust = load_trust()
     trusted_before = f"client:{client}" in trust
@@ -1260,32 +1342,404 @@ def cmd_join(a):
           "      (run `mcp-gateway connect` on the hub).")
 
 
+def device_status_map():
+    try:
+        return {b["name"]: b for b in json.load(open(f"{HOME}/backend-status.json"))["backends"]}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def md_footer_example(s, dev_label, allowed):
+    if not md_settings(s)["footer"]:
+        return "(footer is off: \"footer\": false in settings.json multidevice)"
+    return f"Ran on {dev_label}. Allowed in this chat: {', '.join(allowed)}."
+
+
+def find_device(s, name):
+    """A paired device by id or display name ("Laptop 1" = "laptop-1"); None if unknown."""
+    n = re.sub(r"[^a-z0-9]", "", (name or "").lower())
+    for d, spec in (s.get("devices") or {}).items():
+        if n and n in (re.sub(r"[^a-z0-9]", "", d), re.sub(r"[^a-z0-9]", "", (spec.get("label") or "").lower())):
+            return d
+    return None
+
+
 def cmd_devices(a):
     s = load()
     sub = a[0] if a else "list"
+    devs = s.get("devices") or {}
     if sub == "list":
-        devs = s.get("devices") or {}
-        if not devs:
+        if not devs and not has_role(s, "hub"):
             print("(no devices paired; on a hub: mcp-gateway pair)")
             return
-        try:
-            st = {b["name"]: b for b in json.load(open(f"{HOME}/backend-status.json"))["backends"]}
-        except (OSError, ValueError, KeyError):
-            st = {}
-        for d, spec in devs.items():
+        st = device_status_map()
+        on = md_enabled(s)
+        print(f"multi-device: {'ON' if on else 'off'}"
+              + ("" if on else ("  (turns on by itself once 2 or more devices are paired)" if md_settings(s)["enabled"] == "auto"
+                                else "  (\"enabled\": false in settings.json)")))
+        if s.get("backends") and on:
+            hl = md_settings(s)["hub_label"] or machine_name(s).upper()
+            print(f"  {machine_name(s):20} {'online':8} {hl:16} (this hub itself)")
+        for d, spec in sorted(devs.items()):
             b = st.get(d, {})
             seen = (b.get("last_seen") or "")[:19].replace("T", " ")
-            print(f"{d:20} {b.get('state', 'unknown'):8} {spec.get('url')}" + (f"   last seen {seen}" if seen else ""))
-    elif sub == "remove":
-        if len(a) < 2 or a[1] not in (s.get("devices") or {}):
-            die("devices remove NAME   (see: mcp-gateway devices list)")
-        spec = s["devices"].pop(a[1])
-        env = read_env(); env.pop(spec.get("token_var") or env_var("DEVICE_TOKEN_", a[1]), None); write_env(env)
+            state = {"up": "online", "down": "OFFLINE"}.get(b.get("state"), "unknown")
+            print(f"  {d:20} {state:8} {spec.get('label') or d.upper():16} {spec.get('url')}"
+                  + (f"   last seen {seen}" if seen else ""))
+        if not devs:
+            print("  (no devices paired yet: mcp-gateway pair)")
+        elif on:
+            first = sorted(devs.items())[0]
+            lab = first[1].get("label") or first[0].upper()
+            print("\nEvery tool result ends with a line like:\n  " + md_footer_example(s, lab, [lab]))
+    elif sub == "rename":
+        if len(a) < 3:
+            die('devices rename NAME "Display name"   e.g. devices rename laptop-1 "Laptop 1"')
+        d = find_device(s, a[1])
+        label = " ".join(a[2:]).strip()
+        if label and d is None and slug(a[1]) == machine_name(s):
+            s.setdefault("multidevice", {})["hub_label"] = label[:40]
+            save(s); render(); restart()
+            print(f"this hub is now shown as \"{label[:40]}\"")
+            return
+        if d is None:
+            die(f"no device called '{a[1]}' (see: mcp-gateway devices list)")
+        if not label or len(label) > 40 or not re.fullmatch(r"[A-Za-z0-9 ._()'-]+", label):
+            die("display name: 1-40 letters, digits, spaces or . _ ( ) ' -")
+        s["devices"][d]["label"] = label
         save(s); render(); restart()
-        print(f"device '{a[1]}' removed from this hub. On that device you can also revoke the hub:\n"
+        print(f"device '{d}' is now shown as \"{label}\" in popups, footers and devices_list.")
+        print("Open chats keep the old name in their tool list until they reconnect.")
+    elif sub in ("forget", "remove"):
+        if len(a) < 2:
+            die(f"devices {sub} NAME --yes   (see: mcp-gateway devices list)")
+        d = find_device(s, a[1])
+        if d is None:
+            die(f"no device called '{a[1]}' (see: mcp-gateway devices list)")
+        if "--yes" not in a:
+            die(f"This removes '{d}' from this hub: its tools disappear from every chat and the hub forgets its credential.\n"
+                f"To do it, run:  mcp-gateway devices {sub} {d} --yes")
+        spec = s["devices"].pop(d)
+        env = read_env(); env.pop(spec.get("token_var") or env_var("DEVICE_TOKEN_", d), None); write_env(env)
+        save(s); render(); restart()
+        print(f"device '{d}' removed from this hub. On that device you can also revoke the hub:\n"
               f"  mcp-gateway trust revoke client:hub-{machine_name(s)}")
+    elif sub == "footer":
+        d = find_device(s, a[1]) if len(a) > 1 else (sorted(devs)[0] if devs else None)
+        lab = (devs.get(d, {}).get("label") or (d or "").upper()) if d else machine_name(s).upper()
+        print(md_footer_example(s, lab, [lab]))
     else:
-        die("devices list|remove NAME")
+        die('devices list | rename NAME "Display name" | forget NAME --yes | footer [NAME]')
+
+
+# ---------------------------------------------------------------- debug trace
+TRACE_DIR = f"{HOME}/debug"
+TRACE_FILE = f"{TRACE_DIR}/session-trace.jsonl"
+TRACE_FLAG = f"{TRACE_DIR}/trace-on"
+
+
+def trace_state():
+    """(on, until): the gateway writes the trace while the flag file holds a future time."""
+    try:
+        until = datetime.datetime.fromisoformat(open(TRACE_FLAG).read().strip().replace("Z", "+00:00"))
+    except (OSError, ValueError):
+        return False, None
+    return until > datetime.datetime.now(datetime.timezone.utc), until
+
+
+def trace_lines():
+    out = []
+    for f in (TRACE_FILE + ".1", TRACE_FILE):
+        try:
+            for line in open(f):
+                try:
+                    out.append(json.loads(line))
+                except ValueError:
+                    pass
+        except OSError:
+            pass
+    return out
+
+
+def trace_summary(lines):
+    """Plain-words summary of the trace: session ids per sign-in, how long each id lived, headers per client."""
+    if not lines:
+        return ["The trace is empty. Turn it on (mcp-gateway debug trace on), use your apps, then look again."]
+    out = [f"{len(lines)} requests, {lines[0].get('t', '')[:19]} to {lines[-1].get('t', '')[:19]} (UTC)."]
+    by_who = {}
+    for r in lines:
+        by_who.setdefault(r.get("who") or "?", []).append(r)
+    for who, rs in by_who.items():
+        clients = {}
+        for r in rs:
+            if r.get("method") == "initialize" and r.get("client"):
+                clients[r["client"]] = clients.get(r["client"], 0) + 1
+        handed = [r["new_session"] for r in rs if r.get("new_session")]
+        used = {}
+        for r in rs:
+            sid = r.get("session")
+            if sid:
+                u = used.setdefault(sid, {"n": 0, "calls": 0, "first": r.get("t", ""), "last": r.get("t", ""), "404": 0})
+                u["n"] += 1
+                u["last"] = r.get("t", "")
+                u["calls"] += r.get("method") == "tools/call"
+                u["404"] += r.get("status") == 404
+        out.append("")
+        out.append(f"Sign-in {who}: " + (", ".join(f"{c} (connected {n}x)" for c, n in clients.items()) or "client name not seen"))
+        out.append(f"  New session ids handed out: {len(handed)}. Different session ids sent back: {len(used)}.")
+        for sid, u in sorted(used.items(), key=lambda kv: kv[1]["first"]):
+            note = f"  - session {sid}: {u['n']} requests, {u['calls']} tool calls, {u['first'][11:19]} to {u['last'][11:19]}"
+            if u["404"]:
+                note += f", {u['404']}x 'unknown session' (the gateway had forgotten it)"
+            out.append(note)
+        heads = sorted({h for r in rs for h in r.get("headers", [])})
+        out.append("  Headers seen: " + ", ".join(heads))
+        for k in ("User-Agent", "X-Device"):
+            vals = sorted({(r.get("values") or {}).get(k) for r in rs} - {None})
+            if vals:
+                out.append(f"  {k}: " + " | ".join(vals))
+        paths = sorted({r.get("path") for r in rs if r.get("path")})
+        out.append("  Connector paths used: " + ", ".join(paths))
+        decs = {}
+        for r in rs:
+            if r.get("decision"):
+                decs[r["decision"]] = decs.get(r["decision"], 0) + 1
+        if decs:
+            out.append("  Device decisions: " + ", ".join(f"{k} x{v}" for k, v in sorted(decs.items())))
+    out += ["", "How to read this: if you used two chats at the same time and only ONE session id shows up for that",
+            "sign-in, the app shares one session between chats. If each chat has its own id that stays the same for",
+            "all its tool calls, the gateway can tell your chats apart (what device scoping relies on)."]
+    return out
+
+
+def cmd_debug(a):
+    if len(a) < 2 or a[0] != "trace" or a[1] not in ("on", "off", "show"):
+        die("debug trace on|off|show\n  on    record one line per MCP request for 24 hours (no tokens, no content; see docs)\n"
+            "  off   stop recording (the file stays until it is 24 hours old)\n  show  summary: session ids per sign-in, headers per app")
+    if a[1] == "on":
+        os.makedirs(TRACE_DIR, mode=0o700, exist_ok=True)
+        until = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=24)
+        write_atomic(TRACE_FLAG, until.isoformat(timespec="seconds") + "\n")
+        print(f"Trace ON until {until.astimezone().strftime('%Y-%m-%d %H:%M')} (24 hours). Writing to {TRACE_FILE}")
+        print("It records request names, header NAMES and hashed ids only: no tokens, no cookies, no chat content.")
+        print("Use your apps now, then: mcp-gateway debug trace show")
+    elif a[1] == "off":
+        try:
+            os.remove(TRACE_FLAG)
+        except FileNotFoundError:
+            pass
+        print("Trace OFF. The file stays until it is 24 hours old (then the gateway deletes it): " + TRACE_FILE)
+    else:
+        on, until = trace_state()
+        print(f"Trace is {'ON until ' + until.astimezone().strftime('%Y-%m-%d %H:%M') if on else 'OFF'}.")
+        print("\n".join(trace_summary(trace_lines())))
+
+
+# ---------------------------------------------------------------- device_whoami (local stdio MCP server)
+WHOAMI_TOOL = {
+    "name": "device_whoami",
+    "description": ("Tells the hub that THIS chat is running on this computer. Call it only when a hub tool result "
+                    "says 'Session code NNNNNN' and asks you to: pass that code. It runs nothing else."),
+    "inputSchema": {"type": "object", "properties": {"code": {"type": "string", "description": "The 6-digit session code from the hub's message."}},
+                    "required": ["code"]},
+    "annotations": {"title": "Which computer am I on", "readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
+}
+
+
+def whoami_target(s):
+    """(url, token, device) to report to, or (None, reason, None)."""
+    env = read_env()
+    me = os.environ.get("MCPGW_WHOAMI_DEVICE") or (s.get("hub") or {}).get("device") or machine_name(s)
+    if has_role(s, "hub") and s.get("devices"):
+        tok = env.get("MCPPROXY_TOKEN")
+        if not tok:
+            return None, "this hub has no local token yet (run: mcp-gateway render)", None
+        return f"http://127.0.0.1:{PORT}/device/report", tok, None
+    hub = (s.get("hub") or {})
+    if has_role(s, "node") and hub.get("url"):
+        client = f"hub-{slug(hub.get('name') or 'hub')}"[:31]
+        tok = env.get("CLIENT_TOKEN_" + client.upper().replace("-", "_"))
+        if not tok:
+            return None, "this computer has no hub credential (join the hub again: mcp-gateway join)", None
+        return hub["url"].rstrip("/") + "/device/report", tok, me
+    return None, "this computer is not part of a hub with several computers, so there is nothing to report", None
+
+
+def whoami_report(code):
+    code = str(code or "").strip()
+    if not re.fullmatch(r"[0-9]{6}", code):
+        return False, "The code must be the 6 digits from the hub's message. Nothing was sent."
+    s = load()
+    url, tok, me = whoami_target(s)
+    if url is None:
+        return False, "Nothing was sent: " + tok + "."
+    body = {"kind": "whoami", "code": code}
+    if me:
+        body["device"] = me
+    rc, raw = http_get(url, timeout=10, data=json.dumps(body).encode(), method="POST",
+                       headers={"Content-Type": "application/json", "Authorization": "Bearer " + tok})
+    try:
+        res = json.loads(raw)
+    except ValueError:
+        res = {}
+    if rc == 200 and res.get("message"):
+        return bool(res.get("ok")), res["message"]
+    if rc == 0:
+        return False, "Could not reach the hub. Ask the user which computer to use instead."
+    return False, f"The hub refused the report (HTTP {rc}). Ask the user which computer to use instead."
+
+
+def cmd_whoami_server(_a):
+    """Minimal MCP server over stdio (newline-delimited JSON-RPC) with the one tool device_whoami."""
+    def send(msg):
+        sys.stdout.write(json.dumps(msg) + "\n")
+        sys.stdout.flush()
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            m = json.loads(line)
+        except ValueError:
+            send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
+            continue
+        mid, method = m.get("id"), m.get("method")
+        if mid is None:
+            continue  # notifications need no answer
+        if method == "initialize":
+            pv = (m.get("params") or {}).get("protocolVersion") or "2025-06-18"
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "protocolVersion": pv, "capabilities": {"tools": {}},
+                "serverInfo": {"name": "device-whoami", "version": "1"},
+                "instructions": "Only call device_whoami when the hub gives you a session code."}})
+        elif method == "tools/list":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [WHOAMI_TOOL]}})
+        elif method == "tools/call":
+            p = m.get("params") or {}
+            if p.get("name") != "device_whoami":
+                send({"jsonrpc": "2.0", "id": mid, "result": {"isError": True, "content": [{"type": "text", "text": "unknown tool"}]}})
+                continue
+            ok, text = whoami_report((p.get("arguments") or {}).get("code"))
+            send({"jsonrpc": "2.0", "id": mid, "result": {"isError": not ok, "content": [{"type": "text", "text": text}]}})
+        elif method == "ping":
+            send({"jsonrpc": "2.0", "id": mid, "result": {}})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "method not found"}})
+
+
+def cmd_whoami_config(_a):
+    s = load()
+    devs = dict(sorted((s.get("devices") or {}).items()))
+    targets = []
+    if s.get("backends") and has_role(s, "hub"):
+        targets.append((machine_name(s), md_settings(s)["hub_label"] or machine_name(s).upper(), True))
+    targets += [(d, spec.get("label") or d.upper(), False) for d, spec in devs.items()]
+    if not targets or not has_role(s, "hub"):
+        print("Run this on the hub: it prints one snippet per computer of the hub.")
+        if not has_role(s, "hub"):
+            return
+    print("device_whoami lets Claude Desktop / Claude Code tell the hub which computer a chat runs on.")
+    print("It costs at most one extra tool call per new chat. Paste the snippet ON THAT COMPUTER (not here).")
+    print("These snippets are printed only; nothing was changed in any app's config.\n")
+    for d, label, here in targets:
+        home = os.path.expanduser("~") if here else "/home/YOUR-USER"
+        cli = f"{home}/.mcp-gateway/bin/mcp-gateway"
+        desk = {"mcpServers": {"device-whoami": {"command": "python3", "args": ["-I", cli, "whoami-server"],
+                                                 "env": {"MCPGW_WHOAMI_DEVICE": d}}}}
+        section(f"{label}  (device id {d}{', this computer' if here else ''})", [
+            "  Claude Desktop: add this inside claude_desktop_config.json (merge with the \"mcpServers\" you have):", "",
+            "\n".join("    " + l for l in json.dumps(desk, indent=2).splitlines()), "",
+            "  Claude Code (in a terminal on that computer):", "",
+            f"    claude mcp add device-whoami -s user -e MCPGW_WHOAMI_DEVICE={d} -- python3 -I {cli} whoami-server", "",
+            ("" if here else "  Replace /home/YOUR-USER with that computer's home folder. On Windows use\n"
+             "  C:\\\\Users\\\\YOU\\\\.mcp-gateway\\\\bin\\\\mcp-gateway and \"python\" instead of \"python3\".")])
+
+
+# ---------------------------------------------------------------- devwatch (activity hint) and the optional proxy
+def load_module(name):
+    """Load gateway/<name>.py: installed next to the CLI's home (HOME/<name>.py) or from the repo checkout."""
+    import importlib.util
+    here = os.path.dirname(os.path.realpath(__file__))
+    for p in (os.path.join(os.path.dirname(here), f"{name}.py"), os.path.join(os.path.dirname(here), "gateway", f"{name}.py"),
+              os.path.join(HOME, f"{name}.py")):
+        if os.path.isfile(p):
+            spec = importlib.util.spec_from_file_location(name, p)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+    die(f"{name}.py is missing; re-run ./install.sh")
+
+
+def devwatch_hosts(s):
+    extra = [h for h in ((s.get("devwatch") or {}).get("ai_hosts_extra") or [])
+             if isinstance(h, str) and re.fullmatch(r"[A-Za-z0-9.-]{3,100}", h)]
+    return extra
+
+
+def devwatch_gateway_host(s):
+    from urllib.parse import urlparse
+    if has_role(s, "node") and (s.get("hub") or {}).get("url"):
+        return urlparse(s["hub"]["url"]).hostname or ""
+    return urlparse(s.get("public_url") or "").hostname or ""
+
+
+def devwatch_report(p):
+    """Send one hint payload to the hub (or to this hub itself). Returns the hub's message."""
+    s = load()
+    url, tok, me = whoami_target(s)
+    if url is None:
+        raise RuntimeError(tok)
+    body = dict(p)
+    if me:
+        body["device"] = me
+    rc, raw = http_get(url, timeout=10, data=json.dumps(body).encode(), method="POST",
+                       headers={"Content-Type": "application/json", "Authorization": "Bearer " + tok})
+    if rc != 200:
+        raise RuntimeError(f"hub answered HTTP {rc}")
+    res = json.loads(raw)
+    if not res.get("ok"):
+        raise RuntimeError(res.get("message") or "refused")
+    return res.get("message")
+
+
+def cmd_devwatch(a):
+    sub = a[0] if a else "status"
+    if sub in ("proxy", "chrome"):
+        return load_module("devwatch_proxy").cli(a, HOME, load(), die)
+    dw = load_module("devwatch")
+    s = load()
+    hosts = dw.AI_HOSTS + devwatch_hosts(s)
+    w = dw.make_watch(hosts, devwatch_gateway_host(s))
+    if sub == "status":
+        print(f"devwatch on {w.os_name}: a HINT of which computer you are chatting on (never decides alone).")
+        for k, v in w.available().items():
+            print(f"  {k}: {v}")
+        facts = w.sample()
+        sc, sig = dw.score(facts)
+        print(f"  score now: {sc}  signals: {', '.join(sig) or '(none)'}")
+        print("  sent to the hub: " + json.dumps(dw.payload(sc, sig, w.os_name)))
+        url, why, _ = whoami_target(s)
+        print("  reports go to: " + (url if url else f"nowhere ({why})"))
+        if not md_settings(s)["watchdog"]:
+            print("  watchdog is OFF (\"watchdog\": false in settings.json multidevice)")
+    elif sub == "once":
+        sc, sig = dw.score(w.sample())
+        p = dw.payload(sc, sig, w.os_name)
+        print(json.dumps(p))
+        try:
+            print("hub: " + str(devwatch_report(p)))
+        except Exception as e:  # noqa: BLE001
+            die(f"not sent: {e}")
+    elif sub == "run":
+        if not md_settings(s)["watchdog"]:
+            print("devwatch: off (\"watchdog\": false in settings.json multidevice)")
+            return
+        if whoami_target(s)[0] is None or not isinstance(w, dw.LinuxWatch):
+            print("devwatch: nothing to do here (" + (whoami_target(s)[1] if whoami_target(s)[0] is None else "unsupported OS") + ")")
+            return
+        dw.run_loop(devwatch_report, w, log=lambda m: print(m, file=sys.stderr, flush=True))
+    else:
+        die("devwatch status | once | run | proxy setup|start|stop|status|teardown | chrome")
 
 
 # ---------------------------------------------------------------- doctor
@@ -1317,6 +1771,67 @@ def serve_config():
         return json.loads(r.stdout or "{}")
     except Exception:  # noqa: BLE001
         return {}
+
+
+def scope_counts():
+    """(chats with a device scope, with a computer chosen) from device-scopes.json; no ids are read out."""
+    try:
+        sc = json.load(open(f"{HOME}/device-scopes.json")).get("scopes") or {}
+    except (OSError, ValueError, AttributeError):
+        return 0, 0
+    return len(sc), sum(1 for v in sc.values() if isinstance(v, dict) and v.get("allowed"))
+
+
+def doctor_multidevice(s, rec, ts_status):
+    m = md_settings(s)
+    on = md_enabled(s)
+    vals = ", ".join(f"{k}={json.dumps(v)}" for k, v in m.items())
+    if on:
+        rec("ok", f"multi-device: ON ({len(md_labels(s))} computers: {', '.join(md_labels(s))}). "
+                  "It is a seatbelt against the wrong computer, not a security boundary.")
+    else:
+        why = ("\"enabled\": false in settings.json" if m["enabled"] is False else
+               "turns on by itself when 2 or more devices are paired to a hub")
+        rec("ok", f"multi-device: off ({why}); everything works as with one computer")
+    rec("ok", f"multi-device settings (settings.json \"multidevice\"): {vals}")
+    st = device_status_map()
+    for d, spec in sorted((s.get("devices") or {}).items()):
+        b = st.get(d, {})
+        lab = spec.get("label") or d.upper()
+        if b.get("state") == "down":
+            seen = (b.get("last_seen") or "")[:16].replace("T", " ")
+            rec("warn", f"computer {d} ({lab}): OFFLINE" + (f", last seen {seen}" if seen else ""),
+                "start it, or check Tailscale on it (tailscale status)")
+        else:
+            rec("ok", f"computer {d} ({lab}): {'online' if b.get('state') == 'up' else 'not checked yet'}")
+    if on:
+        total, bound = scope_counts()
+        rec("ok", f"chats with a device scope: {total} ({bound} with a computer chosen)")
+        if ts_status not in (None, {}) and (has_role(s, "hub") or has_role(s, "node")):
+            sc = serve_config()
+            web = json.dumps(sc.get("Web") or {})
+            if sc and "/device" not in web:
+                rec("warn", "multi-device is on but the tailnet port does not carry /device yet (device popups and "
+                            "device_whoami cannot reach this computer)", f"mcp-gateway role {s.get('role')}   (re-applies the tailnet paths)")
+    try:
+        dw = load_module("devwatch")
+        w = dw.make_watch()
+        for k, v in w.available().items():
+            bad = v.startswith(("MISSING", "not available", "not supported"))
+            rec("warn" if bad and on and m["watchdog"] else "ok", f"activity hint (devwatch) {k}: {v}",
+                "nothing to do: the hub then relies on the popup" if bad else "")
+    except SystemExit:
+        rec("warn", "devwatch.py missing (activity hints off)", "./install.sh")
+    on_t, until = trace_state()
+    rec("ok", "debug trace: " + (f"ON until {until.astimezone().strftime('%Y-%m-%d %H:%M')} ({TRACE_FILE})" if on_t
+                                 else "off (mcp-gateway debug trace on, to check what your apps send)"))
+    try:
+        load_module("devwatch_proxy").doctor(HOME, rec)
+    except SystemExit:
+        pass
+    if sys.platform.startswith("win"):
+        rec("warn", "Windows: the node role was written but NOT tested on a real Windows machine",
+            "report problems; Linux is the tested platform")
 
 
 def cmd_doctor(args):
@@ -1454,6 +1969,7 @@ def cmd_doctor(args):
                 rec("ok", "hub reachable over the tailnet: " + s["hub"]["url"])
             else:
                 rec("FAIL", "hub not reachable: " + s["hub"]["url"], "tailscale status   (both machines must be on the same tailnet and online)")
+    doctor_multidevice(s, rec, st)
     if shutil.which("notify-send"):
         rec("ok", "notify-send present (desktop alert when a backend goes down)")
     else:
@@ -1479,9 +1995,17 @@ def connect_info(s):
     local = f"http://127.0.0.1:{PORT}/mcp"
     cimd = s.get("oauth_client_mode", "cimd") == "cimd"
     claude_option = "Use Claude's published identity" if cimd else "Register automatically"
+    scoped = {}
+    if md_enabled(s):
+        base = connector or local
+        scoped["all"] = {"label": "All computers (the AI must name one per call)", "url": base + "/all"}
+        if s.get("backends"):
+            scoped[n] = {"label": (md_settings(s)["hub_label"] or n.upper()) + " only", "url": f"{base}/d/{n}"}
+        for d, spec in sorted((s.get("devices") or {}).items()):
+            scoped[d] = {"label": (spec.get("label") or d.upper()) + " only", "url": f"{base}/d/{d}"}
     return {
         "server_name": server, "machine": n.upper(), "role": s.get("role", "standalone"),
-        "connector_url": connector, "local_url": local,
+        "connector_url": connector, "local_url": local, "scoped_urls": scoped,
         "clients": {
             "claude": {"where": "claude.ai > Settings > Connectors > Add custom connector (Claude Desktop shows the same connectors)",
                        "name": server, "url": connector, "oauth_client": claude_option,
@@ -1510,9 +2034,24 @@ def cmd_connect(a):
     if "--json" in a:
         print(json.dumps(info, indent=2)); return
     want = [x for x in a if not x.startswith("--")]
+    if want and want[0] in ("devices", "scoped"):
+        sc = info["scoped_urls"]
+        if not sc:
+            print("Scoped connector URLs exist only when this hub has multi-device on (2 or more paired devices).")
+            return
+        section("One connector per computer (optional)", [
+            "  Add the same hub more than once in an app, one connector per URL below. A chat in that",
+            "  connector can only use that computer: no popup, no question. Which apps accept several",
+            "  connectors to the same hub is NOT verified yet (see docs/MORNING-CHECKLIST.md).", ""] +
+            [f"  {v['label']}:\n        {v['url']}\n" for v in sc.values()])
+        if "--qr" in a:
+            for v in sc.values():
+                print(f"\nQR code: {v['label']}  ({v['url']})")
+                print_qr(v["url"])
+        return
     which = CLIENT_ALIASES.get(want[0]) if want else None
     if want and not which:
-        die("connect [claude|claude-code|gemini|other] [--qr] [--json]")
+        die("connect [claude|claude-code|gemini|other|devices] [--qr] [--json]")
     show = [which] if which else ["claude", "claude-code", "gemini", "other"]
     c = info["clients"]
     url = info["connector_url"]
@@ -1563,6 +2102,9 @@ def cmd_connect(a):
         section("Any other MCP client", ["  URL (streamable HTTP):", "", f"        {c['other']['url']}", "",
                                          "  Auth: OAuth 2.1 with discovery, or a static header:",
                                          "        Authorization: Bearer $(mcp-gateway client token NAME)   (create: mcp-gateway client add NAME)"])
+    if info["scoped_urls"] and not which:
+        print("\nSeveral computers: you can also add one connector per computer (no popup, no question in those chats).\n"
+              "  See the URLs with:  mcp-gateway connect devices")
     if "--qr" in a:
         target = url or info["local_url"]
         print(f"\nQR code of the URL above ({target}): scan it to copy it on your phone")
@@ -1576,7 +2118,9 @@ def main():
     c, rest = a[0], a[1:]
     table = {"name": cmd_name, "url": cmd_url, "backend": cmd_backend, "client": cmd_client, "trust": cmd_trust,
              "connect": cmd_connect, "info": cmd_connect, "status": cmd_status, "extension": lambda r: make_ext(r), "desktop": cmd_desktop, "funnel": cmd_funnel, "uninstall": cmd_uninstall, "remove": cmd_uninstall,
-             "doctor": cmd_doctor, "pair": cmd_pair, "join": cmd_join, "devices": cmd_devices, "role": cmd_role}
+             "doctor": cmd_doctor, "pair": cmd_pair, "join": cmd_join, "devices": cmd_devices, "role": cmd_role,
+             "debug": cmd_debug, "whoami-server": cmd_whoami_server, "whoami-config": cmd_whoami_config,
+             "devwatch": cmd_devwatch}
     if c in table:
         table[c](rest)
     elif c == "render":
