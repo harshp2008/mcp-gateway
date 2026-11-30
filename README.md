@@ -22,7 +22,7 @@ One MCP endpoint that fronts all your MCP servers (terminal, Figma, WhatsApp, an
 2. On the hub: `mcp-gateway pair`. It prints a one-time code (valid 10 minutes, single use) and the exact command for the device.
 3. On the device: `./install.sh --role node --hub <URL> --code <CODE>` (or, if already installed: `mcp-gateway join <URL> <CODE>`).
 
-Then add **one** connector for the hub in Claude.ai / Gemini. It shows every device's tools, named like `old-laptop_terminal_run_command`.
+Then add **one** connector for the hub in Claude.ai / Gemini. With one device it shows that device's tools, named like `old-laptop_terminal_run_command`. From the second device on, every tool has one name and each chat picks its computer: see [Using several computers](#using-several-computers).
 
 Check everything at any time: `mcp-gateway doctor`.
 
@@ -69,6 +69,43 @@ Optional: Gemini shows an "Allow" card for every tool call. `mcp-gateway extensi
 ### Anything else
 Streamable HTTP at the same URL, with OAuth 2.1 discovery, or a static header `Authorization: Bearer $(mcp-gateway client token NAME)` (create one first with `mcp-gateway client add NAME`).
 
+## Using several computers
+
+When **two or more devices are paired to a hub**, multi-device mode turns on by itself (`"multidevice": {"enabled": false}` in the hub's settings.json turns it off; with one device nothing changes). Then:
+
+- **One name per tool.** The hub lists `terminal_run_command` once, not once per computer. Every tool takes an optional `device` argument. The hub's own tools count as one more computer.
+- **Each chat has its computer.** A chat runs its tools on the computer chosen for it. If the AI names a computer the chat may not use, nothing runs and it is told so. It never falls back to another computer by itself.
+- **How a chat gets its computer** (the first one that applies):
+  1. The connector is for one computer (`/mcp/d/<computer>`, see below), or sends an `X-Device` header.
+  2. You used this sign-in on a computer in the last 4 hours: that one again (the result says so).
+  3. Exactly one computer clearly looks active (the activity hint, below): that one (the result says so).
+  4. **A popup on every online computer: "A new chat wants to use a device. Use THIS computer?"** Click *Use this computer* on the one you are at. The first click wins; the other popups close. No answer in 60 seconds = nothing runs.
+  5. Otherwise the AI gets: *"No device chosen yet for this chat, so nothing ran. Session code 123456: if you have a tool named device_whoami, call it now ... Otherwise ask the user which computer to use (Laptop 1, Laptop 2), then call devices_use."* You answer in the chat ("Laptop 2") and it continues. This works in every app, phone and Gemini included.
+- **Every result ends with where it ran**: `Ran on Laptop 2. Allowed in this chat: Laptop 2.` (`"footer": false` turns it off.) Every approval popup names the computer too ("LAPTOP-2 wants to run: ...").
+- **More than one computer in a chat**: ask the AI ("also use Laptop 1"). It calls `devices_add`, and a popup on Laptop 1 asks you first. `devices_list` shows everything; `devices_use` switches.
+- **Names**: `mcp-gateway devices rename laptop-1 "Laptop 1"` (on the hub). `mcp-gateway devices list` shows them and the footer they produce.
+
+**What is automatic where:**
+
+| App | How the computer is known |
+|---|---|
+| Claude Code on a computer | It runs there: add the `device_whoami` tool (below) or a connector for that computer. |
+| Claude Desktop | With the local `device_whoami` tool: one extra tool call per new chat, no question. Without it: the popup. |
+| Claude.ai / Gemini in a browser | The popup, or you tell the AI. The activity hint can pick the computer when only one is clearly in use. Optional: the narrow proxy (below). |
+| Phone apps | No local signal at all: tell the AI in the chat (or use a connector per computer). |
+
+**One connector per computer (optional).** `mcp-gateway connect devices` prints `https://<hub>/mcp/d/<computer>` for each computer and `https://<hub>/mcp/all` for "all computers". Add the hub several times in an app, one per URL: a chat in the "Laptop 1" connector can only use Laptop 1, with no popup. A static header `X-Device: Laptop 1` does the same where an app lets you set headers. Both can only narrow, never widen. *Which apps accept this is not verified yet*: `mcp-gateway debug trace on` shows what each app sends (see [docs/MORNING-CHECKLIST.md](docs/MORNING-CHECKLIST.md)).
+
+**The `device_whoami` tool (Claude Desktop, Claude Code).** `mcp-gateway whoami-config` on the hub prints a ready snippet per computer. Paste it on THAT computer (in `claude_desktop_config.json`, or run the `claude mcp add` line). It adds one local tool that tells the hub "this chat is on this computer" with the session code from the hub's message. The code works once, for one chat, for 60 seconds. Nothing is written to your computers; the computer the AI actually called is the one that reports.
+
+**The activity hint (`devwatch`, Linux).** Runs with the popup service on each computer. It looks only at: whether a browser or Claude Desktop has a busy connection to claude.ai / anthropic.com / gemini.google.com, how long since you last typed or moved the mouse (works on GNOME Wayland), and whether the browser opened the gateway recently. It reads no content and needs no root. Only a number and signal names go to the hub. It never runs anything by itself: it can only pick the default when one computer clearly wins, and the result says so. `mcp-gateway devwatch status` shows what it sees.
+
+**Optional narrow proxy (off by default).** `mcp-gateway devwatch proxy setup`, then `mcp-gateway devwatch chrome` opens a separate Chrome profile whose claude.ai/Gemini traffic goes through a local proxy that notices "this chat just called a gateway tool" and tells the hub. Its certificate authority can only vouch for the AI hosts (X.509 name constraints) and is trusted only in that separate profile; every other site passes untouched; if the proxy stops, chats keep working. `mcp-gateway devwatch proxy teardown` removes everything. *Tested only against a local fake server; the chat format is undocumented and may change. Claude Desktop is not covered.*
+
+**Honest limits:** device scoping is a **seatbelt against the wrong computer, not a security boundary** (anyone who may use the hub can name any computer). The hub cannot run anything on a computer that is off. Which apps keep one session id per chat is not verified yet. The Windows device install is written but **not tested on a real Windows machine**. Full list: [docs/LIMITATIONS.md](docs/LIMITATIONS.md).
+
+**A Windows computer as a device** (written, NOT tested on Windows): in PowerShell, in the cloned repo: `.\install.ps1 -Hub <URL> -Code <CODE>` (both from `mcp-gateway pair` on the hub). It installs only the device role (no hub, no public access) as two Scheduled Tasks that start when you log in.
+
 ## What happens when ...
 
 | Event | Standalone (gateway on the laptop) | Hub on an always-on computer, laptop as a node |
@@ -100,7 +137,11 @@ Common cases:
 | `mcp-gateway funnel` | public HTTPS URL for web apps (Tailscale Funnel, port 443, only the MCP/OAuth paths) |
 | `mcp-gateway doctor [--no-probe] [--json]` | read-only check of everything, with the fix for each problem |
 | `mcp-gateway role [standalone\|hub\|node]` | show / change what this computer is |
-| `mcp-gateway pair` / `join URL CODE` / `devices list\|remove NAME` | add and manage devices (hub / device side) |
+| `mcp-gateway pair` / `join URL CODE` | add a device (hub / device side) |
+| `mcp-gateway devices list\|rename NAME "Name"\|forget NAME --yes\|footer` | the hub's computers, their display names, the result footer |
+| `mcp-gateway connect devices [--qr]` / `whoami-config` | one connector URL per computer / device_whoami snippets |
+| `mcp-gateway devwatch status\|once`, `devwatch proxy ...`, `devwatch chrome` | activity hint; optional narrow proxy (off by default) |
+| `mcp-gateway debug trace on\|off\|show` | record what apps send for 24 h (hashed ids, header names, no secrets) |
 | `mcp-gateway backend list\|add NAME [--optional] [--hint TEXT] -- cmd args\|remove NAME` | MCP servers behind the gateway |
 | `mcp-gateway client add\|token\|remove NAME` | static tokens (Claude Code, scripts) |
 | `mcp-gateway trust list\|revoke SUBJECT\|add SUBJECT [DAYS]\|reset` | who skips the popup |
@@ -108,6 +149,8 @@ Common cases:
 | `mcp-gateway desktop`, `extension`, `name`, `url`, `uninstall [--dry-run]` | see `mcp-gateway help` |
 
 Settings that have no command live in `~/.mcp-gateway/settings.json` (applied at the next `mcp-gateway restart`): `"oauth_client_mode": "dcr"` turns CIMD off; `"cimd_hosts": ["example.com"]` allows more identity-document hosts (default: claude.ai only); `"dcr_prune_days": 0` stops removing registered clients unused for 30 days.
+
+Multi-device settings (`"multidevice": {...}` on the hub; `mcp-gateway doctor` lists them with their current values): `enabled` (`"auto"` = on with 2+ paired devices, or `true`/`false`), `footer` (true), `picker_seconds` (60), `first_call` (`"popup"`: hold the first call while the popups are open; `"code"`: answer at once), `code_seconds` (60), `sticky_hours` (4, 0 = off), `scope_idle_hours` (12), `watchdog` (true), `hint_high` (0.7), `hint_low` (0.3), `resume` (true: a chat keeps its computer across a hub restart), `hub_label`. Activity hint and proxy: `"devwatch": {"ai_hosts_extra": [...], "proxy": false, "proxy_port": 18799, "proxy_patterns": [...]}`.
 
 ## Revoke access
 ```bash
@@ -130,8 +173,10 @@ Stops and removes the services, turns off only this gateway's Funnel paths, remo
 - Every new client needs a human click on the gateway computer. That is the security model.
 - A hub is one more always-on computer to keep running.
 - Claude.ai/Gemini may cache the tool list per chat. If a server comes back mid-chat, its tools may only reappear in a new chat.
+- Several computers: choosing the computer per chat is a seatbelt, not a security boundary. Everything not yet verified with real apps is listed, with workarounds, in [docs/LIMITATIONS.md](docs/LIMITATIONS.md).
 
 ## Security notes
+- Device scoping (multi-device) only prevents mistakes. Anyone the hub trusts can still name any computer; the popup gate, OAuth and dcg are what protect you. The new `/device/ask` and `/device/report` endpoints are on the tailnet port only (never Funnel); a device proves itself with the token it gave the hub at join time.
 - A trusted client has full access to every server (including the terminal). The popup is the gate: only approve what *you* just started.
 - **Claude's published identity (CIMD) is shared by every Claude.ai account**, so the gateway never trusts it as a whole. "Approve & trust" trusts that one sign-in (`oauth:https://claude.ai/…#<id>`, kept across token refreshes). `mcp-gateway trust add oauth:https://…` without `#<id>` is refused, and such an entry in trusted.json is ignored (`doctor` warns about it). The alternative, not taken: trusting the app id itself, which would let *any* future Claude.ai account skip the session popup once it got past the consent popup.
 - CIMD documents are fetched only from allowlisted hosts (default claude.ai), over https, never from private/loopback/Tailscale addresses, no redirects, at most 64 KiB.
@@ -145,6 +190,8 @@ Stops and removes the services, turns off only this gateway's Funnel paths, remo
 - `tests/live_pairing.py`: hub and node side by side (ports 18765/18766).
 - `tests/live_install.py`: installer fresh install, upgrade in place (keeps trust/OAuth/signing key), forced failures roll back.
 - `tests/live_cimd.py`: CIMD and DCR end to end with a local HTTPS stand-in for claude.ai (port 18775).
+- `tests/live_multidevice.py`: a real hub and two real devices side by side (ports 18785-18787), paired with `pair`/`join`: one tool name per tool, scoped URLs, the picker popups, device_whoami, a hub restart, a device dying mid-call, doctor, trace.
+- `tests/unit_multidevice.py`, `tests/unit_proxy.py`, `tests/unit_windows.py`: activity hint scoring and its privacy schema, popup texts, CLI; the proxy against local fake HTTPS servers; the Windows installer text and generated scripts.
 - `tests/qr_selftest.py`: the built-in QR encoder (needs OpenCV).
 - `tests/oauth-test.py`: OAuth + consent against an already running *test* gateway (`MCPGW_TEST_URL`, `MCPGW_HOME`); it changes trust entries, so never point it at the live one.
 

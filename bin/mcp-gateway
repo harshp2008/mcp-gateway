@@ -13,7 +13,14 @@ Hub and devices
   mcp-gateway role [standalone|hub|node]   show / change what this computer is
   mcp-gateway pair                 (hub) one-time code for adding a device
   mcp-gateway join HUB_URL CODE    (device) join a hub
-  mcp-gateway devices list|remove NAME
+  mcp-gateway devices list | rename NAME "Display name" | forget NAME --yes | footer [NAME]
+  mcp-gateway connect devices [--qr]   one connector URL per computer (multi-device)
+  mcp-gateway whoami-config        (hub) snippets for the local device_whoami tool (prints only)
+  mcp-gateway whoami-server        the local device_whoami MCP server (started by Claude Desktop / Code)
+  mcp-gateway devwatch status|once|run      activity hint for the hub (Linux; a hint, never a decision)
+  mcp-gateway devwatch proxy setup|start|stop|status|teardown, devwatch chrome   OPTIONAL, off by default
+  mcp-gateway debug trace on|off|show       what your apps send (session ids hashed, no secrets), 24 h
+  mcp-gateway win-setup [--print]  (Windows node, used by install.ps1; written, NOT tested on Windows)
 Access
   mcp-gateway client add|token|remove NAME   static tokens (Claude Code, scripts); `token` prints only the token
   mcp-gateway trust list|revoke SUBJECT|add SUBJECT [DAYS]|reset

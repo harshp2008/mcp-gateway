@@ -67,3 +67,41 @@ Pairing (`mcp-gateway pair` on the hub, `mcp-gateway join URL CODE` on the devic
 ## Trust model in one paragraph
 
 Every caller has a subject: `client:<name>` (static token), `oauth:<client_id>` (DCR: one registration = one app on one account), or `oauth:<url>#<id>` (CIMD: one sign-in; the URL is shared by every account of that app). `/authorize` always needs the owner's consent popup. Each new MCP session then needs the session popup, unless its subject is in `trusted.json`. A bare `oauth:https://…` subject is never trusted. dcg and per-tool approvals apply to everyone, trusted or not.
+
+## Several computers (multi-device)
+
+Off unless 2+ devices are paired to a hub (`multidevice.enabled` overrides). Off = exactly the behaviour above.
+
+```
+ claude.ai / Gemini / Desktop (cloud)         Claude Desktop / Code on Laptop 2
+        │  (no device info: Anthropic's cloud calls the hub)      │ local stdio
+        ▼                                                         ▼
+ hub mcpproxyd  /mcp  /mcp/d/<id>  /mcp/all          mcp-gateway whoami-server (device_whoami)
+   │ session gate (popup) ── first, always                        │ POST /device/report {kind:whoami, code}
+   │ device scope per Mcp-Session-Id ◄────────────────────────────┘ (tailnet, Laptop 2's own pairing token)
+   │   ├ URL / X-Device  ├ sticky (per sign-in, 4 h)  ├ watchdog clear winner
+   │   └ picker: POST /device/ask ──► each online device's /device/ask ──► its approver popup
+   │                                   "Use THIS computer?"  (first Accept wins, others close)
+   ▼                                              ▲
+ device backends (laptop-1, laptop-2) + hub's own │ POST /device/report {kind:hint|proxy, score, signals, os}
+   result + "Ran on X. Allowed in this chat: …"   │   devwatch (in each approver service), optional proxy
+```
+
+| Piece | Where | What |
+|---|---|---|
+| Registry | `gateway/devices.go` (`newMultiDevice`) | Paired device backends + the hub itself (when it has its own backends). Id = backend name, label = `devices.<id>.label` (`mcp-gateway devices rename`). Online = device health (`/healthz` probe). |
+| One tool list | `conn.fanoutToolsList` → `unifiedTools` | Each device's own tool names, merged; descriptions say "[RUNS ON: the computer chosen for this chat, one of: …]"; every tool gets an optional `device` enum. Stable per registry (the rug-pull check fingerprints it). A device's own `gateway_status` is `device_gateway_status`. |
+| Routing | `handleC2S` → `gateOnly` → `md.route` → `dispatch` | Session gate first. Then: explicit `device` (must be allowed), else current, else the only allowed one, else refuse (several, none current) or choose (none yet). The `device` argument is removed before the call reaches the device. |
+| Scope store | `gateway/devscope.go` | `device-scopes.json`: key = SHA-256 of the session id, identity hash, allowed, current, cap (URL/header), how it was chosen, initialize params. Atomic writes, `.corrupt-<time>` on damage, idle expiry 12 h. `device-sticky.json`: last device per sign-in (hash), 4 h. |
+| Resume | `resumeSession` | After a hub restart a known session id with a matching identity is re-created (the client's own initialize, then tools/list through the full pipeline, so the session gate applies again for an untrusted caller). Killed sessions drop their scope first. |
+| Picker | `md.pick` / `runPick` | One run per chat; asks every eligible (online, in cap) device in parallel through the daemon's `DeviceAsker`; first accept binds; timeout = nothing runs (fail closed); 15 s cool-down; a `device_whoami` report or `devices_use` ends the wait. |
+| Popup transport | `cmd/mcpproxyd/devices.go` | Hub → device `POST /device/ask` with the hub's credential on that device (subject must be `client:hub-*`); the device parks a `device-pick`/`device-add` item in its own approval store (heartbeat-wrapped: no popup service = "unavailable" at once). A cancelled ask (another device won) removes the item; the approver closes that popup. |
+| Session code | `md.newCode` / `DeviceReport` | 6 digits, single use, 60 s, bound to one chat, refused if the chat already has another device, never logged. |
+| Reports | `POST /device/report` | Device identified by constant-time match of its bearer token against the hub's stored device tokens (the token it handed over at join), or the hub's local token for the hub itself. Body has a fixed schema (`DisallowUnknownFields`): kind, code, score, signals, os, device. |
+| Watchdog | `gateway/devwatch.py` (run by `approver.py`) | Linux: `ss` sockets of browser/Claude Desktop processes to the AI hosts (TCP byte deltas, connected UDP for QUIC), GNOME Mutter idle time (logind fallback), gateway host seen. Score 0..1. Windows/macOS: `UnsupportedWatch` (reports nothing). |
+| Proxy (optional) | `gateway/devwatch_proxy.py` | See its header and README. Off by default. |
+| Footer / names in popups | `md.footer`, `HeldCall.Device`, `approver.py` | Every device result ends with "Ran on …"; every approval item carries the computer's name, which the approver puts in the title and the text. |
+| Trace | `gateway/trace.go`, `mcp-gateway debug trace` | Flag file with an expiry (24 h); one JSON line per request; hashed ids, header names, allowlisted values (User-Agent, X-Device). |
+| Windows node | `install.ps1`, `WindowsTasks`, `WindowsPopup`, `win-setup` | Written, not tested on Windows. Same binary (cross-compiles), Scheduled Tasks at logon. |
+
+The scope is a seatbelt: it stops honest mistakes (the AI guessing the wrong laptop), not an attacker who can already use the hub.

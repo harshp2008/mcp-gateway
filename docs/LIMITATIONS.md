@@ -1,0 +1,80 @@
+# Limitations register
+
+Each entry: what it is, why, what to do meanwhile, and where a fix would go. "Unverified" means it was built and
+tested against local stand-ins only, not against the real app or a real second machine.
+
+## Multi-device (several computers behind one hub)
+
+**L1. Device scoping is a seatbelt, not a security boundary.**
+Why: anyone the hub trusts (any approved sign-in or token) can name any computer with `device`, `devices_use` or a scoped URL. Its job is to stop honest mistakes (the AI guessing the wrong laptop).
+Workaround: the real protection is unchanged: OAuth, the approval popup, dcg. Don't give the hub to anyone you would not give every computer to.
+Future fix: per-sign-in device allowlists in `gateway/devices.go` (`effectiveCap`) plus a matching popup option.
+
+**L2. Session-id stability is unverified.**
+Why: the scope is keyed by the MCP `Mcp-Session-Id`. Whether claude.ai / Gemini keep one id per chat, per turn, or share one across chats was not observable here.
+Workaround: the sticky device per sign-in (4 h) and the footer on every result; `mcp-gateway debug trace on` + `show` tells you what your apps do (docs/MORNING-CHECKLIST.md step 1).
+Future fix: if an app shares ids across chats, key scopes by (session, something per chat) once one is found; if it rotates per turn, raise `sticky_hours`.
+
+**L3. Which apps let you set a header or add the same server twice is unverified.**
+Why: no real app was used. Static headers (`X-Device`) and scoped URLs (`/mcp/d/<id>`) only help where the connector form allows them.
+Workaround: the popup and ask-in-chat work everywhere. The trace shows which headers arrive.
+Future fix: none needed in code; record the answers in README.
+
+**L4. Elicitation (the server asking the user a question in the chat) is not used.**
+Why: only known to work in Claude Code.
+Workaround: popups on the computers, the session-code text, `devices_use`.
+Future fix: `gateway/devices.go` `choose()` could try elicitation first for clients that advertise it.
+
+**L5. The activity hint (watchdog) is a guess.**
+Why: it sees connections and idle time, not which window or chat you use. Two laptops with claude.ai open look alike; Gemini shares IP addresses with other Google services.
+Workaround: it only decides when ONE computer is clearly active (≥ 0.7, every other < 0.3); otherwise the popup asks. Every result names the computer. `"watchdog": false` turns it off.
+Future fix: better signals in `gateway/devwatch.py` (e.g. per-tab activity from a browser extension).
+
+**L6. Phones and Gemini on the web give no local signal.**
+Why: the request comes from Anthropic's / Google's cloud, and there is no software of ours on a phone.
+Workaround: answer the question in the chat ("use Laptop 2"), or add one connector per computer.
+Future fix: none on the hub side.
+
+**L7. Windows is written but NOT tested on a real Windows machine.**
+Why: no Windows machine was available. Only OS-independent parts are tested (`tests/unit_windows.py`), and the gateway cross-compiles for Windows.
+Workaround: use Linux computers as devices; if you try Windows, run `mcp-gateway doctor` and read `logs\install-*.log`. Known gaps: starts at logon (not at boot); no activity hint; dcg for Windows may not exist (then no terminal tools, fail closed).
+Future fix: `install.ps1`, `WindowsTasks` and `WindowsPopup` in `bin/mcp-gateway` / `gateway/approver.py`, a Windows `Watch` in `gateway/devwatch.py`.
+
+**L8. The optional proxy is untested against the real sites, and the chat format may change.**
+Why: tested only against local fake HTTPS servers with a throwaway CA. claude.ai/Gemini traffic formats are undocumented (and may be compressed or use WebSockets / HTTP/2 framing the substring match does not see).
+Workaround: it is off by default and only ever a hint; when it stops matching it is silent and the popup decides.
+Future fix: `tool_patterns()` / `Proxy.pipe()` in `gateway/devwatch_proxy.py`.
+
+**L9. Claude Desktop (Electron) is not proxied.**
+Why: Electron apps take proxy settings differently and pinning/trust would need changes inside the app.
+Workaround: the `device_whoami` local tool covers Claude Desktop better anyway.
+Future fix: none planned.
+
+**L10. The hub cannot run anything on a computer that is off.**
+Why: physics. A chat whose computer is off gets "Device X is offline (last seen …)" and nothing runs elsewhere.
+Workaround: start that computer, or tell the AI to use another one (`devices_use`).
+
+**L11. A standalone laptop that is off answers nothing.**
+Why: there is no other machine to answer. Apps show a connection error.
+Workaround: a hub on an always-on computer.
+
+**L12. Foreground-window detection is not used.**
+Why: unreliable on Wayland (by design, apps cannot see other apps' windows).
+Workaround: input idle time from GNOME's idle monitor, which works on Wayland.
+
+**L13. Tool lists are cached per chat by some apps.**
+Why: after a device is added/renamed, an open chat may keep the old list (and old names in descriptions).
+Workaround: start a new chat.
+
+**L14. Tools named differently on different computers.**
+Why: one name per tool uses each computer's own names; a computer with only one MCP server exposes bare names (`run_command`) while one with several uses `terminal_run_command`.
+Workaround: give every computer the same set of servers; a call to a missing tool says where it exists.
+Future fix: normalise names per backend in `unifiedTools()`.
+
+**L15. Picker popups block the popup service for up to 60 s on each computer.**
+Why: the approver shows one popup at a time.
+Workaround: answer or ignore; it closes by itself when another computer answers.
+
+**L16. Session resume re-runs the client's initialize after a hub restart.**
+Why: needed so a chat keeps its computer. For an untrusted caller the session popup appears again (same as a new session).
+Workaround: none needed; `"resume": false` turns it off (then the client re-initializes as before).
