@@ -51,6 +51,13 @@ How trust applied before: token subject = `oauth:<client_id>`; the consent popup
 - Drift: `patches/mcpproxy.patch` == `git diff` of `.work/src` (regenerated with `git add -N . && git diff`, byte for byte incl. index lines). The LIVE source `~/.mcp-gateway/src` == the patch at 4ef1d1c byte for byte (checked with a throwaway `GIT_INDEX_FILE`, live checkout untouched); it becomes the new patch only at the live upgrade (re-checked there).
 - dcg note: it refused `rm -rf "$T"` in a cleanup trap (variable path) and `git checkout -f` on the fresh clone. Used a literal sandbox path in the trap and a plain `git checkout` (nothing to discard in a fresh clone). Not worked around.
 
+### R5. README, ARCHITECTURE, printed screens (G)
+- README rewritten: Quick start (standalone 3 steps, add a device 3 steps), roles with examples, per-client sections (Claude.ai/Desktop: CIMD "Use Claude's published identity" marked *tested only against a local stand-in*, DCR "Register automatically" as the fallback that real Claude.ai has used; Claude Code local token / remote OAuth; Gemini DCR), "What happens when" table, troubleshooting via `doctor` and `gateway_status`, limits, CIMD trust note, settings keys without a command, tests. New `docs/ARCHITECTURE.md`: pieces, patched files by area, how to regenerate and check the patch, roles and pairing, trust model.
+- Screens checked in a sandbox home: `connect` (all apps), `pair`, `join` (failure), `doctor`, installer summary (all role branches read), `funnel` (code read only: running it would change live Funnel). No `:10000` anywhere except the legacy-cleanup constant. Fixed: `connect` showed a second URL ("From another computer") inside the Claude Code section, now its own section with one PASTE THIS; the installer's hub branch now says PASTE THIS like the others.
+- `doctor` now warns about a bare CIMD entry in trusted.json (ignored by the gateway) and gives `trust revoke` for it.
+- `tests/oauth-test.py`: still called the deleted `trust.py` (bug 5 had been marked "fixed in F", but F never ran) and defaulted to the LIVE port 8765 while adding/revoking trust. Now needs `MCPGW_TEST_URL` explicitly and uses `mcp-gateway trust`.
+- Tests: `live_cimd.py` 36/36 (+doctor warning, connect one-URL-per-section, no :10000), `live_install.py` 17/17, `live_pairing.py` 27/27.
+
 ## Running log
 
 ### Done

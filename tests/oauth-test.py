@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""OAuth flow regression test. Run with approver stopped; it resolves approvals itself."""
+"""OAuth flow regression test against a RUNNING gateway; it resolves approvals itself (approver stopped).
+It adds and revokes trust entries, so point it at a test instance, never the live one:
+  MCPGW_HOME=<test home> MCPGW_TEST_URL=http://127.0.0.1:<port> MCPPROXY_APPROVAL_TOKEN=... python3 tests/oauth-test.py
+(tests/live_cimd.py covers the same flows, CIMD included, and starts its own gateway.)"""
 import base64, hashlib, json, os, secrets, subprocess, sys, threading, time, urllib.parse, urllib.request, urllib.error
-B="http://127.0.0.1:8765"; AT=os.environ["MCPPROXY_APPROVAL_TOKEN"]
+B=os.environ["MCPGW_TEST_URL"].rstrip("/"); AT=os.environ["MCPPROXY_APPROVAL_TOKEN"]
 res=[]
 def check(n,ok,extra=""):
     res.append(ok); print(("PASS " if ok else "FAIL ")+n, extra if not ok else "")
@@ -84,9 +87,9 @@ check("untrusted oauth client gated",bool(it))
 if it: resolve(it["id"],False)
 t.join()
 check("denied gate blocks tools/list", b"tools" not in out[0][2] or b"inputSchema" not in out[0][2])
-subprocess.run(["python3","trust.py","add","oauth:"+cid2],check=True,capture_output=True)
+subprocess.run(["mcp-gateway","trust","add","oauth:"+cid2],check=True,capture_output=True)
 s,h,b=mcp(tok,"tools/list"); check("trusted oauth client sees tools",s==200 and b"inputSchema" in b)
-subprocess.run(["python3","trust.py","revoke","oauth:"+cid2],check=True,capture_output=True)
+subprocess.run(["mcp-gateway","trust","revoke","oauth:"+cid2],check=True,capture_output=True)
 out=[]; t=threading.Thread(target=lambda:out.append(mcp(tok,"tools/list"))); t.start()
 it=wait_item(lambda i:i.get("user")=="oauth:"+cid2,8)
 check("revoked -> gated again",bool(it))

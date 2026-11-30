@@ -314,7 +314,27 @@ check("a bare CIMD client id in trusted.json trusts nobody", not ok2b, d2b)
 r = subprocess.run(CLI + ["trust", "add", "oauth:" + CIMD_ID], env=ENV, capture_output=True, text=True)
 check("`mcp-gateway trust add oauth:<CIMD url>` is refused with an explanation",
       r.returncode != 0 and "per" in (r.stderr + r.stdout), (r.returncode, r.stderr[-200:]))
+r = subprocess.run(CLI + ["doctor", "--no-probe", "--json"], env=ENV, capture_output=True, text=True, timeout=120)
+try:
+    warned = [c for c in json.loads(r.stdout)["checks"] if c["status"] == "warn" and "shared identity" in c["check"]]
+except ValueError:
+    warned = []
+check("doctor warns about the bare CIMD entry and names the revoke command",
+      warned and "trust revoke oauth:" + CIMD_ID in warned[0]["fix"], r.stdout[-300:])
 policy.update(session="approve")
+
+# ------------------------------------------------------------------ connect screen: one paste value per section
+r = subprocess.run(CLI + ["connect"], env=ENV, capture_output=True, text=True)
+sections, cur = {}, None
+for line in r.stdout.splitlines():
+    if line.startswith(" ") and not line.startswith("  ") and line.strip():
+        cur = line.strip()
+        sections[cur] = []
+    elif cur:
+        sections[cur].append(line)
+bad = {k: n for k, v in sections.items() if (n := sum(("http://" in l or "https://" in l) for l in v)) > 1}
+check("connect: no section shows more than one URL", sections and not bad, bad or r.stdout[-300:])
+check("connect: never a :10000 URL", ":10000" not in r.stdout, r.stdout[-200:])
 
 # ------------------------------------------------------------------ 5: DCR unchanged, same run
 code, reg = post("/register", js={"client_name": "dcr-test", "redirect_uris": [REDIRECT],

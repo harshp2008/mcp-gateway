@@ -348,7 +348,7 @@ if [ "$ROLE" = node ]; then
 elif [ "$ROLE" = hub ]; then
   say "  DONE: $MACHINE is a hub."
   say "  Next: add a device: run  mcp-gateway pair  here and follow it."
-  if [ -n "$URLJ" ]; then say "  Then add ONE connector in Claude.ai / Gemini with this URL:"; say ""; say "      $URLJ"
+  if [ -n "$URLJ" ]; then say "  Then add ONE connector in Claude.ai / Gemini (it covers every device)."; say "  PASTE THIS as the connector URL:"; say ""; say "      $URLJ"
   else say "  For Claude.ai / Gemini on the web, first run: mcp-gateway funnel"; fi
 elif [ -n "$URLJ" ]; then
   say "  DONE: mcp-gateway runs on $MACHINE."

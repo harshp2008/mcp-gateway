@@ -1383,6 +1383,13 @@ def cmd_doctor(args):
     else:
         rec("FAIL", f"{exe} missing", "./install.sh")
     try:
+        shared = [k for k in json.load(open(TRUST)) if k.startswith("oauth:https://") and "#" not in k]
+    except (OSError, ValueError, AttributeError):
+        shared = []
+    for k in shared:
+        rec("warn", f"trust list has {k}: an app's shared identity (every account of that app uses it); "
+                    "the gateway ignores it", f"mcp-gateway trust revoke {k}")
+    try:
         json.load(open(SETTINGS))
         rec("ok", f"settings {SETTINGS}: readable")
     except FileNotFoundError:
@@ -1536,9 +1543,13 @@ def cmd_connect(a):
             lines += ["  First, once:  mcp-gateway client add claude-code", ""]
         lines += ["  PASTE THIS into a terminal on this computer:", "", f"    {cc['command']}", "",
                   "  The first use shows a popup on this computer: \"Trust this client\"."]
+        section("Claude Code (on this computer)", lines)
         if url:
-            lines += ["", f"  From another computer: claude mcp add --transport http {info['server_name']} {url}  (signs in with OAuth)"]
-        section("Claude Code", lines)
+            section("Claude Code (on another computer)",
+                    ["  PASTE THIS into a terminal on that computer:", "",
+                     f"    claude mcp add --transport http {info['server_name']} {url}", "",
+                     "  Then run /mcp in Claude Code and sign in (OAuth). Approve the popup on "
+                     f"{info['machine']} (\"Approve & trust\")."])
     if "gemini" in show:
         cc = c["gemini"]
         if not url:
