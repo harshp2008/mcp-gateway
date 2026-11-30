@@ -1,17 +1,27 @@
 #!/usr/bin/env python3
 """mcp-gateway: manage a shared, OAuth-protected MCP gateway on this PC.
 
-  mcp-gateway name [NAME]          show / set this PC's name (default: hostname)
-  mcp-gateway url [URL]            show / set the public https URL (for web apps like Gemini)
-  mcp-gateway backend list|add|remove ...
-  mcp-gateway client add NAME      per-client static token (Claude Code, scripts)
-  mcp-gateway trust list|revoke SUBJECT|add SUBJECT [DAYS]
-  mcp-gateway desktop [--yes] [--keep-duplicates]  wire Claude Desktop to the gateway (asks before closing it)
-  mcp-gateway uninstall [--dry-run] [--yes] [--keep-data] [--keep-desktop]   remove everything this installer set up
-  mcp-gateway funnel               expose this PC via Tailscale Funnel + set the public URL
-  mcp-gateway connect [claude-desktop|claude-code|gemini|other]
-  mcp-gateway extension [--only NAME..]  Gemini auto-allow Chrome extension (all mcp-* connectors) + install steps
+Connect apps
+  mcp-gateway connect [claude|claude-code|gemini|other] [--qr] [--json]   step-by-step, one paste value each (alias: info)
+  mcp-gateway funnel               public HTTPS URL for web apps (Claude.ai, Gemini) via Tailscale Funnel
+Health
+  mcp-gateway doctor [--no-probe] [--json]   read-only check of everything, with the fix for each problem
   mcp-gateway status | restart | logs | render
+Backends (MCP servers behind the gateway)
+  mcp-gateway backend list | add NAME [--optional] [--hint TEXT] [--precheck CMD] [-- command args] | remove NAME
+Hub and devices
+  mcp-gateway role [standalone|hub|node]   show / change what this computer is
+  mcp-gateway pair                 (hub) one-time code for adding a device
+  mcp-gateway join HUB_URL CODE    (device) join a hub
+  mcp-gateway devices list|remove NAME
+Access
+  mcp-gateway client add|token|remove NAME   static tokens (Claude Code, scripts); `token` prints only the token
+  mcp-gateway trust list|revoke SUBJECT|add SUBJECT [DAYS]|reset
+Setup
+  mcp-gateway name [NAME] | url [URL]
+  mcp-gateway desktop [--yes] [--keep-duplicates]  wire Claude Desktop to the gateway (asks before closing it)
+  mcp-gateway extension [--only NAME..]  Gemini auto-allow Chrome extension
+  mcp-gateway uninstall [--dry-run] [--yes] [--keep-data] [--keep-desktop]
 """
 import json, os, re, secrets, socket, subprocess, sys, shutil, datetime, time
 
@@ -246,8 +256,9 @@ def render(quiet=False):
               "  access_token_ttl: 12h"]
         y += auth_extra_yaml(s)
     if has_role(s, "hub"):
-        y += ["", "pairing:", f"  file: {HOME}/pairing.json", f"  results_dir: {HOME}/pair-results",
-              f"  hub_name: {q(name)}", f"  join_url: {q(s.get('tailnet_url') or '')}"]
+        y += ["", "pairing:", f"  codes_dir: {PAIR_CODES}", f"  results_dir: {PAIR_RESULTS}",
+              f"  hub_name: {q(name)}",
+              f"  join_url: {q(s.get('tailnet_url') or os.environ.get('MCPGW_TAILNET_URL', ''))}"]
     write_env(env)
     write_atomic(CFG, "\n".join(y) + "\n")
     return s
@@ -258,9 +269,34 @@ def auth_extra_yaml(s):
     return []
 
 
+PAIR_CODES = f"{HOME}/pairing/codes"
+PAIR_RESULTS = f"{HOME}/pairing/results"
+
+
 def fold_pair_results(s):
-    """Hub: devices paired while the gateway ran (see `pair`) land here; nothing to do before pairing exists."""
-    return False
+    """Hub: devices paired by the gateway (POST /pair/register) wait in pairing/results/<name>.json.
+    Move each into settings (device) + gateway.env (its token). Idempotent; returns the names folded."""
+    import glob
+    done = []
+    for f in sorted(glob.glob(f"{PAIR_RESULTS}/*.json")):
+        try:
+            r = json.load(open(f))
+            name = slug(r["name"])
+            token = r["token"]
+        except (ValueError, KeyError, OSError):
+            print(f"warning: unreadable pairing result {f}; ignored", file=sys.stderr)
+            continue
+        var = env_var("DEVICE_TOKEN_", name)
+        env = read_env()
+        env[var] = token
+        write_env(env)
+        s.setdefault("devices", {})[name] = {"url": r["url"], "health_url": r.get("health_url", ""),
+                                             "label": r.get("label") or name.upper(), "token_var": var,
+                                             "paired_at": r.get("paired_at", "")}
+        save(s)
+        os.remove(f)          # its token now lives only in gateway.env (mode 600)
+        done.append(name)
+    return done
 
 
 def sctl(*a):
@@ -268,17 +304,39 @@ def sctl(*a):
     return subprocess.run(["systemctl", "--user", *a], env=env, capture_output=True, text=True)
 
 
-def restart():
-    unit = os.path.expanduser("~/.config/systemd/user/mcp-gateway.service")
-    try:
-        mine = HOME in open(unit).read()
-    except FileNotFoundError:
-        mine = False
-    if not mine:
-        print("(no service installed for this home; not restarting)")
-        return
-    r = sctl("restart", "mcp-gateway.service")
-    print("gateway restarted" if r.returncode == 0 else "restart failed: " + r.stderr.strip())
+def wait_healthy(timeout=20):
+    for _ in range(int(timeout * 4)):
+        code, _ = http_get(f"http://127.0.0.1:{PORT}/healthz", timeout=1)
+        if code == 200:
+            return True
+        time.sleep(0.25)
+    return False
+
+
+def restart(quiet=False):
+    """Restart this home's gateway service and wait until it answers. MCPGW_RESTART_CMD replaces systemd
+    (only for side-by-side test instances)."""
+    cmd = os.environ.get("MCPGW_RESTART_CMD")
+    if cmd:
+        subprocess.run(cmd, shell=True)
+    else:
+        unit = os.path.expanduser("~/.config/systemd/user/mcp-gateway.service")
+        try:
+            mine = HOME in open(unit).read()
+        except FileNotFoundError:
+            mine = False
+        if not mine:
+            if not quiet:
+                print("(no service installed for this home; not restarting)")
+            return False
+        r = sctl("restart", "mcp-gateway.service")
+        if r.returncode != 0:
+            print("restart failed: " + r.stderr.strip() + "\n  why: mcp-gateway logs")
+            return False
+    ok = wait_healthy()
+    if not quiet:
+        print("gateway restarted" if ok else "gateway restarted but does not answer yet; check: mcp-gateway doctor")
+    return ok
 
 
 def cmd_name(a):
@@ -297,7 +355,7 @@ def cmd_url(a):
     if a:
         s["public_url"] = a[0].rstrip("/")
         save(s); render(); restart()
-    print(s.get("public_url") or "(none - local only; run: mcp-gateway url https://<host>.<tailnet>.ts.net:10000)")
+    print(s.get("public_url") or "(none - local only. To get one: mcp-gateway funnel)")
 
 
 def cmd_backend(a):
@@ -359,17 +417,36 @@ def cmd_backend(a):
 
 
 def cmd_client(a):
-    if len(a) < 2 or a[0] != "add":
-        die("client add NAME")
+    if len(a) < 2 or a[0] not in ("add", "token", "remove"):
+        die("client add NAME | client token NAME | client remove NAME\n"
+            "  token prints only the token, for use in $(...), so it never sits on screen")
     n = a[1]
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", n):
         die("name: lowercase letters, digits, dashes")
     s = load()
+    var = "CLIENT_TOKEN_" + n.upper().replace("-", "_")
+    if a[0] == "token":
+        if n not in s["clients"]:
+            die(f"no client '{n}'. Create it: mcp-gateway client add {n}")
+        tok = read_env().get(var)
+        if not tok:
+            render()
+            tok = read_env().get(var)
+        print(tok)
+        return
+    if a[0] == "remove":
+        if n in s["clients"]:
+            s["clients"].remove(n); save(s)
+            env = read_env(); env.pop(var, None); write_env(env)
+            render(); restart()
+        print(f"client '{n}' removed (its token no longer works)")
+        return
     if n in s["clients"]:
-        die("client exists")
+        print(f"client '{n}' already exists. Its token: mcp-gateway client token {n}")
+        return
     s["clients"].append(n); save(s); render(); restart()
-    tok = read_env()["CLIENT_TOKEN_" + n.upper().replace("-", "_")]
-    print(f"client '{n}' (subject client:{n}). Authorization: Bearer {tok}")
+    print(f"client '{n}' created (subject client:{n}).")
+    print(f"Use its token without showing it:  Authorization: Bearer $(mcp-gateway client token {n})")
 
 
 def load_trust():
@@ -579,42 +656,72 @@ def cmd_desktop(args):
 
 
 # ---------------------------------------------------------------- Tailscale Funnel
-FUNNEL_PORT = 10000
+FUNNEL_PORT = 443          # canonical: matches the OAuth issuer (no port in the URL)
+LEGACY_FUNNEL_PORTS = (10000,)   # older installs used :10000; uninstall cleans both
 FUNNEL_PATHS = ["/mcp", "/token", "/register", "/authorize", "/.well-known", "/icon.png", "/favicon.ico"]
+TAILNET_PORT = 8766        # tailnet-only (never public): hub <-> node traffic and the /join page
+TAILNET_PATHS = ["/mcp", "/healthz", "/join", "/pair"]
+
+
+def tailnet_dns():
+    st = tailscale_status()
+    if st is None:
+        die("Tailscale isn't installed. Install:  curl -fsSL https://tailscale.com/install.sh | sh   then: sudo tailscale up")
+    if st.get("BackendState") != "Running":
+        die(f"Tailscale is {st.get('BackendState') or 'not running'}. Log in with:  sudo tailscale up   (then re-run this)")
+    dns = ((st.get("Self") or {}).get("DNSName") or "").rstrip(".")
+    if not dns:
+        die("no MagicDNS name. Enable MagicDNS + HTTPS Certificates at https://login.tailscale.com/admin/dns")
+    return dns
+
+
+def _ts(args):
+    r = subprocess.run(["tailscale"] + args, capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        msg = (r.stdout + r.stderr).strip()
+        hint = ""
+        if "operator" in msg.lower() or "access denied" in msg.lower():
+            hint = "\nFix: sudo tailscale set --operator=$USER   (then re-run)"
+        elif "funnel" in msg.lower():
+            hint = "\nFunnel is not allowed for this machine yet: open the link above (or https://login.tailscale.com/admin/acls), allow Funnel + HTTPS, then re-run."
+        die(f"tailscale {' '.join(args[:2])} failed:\n{msg}{hint}")
 
 
 def cmd_funnel(args):
-    if not shutil.which("tailscale"):
-        die("Tailscale isn't installed. Install:  curl -fsSL https://tailscale.com/install.sh | sh   then: sudo tailscale up")
-    r = subprocess.run(["tailscale", "status", "--json"], capture_output=True, text=True)
-    try:
-        st = json.loads(r.stdout)
-    except ValueError:
-        die("can't read tailscale status. Is the daemon running?  sudo systemctl start tailscaled")
-    if st.get("BackendState") != "Running":
-        die(f"Tailscale is {st.get('BackendState')}. Log in with:  sudo tailscale up   (then re-run this)")
-    dns = (st["Self"].get("DNSName") or "").rstrip(".")
-    if not dns:
-        die("no MagicDNS name. Enable MagicDNS + HTTPS Certificates at https://login.tailscale.com/admin/dns")
+    """Expose ONLY the MCP/OAuth paths publicly on https://<this-pc>.<tailnet>.ts.net (port 443)."""
+    dns = tailnet_dns()
     for pth in FUNNEL_PATHS:
-        r = subprocess.run(["tailscale", "funnel", "--bg", f"--https={FUNNEL_PORT}", f"--set-path={pth}",
-                            f"http://127.0.0.1:{PORT}{pth}"], capture_output=True, text=True, timeout=60)
-        if r.returncode != 0:
-            msg = (r.stdout + r.stderr).strip()
-            print(f"funnel {pth} failed:\n{msg}\n")
-            if "operator" in msg.lower() or "access denied" in msg.lower():
-                print(f"Fix: sudo tailscale set --operator=$USER   (then re-run)")
-            elif "funnel" in msg.lower():
-                print("Funnel isn't allowed for this machine yet. Open the link above (or "
-                      "https://login.tailscale.com/admin/acls), enable Funnel/HTTPS, then re-run.")
-            sys.exit(1)
-    url = f"https://{dns}:{FUNNEL_PORT}"
-    s = load(); s["public_url"] = url; save(s); render(); restart()
-    print(f"\nPublic URL for this PC: {url}\nGemini connector URL:   {url}/mcp\n"
-          f"Only these paths are exposed: {' '.join(FUNNEL_PATHS)}")
+        _ts(["funnel", "--bg", f"--https={FUNNEL_PORT}", f"--set-path={pth}", f"http://127.0.0.1:{PORT}{pth}"])
+    s = load()
+    s["public_url"] = f"https://{dns}"
+    save(s); render(); restart()
+    print(f"Public access on. Only these paths are exposed: {' '.join(FUNNEL_PATHS)}")
+    if "--quiet" in args:       # the installer prints the one final block itself
+        return
+    paste_block("Connector URL for Claude.ai / Gemini / any MCP app", s["public_url"] + "/mcp",
+                "Next: mcp-gateway connect   (step-by-step for each app)")
 
 
-# ---------------------------------------------------------------- uninstall
+def tailnet_serve():
+    """Tailnet-only HTTPS (never public) for hub <-> node traffic: https://<this-pc>.<tailnet>.ts.net:8766"""
+    dns = tailnet_dns()
+    for pth in TAILNET_PATHS:
+        _ts(["serve", "--bg", f"--https={TAILNET_PORT}", f"--set-path={pth}", f"http://127.0.0.1:{PORT}{pth}"])
+    url = f"https://{dns}:{TAILNET_PORT}"
+    s = load()
+    s["tailnet_url"] = url
+    save(s)
+    return url
+
+
+def paste_block(label, value, after=""):
+    """The one value the user must copy, alone and unmissable. Nothing else is printed near it."""
+    bar = "=" * max(60, len(value) + 8)
+    print(f"\n{bar}\n  PASTE THIS  ({label})\n\n      {value}\n\n{bar}")
+    if after:
+        print(after)
+
+
 def cmd_uninstall(args):
     yes, dry = "--yes" in args, "--dry-run" in args
     keep_data, keep_desktop = "--keep-data" in args, "--keep-desktop" in args
@@ -631,7 +738,7 @@ def cmd_uninstall(args):
     plan = []
     if mine: plan.append("stop + disable the mcp-gateway and approval-popup services, delete their unit files")
     if mine and s.get("public_url") and shutil.which("tailscale"):
-        plan.append("turn OFF only this gateway's Tailscale Funnel paths on port %d (other Tailscale settings untouched)" % FUNNEL_PORT)
+        plan.append("turn OFF only this gateway's Tailscale Funnel/serve paths (ports 443/10000/8766; other Tailscale settings untouched)")
     desk = False
     if not keep_desktop and os.path.exists(DESKTOP_CFG):
         try:
@@ -653,10 +760,15 @@ def cmd_uninstall(args):
 
     # 1) Funnel: only our paths
     if mine and s.get("public_url") and shutil.which("tailscale"):
-        for pth in FUNNEL_PATHS:
-            subprocess.run(["tailscale", "funnel", f"--https={FUNNEL_PORT}", f"--set-path={pth}", "off"],
-                           capture_output=True, text=True, timeout=60)
-        print("funnel paths turned off")
+        for port in (FUNNEL_PORT,) + LEGACY_FUNNEL_PORTS:
+            for pth in FUNNEL_PATHS:
+                subprocess.run(["tailscale", "funnel", f"--https={port}", f"--set-path={pth}", "off"],
+                               capture_output=True, text=True, timeout=60)
+        if s.get("tailnet_url"):
+            for pth in TAILNET_PATHS:
+                subprocess.run(["tailscale", "serve", f"--https={TAILNET_PORT}", f"--set-path={pth}", "off"],
+                               capture_output=True, text=True, timeout=60)
+        print("funnel/serve paths of this gateway turned off")
     # 2) Claude Desktop
     if desk:
         pids = desktop_pids()
@@ -724,6 +836,437 @@ def cmd_status(_):
     print("backends:", ", ".join(s["backends"]) or "(none)")
     print("clients:", ", ".join(s["clients"]) or "(none - OAuth/mcp-remote only)")
     cmd_trust(["list"])
+
+
+# ---------------------------------------------------------------- QR (offline, no dependencies)
+# A compact QR encoder (byte mode, error correction M, versions 1-20) so `connect --qr` and `pair`
+# work offline without qrencode. Algorithm per ISO/IEC 18004 (same structure as Nayuki's reference
+# implementation). Verified by decoding with OpenCV: tests/qr_selftest.py.
+_QR_ECC_M = [-1, 10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26, 26, 26]
+_QR_BLOCKS_M = [-1, 1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10, 11, 13, 14, 16]
+
+
+def _qr_raw_modules(ver):
+    r = (16 * ver + 128) * ver + 64
+    if ver >= 2:
+        na = ver // 7 + 2
+        r -= (25 * na - 10) * na - 55
+        if ver >= 7:
+            r -= 36
+    return r
+
+
+def _gf_mul(x, y):
+    z = 0
+    for i in reversed(range(8)):
+        z = (z << 1) ^ ((z >> 7) * 0x11D)
+        z ^= ((y >> i) & 1) * x
+    return z
+
+
+def _rs_divisor(deg):
+    res = [0] * (deg - 1) + [1]
+    root = 1
+    for _ in range(deg):
+        for j in range(deg):
+            res[j] = _gf_mul(res[j], root)
+            if j + 1 < deg:
+                res[j] ^= res[j + 1]
+        root = _gf_mul(root, 2)
+    return res
+
+
+def _rs_remainder(data, div):
+    res = [0] * len(div)
+    for b in data:
+        f = b ^ res.pop(0)
+        res.append(0)
+        for i, c in enumerate(div):
+            res[i] ^= _gf_mul(c, f)
+    return res
+
+
+def qr_matrix(text):
+    """Returns the QR code for text as a list of rows of booleans (True = dark)."""
+    data = text.encode("utf-8")
+    for ver in range(1, 21):
+        cap = _qr_raw_modules(ver) // 8 - _QR_ECC_M[ver] * _QR_BLOCKS_M[ver]
+        cc = 8 if ver < 10 else 16
+        if 4 + cc + 8 * len(data) <= cap * 8:
+            break
+    else:
+        raise ValueError("text too long for a QR code")
+    bits = []
+    def put(v, n):
+        bits.extend((v >> i) & 1 for i in reversed(range(n)))
+    put(4, 4); put(len(data), cc)
+    for b in data:
+        put(b, 8)
+    put(0, min(4, cap * 8 - len(bits)))
+    put(0, (-len(bits)) % 8)
+    pad = 0xEC
+    while len(bits) < cap * 8:
+        put(pad, 8); pad ^= 0xEC ^ 0x11
+    cw = [int("".join(map(str, bits[i:i + 8])), 2) for i in range(0, len(bits), 8)]
+    # error correction + interleave
+    nb, ecl = _QR_BLOCKS_M[ver], _QR_ECC_M[ver]
+    raw = _qr_raw_modules(ver) // 8
+    nshort, slen = nb - raw % nb, raw // nb
+    div = _rs_divisor(ecl)
+    blocks, k = [], 0
+    for i in range(nb):
+        dat = cw[k:k + slen - ecl + (0 if i < nshort else 1)]
+        k += len(dat)
+        ecc = _rs_remainder(dat, div)
+        if i < nshort:
+            dat = dat + [0]
+        blocks.append(dat + ecc)
+    final = [blk[i] for i in range(len(blocks[0])) for j, blk in enumerate(blocks) if i != slen - ecl or j >= nshort]
+    size = ver * 4 + 17
+    mod = [[False] * size for _ in range(size)]
+    fn = [[False] * size for _ in range(size)]
+    def setf(x, y, d):
+        mod[y][x] = d; fn[y][x] = True
+    for i in range(size):
+        setf(6, i, i % 2 == 0); setf(i, 6, i % 2 == 0)
+    for cx, cy in ((3, 3), (size - 4, 3), (3, size - 4)):
+        for dy in range(-4, 5):
+            for dx in range(-4, 5):
+                if 0 <= cx + dx < size and 0 <= cy + dy < size:
+                    setf(cx + dx, cy + dy, max(abs(dx), abs(dy)) not in (2, 4))
+    if ver > 1:
+        na = ver // 7 + 2
+        step = 26 if ver == 32 else (ver * 4 + na * 2 + 1) // (na * 2 - 2) * 2
+        pos = [6] + [size - 7 - i * step for i in range(na - 1)][::-1]
+        last = len(pos) - 1
+        for i, a in enumerate(pos):
+            for j, b in enumerate(pos):
+                if (i, j) in ((0, 0), (0, last), (last, 0)):
+                    continue
+                for dy in range(-2, 3):
+                    for dx in range(-2, 3):
+                        setf(a + dx, b + dy, max(abs(dx), abs(dy)) != 1)
+    def format_bits(mask):
+        d = (0 << 3) | mask          # level M = 0b00
+        r = d
+        for _ in range(10):
+            r = (r << 1) ^ ((r >> 9) * 0x537)
+        fb = ((d << 10) | r) ^ 0x5412
+        g = lambda i: (fb >> i) & 1 == 1
+        for i in range(6):
+            setf(8, i, g(i))
+        setf(8, 7, g(6)); setf(8, 8, g(7)); setf(7, 8, g(8))
+        for i in range(9, 15):
+            setf(14 - i, 8, g(i))
+        for i in range(8):
+            setf(size - 1 - i, 8, g(i))
+        for i in range(8, 15):
+            setf(8, size - 15 + i, g(i))
+        setf(8, size - 8, True)
+    format_bits(0)
+    if ver >= 7:
+        r = ver
+        for _ in range(12):
+            r = (r << 1) ^ ((r >> 11) * 0x1F25)
+        vb = ver << 12 | r
+        for i in range(18):
+            bit = (vb >> i) & 1 == 1
+            a, b = size - 11 + i % 3, i // 3
+            setf(a, b, bit); setf(b, a, bit)
+    i = 0
+    right = size - 1
+    while right >= 1:
+        if right == 6:
+            right = 5
+        for vert in range(size):
+            for j in range(2):
+                x = right - j
+                y = size - 1 - vert if ((right + 1) & 2) == 0 else vert
+                if not fn[y][x] and i < len(final) * 8:
+                    mod[y][x] = (final[i >> 3] >> (7 - (i & 7))) & 1 == 1
+                    i += 1
+        right -= 2
+    masks = [lambda x, y: (x + y) % 2 == 0, lambda x, y: y % 2 == 0, lambda x, y: x % 3 == 0,
+             lambda x, y: (x + y) % 3 == 0, lambda x, y: (x // 3 + y // 2) % 2 == 0,
+             lambda x, y: x * y % 2 + x * y % 3 == 0, lambda x, y: (x * y % 2 + x * y % 3) % 2 == 0,
+             lambda x, y: ((x + y) % 2 + x * y % 3) % 2 == 0]
+    def apply(m):
+        for y in range(size):
+            for x in range(size):
+                if not fn[y][x] and masks[m](x, y):
+                    mod[y][x] = not mod[y][x]
+    def penalty():
+        p = 0
+        for grid in (mod, list(zip(*mod))):
+            for row in grid:
+                run, prev = 0, None
+                for c in row:
+                    run = run + 1 if c == prev else 1
+                    prev = c
+                    if run == 5:
+                        p += 3
+                    elif run > 5:
+                        p += 1
+        for y in range(size - 1):
+            for x in range(size - 1):
+                if mod[y][x] == mod[y][x + 1] == mod[y + 1][x] == mod[y + 1][x + 1]:
+                    p += 3
+        dark = sum(map(sum, mod))
+        p += abs(dark * 20 - size * size * 10) // (size * size) * 10
+        return p
+    best, bestp = 0, None
+    for m in range(8):
+        apply(m); format_bits(m)
+        p = penalty()
+        if bestp is None or p < bestp:
+            best, bestp = m, p
+        apply(m)
+    apply(best); format_bits(best)
+    return mod
+
+
+def qr_text(text, quiet=2):
+    """QR as terminal text: two rows per line with half blocks, dark on a forced white background."""
+    try:
+        m = qr_matrix(text)
+    except ValueError:
+        return None
+    n = len(m)
+    get = lambda x, y: 0 <= x < n and 0 <= y < n and m[y][x]
+    color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+    lines = []
+    for y in range(-quiet, n + quiet, 2):
+        row = "".join({(False, False): " ", (True, False): "▀", (False, True): "▄", (True, True): "█"}
+                      [(bool(get(x, y)), bool(get(x, y + 1)))] for x in range(-quiet, n + quiet))
+        lines.append(f"\033[30;47m{row}\033[0m" if color else row)
+    return "\n".join(lines)
+
+
+def print_qr(text):
+    q = qr_text(text)
+    if q:
+        print(q)
+    else:
+        print("(no QR: text too long; use the link above)")
+
+
+# ---------------------------------------------------------------- roles, pairing
+CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"   # no 0/O, 1/I/L: easy to read aloud and type
+
+
+def step(i, n, what):
+    print(f"[{i}/{n}] {what} ...", end=" ", flush=True)
+
+
+def ensure_tailnet_url(s):
+    """This machine's tailnet-only address (hub <-> node). MCPGW_TAILNET_URL overrides (test instances)."""
+    if os.environ.get("MCPGW_TAILNET_URL"):
+        s["tailnet_url"] = os.environ["MCPGW_TAILNET_URL"].rstrip("/")
+        save(s)
+        return s["tailnet_url"]
+    url = tailnet_serve()
+    s.update(load())
+    return url
+
+
+def set_role(s, role):
+    roles = set((s.get("role") or "standalone").split("+")) - {"standalone"}
+    roles.add(role)
+    s["role"] = "+".join(sorted(roles)) or "standalone"
+
+
+def cmd_role(a):
+    s = load()
+    if not a:
+        print(f"role: {s.get('role', 'standalone')}")
+        print("  standalone = this computer is the gateway and the controlled device (default)")
+        print("  hub        = an always-on computer that fronts other devices (mcp-gateway pair)")
+        print("  node       = a device that a hub fronts (mcp-gateway join)")
+        return
+    want = a[0]
+    if want not in ("standalone", "hub", "node", "hub+node"):
+        die("role standalone|hub|node|hub+node")
+    if want == "standalone":
+        s["role"] = "standalone"
+        if s.get("devices"):
+            print("note: paired devices stay configured; remove them with: mcp-gateway devices remove NAME")
+    else:
+        for r in want.split("+"):
+            set_role(s, r)
+        if "hub" in want:
+            ensure_tailnet_url(s)
+    save(s); render(); restart()
+    print(f"role: {s['role']}")
+
+
+def cmd_pair(a):
+    """Hub: print a one-time code (8 chars, 10 minutes, single use) and wait for the device to join."""
+    import glob, hashlib
+    s = load()
+    if not has_role(s, "hub"):
+        print("This computer is not a hub yet. A hub is an always-on computer that fronts your other devices.")
+        if not ask("Make this computer a hub now?", False, "--yes" in a):
+            print("Nothing changed. Later: mcp-gateway role hub")
+            return
+        set_role(s, "hub")
+        ensure_tailnet_url(s)
+        save(s); render(); restart(quiet=True)
+    hub = (s.get("tailnet_url") or "").rstrip("/") or ensure_tailnet_url(s)
+    code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(8))
+    shown = code[:4] + "-" + code[4:]
+    os.makedirs(PAIR_CODES, mode=0o700, exist_ok=True)
+    expires = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=10)
+    h = hashlib.sha256(code.encode()).hexdigest()           # the code itself is never written to disk
+    write_atomic(f"{PAIR_CODES}/{h}.json", json.dumps({"expires": expires.isoformat(timespec="seconds")}))
+    join_url = f"{hub}/join?code={shown}"
+    print("\nOn the device you want to add, run this (or open the link on it):")
+    print(f"\n    mcp-gateway join {hub} {shown}\n")
+    print(f"Link: {join_url}")
+    if "--no-qr" not in a:
+        print_qr(join_url)
+    print(f"The code works once and expires at {expires.astimezone().strftime('%H:%M')} (10 minutes).")
+    print("Waiting for the device ... (Ctrl+C stops waiting; the code stays valid until it expires)", flush=True)
+    deadline = time.time() + 600
+    try:
+        while time.time() < deadline:
+            if glob.glob(f"{PAIR_RESULTS}/*.json"):
+                names = fold_pair_results(s)
+                render()
+                restart(quiet=True)
+                for n in names:
+                    print(f"\nSUCCESS: device '{n}' joined this hub. Its tools now appear in this hub's connector.")
+                print("Next: in Claude/Gemini start a new chat (or refresh the connector) to see the new tools.")
+                return
+            if os.path.exists(f"{PAIR_CODES}/{h}.burned"):
+                die("too many wrong codes were tried, so pairing is locked for 10 minutes. Then: mcp-gateway pair")
+            time.sleep(1)
+    except KeyboardInterrupt:
+        print("\nStopped waiting. If the device joins later, apply it with: mcp-gateway restart")
+        return
+    print("\nThe code expired without a device joining. Get a new one: mcp-gateway pair")
+    sys.exit(1)
+
+
+def cmd_join(a):
+    """Device: join a hub with the code `mcp-gateway pair` printed on the hub."""
+    from urllib.parse import urlparse
+    vals = {}
+    pos = []
+    it = iter(a)
+    for x in it:
+        if x in ("--name", "--label", "--node-url"):
+            vals[x] = next(it, None)
+        elif not x.startswith("--"):
+            pos.append(x)
+    if len(pos) < 2:
+        die("join HUB_URL CODE [--name NAME] [--label LABEL]\n  (both are printed by `mcp-gateway pair` on the hub)")
+    hub, code = pos[0].rstrip("/"), pos[1]
+    if "/join" in hub:
+        hub = hub.split("/join")[0]
+    s = load()
+    name = slug(vals.get("--name") or machine_name(s))
+    label = vals.get("--label") or name.upper()
+    n = 4
+    host = urlparse(hub).hostname or ""
+    loopback = host in ("127.0.0.1", "localhost", "::1")
+    step(1, n, "Checking that the hub is reachable")
+    if not loopback:
+        st = tailscale_status()
+        if st is None or st.get("BackendState") != "Running":
+            print("FAIL")
+            die("this computer is not on your tailnet. Run:  sudo tailscale up   (log in with the SAME account as the hub),\n"
+                "  then run this join command again.")
+    rc, body = http_get(hub + "/pair/info", timeout=10)
+    try:
+        info = json.loads(body) if rc == 200 else None
+    except ValueError:
+        info = None
+    if not info:
+        print("FAIL")
+        die(f"cannot reach the hub at {hub} ({body.decode(errors='replace')[:120]}).\n"
+            "  Check: both computers are on the same tailnet (tailscale status), the hub is on,\n"
+            "  and the URL is the one `mcp-gateway pair` printed on the hub.")
+    hub_name = slug(info.get("hub_name") or "hub")
+    print(f"ok (hub '{hub_name}')")
+    step(2, n, "Making this computer reachable by the hub (tailnet only, never public)")
+    node = (vals.get("--node-url") or "").rstrip("/") or (s.get("tailnet_url") or "") or ensure_tailnet_url(s)
+    s = load()
+    print("ok")
+    step(3, n, "Creating the hub's credential on this computer")
+    client = f"hub-{hub_name}"[:31]
+    var = "CLIENT_TOKEN_" + client.upper().replace("-", "_")
+    created = client not in s["clients"]
+    if created:
+        s["clients"].append(client)
+    set_role(s, "node")
+    s["hub"] = {"url": hub, "name": hub_name}
+    save(s)
+    trust = load_trust()
+    trusted_before = f"client:{client}" in trust
+    trust[f"client:{client}"] = {"trusted_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+                                 "note": "hub (mcp-gateway join)"}
+    save_trust(trust)
+    render()
+    if not restart(quiet=True):
+        print("FAIL")
+        die("this computer's gateway did not come back after the change. Check: mcp-gateway doctor")
+    token = read_env()[var]
+    print("ok")
+    step(4, n, "Registering with the hub (the hub tests the connection back to this computer)")
+    payload = json.dumps({"code": code, "name": name, "label": label, "url": node + "/mcp",
+                          "health_url": node + "/healthz", "token": token}).encode()
+    rc, body = http_get(hub + "/pair/register", timeout=30, data=payload, method="POST",
+                        headers={"Content-Type": "application/json"})
+    try:
+        res = json.loads(body)
+    except ValueError:
+        res = {"ok": False, "error": body.decode(errors="replace")[:200]}
+    if rc != 200 or not res.get("ok"):
+        print("FAIL")
+        # undo step 3 so no credential stays trusted for nothing
+        s = load()
+        if created and client in s["clients"]:
+            s["clients"].remove(client)
+            env = read_env(); env.pop(var, None); write_env(env)
+        s["hub"] = {}
+        save(s)
+        if not trusted_before:
+            trust = load_trust(); trust.pop(f"client:{client}", None); save_trust(trust)
+        render(); restart(quiet=True)
+        die(res.get("error") or f"the hub answered HTTP {rc}")
+    print("ok")
+    print(f"\nSUCCESS: this computer is now device '{name}' ({label}) of the hub '{hub_name}'.")
+    print("Both directions work: this computer reached the hub, and the hub reached this computer.")
+    print("Next: on the hub, `mcp-gateway pair` finishes by itself. Then use the HUB's connector in your apps\n"
+          "      (run `mcp-gateway connect` on the hub).")
+
+
+def cmd_devices(a):
+    s = load()
+    sub = a[0] if a else "list"
+    if sub == "list":
+        devs = s.get("devices") or {}
+        if not devs:
+            print("(no devices paired; on a hub: mcp-gateway pair)")
+            return
+        try:
+            st = {b["name"]: b for b in json.load(open(f"{HOME}/backend-status.json"))["backends"]}
+        except (OSError, ValueError, KeyError):
+            st = {}
+        for d, spec in devs.items():
+            b = st.get(d, {})
+            seen = (b.get("last_seen") or "")[:19].replace("T", " ")
+            print(f"{d:20} {b.get('state', 'unknown'):8} {spec.get('url')}" + (f"   last seen {seen}" if seen else ""))
+    elif sub == "remove":
+        if len(a) < 2 or a[1] not in (s.get("devices") or {}):
+            die("devices remove NAME   (see: mcp-gateway devices list)")
+        spec = s["devices"].pop(a[1])
+        env = read_env(); env.pop(spec.get("token_var") or env_var("DEVICE_TOKEN_", a[1]), None); write_env(env)
+        save(s); render(); restart()
+        print(f"device '{a[1]}' removed from this hub. On that device you can also revoke the hub:\n"
+              f"  mcp-gateway trust revoke client:hub-{machine_name(s)}")
+    else:
+        die("devices list|remove NAME")
 
 
 # ---------------------------------------------------------------- doctor
@@ -897,35 +1440,103 @@ def cmd_doctor(args):
     sys.exit(1 if fails else 0)
 
 
+CLIENT_ALIASES = {"claude": "claude", "claude.ai": "claude", "claude-ai": "claude", "claude-desktop": "claude",
+                  "desktop": "claude", "claude-code": "claude-code", "code": "claude-code", "gemini": "gemini",
+                  "other": "other", "any": "other", "generic": "other"}
+
+
+def connect_info(s):
+    n = machine_name(s)
+    url = (s.get("public_url") or "").rstrip("/")
+    server = f"mcp-{n}"
+    connector = f"{url}/mcp" if url else None
+    local = f"http://127.0.0.1:{PORT}/mcp"
+    cimd = s.get("oauth_client_mode", "cimd") == "cimd"
+    claude_option = "Use Claude's published identity" if cimd else "Register automatically"
+    return {
+        "server_name": server, "machine": n.upper(), "role": s.get("role", "standalone"),
+        "connector_url": connector, "local_url": local,
+        "clients": {
+            "claude": {"where": "claude.ai > Settings > Connectors > Add custom connector (Claude Desktop shows the same connectors)",
+                       "name": server, "url": connector, "oauth_client": claude_option,
+                       "oauth_fallback": "Register automatically" if cimd else None},
+            "claude-code": {"command": (f"claude mcp add --transport http {server} {local} "
+                                        f"--header \"Authorization: Bearer $(mcp-gateway client token claude-code)\""),
+                            "needs_client": "claude-code" not in s["clients"]},
+            "gemini": {"where": "gemini.google.com > Settings > Connectors > Add custom connector",
+                       "name": server, "url": connector, "auth": "OAuth"},
+            "other": {"url": connector or local, "auth": "OAuth 2.1 (discovery: <url>/.well-known/oauth-protected-resource)"
+                      + " or header Authorization: Bearer <client token>"},
+        },
+    }
+
+
+def section(title, lines):
+    bar = "-" * 72
+    print(f"\n{bar}\n {title}\n{bar}")
+    for l in lines:
+        print(l)
+
+
 def cmd_connect(a):
     s = load()
-    env = read_env()
-    n = machine_name(s)
-    url = s.get("public_url")
-    app = a[0] if a else "all"
-    if app in ("all", "claude-desktop"):
-        print(f"""== Claude Desktop (stdio bridge, then approve the popup on this PC) ==
-Add to ~/.config/Claude/claude_desktop_config.json under "mcpServers" (Windows/macOS: Claude's config folder):
-  "mcp-{n}": {{ "command": "npx", "args": ["-y", "mcp-remote", "http://127.0.0.1:{PORT}/mcp",
-      "--header", "Authorization: Bearer ${{GW_AUTH}}"], "env": {{"GW_AUTH": "<token from: mcp-gateway client add claude-desktop>"}} }}
-Quit + reopen Claude Desktop. Use a different key per PC ("mcp-{n}") so tools say which PC they run on.
-""")
-    if app in ("all", "claude-code"):
-        print(f"""== Claude Code ==
-  mcp-gateway client add claude-code        # prints a token
-  claude mcp add --transport http mcp-{n} http://127.0.0.1:{PORT}/mcp --header "Authorization: Bearer <token>"
-First use pops an approval on this PC; "Trust this client" = never asked again until revoked.
-""")
-    if app in ("all", "gemini"):
-        print(f"""== Gemini web (needs the public HTTPS URL) ==
-  1. mcp-gateway url https://<this-pc>.<tailnet>.ts.net:10000   (see README: Tailscale Funnel)
-  2. Gemini -> Settings -> Connectors/MCP -> add custom connector:
-       name: mcp-{n}      URL: {url or '<public url>'}/mcp      auth: OAuth
-  3. Approve the popup that appears on THIS PC ("Approve & trust"). No popup = no access.
-  4. In chats, @mention the connector name to load it.
-""")
-    if app == "other":
-        print(f"Any MCP client: URL http://127.0.0.1:{PORT}/mcp with header Authorization: Bearer <client token>,\nor OAuth discovery at {url or '<public url>'}/.well-known/oauth-protected-resource")
+    info = connect_info(s)
+    if "--json" in a:
+        print(json.dumps(info, indent=2)); return
+    want = [x for x in a if not x.startswith("--")]
+    which = CLIENT_ALIASES.get(want[0]) if want else None
+    if want and not which:
+        die("connect [claude|claude-code|gemini|other] [--qr] [--json]")
+    show = [which] if which else ["claude", "claude-code", "gemini", "other"]
+    c = info["clients"]
+    url = info["connector_url"]
+    print(f"Server: {info['server_name']}  (tools run on {info['machine']}; role: {info['role']})")
+    if has_role(s, "node") and (s.get("hub") or {}).get("url"):
+        print(f"Note: this computer is also a device of the hub at {s['hub']['url']}; "
+              "to use all devices through ONE connector, run `mcp-gateway connect` on the hub instead.")
+    no_url = ["  This app needs a public HTTPS URL, and this computer has none yet.",
+              "  Run:  mcp-gateway funnel      then run  mcp-gateway connect  again."]
+    if "claude" in show:
+        cc = c["claude"]
+        if not url:
+            section("Claude.ai and Claude Desktop", no_url)
+        else:
+            lines = [f"  1. Open: {cc['where']}",
+                     f"  2. Name:  {cc['name']}",
+                     f"  3. OAuth client: choose \"{cc['oauth_client']}\"",
+                     ]
+            if cc.get("oauth_fallback"):
+                lines.append(f"     (if Connect fails with that, remove the connector and add it again with \"{cc['oauth_fallback']}\")")
+            lines += ["  4. PASTE THIS as the URL:", "", f"        {url}", "",
+                      f"  5. Click Connect, then approve the popup on {info['machine']} (\"Approve & trust\")."]
+            section("Claude.ai and Claude Desktop", lines)
+    if "claude-code" in show:
+        cc = c["claude-code"]
+        lines = []
+        if cc["needs_client"]:
+            lines += ["  First, once:  mcp-gateway client add claude-code", ""]
+        lines += ["  PASTE THIS into a terminal on this computer:", "", f"    {cc['command']}", "",
+                  "  The first use shows a popup on this computer: \"Trust this client\"."]
+        if url:
+            lines += ["", f"  From another computer: claude mcp add --transport http {info['server_name']} {url}  (signs in with OAuth)"]
+        section("Claude Code", lines)
+    if "gemini" in show:
+        cc = c["gemini"]
+        if not url:
+            section("Gemini (web)", no_url)
+        else:
+            section("Gemini (web)", [f"  1. Open: {cc['where']}", f"  2. Name:  {cc['name']}", "  3. Authentication: OAuth",
+                                     "  4. PASTE THIS as the URL:", "", f"        {url}", "",
+                                     f"  5. Approve the popup on {info['machine']}. In chats, @mention {cc['name']}.",
+                                     "  Optional: stop Gemini's per-call Allow cards: mcp-gateway extension"])
+    if "other" in show:
+        section("Any other MCP client", ["  URL (streamable HTTP):", "", f"        {c['other']['url']}", "",
+                                         "  Auth: OAuth 2.1 with discovery, or a static header:",
+                                         "        Authorization: Bearer $(mcp-gateway client token NAME)   (create: mcp-gateway client add NAME)"])
+    if "--qr" in a:
+        target = url or info["local_url"]
+        print(f"\nQR code of the URL above ({target}): scan it to copy it on your phone")
+        print_qr(target)
 
 
 def main():
@@ -934,8 +1545,8 @@ def main():
         print(__doc__); return
     c, rest = a[0], a[1:]
     table = {"name": cmd_name, "url": cmd_url, "backend": cmd_backend, "client": cmd_client, "trust": cmd_trust,
-             "connect": cmd_connect, "status": cmd_status, "extension": lambda r: make_ext(r), "desktop": cmd_desktop, "funnel": cmd_funnel, "uninstall": cmd_uninstall, "remove": cmd_uninstall,
-             "doctor": cmd_doctor}
+             "connect": cmd_connect, "info": cmd_connect, "status": cmd_status, "extension": lambda r: make_ext(r), "desktop": cmd_desktop, "funnel": cmd_funnel, "uninstall": cmd_uninstall, "remove": cmd_uninstall,
+             "doctor": cmd_doctor, "pair": cmd_pair, "join": cmd_join, "devices": cmd_devices, "role": cmd_role}
     if c in table:
         table[c](rest)
     elif c == "render":

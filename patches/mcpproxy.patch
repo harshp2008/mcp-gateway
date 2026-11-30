@@ -1968,7 +1968,7 @@ index 0000000..5e828b8
 +	mux.HandleFunc("/favicon.ico", h)
 +}
 diff --git a/cmd/mcpproxyd/main.go b/cmd/mcpproxyd/main.go
-index 75f897e..47227f0 100644
+index 75f897e..7a521f7 100644
 --- a/cmd/mcpproxyd/main.go
 +++ b/cmd/mcpproxyd/main.go
 @@ -9,6 +9,7 @@ package main
@@ -2091,7 +2091,7 @@ index 75f897e..47227f0 100644
  	})
  	if err != nil {
  		return err
-@@ -158,8 +212,9 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -158,8 +212,12 @@ func run(cfgPath string, log *slog.Logger) error {
  	// ---- HTTP mux -----------------------------------------------------------
  	mux := http.NewServeMux()
  	mux.Handle("/mcp", gw.Handler())
@@ -2100,10 +2100,13 @@ index 75f897e..47227f0 100644
 +	registerIcon(mux)
 +	mux.Handle("/approvals/", hb.wrap(http.StripPrefix("/approvals",
 +		approval.NewAPI(heldStore, cfg.Approvals.APIToken))))
++	if cfg.Pairing != nil {
++		newPairing(*cfg.Pairing, cfg.Backends, log).routes(mux)
++	}
  	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
  		w.WriteHeader(http.StatusOK)
  		_, _ = w.Write([]byte("ok"))
-@@ -173,6 +228,11 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -173,6 +231,11 @@ func run(cfgPath string, log *slog.Logger) error {
  		mux.Handle("/token", authSrv.Routes())
  		mux.Handle("/register", authSrv.Routes())
  		mux.Handle("/callback", authSrv.Routes())
@@ -2115,7 +2118,7 @@ index 75f897e..47227f0 100644
  	} else if cfg.Inbound.Mode == "oidc" {
  		// Serve RFC 9728 protected-resource metadata pointing at the
  		// external issuer, so MCP clients can discover where to
-@@ -209,11 +269,25 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -209,11 +272,25 @@ func run(cfgPath string, log *slog.Logger) error {
  // own tokens; otherwise the configured inbound mode decides.
  func buildResolver(cfg *config.Config, authSrv *authserver.Server) (gateway.IdentityResolver, error) {
  	if authSrv != nil {
@@ -2141,7 +2144,7 @@ index 75f897e..47227f0 100644
  			return authSrv.ValidateToken(r.Context(), tok)
  		}, nil
  	}
-@@ -252,7 +326,22 @@ func buildOutboundDeps(cfg *config.Config, authSrv *authserver.Server, log *slog
+@@ -252,7 +329,22 @@ func buildOutboundDeps(cfg *config.Config, authSrv *authserver.Server, log *slog
  	}
  	store, err := outbound.NewFileStore(stateDir+"/tokens.enc", stateDir+"/tokens.key")
  	if err != nil {
@@ -2165,8 +2168,555 @@ index 75f897e..47227f0 100644
  	}
  	deps := outbound.Deps{
  		Store:      store,
+diff --git a/cmd/mcpproxyd/pairing.go b/cmd/mcpproxyd/pairing.go
+new file mode 100644
+index 0000000..786ab5e
+--- /dev/null
++++ b/cmd/mcpproxyd/pairing.go
+@@ -0,0 +1,335 @@
++package main
++
++// Local patch: hub side of device pairing.
++//
++//   mcp-gateway pair   (hub)    writes <codes_dir>/<sha256(code)>.json {expires}
++//   mcp-gateway join   (device) POSTs /pair/register {code, name, url, token, ...}
++//
++// The hub checks the code (single use: the code file is renamed away, which
++// only one request can win; expiry; global rate limit that burns every open
++// code after repeated wrong guesses), then tests the device in the other
++// direction (health URL + an authenticated MCP initialize) before accepting.
++// The result lands in <results_dir>/<name>.json (0600, holds the device's
++// token) for `mcp-gateway render` to fold into the hub's settings.
++//
++// GET /join?code=... only SHOWS the command to run on the device. It never
++// validates the code (no oracle) and never runs anything.
++
++import (
++	"bytes"
++	"context"
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"fmt"
++	"html"
++	"io"
++	"log/slog"
++	"net"
++	"net/http"
++	"net/url"
++	"os"
++	"path/filepath"
++	"regexp"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/hoophq/mcpproxy/config"
++	"github.com/hoophq/mcpproxy/internal/atomicfile"
++)
++
++const (
++	pairMaxWrong   = 5                // wrong codes per window before every open code is burned
++	pairWindow     = 10 * time.Minute // rate-limit window
++	pairMaxCalls   = 30               // register calls per window, any outcome
++	pairProbeLimit = 10 * time.Second
++)
++
++var (
++	pairNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,29}$`)
++	pairCodeRe = regexp.MustCompile(`^[A-Z0-9]{8}$`)
++)
++
++type pairing struct {
++	cfg      config.Pairing
++	backends map[string]config.Backend
++	log      *slog.Logger
++	client   *http.Client
++
++	mu      sync.Mutex
++	wrong   []time.Time
++	calls   []time.Time
++	lockout time.Time
++}
++
++func newPairing(cfg config.Pairing, backends map[string]config.Backend, log *slog.Logger) *pairing {
++	return &pairing{cfg: cfg, backends: backends, log: log, client: &http.Client{
++		Timeout:       pairProbeLimit,
++		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
++	}}
++}
++
++// normalizeCode accepts "abcd-efgh", "ABCD EFGH" and returns "ABCDEFGH".
++func normalizeCode(c string) string {
++	c = strings.ToUpper(c)
++	return strings.Map(func(r rune) rune {
++		if r == '-' || r == ' ' {
++			return -1
++		}
++		return r
++	}, c)
++}
++
++func codeHash(code string) string {
++	sum := sha256.Sum256([]byte(normalizeCode(code)))
++	return hex.EncodeToString(sum[:])
++}
++
++func (p *pairing) routes(mux *http.ServeMux) {
++	mux.HandleFunc("GET /join", p.handleJoinPage)
++	mux.HandleFunc("GET /pair/info", p.handleInfo)
++	mux.HandleFunc("POST /pair/register", p.handleRegister)
++}
++
++func (p *pairing) handleInfo(w http.ResponseWriter, _ *http.Request) {
++	w.Header().Set("Content-Type", "application/json")
++	_ = json.NewEncoder(w).Encode(map[string]string{"hub_name": p.cfg.HubName, "join_url": p.cfg.JoinURL})
++}
++
++func (p *pairing) handleJoinPage(w http.ResponseWriter, r *http.Request) {
++	code := normalizeCode(r.URL.Query().Get("code"))
++	if !pairCodeRe.MatchString(code) {
++		code = "<CODE>"
++	} else {
++		code = code[:4] + "-" + code[4:]
++	}
++	hub := p.cfg.JoinURL
++	if hub == "" {
++		scheme := "https" // tailscale serve terminates TLS in front of us
++		if h, _, _ := net.SplitHostPort(r.Host); r.Header.Get("X-Forwarded-Proto") == "" && (h == "127.0.0.1" || h == "localhost") {
++			scheme = "http"
++		}
++		hub = scheme + "://" + r.Host
++	}
++	e := html.EscapeString
++	w.Header().Set("Content-Type", "text/html; charset=utf-8")
++	w.Header().Set("Cache-Control", "no-store")
++	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
++	w.Header().Set("Referrer-Policy", "no-referrer")
++	fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
++<title>Add a device to %[1]s</title><style>body{font:16px/1.5 system-ui,sans-serif;max-width:46rem;margin:2rem auto;padding:0 1rem;color:#111;background:#fff}
++pre{background:#f3f3f3;padding:.8rem;border-radius:6px;white-space:pre-wrap;word-break:break-all;font-size:15px}h1{font-size:1.4rem}.note{color:#555;font-size:.9rem}</style></head><body>
++<h1>Add a device to the hub <b>%[1]s</b></h1>
++<p>Nothing runs from this page. Copy ONE of these into a terminal <b>on the device you are adding</b>.</p>
++<p><b>The device already has mcp-gateway:</b></p><pre>mcp-gateway join %[2]s %[3]s</pre>
++<p><b>Fresh device:</b></p><pre>git clone https://github.com/harshp2008/mcp-gateway &amp;&amp; cd mcp-gateway &amp;&amp; ./install.sh --role node --hub %[2]s --code %[3]s</pre>
++<p class="note">The device must be on the same Tailscale network as this hub (on the device: <code>sudo tailscale up</code>, same account). The code works once and expires 10 minutes after <code>mcp-gateway pair</code> printed it.</p>
++</body></html>`, e(p.cfg.HubName), e(hub), e(code))
++}
++
++type registerReq struct {
++	Code      string `json:"code"`
++	Name      string `json:"name"`
++	Label     string `json:"label"`
++	URL       string `json:"url"`
++	HealthURL string `json:"health_url"`
++	Token     string `json:"token"`
++}
++
++func (p *pairing) fail(w http.ResponseWriter, status int, msg string) {
++	w.Header().Set("Content-Type", "application/json")
++	w.WriteHeader(status)
++	_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": msg})
++}
++
++// rate records a call and reports whether the caller is locked out.
++func (p *pairing) rate() (bool, time.Duration) {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	now := time.Now()
++	if now.Before(p.lockout) {
++		return false, time.Until(p.lockout)
++	}
++	keep := p.calls[:0]
++	for _, t := range p.calls {
++		if now.Sub(t) < pairWindow {
++			keep = append(keep, t)
++		}
++	}
++	p.calls = append(keep, now)
++	if len(p.calls) > pairMaxCalls {
++		return false, pairWindow
++	}
++	return true, 0
++}
++
++// wrongCode counts a bad guess; too many burn every open code.
++func (p *pairing) wrongCode() {
++	p.mu.Lock()
++	now := time.Now()
++	keep := p.wrong[:0]
++	for _, t := range p.wrong {
++		if now.Sub(t) < pairWindow {
++			keep = append(keep, t)
++		}
++	}
++	p.wrong = append(keep, now)
++	burn := len(p.wrong) >= pairMaxWrong
++	if burn {
++		p.lockout = now.Add(pairWindow)
++		p.wrong = nil
++	}
++	p.mu.Unlock()
++	if burn {
++		files, _ := filepath.Glob(filepath.Join(p.cfg.CodesDir, "*.json"))
++		for _, f := range files {
++			_ = os.Rename(f, strings.TrimSuffix(f, ".json")+".burned")
++		}
++		p.log.Warn("pairing: too many wrong codes; every open code was cancelled and pairing is locked for 10 minutes",
++			"codes_cancelled", len(files))
++	}
++}
++
++func (p *pairing) handleRegister(w http.ResponseWriter, r *http.Request) {
++	if ok, wait := p.rate(); !ok {
++		w.Header().Set("Retry-After", fmt.Sprint(int(wait.Seconds())+1))
++		p.fail(w, http.StatusTooManyRequests, "too many pairing attempts; wait 10 minutes, then run `mcp-gateway pair` on the hub for a new code")
++		return
++	}
++	var req registerReq
++	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&req); err != nil {
++		p.fail(w, http.StatusBadRequest, "bad request")
++		return
++	}
++	code := normalizeCode(req.Code)
++	if !pairCodeRe.MatchString(code) {
++		p.wrongCode()
++		p.fail(w, http.StatusForbidden, "wrong, used or expired code; run `mcp-gateway pair` on the hub for a new one")
++		return
++	}
++	codeFile := filepath.Join(p.cfg.CodesDir, codeHash(code)+".json")
++	b, err := os.ReadFile(codeFile)
++	var meta struct {
++		Expires time.Time `json:"expires"`
++	}
++	if err != nil || json.Unmarshal(b, &meta) != nil {
++		p.wrongCode()
++		p.fail(w, http.StatusForbidden, "wrong, used or expired code; run `mcp-gateway pair` on the hub for a new one")
++		return
++	}
++	if time.Now().After(meta.Expires) {
++		_ = os.Rename(codeFile, strings.TrimSuffix(codeFile, ".json")+".expired")
++		p.fail(w, http.StatusForbidden, "this code expired (codes last 10 minutes); run `mcp-gateway pair` on the hub for a new one")
++		return
++	}
++	// Validate the device's request before spending the code.
++	if !pairNameRe.MatchString(req.Name) || req.Name == config.ReservedBackendName {
++		p.fail(w, http.StatusBadRequest, "device name must be 1-30 lowercase letters, digits or dashes (and not \"gateway\")")
++		return
++	}
++	if b, ok := p.backends[req.Name]; ok && (b.Kind != config.BackendKindDevice || b.URL != req.URL) {
++		p.fail(w, http.StatusConflict, fmt.Sprintf("the hub already has a backend named %q; join again with --name OTHER", req.Name))
++		return
++	}
++	if err := checkDeviceURL(req.URL); err != nil {
++		p.fail(w, http.StatusBadRequest, "device url: "+err.Error())
++		return
++	}
++	if req.HealthURL == "" {
++		req.HealthURL = strings.TrimSuffix(req.URL, "/mcp") + "/healthz"
++	}
++	if err := checkDeviceURL(req.HealthURL); err != nil {
++		p.fail(w, http.StatusBadRequest, "health url: "+err.Error())
++		return
++	}
++	if len(req.Token) < 16 || len(req.Token) > 512 {
++		p.fail(w, http.StatusBadRequest, "missing device token")
++		return
++	}
++	// Hub -> device direction: the device must answer, and accept the token.
++	if err := p.probeDevice(r.Context(), req); err != nil {
++		p.fail(w, http.StatusBadGateway, "the hub cannot reach the device: "+err.Error()+
++			". Check that both are on the same tailnet (`tailscale status` on each) and that the device's gateway runs (`mcp-gateway doctor` on the device)")
++		return
++	}
++	// Single use: exactly one rename wins.
++	if err := os.Rename(codeFile, strings.TrimSuffix(codeFile, ".json")+".used"); err != nil {
++		p.fail(w, http.StatusForbidden, "wrong, used or expired code; run `mcp-gateway pair` on the hub for a new one")
++		return
++	}
++	label := req.Label
++	if label == "" {
++		label = strings.ToUpper(req.Name)
++	}
++	res, _ := json.MarshalIndent(map[string]string{
++		"name": req.Name, "label": label, "url": req.URL, "health_url": req.HealthURL,
++		"token": req.Token, "paired_at": time.Now().UTC().Format(time.RFC3339),
++	}, "", "  ")
++	if err := atomicfile.Write(filepath.Join(p.cfg.ResultsDir, req.Name+".json"), res, 0o600); err != nil {
++		p.fail(w, http.StatusInternalServerError, "the hub could not save the device: "+err.Error())
++		return
++	}
++	p.log.Info("pairing: device paired", "device", req.Name, "url", req.URL)
++	w.Header().Set("Content-Type", "application/json")
++	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "hub_name": p.cfg.HubName, "device": req.Name})
++}
++
++// checkDeviceURL allows https anywhere (tailnet names) and plain http only to
++// loopback (side-by-side test instances).
++func checkDeviceURL(raw string) error {
++	u, err := url.Parse(raw)
++	if err != nil || u.Host == "" {
++		return fmt.Errorf("not a URL")
++	}
++	switch u.Scheme {
++	case "https":
++		return nil
++	case "http":
++		host := u.Hostname()
++		if ip := net.ParseIP(host); (ip != nil && ip.IsLoopback()) || host == "localhost" {
++			return nil
++		}
++		return fmt.Errorf("must be https (tailnet address), got http://%s", host)
++	}
++	return fmt.Errorf("must be https")
++}
++
++func (p *pairing) probeDevice(ctx context.Context, req registerReq) error {
++	ctx, cancel := context.WithTimeout(ctx, pairProbeLimit)
++	defer cancel()
++	hreq, _ := http.NewRequestWithContext(ctx, http.MethodGet, req.HealthURL, nil)
++	resp, err := p.client.Do(hreq)
++	if err != nil {
++		return fmt.Errorf("health check %s: %v", req.HealthURL, err)
++	}
++	resp.Body.Close()
++	if resp.StatusCode != http.StatusOK {
++		return fmt.Errorf("health check %s answered HTTP %d", req.HealthURL, resp.StatusCode)
++	}
++	body := []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"mcp-hub-pairing","version":"1"}}}`)
++	ireq, _ := http.NewRequestWithContext(ctx, http.MethodPost, req.URL, bytes.NewReader(body))
++	ireq.Header.Set("Content-Type", "application/json")
++	ireq.Header.Set("Accept", "application/json, text/event-stream")
++	ireq.Header.Set("Authorization", "Bearer "+req.Token)
++	resp, err = p.client.Do(ireq)
++	if err != nil {
++		return fmt.Errorf("MCP initialize: %v", err)
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode == http.StatusUnauthorized {
++		return fmt.Errorf("the device rejected the hub's token (HTTP 401); was the device's gateway restarted after join?")
++	}
++	if resp.StatusCode != http.StatusOK {
++		return fmt.Errorf("MCP initialize answered HTTP %d", resp.StatusCode)
++	}
++	if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" {
++		dreq, _ := http.NewRequestWithContext(ctx, http.MethodDelete, req.URL, nil)
++		dreq.Header.Set("Mcp-Session-Id", sid)
++		dreq.Header.Set("Authorization", "Bearer "+req.Token)
++		if dr, err := p.client.Do(dreq); err == nil {
++			dr.Body.Close()
++		}
++	}
++	return nil
++}
+diff --git a/cmd/mcpproxyd/pairing_test.go b/cmd/mcpproxyd/pairing_test.go
+new file mode 100644
+index 0000000..a98371f
+--- /dev/null
++++ b/cmd/mcpproxyd/pairing_test.go
+@@ -0,0 +1,200 @@
++package main
++
++import (
++	"bytes"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/hoophq/mcpproxy/config"
++)
++
++const devToken = "device-token-0123456789abcdef"
++
++// fakeDevice answers /healthz and an authenticated MCP initialize.
++func fakeDevice(t *testing.T) *httptest.Server {
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		switch {
++		case r.URL.Path == "/healthz":
++			_, _ = w.Write([]byte("ok"))
++		case r.URL.Path == "/mcp" && r.Header.Get("Authorization") != "Bearer "+devToken:
++			w.WriteHeader(http.StatusUnauthorized)
++		case r.URL.Path == "/mcp" && r.Method == http.MethodPost:
++			w.Header().Set("Mcp-Session-Id", "s1")
++			w.Header().Set("Content-Type", "application/json")
++			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{}}`))
++		case r.URL.Path == "/mcp" && r.Method == http.MethodDelete:
++			w.WriteHeader(http.StatusNoContent)
++		default:
++			http.NotFound(w, r)
++		}
++	}))
++	t.Cleanup(srv.Close)
++	return srv
++}
++
++type pairEnv struct {
++	t     *testing.T
++	p     *pairing
++	hub   *httptest.Server
++	codes string
++	res   string
++	dev   *httptest.Server
++}
++
++func newPairEnv(t *testing.T, backends map[string]config.Backend) *pairEnv {
++	dir := t.TempDir()
++	cfg := config.Pairing{CodesDir: filepath.Join(dir, "codes"), ResultsDir: filepath.Join(dir, "results"),
++		HubName: "pi-hub", JoinURL: "https://pi-hub.example.ts.net:8766"}
++	_ = os.MkdirAll(cfg.CodesDir, 0o700)
++	p := newPairing(cfg, backends, quietLog())
++	mux := http.NewServeMux()
++	p.routes(mux)
++	hub := httptest.NewServer(mux)
++	t.Cleanup(hub.Close)
++	return &pairEnv{t: t, p: p, hub: hub, codes: cfg.CodesDir, res: cfg.ResultsDir, dev: fakeDevice(t)}
++}
++
++// issue writes a code the way `mcp-gateway pair` does.
++func (e *pairEnv) issue(code string, ttl time.Duration) {
++	b, _ := json.Marshal(map[string]any{"expires": time.Now().Add(ttl).UTC()})
++	if err := os.WriteFile(filepath.Join(e.codes, codeHash(code)+".json"), b, 0o600); err != nil {
++		e.t.Fatal(err)
++	}
++}
++
++func (e *pairEnv) register(code, name string, mod func(*registerReq)) (int, map[string]any) {
++	req := registerReq{Code: code, Name: name, URL: e.dev.URL + "/mcp", HealthURL: e.dev.URL + "/healthz", Token: devToken}
++	if mod != nil {
++		mod(&req)
++	}
++	b, _ := json.Marshal(req)
++	resp, err := http.Post(e.hub.URL+"/pair/register", "application/json", bytes.NewReader(b))
++	if err != nil {
++		e.t.Fatal(err)
++	}
++	defer resp.Body.Close()
++	var m map[string]any
++	_ = json.NewDecoder(resp.Body).Decode(&m)
++	return resp.StatusCode, m
++}
++
++func TestPairingHappyPathAndSingleUse(t *testing.T) {
++	e := newPairEnv(t, nil)
++	e.issue("K7QXM2PA", 10*time.Minute)
++	code, m := e.register("k7qx-m2pa", "old-laptop", nil) // case and dash do not matter
++	if code != 200 || m["ok"] != true || m["hub_name"] != "pi-hub" {
++		t.Fatalf("pair: %d %v", code, m)
++	}
++	b, err := os.ReadFile(filepath.Join(e.res, "old-laptop.json"))
++	if err != nil || !strings.Contains(string(b), devToken) {
++		t.Fatalf("result not saved: %v", err)
++	}
++	if fi, _ := os.Stat(filepath.Join(e.res, "old-laptop.json")); fi.Mode().Perm() != 0o600 {
++		t.Fatalf("result file mode %v", fi.Mode())
++	}
++	if code, m := e.register("K7QXM2PA", "other", nil); code != 403 || !strings.Contains(m["error"].(string), "used") {
++		t.Fatalf("reuse accepted: %d %v", code, m)
++	}
++	// The code file name is a hash: the code itself is never stored.
++	files, _ := filepath.Glob(filepath.Join(e.codes, "*"))
++	for _, f := range files {
++		if strings.Contains(f, "K7QXM2PA") {
++			t.Fatalf("plain code on disk: %s", f)
++		}
++	}
++}
++
++func TestPairingExpiredCode(t *testing.T) {
++	e := newPairEnv(t, nil)
++	e.issue("ABCDEFGH", -time.Second)
++	if code, m := e.register("ABCDEFGH", "dev", nil); code != 403 || !strings.Contains(m["error"].(string), "expired") {
++		t.Fatalf("expired accepted: %d %v", code, m)
++	}
++}
++
++func TestPairingWrongCodesBurnEverythingAndLockOut(t *testing.T) {
++	e := newPairEnv(t, nil)
++	e.issue("GOODCODE", 10*time.Minute)
++	for i := 0; i < pairMaxWrong; i++ {
++		if code, _ := e.register("BADC0DE"+string(rune('0'+i)), "dev", nil); code != 403 {
++			t.Fatalf("wrong code %d answered %d", i, code)
++		}
++	}
++	// The real code was burned and pairing is locked out.
++	code, m := e.register("GOODCODE", "dev", nil)
++	if code != http.StatusTooManyRequests {
++		t.Fatalf("after %d wrong codes: %d %v", pairMaxWrong, code, m)
++	}
++	if _, err := os.Stat(filepath.Join(e.codes, codeHash("GOODCODE")+".burned")); err != nil {
++		t.Fatal("open code not burned")
++	}
++}
++
++func TestPairingDeviceUnreachableDoesNotSpendCode(t *testing.T) {
++	e := newPairEnv(t, nil)
++	e.issue("ABCDEFGH", 10*time.Minute)
++	code, m := e.register("ABCDEFGH", "dev", func(r *registerReq) { r.Token = "wrong-token-0123456789" })
++	if code != http.StatusBadGateway || !strings.Contains(m["error"].(string), "rejected the hub's token") {
++		t.Fatalf("bad token: %d %v", code, m)
++	}
++	dead := httptest.NewServer(http.NotFoundHandler())
++	dead.Close()
++	code, m = e.register("ABCDEFGH", "dev", func(r *registerReq) { r.URL, r.HealthURL = dead.URL+"/mcp", dead.URL+"/healthz" })
++	if code != http.StatusBadGateway || !strings.Contains(m["error"].(string), "same tailnet") {
++		t.Fatalf("dead device: %d %v", code, m)
++	}
++	if code, m := e.register("ABCDEFGH", "dev", nil); code != 200 {
++		t.Fatalf("code was spent by failed attempts: %d %v", code, m)
++	}
++}
++
++func TestPairingRejectsBadInput(t *testing.T) {
++	e := newPairEnv(t, map[string]config.Backend{"terminal": {Transport: "stdio", Command: []string{"x"}}})
++	e.issue("ABCDEFGH", 10*time.Minute)
++	for _, tc := range []struct {
++		name string
++		mod  func(*registerReq)
++		want string
++	}{
++		{"terminal", nil, "already has a backend"},
++		{"gateway", nil, "device name"},
++		{"Bad Name", nil, "device name"},
++		{"dev", func(r *registerReq) { r.URL = "http://10.0.0.5:8765/mcp" }, "must be https"},
++		{"dev", func(r *registerReq) { r.Token = "" }, "token"},
++	} {
++		code, m := e.register("ABCDEFGH", tc.name, tc.mod)
++		if code < 400 || !strings.Contains(m["error"].(string), tc.want) {
++			t.Fatalf("%s: %d %v", tc.name, code, m)
++		}
++	}
++}
++
++func TestJoinPageShowsCommandsAndEscapes(t *testing.T) {
++	e := newPairEnv(t, nil)
++	resp, err := http.Get(e.hub.URL + "/join?code=k7qx-m2pa")
++	if err != nil {
++		t.Fatal(err)
++	}
++	b := new(bytes.Buffer)
++	_, _ = b.ReadFrom(resp.Body)
++	resp.Body.Close()
++	page := b.String()
++	for _, want := range []string{"mcp-gateway join https://pi-hub.example.ts.net:8766 K7QX-M2PA", "--role node --hub", "Nothing runs from this page"} {
++		if !strings.Contains(page, want) {
++			t.Fatalf("join page lacks %q:\n%s", want, page)
++		}
++	}
++	resp, _ = http.Get(e.hub.URL + "/join?code=%3Cscript%3Ealert(1)%3C/script%3E")
++	b.Reset()
++	_, _ = b.ReadFrom(resp.Body)
++	resp.Body.Close()
++	if strings.Contains(b.String(), "<script>") {
++		t.Fatal("join page reflects markup")
++	}
++}
 diff --git a/config/config.go b/config/config.go
-index 421ef69..60de623 100644
+index 421ef69..56e216a 100644
 --- a/config/config.go
 +++ b/config/config.go
 @@ -39,6 +39,60 @@ type Config struct {
@@ -2217,9 +2767,9 @@ index 421ef69..60de623 100644
 +
 +// Pairing (local patch) configures the hub's device pairing endpoints.
 +type Pairing struct {
-+	// File holds the active one-time codes (hashed) written by
-+	// `mcp-gateway pair`.
-+	File string `yaml:"file"`
++	// CodesDir holds the active one-time codes written by `mcp-gateway
++	// pair`: one file per code, named by the code's SHA-256, never the code.
++	CodesDir string `yaml:"codes_dir"`
 +	// ResultsDir receives one JSON file per paired device; `mcp-gateway
 +	// render` folds them into the hub's settings.
 +	ResultsDir string `yaml:"results_dir"`

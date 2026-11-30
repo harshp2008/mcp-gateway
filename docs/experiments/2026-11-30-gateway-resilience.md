@@ -28,10 +28,11 @@ Repo-level tests: `tests/oauth-test.py` needs a running gateway on :8765 and ref
 ### Done
 - [x] 0. Read README, install.sh, CLI, approver, units, gateway/backend/config/auth sources; baseline.
 - [x] A. Backend isolation (see "A" below). Commit `3691214`.
+- [x] D. Setup and pairing: canonical URL, `connect`/`info` (+`--qr`, `--json`), offline QR encoder, `pair`/`join` + hub endpoints, installer rewrite. Tests: `tests/live_pairing.py` 27/27 (hub :18765 + node :18766), `tests/live_install.py` 17/17, `tests/qr_selftest.py` 5/5, Go pairing tests 6.
 - [x] B. Power-loss survival: units, atomic state, corrupt-file recovery, refresh tokens persisted, approver heartbeat, `doctor`. Live-style suite `tests/live_resilience.py`: 28/28 passed (sandbox on :18765).
 
 ### To do
-- D, C, H, F, E, G, self-review, final report.
+- C (docs/roles text), H, F, E, G, self-review, final report.
 
 ### Bugs found (and where they started)
 1. **All-or-nothing backends** (the incident). Confirmed in code at all four places named in the brief: `startSession` returned on the first factory/Start error; `fanoutInitialize`/`fanoutToolsList` returned on the first backend error and ran backends one after another (one hung backend blocked all); `pump` called `dropSession` when any backend's stream closed (one crash killed every backend of the session); `notifyAll` returned on the first Send error; `anyBackend` could pick a dead backend. Fixed in A.
@@ -39,6 +40,7 @@ Repo-level tests: `tests/oauth-test.py` needs a running gateway on :8765 and ref
 3. **Refresh tokens do not survive a restart** (authserver keeps them in memory). Clients must re-authorize (popup) after every gateway restart once their 12 h access token expires. Fixed in B.
 4. **OAuth client registry caps at 50** and live already has 30 DCR clients (every Claude/Gemini connect registers a new one). Pruning added in H.
 5. `tests/oauth-test.py` calls `trust.py`, which was replaced by `mcp-gateway trust` long ago. Fixed in F.
+7. **Installer rollback could not restore a running binary** ("Text file busy" from `cp` onto an executing file). Found by `tests/live_install.py`; fixed by copy-to-temp + rename. This matters for the live upgrade, where the old binary is running.
 6. Installer/CLI `funnel` sets up port 10000 and a `:10000` public URL, but the OAuth issuer/public_url the owner uses is the port-443 URL (no port). Protected-resource metadata says `resource = https://harsh.tail0505d6.ts.net/mcp`, so a connector URL with `:10000` does not match it (RFC 9728 / Claude require an exact match). Fixed in D.
 
 ## Decisions (with reasons)
@@ -64,3 +66,12 @@ Repo-level tests: `tests/oauth-test.py` needs a running gateway on :8765 and ref
 - **B6. doctor** is read-only: it uses two new daemon flags, `-check` (parse config + every state file) and `-probe` (spawn each backend / GET each device health URL, run initialize, report). The probe briefly starts each backend (the same thing a client connect does); `--no-probe` skips it.
 - **B7. dcg on this machine blocked one of my edit commands** because the text I was inserting *suggested* an `mv` of trusted.json to the user. I did not work around it; I replaced the suggestion with a proper `mcp-gateway trust reset` command (better UX) and inserted the code with the editor.
 - **B8. Commit trailers.** The harness asked for a Co-Authored-By trailer; the owner's CLAUDE.md and this brief forbid it, and the first commit attempt was refused by the auto-mode classifier for that reason. All commits are without it.
+
+- **D1. Canonical connector URL = `https://<machine>.<tailnet>.ts.net/mcp` (port 443).** The OAuth issuer is the port-less URL and protected-resource metadata says `resource=<issuer>/mcp`; Claude requires that to match the connector URL exactly. `mcp-gateway funnel` now sets up 443 (only the 7 MCP/OAuth paths). The `:10000` mapping on this machine is left as is (existing connectors may use it) and `uninstall` removes both.
+- **D2. One paste value per screen.** `funnel`, `connect` and the installer print the value to paste on its own indented line under "PASTE THIS"; the installer's last block is always the summary. Claude Code gets a command that pulls the token with `$(mcp-gateway client token claude-code)` so the token is never on screen.
+- **D3. QR without dependencies.** Neither `qrencode` nor a Python QR module was installed, so the CLI carries a ~170-line QR encoder (byte mode, level M, versions 1-20). It is verified by decoding its output with OpenCV (`tests/qr_selftest.py`). On a TTY it forces dark-on-white so it scans in dark terminals; with no TTY it is plain characters.
+- **D4. Pairing design.** Codes: 8 chars from an alphabet without 0/O/1/I/L, shown as `ABCD-EFGH`, valid 10 minutes, single use (the code file is renamed away: one request can win), stored only as its SHA-256. 5 wrong codes in 10 minutes burn every open code and lock pairing for 10 minutes. The hub tests the device back (health URL + an authenticated MCP initialize) before it spends the code, so "both directions" are checked. Device credential: the device creates a static client token `hub-<hub>`, trusts `client:hub-<hub>` (running `join` on the device is the owner's consent), and hands the token to the hub over the tailnet; the hub keeps it only in gateway.env. A failed join removes that client and trust again.
+- **D5. Tailnet-only port 8766** (`tailscale serve`, never Funnel) carries hub↔node traffic and the `/join` page: `/mcp`, `/healthz`, `/join`, `/pair`. Pairing endpoints exist only on a hub (`pairing:` in config). Plain http is accepted for device URLs only on loopback (side-by-side tests).
+- **D6. Adding a device restarts the hub gateway** (config is static); clients see a 404 on their old session and re-initialize by themselves (tested). `mcp-gateway pair` applies it at once; if it was closed, the next `mcp-gateway restart` or reboot applies it (render runs at every start).
+- **D7. Installer.** Steps `[n/8] ... ok`, everything else to `~/.mcp-gateway/logs/install-<time>.log` (mode 600). Before touching anything it copies trust, OAuth clients, signing key, refresh tokens, settings, secrets, config and the binary to `backups/pre-install-<time>/`, and puts them back if any step fails. A test home (`MCPGW_HOME` not the default) never writes the systemd units or the `~/.local/bin` link. Offline/test knobs: `MCPGW_GO`, `MCPGW_UPSTREAM`, `MCPGW_DCG`, `MCPGW_TEST_FAIL_STEP`.
+- **D8. dcg blocked several of my own heredoc edits** (it parses inserted shell/Python text as commands). I never reworded commands to slip past it; I used the editor tool for file edits and an in-repo `.work/sbx-*` folder (no deletion needed) for quick previews.
