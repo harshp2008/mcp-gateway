@@ -32,6 +32,12 @@ Checked at start: `git status` clean, log = A 3691214, B 71d2a4b, D 2cc8650, C c
 - Before (baseline, no race): 410 pass / 7 fail top-level, 254 / 2 subtests.
 - `tests/live_resilience.py` 28/28, `tests/live_pairing.py` 27/27, `tests/live_install.py` 17/17, `tests/qr_selftest.py` 5/5 (dev binary rebuilt from `.work/src` first).
 
+### R2. CIMD end to end with the real binary (`tests/live_cimd.py`, new)
+Real `mcpproxyd` (dev build) on 127.0.0.1:18775 in a `/tmp/w11c-sandbox.*` home; a Python HTTPS server on `localhost:18443` with a throwaway self-signed cert stands in for claude.ai. Allowlist and CA come only from the sandbox's settings.json (`cimd_hosts`) and the test env vars; shipped defaults untouched. A fake owner thread answers the popups the way `approver.py` does (incl. writing trusted.json on "Approve & trust").
+- Found on the way: `bin/mcp-gateway`'s `auth_extra_yaml` was still the "empty until CIMD lands" stub, so `cimd_hosts` / `dcr_prune_days` / turning CIMD off could not be set at all. Now rendered from settings.json (`cimd_hosts`, `dcr_prune_days`, `oauth_client_mode: "dcr"` -> `cimd: false`).
+- Result on the H code: **28/33**. Passed: discovery (`client_id_metadata_document_supported`, DCR endpoint still listed); `/authorize` with a URL client_id -> 302 to the document's redirect_uri with code + state + iss; one consent popup naming the publishing host; PKCE token exchange; MCP initialize/tools/list/gateway_status with the token; refresh (rotated, same subject, old refresh refused); refusals with no popup: wrong redirect_uri (400, not redirected), non-allowlisted host, allowlisted host on a private address (refused at dial), 70 KiB document, client_id mismatch, redirect; DCR register/authorize/token/MCP unchanged, DCR redirect still exact; no token in the log.
+- **Failed (5), all the blanket-trust case of step 3**: both CIMD authorizations got the same subject `oauth:<client_id URL>`; "Approve & trust" stored that bare id; a second account with the same client id then skipped the session popup; a hand-written bare entry trusted everyone; `trust add oauth:<url>` was accepted. Fixed in R3.
+
 ## Running log
 
 ### Done

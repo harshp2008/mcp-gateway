@@ -266,8 +266,20 @@ def render(quiet=False):
 
 
 def auth_extra_yaml(s):
-    """OAuth extras (section H); empty until CIMD lands."""
-    return []
+    """OAuth extras from settings.json (section H). All optional; the daemon's defaults apply when absent:
+    CIMD on, allowlist = claude.ai, DCR clients unused for 30 days pruned.
+      "oauth_client_mode": "dcr"   turns CIMD off (clients must register automatically)
+      "cimd_hosts": ["example.com"] extra hosts allowed to publish client identity documents
+      "dcr_prune_days": 0           never prune registered clients"""
+    y = []
+    if s.get("oauth_client_mode") == "dcr":
+        y.append("  cimd: false")
+    hosts = [h for h in (s.get("cimd_hosts") or []) if isinstance(h, str) and re.fullmatch(r"[A-Za-z0-9.-]+", h)]
+    if hosts:
+        y += ["  cimd_hosts:"] + [f"    - {h.lower()}" for h in hosts]
+    if isinstance(s.get("dcr_prune_days"), int) and s["dcr_prune_days"] >= 0:
+        y.append(f"  dcr_prune_days: {s['dcr_prune_days']}")
+    return y
 
 
 PAIR_CODES = f"{HOME}/pairing/codes"
