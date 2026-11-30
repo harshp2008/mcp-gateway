@@ -28,11 +28,12 @@ Repo-level tests: `tests/oauth-test.py` needs a running gateway on :8765 and ref
 ### Done
 - [x] 0. Read README, install.sh, CLI, approver, units, gateway/backend/config/auth sources; baseline.
 - [x] A. Backend isolation (see "A" below). Commit `3691214`.
+- [x] C. Roles: device backends + health + cached catalogs (in A), pairing (in D); here: hub fetches a device's catalog itself when it comes online, remote close ends the node session (DELETE), role in config, tests for hub with local tools + devices.
 - [x] D. Setup and pairing: canonical URL, `connect`/`info` (+`--qr`, `--json`), offline QR encoder, `pair`/`join` + hub endpoints, installer rewrite. Tests: `tests/live_pairing.py` 27/27 (hub :18765 + node :18766), `tests/live_install.py` 17/17, `tests/qr_selftest.py` 5/5, Go pairing tests 6.
 - [x] B. Power-loss survival: units, atomic state, corrupt-file recovery, refresh tokens persisted, approver heartbeat, `doctor`. Live-style suite `tests/live_resilience.py`: 28/28 passed (sandbox on :18765).
 
 ### To do
-- C (docs/roles text), H, F, E, G, self-review, final report.
+- H, F, E, G, self-review, final report.
 
 ### Bugs found (and where they started)
 1. **All-or-nothing backends** (the incident). Confirmed in code at all four places named in the brief: `startSession` returned on the first factory/Start error; `fanoutInitialize`/`fanoutToolsList` returned on the first backend error and ran backends one after another (one hung backend blocked all); `pump` called `dropSession` when any backend's stream closed (one crash killed every backend of the session); `notifyAll` returned on the first Send error; `anyBackend` could pick a dead backend. Fixed in A.
@@ -75,3 +76,27 @@ Repo-level tests: `tests/oauth-test.py` needs a running gateway on :8765 and ref
 - **D6. Adding a device restarts the hub gateway** (config is static); clients see a 404 on their old session and re-initialize by themselves (tested). `mcp-gateway pair` applies it at once; if it was closed, the next `mcp-gateway restart` or reboot applies it (render runs at every start).
 - **D7. Installer.** Steps `[n/8] ... ok`, everything else to `~/.mcp-gateway/logs/install-<time>.log` (mode 600). Before touching anything it copies trust, OAuth clients, signing key, refresh tokens, settings, secrets, config and the binary to `backups/pre-install-<time>/`, and puts them back if any step fails. A test home (`MCPGW_HOME` not the default) never writes the systemd units or the `~/.local/bin` link. Offline/test knobs: `MCPGW_GO`, `MCPGW_UPSTREAM`, `MCPGW_DCG`, `MCPGW_TEST_FAIL_STEP`.
 - **D8. dcg blocked several of my own heredoc edits** (it parses inserted shell/Python text as commands). I never reworded commands to slip past it; I used the editor tool for file edits and an in-repo `.work/sbx-*` folder (no deletion needed) for quick previews.
+- **C1. One gateway binary, roles by config.** standalone = today. hub = `pairing:` block + `kind: device` backends (streamable-http to the node's tailnet URL, bearer token from gateway.env, `health_url`). node = a normal gateway that also exposes `/mcp` + `/healthz` on the tailnet (port 8766) and trusts `client:hub-<hub>`. hub+node = both. A hub can also keep its own local backends (their tools are labelled with the hub's name, device tools keep the device's label).
+- **C2. Device health** = `GET <node>/healthz` every 30 s (cheap: no MCP session, no processes on the node). A down device is retried with the same backoff as any backend. When a device comes up the hub fetches its tool list once in a short session of its own and persists it (`catalogs/<device>.json`), so an offline device's tools stay listed even if no client ever listed them, and across hub restarts.
+- **C3. Remote sessions are ended (DELETE) when the hub closes them.** Upstream never did this, so every hub session would have left a node session (and the node's backend processes) running until the node's 30-minute idle reaper.
+
+## What happens when ... (honest limits, C.4)
+
+The key fact: **in standalone mode the gateway IS the laptop.** When the laptop is off, asleep, or offline, nothing can answer for it: the Tailscale Funnel edge has nobody to forward to and the client only sees a connection failure ("couldn't reach the server"). No software on the laptop can change that. A clear "device offline" sentence needs something that is still running: a hub on a different, always-on computer. And even in hub mode, a device that is off **still cannot run commands**; what the hub adds is a clear message, a stable URL, the device's tools staying listed, and one connector for all devices.
+
+| Event | Standalone (gateway on the laptop) | Hub on an always-on computer + this laptop as a node |
+|---|---|---|
+| Laptop reboots normally | Services start at boot (linger), Funnel config kept by tailscaled; clients get 404 on their old session and re-initialize by themselves. Down ~30-60 s. | Same on the laptop. The hub keeps answering: laptop tools stay listed (cached), calls return "Device MAIN-LAPTOP is offline (last seen …)" until it is back, then work again without touching anything. |
+| Power loss / hard power-off | Same as reboot. Torn state files are healed (render at start) or set aside (`.corrupt-<time>`); signing key re-made if torn (clients sign in again). | Same on the laptop; the hub is unaffected (unless it lost power too: then as "hub off"). |
+| Laptop off / asleep / no internet | **Nothing answers.** Claude/Gemini show a connection error. Not fixable on the laptop by design. | Hub answers with the offline sentence; nothing runs on the laptop (it is off). |
+| Hub off | (no hub) | The hub's connector fails (connection error), like standalone with the laptop off. Each device's own gateway still works if you also added it as a direct connector. |
+| Tailnet down (Tailscale logged out / tailscaled stopped) | Funnel stops: web apps (Claude.ai, Gemini) cannot reach the gateway. Claude Desktop/Code on the laptop itself (127.0.0.1) keep working. `doctor` says "tailscale is …" + `sudo tailscale up`. | Hub cannot reach devices: they show offline, cached tools listed. If the hub's own Funnel is down too, web apps cannot reach the hub. |
+| One backend crashes (e.g. figcraft exits, open-terminal killed) | Only that backend is down: its calls return a sentence with the reason and what to check; everything else works; `gateway_status` explains; desktop notification (unless optional); restarted by itself with backoff (5 s … 5 min), tools/list_changed when back. | Same, on whichever machine runs it; the hub's `gateway_status` shows devices, and `<device>_gateway_status` shows that device's backends. |
+| Approver (popup service) not running | Gated requests fail at once with "approval service not running … systemctl --user start mcp-gateway-approver"; trusted clients unaffected. | Same per machine. The hub's credential on each node is trusted at join time, so node popups are not needed for hub traffic. |
+
+Problems that remain unfixable by design:
+1. A device that is off cannot run anything; the best possible is the offline message (needs a hub elsewhere).
+2. Standalone with the laptop off gives a bare connection error in the client; there is no machine left to send a better one.
+3. The first connection of every new client still needs a human click on the gateway machine (that is the security model).
+4. A hub is one more always-on machine to keep alive; if it is off, the single connector is down (devices' direct connectors still work).
+5. Claude.ai/Gemini cache tool lists per conversation; a backend that comes back mid-chat may need a new chat to show its tools if the client ignores `tools/list_changed`.

@@ -678,7 +678,7 @@ index 165627a..4b3a2fc 100644
  	}
  }
 diff --git a/backend/remote.go b/backend/remote.go
-index 3d257cd..093c346 100644
+index 3d257cd..4c0aba9 100644
 --- a/backend/remote.go
 +++ b/backend/remote.go
 @@ -204,6 +204,11 @@ func (b *RemoteBackend) Send(ctx context.Context, msg []byte) error {
@@ -693,6 +693,93 @@ index 3d257cd..093c346 100644
  	case resp.StatusCode >= 300:
  		defer resp.Body.Close()
  		return fmt.Errorf("remote backend %s: http %d: %s", b.name, resp.StatusCode, readExcerpt(resp.Body))
+@@ -319,7 +324,15 @@ func (b *RemoteBackend) Close() error {
+ 		b.mu.Lock()
+ 		b.closed = true
+ 		client := b.Client
++		session := b.session
+ 		b.mu.Unlock()
++		if client != nil && session != "" {
++			// Local patch: end the session on the server (MCP streamable HTTP:
++			// clients SHOULD send DELETE). Otherwise a hub leaves a session,
++			// and the node's backend processes, running until the node's idle
++			// reaper. Best effort, bounded.
++			b.deleteSession(client, session)
++		}
+ 
+ 		// stop first so parked deliveries give up, then drain. Past
+ 		// this Wait no goroutine can still hold recv.
+@@ -334,6 +347,28 @@ func (b *RemoteBackend) Close() error {
+ 	return nil
+ }
+ 
++// deleteSession sends DELETE with the session id, bounded to 2s.
++func (b *RemoteBackend) deleteSession(client *http.Client, session string) {
++	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
++	defer cancel()
++	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, b.url, nil)
++	if err != nil {
++		return
++	}
++	for k, v := range b.headers {
++		req.Header.Set(k, v)
++	}
++	req.Header.Set(mcpSessionHeader, session)
++	if b.TokenSource != nil {
++		if tok, err := b.TokenSource(ctx); err == nil && tok != "" {
++			req.Header.Set("Authorization", "Bearer "+tok)
++		}
++	}
++	if resp, err := client.Do(req); err == nil {
++		resp.Body.Close()
++	}
++}
++
+ // SessionID exposes the remote-assigned Mcp-Session-Id, for tests and logs.
+ func (b *RemoteBackend) SessionID() string {
+ 	b.mu.Lock()
+diff --git a/backend/remote_test.go b/backend/remote_test.go
+index 5be2158..6dc304c 100644
+--- a/backend/remote_test.go
++++ b/backend/remote_test.go
+@@ -427,3 +427,37 @@ func TestMediaType(t *testing.T) {
+ 		}
+ 	}
+ }
++
++// Local patch: Close ends the session on the server (DELETE with its id), so
++// a hub does not leave node sessions and their processes behind.
++func TestRemoteCloseDeletesSession(t *testing.T) {
++	deleted := make(chan string, 1)
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.Method == http.MethodDelete {
++			deleted <- r.Header.Get("Mcp-Session-Id") + "|" + r.Header.Get("Authorization")
++			w.WriteHeader(http.StatusNoContent)
++			return
++		}
++		w.Header().Set("Mcp-Session-Id", "sess-42")
++		w.Header().Set("Content-Type", "application/json")
++		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{}}`))
++	}))
++	defer srv.Close()
++	b := NewRemote("node", config.Backend{URL: srv.URL, Headers: map[string]string{"Authorization": "Bearer tok"}}, nil)
++	if err := b.Start(context.Background()); err != nil {
++		t.Fatal(err)
++	}
++	if err := b.Send(context.Background(), []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)); err != nil {
++		t.Fatal(err)
++	}
++	<-b.Recv()
++	_ = b.Close()
++	select {
++	case got := <-deleted:
++		if got != "sess-42|Bearer tok" {
++			t.Fatalf("DELETE carried %q", got)
++		}
++	case <-time.After(3 * time.Second):
++		t.Fatal("no DELETE on close")
++	}
++}
 diff --git a/backend/stdio.go b/backend/stdio.go
 index 782e05a..ada8f9d 100644
 --- a/backend/stdio.go
@@ -1968,7 +2055,7 @@ index 0000000..5e828b8
 +	mux.HandleFunc("/favicon.ico", h)
 +}
 diff --git a/cmd/mcpproxyd/main.go b/cmd/mcpproxyd/main.go
-index 75f897e..7a521f7 100644
+index 75f897e..dc4d7e0 100644
 --- a/cmd/mcpproxyd/main.go
 +++ b/cmd/mcpproxyd/main.go
 @@ -9,6 +9,7 @@ package main
@@ -2118,6 +2205,15 @@ index 75f897e..7a521f7 100644
  	} else if cfg.Inbound.Mode == "oidc" {
  		// Serve RFC 9728 protected-resource metadata pointing at the
  		// external issuer, so MCP clients can discover where to
+@@ -188,7 +251,7 @@ func run(cfgPath string, log *slog.Logger) error {
+ 	}
+ 	errCh := make(chan error, 1)
+ 	go func() { errCh <- srv.ListenAndServe() }()
+-	log.Info("mcpproxyd listening", "addr", cfg.Listen, "backends", len(cfg.Backends))
++	log.Info("mcpproxyd listening", "addr", cfg.Listen, "backends", len(cfg.Backends), "role", cfg.Role)
+ 
+ 	select {
+ 	case <-ctx.Done():
 @@ -209,11 +272,25 @@ func run(cfgPath string, log *slog.Logger) error {
  // own tokens; otherwise the configured inbound mode decides.
  func buildResolver(cfg *config.Config, authSrv *authserver.Server) (gateway.IdentityResolver, error) {
@@ -2716,10 +2812,21 @@ index 0000000..a98371f
 +	}
 +}
 diff --git a/config/config.go b/config/config.go
-index 421ef69..56e216a 100644
+index 421ef69..b95d000 100644
 --- a/config/config.go
 +++ b/config/config.go
-@@ -39,6 +39,60 @@ type Config struct {
+@@ -15,6 +15,10 @@ import (
+ type Config struct {
+ 	Listen string `yaml:"listen"` // e.g. 127.0.0.1:8000
+ 
++	// Role (local patch, informational): "standalone", "hub", "node" or
++	// "hub+node". Hub behaviour comes from `pairing` and device backends.
++	Role string `yaml:"role,omitempty"`
++
+ 	// Inbound selects how callers authenticate to the gateway.
+ 	Inbound Inbound `yaml:"inbound"`
+ 
+@@ -39,6 +43,60 @@ type Config struct {
  
  	// Optimizer enables semantic tool filtering.
  	Optimizer *Optimizer `yaml:"optimizer,omitempty"`
@@ -2780,7 +2887,7 @@ index 421ef69..56e216a 100644
  }
  
  // Inbound authentication modes.
-@@ -49,6 +103,11 @@ type Inbound struct {
+@@ -49,6 +107,11 @@ type Inbound struct {
  	// Static bearer token (mode=static). Env expansion applies.
  	Token string `yaml:"token,omitempty"`
  
@@ -2792,7 +2899,7 @@ index 421ef69..56e216a 100644
  	// OIDC settings (mode=oidc).
  	Issuer   string   `yaml:"issuer,omitempty"`
  	Audience string   `yaml:"audience,omitempty"`
-@@ -84,6 +143,23 @@ type Backend struct {
+@@ -84,6 +147,23 @@ type Backend struct {
  
  	// Policy overrides global policy for this backend.
  	Policy *Policy `yaml:"policy,omitempty"`
@@ -2816,7 +2923,7 @@ index 421ef69..56e216a 100644
  }
  
  // OAuthClient is manual outbound OAuth configuration.
-@@ -107,6 +183,27 @@ type Policy struct {
+@@ -107,6 +187,27 @@ type Policy struct {
  	// ApprovalTools require human approval before execution (globs).
  	ApprovalTools []string `yaml:"approval_tools,omitempty"`
  
@@ -2844,7 +2951,7 @@ index 421ef69..56e216a 100644
  	// BlockSampling / BlockElicitation gate server-initiated requests.
  	// Default true (deny). nil means unset and resolves to true.
  	BlockSampling    *bool `yaml:"block_sampling,omitempty"`
-@@ -156,6 +253,13 @@ type AuthServer struct {
+@@ -156,6 +257,13 @@ type AuthServer struct {
  	SigningKeyFile string `yaml:"signing_key_file,omitempty"`
  	// AccessTokenTTL default 1h.
  	AccessTokenTTL time.Duration `yaml:"access_token_ttl,omitempty"`
@@ -2858,7 +2965,7 @@ index 421ef69..56e216a 100644
  }
  
  // Optimizer configures semantic tool filtering.
-@@ -168,6 +272,13 @@ type Optimizer struct {
+@@ -168,6 +276,13 @@ type Optimizer struct {
  	Purpose string `yaml:"purpose,omitempty"`
  }
  
@@ -2872,7 +2979,7 @@ index 421ef69..56e216a 100644
  // Load reads and validates a YAML config, expanding ${ENV} references in
  // string values.
  func Load(path string) (*Config, error) {
-@@ -191,7 +302,8 @@ func (c *Config) Validate() error {
+@@ -191,7 +306,8 @@ func (c *Config) Validate() error {
  	if c.Listen == "" {
  		c.Listen = "127.0.0.1:8000"
  	}
@@ -2882,7 +2989,7 @@ index 421ef69..56e216a 100644
  		return fmt.Errorf("at least one backend is required")
  	}
  	for name, b := range c.Backends {
-@@ -207,6 +319,17 @@ func (c *Config) Validate() error {
+@@ -207,6 +323,17 @@ func (c *Config) Validate() error {
  		default:
  			return fmt.Errorf("backend %q: unknown transport %q", name, b.Transport)
  		}
@@ -2900,7 +3007,7 @@ index 421ef69..56e216a 100644
  	}
  	switch c.Inbound.Mode {
  	case "", "anonymous", "local", "static", "oidc", "github", "awssts":
-@@ -216,7 +339,7 @@ func (c *Config) Validate() error {
+@@ -216,7 +343,7 @@ func (c *Config) Validate() error {
  	if c.Inbound.Mode == "oidc" && c.Inbound.Issuer == "" {
  		return fmt.Errorf("inbound oidc requires issuer")
  	}
@@ -3588,10 +3695,10 @@ index 3287427..3c76bbd 100644
  		return nil, err
 diff --git a/gateway/device_test.go b/gateway/device_test.go
 new file mode 100644
-index 0000000..0d79632
+index 0000000..2c86090
 --- /dev/null
 +++ b/gateway/device_test.go
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,258 @@
 +package gateway_test
 +
 +// Local patch: hub mode. A hub fronts devices (other gateways, "nodes") as
@@ -3801,6 +3908,55 @@ index 0000000..0d79632
 +		t.Fatalf("corrupt catalog not quarantined: %v", matches)
 +	}
 +}
++
++// The hub fetches a device's catalog by itself when the device comes up, so
++// its tools stay listed offline even if no client ever listed them.
++func TestHubFetchesDeviceCatalogWithoutClients(t *testing.T) {
++	node := newFakeNode(t)
++	cat := t.TempDir()
++	t.Setenv("MCP_LABEL", "HUB")
++	_, _, ev := newResilientGateway(t, map[string]backend.Factory{
++		"main-laptop": backend.NewFactory("main-laptop", config.Backend{Transport: "streamable-http", URL: node.srv.URL + "/mcp"}, nil),
++	}, func(o *gateway.Options) {
++		o.Specs = map[string]gateway.BackendSpec{"main-laptop": {Kind: config.BackendKindDevice, HealthURL: node.srv.URL + "/healthz"}}
++		o.CatalogDir = cat
++		o.ProbeOnStart = true
++	})
++	waitFor(t, "catalog file", func() bool {
++		b, err := os.ReadFile(filepath.Join(cat, "main-laptop.json"))
++		return err == nil && strings.Contains(string(b), "terminal_echo")
++	})
++	_ = ev
++}
++
++// A hub can have its own tools next to its devices; each keeps its own label.
++func TestHubWithLocalBackendsAndDevice(t *testing.T) {
++	node := newFakeNode(t)
++	local := httptest.NewServer(testmcp.New().HTTPHandler())
++	t.Cleanup(local.Close)
++	t.Setenv("MCP_LABEL", "PI-HUB")
++	_, front, _ := newResilientGateway(t, map[string]backend.Factory{
++		"maps":        backend.NewFactory("maps", config.Backend{Transport: "streamable-http", URL: local.URL}, nil),
++		"main-laptop": backend.NewFactory("main-laptop", config.Backend{Transport: "streamable-http", URL: node.srv.URL + "/mcp"}, nil),
++	}, func(o *gateway.Options) {
++		o.Specs = map[string]gateway.BackendSpec{"main-laptop": {Kind: config.BackendKindDevice, HealthURL: node.srv.URL + "/healthz"}}
++	})
++	c := &tclient{t: t, url: front.URL}
++	c.initialize()
++	m, _ := c.post(`{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}`)
++	res := m["result"].(map[string]any)
++	labels := map[string]string{}
++	for _, raw := range res["tools"].([]any) {
++		tl := raw.(map[string]any)
++		labels[tl["name"].(string)] = tl["description"].(string)
++	}
++	if !strings.HasPrefix(labels["maps_echo"], "[RUNS ON: PI-HUB]") {
++		t.Fatalf("hub's own tool label: %q", labels["maps_echo"])
++	}
++	if !strings.HasPrefix(labels["main-laptop_terminal_echo"], "[RUNS ON: MAIN-LAPTOP]") {
++		t.Fatalf("device tool label: %q", labels["main-laptop_terminal_echo"])
++	}
++}
 diff --git a/gateway/gateway.go b/gateway/gateway.go
 index dd4228f..265ff89 100644
 --- a/gateway/gateway.go
@@ -4001,10 +4157,10 @@ index dd4228f..265ff89 100644
  	g.sink.Emit(ctx, audit.Event{
 diff --git a/gateway/health.go b/gateway/health.go
 new file mode 100644
-index 0000000..97e3ada
+index 0000000..db13ba2
 --- /dev/null
 +++ b/gateway/health.go
-@@ -0,0 +1,720 @@
+@@ -0,0 +1,797 @@
 +package gateway
 +
 +// Local patch: per-backend health. One backend in any state (failing to
@@ -4085,6 +4241,7 @@ index 0000000..97e3ada
 +	stop     chan struct{}
 +	stopOnce sync.Once
 +	hookMu   sync.Mutex // serialises hook calls so the status file is never written out of order
++	catMu    sync.Mutex // serialises catalog saves: compare, remember and write as one step
 +}
 +
 +func newHealth(g *Gateway) *health {
@@ -4216,6 +4373,11 @@ index 0000000..97e3ada
 +	h.fire(cp, all)
 +	if prev == StateDown {
 +		h.g.backendRecovered(name)
++	}
++	if cp.Kind == "device" {
++		// Refresh the device's catalog now, so its tools stay listed if it goes
++		// offline before any client listed them (e.g. right after pairing).
++		go h.g.refreshCatalog(name)
 +	}
 +}
 +
@@ -4374,6 +4536,8 @@ index 0000000..97e3ada
 +	if err != nil {
 +		return
 +	}
++	h.catMu.Lock()
++	defer h.catMu.Unlock()
 +	h.mu.Lock()
 +	old, _ := json.Marshal(h.catalogs[name])
 +	same := string(old) == string(b)
@@ -4485,6 +4649,75 @@ index 0000000..97e3ada
 +			return err.Error(), tailOf(b), err
 +		}
 +	}
++}
++
++// rawRequest sends one request on a backend outside any session and waits for
++// the response with the same id.
++func rawRequest(ctx context.Context, b backend.Backend, id, method string, params json.RawMessage) (*jsonrpc.Message, error) {
++	msg := jsonrpc.Message{JSONRPC: "2.0", ID: strID(id), Method: method, Params: params}
++	raw, _ := msg.Marshal()
++	if err := b.Send(ctx, raw); err != nil {
++		return nil, err
++	}
++	want := msg.ID.Key()
++	for {
++		select {
++		case in, ok := <-b.Recv():
++			if !ok {
++				return nil, errors.New("connection closed")
++			}
++			env, err := jsonrpc.Parse(in)
++			if err != nil || !env.IsResponse() || env.ID.Key() != want {
++				continue
++			}
++			if env.Error != nil {
++				return nil, fmt.Errorf("%s: %s", method, env.Error.Message)
++			}
++			return env, nil
++		case <-ctx.Done():
++			return nil, ctx.Err()
++		}
++	}
++}
++
++// refreshCatalog fetches a device's tool list in a short session of its own
++// and stores it (local patch, hub mode). Failures are only logged: the next
++// client listing refreshes it too.
++func (g *Gateway) refreshCatalog(name string) {
++	if g.spec(name).Kind != config.BackendKindDevice {
++		return
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 2*g.opts.BackendTimeout)
++	defer cancel()
++	b, err := g.opts.Backends[name](ctx)
++	if err != nil {
++		return
++	}
++	defer b.Close()
++	if err := b.Start(ctx); err != nil {
++		return
++	}
++	if _, err := rawRequest(ctx, b, "gw-cat-init", mcp.MethodInitialize,
++		json.RawMessage(`{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"mcp-hub-catalog","version":"1"}}`)); err != nil {
++		g.log.Debug("device catalog refresh: initialize", "device", name, "err", err)
++		return
++	}
++	n := jsonrpc.Message{JSONRPC: "2.0", Method: mcp.MethodInitialized}
++	if raw, err := n.Marshal(); err == nil {
++		_ = b.Send(ctx, raw)
++	}
++	resp, err := rawRequest(ctx, b, "gw-cat-list", mcp.MethodToolsList, json.RawMessage(`{}`))
++	if err != nil {
++		g.log.Debug("device catalog refresh: tools/list", "device", name, "err", err)
++		return
++	}
++	var res struct {
++		Tools []json.RawMessage `json:"tools"`
++	}
++	if err := json.Unmarshal(resp.Result, &res); err != nil || res.Tools == nil {
++		return
++	}
++	g.health.storeCatalog(name, res.Tools)
 +}
 +
 +func tailOf(b backend.Backend) []string {
