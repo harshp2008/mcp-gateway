@@ -46,6 +46,11 @@ How trust applied before: token subject = `oauth:<client_id>`; the consent popup
 - Not an auth-semantics change for anything else: same consent, same gate, same DCR; only the CIMD identity key is narrower.
 - Tests: Go `TestCIMDSubjectIsPerAuthorization` (two authorizations -> two subjects with `#`, consent carries the subject, refresh keeps it, DCR unchanged), `TestSessionGateNeverTrustsASharedCIMDClientID` (bare id listed -> not trusted; per-auth id -> trusted; other account -> not; DCR unchanged), `TestCIMDFullFlow` updated. `tests/live_cimd.py` now **33/33** on the rebuilt binary. Changed packages pass with `-race`. Patch regenerated (43 files).
 
+### R4. Fresh-clone check (F)
+- `git clone https://github.com/hoophq/mcpproxy` into a `/tmp/w11c-sandbox.*` dir, `git checkout 5566d29d…` (UPSTREAM_COMMIT), `git apply --check` + `git apply patches/mcpproxy.patch` (43 files): applied cleanly; `go build ./cmd/mcpproxyd` ok; `go test -race ./...`: packages 16 pass (+10 without tests), top-level **457 pass / 0 fail**, subtests 256 pass. Sandbox removed by its trap.
+- Drift: `patches/mcpproxy.patch` == `git diff` of `.work/src` (regenerated with `git add -N . && git diff`, byte for byte incl. index lines). The LIVE source `~/.mcp-gateway/src` == the patch at 4ef1d1c byte for byte (checked with a throwaway `GIT_INDEX_FILE`, live checkout untouched); it becomes the new patch only at the live upgrade (re-checked there).
+- dcg note: it refused `rm -rf "$T"` in a cleanup trap (variable path) and `git checkout -f` on the fresh clone. Used a literal sandbox path in the trap and a plain `git checkout` (nothing to discard in a fresh clone). Not worked around.
+
 ## Running log
 
 ### Done
