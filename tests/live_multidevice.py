@@ -214,7 +214,8 @@ check("/mcp/d/laptop-1 refuses laptop-2 with a plain sentence", r["isError"] and
 
 # ---- picker: a popup on every online computer, first Accept wins
 n1.policy = lambda it: "reject" if it.get("tool") == "device-pick" else None
-n2.policy = lambda it: "approve" if it.get("tool") == "device-pick" else None
+# a person takes a moment to click: laptop-2 accepts after ~1 s, so laptop-1 sees (and declines) its popup first
+n2.policy = lambda it: "approve" if it.get("tool") == "device-pick" and it.get("age_seconds", 0) >= 1.0 else None
 hub.policy = lambda it: None     # the person is not at the hub
 p = Client(hub.url, HT)
 p.initialize()
