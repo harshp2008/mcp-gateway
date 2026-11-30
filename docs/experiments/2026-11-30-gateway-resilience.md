@@ -1,5 +1,40 @@
 # Experiment: gateway resilience, setup, roles, CIMD (CC-gateway-resilience)
 
+## FINAL REPORT (2026-11-30, 22:55 IST). Status: COMPLETE, nothing left to resume. Not pushed.
+
+**1. What was built** (all on `main`, revert point `4ef1d1c`)
+| Section | Commit | In plain words |
+|---|---|---|
+| A. Backend isolation | 3691214 | One crashed MCP server no longer takes the others down. `gateway_status` says what broke. Retries by itself. Desktop notice. |
+| B. Power loss / reboot | 71d2a4b | Services restart forever and start at boot. Damaged files repaired or set aside. Sign-ins survive restarts. `mcp-gateway doctor`. |
+| D. Setup and pairing | 2cc8650 | One correct URL (port 443). `connect` with one PASTE THIS per app, QR. `pair`/`join`. Installer rewrite with backup + rollback. |
+| C. Hub and device roles | c2c7e92 | A hub keeps an off device's tools listed and says "device offline". Ends device sessions properly. |
+| H. CIMD | a9e7c69 | "Use Claude's published identity" support next to DCR. Stale DCR clients pruned after 30 days. |
+| Resume run | 9bbd2ae, de8b5fa, d5fad7d, 69a46db, b094bba, fa19a80, 7561693 | Test counts; CIMD end-to-end test; per-sign-in CIMD trust; fresh-clone check; README + ARCHITECTURE; self-review; live upgrade + installer fix. |
+
+**2. Test counts**
+- Go, before (baseline, no race): 410 pass / 7 fail top-level, 254 pass / 2 fail subtests.
+- Go, after, `-race`, fresh clone + patch: **457 pass / 0 fail / 0 skipped** top-level, 256 subtests pass, 16 packages (+10 with no tests). No flaky run (`TestConcurrentPumpsKeepDropOldestOrder` passed first time).
+- Live suites (real binary, sandbox homes): resilience 28/28, pairing 27/27, install 18/18, CIMD 36/36, QR 5/5.
+
+**3. CIMD.** End to end with the real binary and a local HTTPS stand-in for claude.ai: discovery, authorize, consent popup, token, MCP call, refresh, and every refusal (wrong redirect, host not allowlisted, private address, >64 KiB, client_id mismatch, redirect). DCR is unchanged in the same run. **Trust decision taken (safe default):** a CIMD sign-in is trusted on its own (`oauth:<url>#<id>`), never the shared Claude.ai id. Not tested against real Claude.ai.
+
+**4. Fresh clone and live upgrade.** The patch applies cleanly to upstream 5566d29, builds, and all tests pass. Live upgraded at 22:48 with one restart. Trust, OAuth clients, signing key and secrets are byte-identical. Public /mcp gives 401 without a token. `echo ok` ran through your real Claude connector. `doctor`: ALL GOOD (20 ok lines, see R7). **You do not need to reconnect anything.**
+
+**5. Could NOT do or test:** real Claude.ai with CIMD (only a local stand-in); a real second machine (hub + node ran side by side on loopback); Funnel on 443 with a new client signing in (the existing Funnel was checked, but no new OAuth sign-in, because that needs your click); `gateway_status` via a real client (this session's tool list predates the upgrade); `mcp-gateway desktop` and `funnel` (they change the real Claude Desktop config and Tailscale).
+
+**6. Limits by design:** a standalone laptop that is off cannot answer; a hub cannot run anything on an off device; every new client needs your click; a hub is one more always-on machine; apps may cache tool lists per chat.
+
+**7. Commands.** Standalone: already live; `mcp-gateway connect`, `mcp-gateway doctor`. Hub + device: on the always-on computer `./install.sh --role hub`, then `mcp-gateway pair`; on the device `./install.sh --role node --hub <URL> --code <CODE>`. Roll back the live gateway: the commands in R7 (backup `~/gw-backup-20261130-2246/`). Roll back the repo: `git reset --hard 4ef1d1c`.
+
+**8. Decisions for you**
+- *CIMD trust scope.* Example: you connect Claude.ai with "Use Claude's published identity" and click "Approve & trust". Today that trusts only that sign-in. If a stranger's Claude.ai account also gets past a consent popup (say you click Approve by mistake), it still gets the session popup. The alternative, trusting the app id, would let it skip that. Kept per sign-in. Change only if you want one click to cover all your own Claude devices.
+- *Which OAuth option `connect` recommends first.* Today it says "Use Claude's published identity" (CIMD), with "Register automatically" as the fallback line. Example: if real Claude.ai's identity document has a field the gateway refuses, your first Connect fails and you have to redo it with the fallback. To recommend DCR first until CIMD is proven, set `"oauth_client_mode": "dcr"` in settings.json.
+- *figcraft.* The upgrade re-added it; it has been removed again from your settings. The running process keeps it (optional, silent, no tools) until the next restart. Run `mcp-gateway restart` when convenient, or keep it with `mcp-gateway backend add figcraft`.
+- *Old `:10000` Funnel mapping.* Still on (a connector may use it). Example: if your Claude.ai or Gemini connector URL ends in `:10000/mcp`, the OAuth resource check can fail. Move it to the 443 URL that `mcp-gateway connect` shows, then turn off 10000.
+- *Pushing.* 13 commits on `main` since 4ef1d1c, unpushed. Your tailnet host name is in the history of commits 3691214 and 2cc8650 (removed from the files since). Squash before pushing if you want it gone.
+- *MCP protocol 2026-07-28 refusals.* Some client asks for a newer protocol version than the gateway serves (2025-11-25). This happened 161 times before the upgrade too. Its calls seem to work after fallback; worth a look if any app misbehaves.
+
 - Date: 2026-11-30, started 14:10 IST (unattended run; owner away)
 - Model / effort: Claude Opus 5.5, high
 - Workspace: /home/harsh/mcp-gateway-repo (dev copy of the patched source: `.work/src`, git-ignored)
@@ -97,7 +132,7 @@ How trust applied before: token subject = `oauth:<client_id>`; the consent popup
 
 ### To do
 - [x] H. CIMD + DCR prune (Go, unit-tested against a local TLS metadata server: 8 tests). NOT done: end-to-end against the real binary with a simulated client, and nothing verified against real Claude.ai.
-- NOT DONE (usage limit reached at ~16:00 IST): F fresh-clone check from GitHub, E live upgrade (live gateway untouched, still the old binary), G README/ARCHITECTURE rewrite, self-review pass, final report.
+- [x] (resume run) F fresh-clone check, E live upgrade, G README/ARCHITECTURE, self-review, final report: see R1-R7 and the FINAL REPORT at the top.
 
 ### Bugs found (and where they started)
 1. **All-or-nothing backends** (the incident). Confirmed in code at all four places named in the brief: `startSession` returned on the first factory/Start error; `fanoutInitialize`/`fanoutToolsList` returned on the first backend error and ran backends one after another (one hung backend blocked all); `pump` called `dropSession` when any backend's stream closed (one crash killed every backend of the session); `notifyAll` returned on the first Send error; `anyBackend` could pick a dead backend. Fixed in A.
