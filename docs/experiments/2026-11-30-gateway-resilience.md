@@ -58,6 +58,13 @@ How trust applied before: token subject = `oauth:<client_id>`; the consent popup
 - `tests/oauth-test.py`: still called the deleted `trust.py` (bug 5 had been marked "fixed in F", but F never ran) and defaulted to the LIVE port 8765 while adding/revoking trust. Now needs `MCPGW_TEST_URL` explicitly and uses `mcp-gateway trust`.
 - Tests: `live_cimd.py` 36/36 (+doctor warning, connect one-URL-per-section, no :10000), `live_install.py` 17/17, `live_pairing.py` 27/27.
 
+### R6. Self-review of the whole diff since 4ef1d1c
+- **Auth / approval / dcg semantics** (compared the live = pre-run patched source with the new one, file by file): `checks/approval.go`, `checks/cmdguard.go`, `checks/checks.go`, `auth/inbound/*` unchanged. Session gate: only the trust-file error logging (B4) and R3b. Authserver: persisted refresh (B5), CIMD + iss + DCR prune (H), per-sign-in CIMD subject (R3), `touchClient` on refresh (prune bookkeeping). Consent hook: subject passed through (R3). HTTP: `gateway_status` is answered locally but after the pipeline (session gate still applies); `ping` answered locally; down backends give a tool error; a node session that expired is re-initialized and the call retried once (the node never ran it: 404 on the old session). Funnel paths unchanged (no `/pair`, `/join`). Nothing else.
+- **Upgrade risk checked:** DCR prune at start drops clients idle > 30 days; the live file has 30 clients, oldest 10 days, none with `last_used` -> nothing pruned at upgrade; used clients get `last_used` on authorize/refresh.
+- **Secrets:** no token, key or pairing code in any commit (pattern scan of the diff); no Co-Authored-By or session links in messages. The owner's real tailnet host name was in `tests/qr_selftest.py` and this record (commits 3691214, 2cc8650): replaced with example names here; it is still in those two unpushed commits' history (not a secret: Funnel host names are in public certificate logs; squash before pushing if you want it gone).
+- **Docs vs code:** every README CLI command run in a sandbox home (help, render, client add/token, trust list/add/revoke/reset, backend list/add/remove, role, devices list, connect claude --json / other, name, url, uninstall --dry-run, extension), all as documented (`extension` correctly needs an installed home). Not run: `desktop` (edits the real Claude Desktop config), `funnel` (edits live Tailscale).
+- **Every new path tested:** A-H paths per their sections; R2-R5 paths by `TestCIMDSubjectIsPerAuthorization`, `TestSessionGateNeverTrustsASharedCIMDClientID`, `tests/live_cimd.py` (render keys, trust refusal, doctor warning, connect screen).
+
 ## Running log
 
 ### Done
@@ -78,7 +85,7 @@ How trust applied before: token subject = `oauth:<client_id>`; the consent popup
 4. **OAuth client registry caps at 50** and live already has 30 DCR clients (every Claude/Gemini connect registers a new one). Pruning added in H.
 5. `tests/oauth-test.py` calls `trust.py`, which was replaced by `mcp-gateway trust` long ago. Fixed in F.
 7. **Installer rollback could not restore a running binary** ("Text file busy" from `cp` onto an executing file). Found by `tests/live_install.py`; fixed by copy-to-temp + rename. This matters for the live upgrade, where the old binary is running.
-6. Installer/CLI `funnel` sets up port 10000 and a `:10000` public URL, but the OAuth issuer/public_url the owner uses is the port-443 URL (no port). Protected-resource metadata says `resource = https://harsh.tail0505d6.ts.net/mcp`, so a connector URL with `:10000` does not match it (RFC 9728 / Claude require an exact match). Fixed in D.
+6. Installer/CLI `funnel` sets up port 10000 and a `:10000` public URL, but the OAuth issuer/public_url the owner uses is the port-443 URL (no port). Protected-resource metadata says `resource = https://<machine>.<tailnet>.ts.net/mcp`, so a connector URL with `:10000` does not match it (RFC 9728 / Claude require an exact match). Fixed in D.
 
 ## Decisions (with reasons)
 

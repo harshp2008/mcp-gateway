@@ -19,8 +19,8 @@ except ImportError:
     sys.exit(0)
 
 samples = [
-    "https://harsh.tail0505d6.ts.net/mcp",
-    "https://hub.tail0505d6.ts.net:8766/join?code=ABCD-EFGH",
+    "https://laptop.example-tailnet.ts.net/mcp",
+    "https://hub.example-tailnet.ts.net:8766/join?code=ABCD-EFGH",
     "x",
     "https://a-much-longer-hostname-for-testing.example-tailnet.ts.net:8766/join?code=K7QX-M2PA&name=old-laptop",
     "A" * 200,
