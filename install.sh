@@ -249,7 +249,9 @@ PY
       ot_ok || echo "WARNING: 'open-terminal mcp' still fails to start; the gateway will mark it down and keep working"
     fi
   fi
-  if [ "$BACKENDS" = 1 ]; then
+  # Presets are added on the FIRST install only: on an upgrade the owner's backend list is theirs
+  # (a backend they removed must not come back).
+  if [ "$BACKENDS" = 1 ] && [ -z "$EXISTING_ROLE" ]; then
     if command -v open-terminal >/dev/null 2>&1 && ! python3 -I -c 'import json,sys; sys.exit(0 if "terminal" in json.load(open(sys.argv[1]))["backends"] else 1)' "$HOME_DIR/settings.json"; then
       MCPGW_RESTART_CMD=true "$CLI" backend add terminal || return 1
     fi

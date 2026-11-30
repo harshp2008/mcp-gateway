@@ -76,6 +76,14 @@ open(os.path.join(HOME_DIR, "oauth-signing-key.pem"), "w").write(key)
 json.dump({"client:sbx-test": {"trusted_at": "2026-11-30T00:00:00+00:00"}}, open(os.path.join(HOME_DIR, "trusted.json"), "w"))
 json.dump({"abc": {"id": "abc", "redirect_uris": ["https://x.example/cb"], "name": "X", "issued_at": "2026-11-30T00:00:00Z"}},
           open(os.path.join(HOME_DIR, "oauth-clients.json"), "w"))
+SETTINGS = os.path.join(HOME_DIR, "settings.json")
+st = json.load(open(SETTINGS))
+auto_added = [b for b in ("terminal", "figcraft") if b in st["backends"]]
+for b in auto_added:                       # the owner removed the presets the first install added
+    del st["backends"][b]
+st["backends"]["keep-me"] = {"command": ["cat"]}
+json.dump(st, open(SETTINGS, "w"))
+backends_before = sorted(st["backends"])
 state = ("trusted.json", "oauth-clients.json", "oauth-signing-key.pem", "gateway.env", "settings.json")
 snap = {f: sha(os.path.join(HOME_DIR, f)) for f in state}
 bin_before = sha(os.path.join(HOME_DIR, "bin", "mcpproxyd"))
@@ -89,6 +97,8 @@ after = {f: sha(os.path.join(HOME_DIR, f)) for f in state}
 check("trust, OAuth clients, signing key and secrets kept byte for byte",
       all(after[f] == snap[f] for f in ("trusted.json", "oauth-clients.json", "oauth-signing-key.pem")) and
       json.load(open(os.path.join(HOME_DIR, "settings.json")))["name"] == "sbx", (snap, after))
+check(f"upgrade keeps the owner's backend list (removed presets {auto_added} stay removed)",
+      sorted(json.load(open(SETTINGS))["backends"]) == backends_before, json.load(open(SETTINGS))["backends"].keys())
 backups = sorted(os.listdir(os.path.join(HOME_DIR, "backups")))
 check("a backup was taken before upgrading", backups and
       sha(os.path.join(HOME_DIR, "backups", backups[-1], "oauth-signing-key.pem")) == snap["oauth-signing-key.pem"], backups)

@@ -65,6 +65,27 @@ How trust applied before: token subject = `oauth:<client_id>`; the consent popup
 - **Docs vs code:** every README CLI command run in a sandbox home (help, render, client add/token, trust list/add/revoke/reset, backend list/add/remove, role, devices list, connect claude --json / other, name, url, uninstall --dry-run, extension), all as documented (`extension` correctly needs an installed home). Not run: `desktop` (edits the real Claude Desktop config), `funnel` (edits live Tailscale).
 - **Every new path tested:** A-H paths per their sections; R2-R5 paths by `TestCIMDSubjectIsPerAuthorization`, `TestSessionGateNeverTrustsASharedCIMDClientID`, `tests/live_cimd.py` (render keys, trust refusal, doctor warning, connect screen).
 
+### R7. Live upgrade (E), 22:46-22:53 IST, on mains power
+- Before: public `POST /mcp` without token = 401; local `/healthz` 200; old binary running since 14:04, 0 restarts.
+- Backup: `~/gw-backup-20261130-2246/` (mode 700): `bin/` (mcpproxyd, mcp-gateway, dcg), approver.py, app/, extension/, config.yaml, gateway.env, settings.json (+ .bak-pre443), trusted.json, oauth-clients.json, oauth-signing-key.pem, sessions/ (206 files), both systemd units, README.txt. Every file verified with `cmp`. Put in the home folder next to the owner's `~/gw-backup-1130`, not in `/tmp`: a rollback copy must survive a reboot (CLAUDE.md's /tmp rule is for scratch work). The installer also made its own `~/.mcp-gateway/backups/pre-install-20261130-224659/`.
+- Upgrade: `./install.sh --no-desktop --no-funnel` (no Claude Desktop or Tailscale changes): 8/8 steps ok, exit 0. The installer's step 8 restarted both services once (22:48:12); no other restart.
+- Kept byte for byte: trusted.json, oauth-clients.json, oauth-signing-key.pem, gateway.env (sha256 before/after). Live OAuth clients: 30, oldest 10 days, so DCR prune dropped none. **The owner does not need to reconnect anything.**
+- **Bug found by the live upgrade, fixed:** the installer added preset backends on every run, so the upgrade put back `figcraft`, which the owner had removed (it was in `settings.json.bak-pre443`, not in the current settings). Live: removed again with `MCPGW_RESTART_CMD=true mcp-gateway backend remove figcraft` (settings + config only, no second restart); settings now equal the pre-upgrade ones plus `role` and an empty `devices`. Until the next restart or reboot, the running process still has figcraft as an *optional* backend (down, silent, its tools not listed). Repo: presets are now added on the first install only; `tests/live_install.py` checks that removed presets stay removed (18/18; it fails on the old installer).
+- After: services active; public `POST /mcp` without token = **401**; metadata advertises CIMD + iss + registration; `~/.mcp-gateway/src` == `patches/mcpproxy.patch` byte for byte; no error/panic in either service's log since 22:48 (one "backend down": the optional figcraft; 4 "refused MCP 2026-07-28 request" lines that also occurred 161 times in the 3 days before, so not new).
+- `mcp-gateway doctor` on the live install: **ALL GOOD** (20 ok lines: both services running and enabled, linger, gateway answers, 3 backends, every state file readable, google-maps/terminal/whatsapp start and answer, tailscale connected and enabled at boot, funnel on for the 443 URL, public URL answers, notify-send present).
+- Real client call: this Claude Code session's own MAIN-LAPTOP connector (connected through the live gateway before the upgrade) ran `terminal_run_command echo ok` after the restart: exit 0, output `ok`. The client re-initialized by itself.
+- **Not done:** calling `gateway_status` through a real client. This session's tool list was loaded before the upgrade (it does not refresh mid-session). A local static-token call would need a new client token, which takes effect only after another restart. `gateway_status` on this same binary is covered by `tests/live_resilience.py`. To see it: start a new chat in Claude.ai and ask it to call gateway_status.
+- **Roll back** (if ever needed):
+  ```
+  cp -p ~/gw-backup-20261130-2246/bin/mcpproxyd ~/.mcp-gateway/bin/mcpproxyd.restore && mv -f ~/.mcp-gateway/bin/mcpproxyd.restore ~/.mcp-gateway/bin/mcpproxyd
+  cp -p ~/gw-backup-20261130-2246/bin/mcp-gateway ~/.mcp-gateway/bin/mcp-gateway
+  cp -p ~/gw-backup-20261130-2246/approver.py ~/.mcp-gateway/approver.py
+  cp -p ~/gw-backup-20261130-2246/systemd/*.service ~/.config/systemd/user/
+  cp -p ~/gw-backup-20261130-2246/{settings.json,config.yaml,gateway.env} ~/.mcp-gateway/
+  systemctl --user daemon-reload && systemctl --user restart mcp-gateway mcp-gateway-approver
+  ```
+  (trusted.json, oauth-clients.json and the signing key did not change, so they need no restore. The old binary ignores oauth-refresh.json.)
+
 ## Running log
 
 ### Done
