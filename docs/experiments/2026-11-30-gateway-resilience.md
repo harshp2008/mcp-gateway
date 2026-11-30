@@ -33,7 +33,8 @@ Repo-level tests: `tests/oauth-test.py` needs a running gateway on :8765 and ref
 - [x] B. Power-loss survival: units, atomic state, corrupt-file recovery, refresh tokens persisted, approver heartbeat, `doctor`. Live-style suite `tests/live_resilience.py`: 28/28 passed (sandbox on :18765).
 
 ### To do
-- H, F, E, G, self-review, final report.
+- [x] H. CIMD + DCR prune (Go, unit-tested against a local TLS metadata server: 8 tests). NOT done: end-to-end against the real binary with a simulated client, and nothing verified against real Claude.ai.
+- NOT DONE (usage limit reached at ~16:00 IST): F fresh-clone check from GitHub, E live upgrade (live gateway untouched, still the old binary), G README/ARCHITECTURE rewrite, self-review pass, final report.
 
 ### Bugs found (and where they started)
 1. **All-or-nothing backends** (the incident). Confirmed in code at all four places named in the brief: `startSession` returned on the first factory/Start error; `fanoutInitialize`/`fanoutToolsList` returned on the first backend error and ran backends one after another (one hung backend blocked all); `pump` called `dropSession` when any backend's stream closed (one crash killed every backend of the session); `notifyAll` returned on the first Send error; `anyBackend` could pick a dead backend. Fixed in A.
@@ -100,3 +101,6 @@ Problems that remain unfixable by design:
 3. The first connection of every new client still needs a human click on the gateway machine (that is the security model).
 4. A hub is one more always-on machine to keep alive; if it is off, the single connector is down (devices' direct connectors still work).
 5. Claude.ai/Gemini cache tool lists per conversation; a backend that comes back mid-chat may need a new chat to show its tools if the client ignores `tools/list_changed`.
+- **H1. CIMD on by default**, allowlist = claude.ai (+ `auth_server.cimd_hosts`). Fetch: https only, refuses private/loopback/link-local/CGNAT/multicast addresses at dial time, no redirects, 5 s, 64 KiB, cache 5 min-24 h (1 h default), 30 s backoff after a failure, 10 fetches/host/minute, stale copy kept on transient failure. Loopback redirect ports ignored for CIMD clients only (Claude Code needs it); DCR stays exact. `iss` added to the authorization response (RFC 9207). Consent popup shows the publishing host. Test-only env escape hatch `MCPGW_CIMD_TEST_ALLOW_LOOPBACK` (+`MCPGW_CIMD_TEST_CA`), logged as a warning.
+- **H2. DCR prune**: clients unused for 30 days (`dcr_prune_days`, 0 = off) are dropped at start and before each registration; `last_used` is updated at most hourly.
+- **H3. Owner decision**: with CIMD, Claude.ai has ONE client id for everyone, so `trust add oauth:https://claude.ai/...` trusts every future Claude.ai token for this gateway. Tokens still need the consent popup first, so access still needs your click.

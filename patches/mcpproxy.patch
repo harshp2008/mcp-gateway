@@ -1,8 +1,31 @@
 diff --git a/auth/authserver/authorize.go b/auth/authserver/authorize.go
-index 4af08a9..a098ccf 100644
+index 4af08a9..92e05ca 100644
 --- a/auth/authserver/authorize.go
 +++ b/auth/authserver/authorize.go
-@@ -79,13 +79,25 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
+@@ -22,6 +22,22 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
+ 	redirectURI := q.Get("redirect_uri")
+ 
+ 	c, ok := s.store.getClient(clientID)
++	cimdHost := ""
++	if !ok && s.cimd != nil && isURLClientID(clientID) {
++		// Local patch: CIMD. Fetch and check the client's published
++		// metadata. On failure never redirect (the redirect URI is not
++		// trusted yet): show the reason instead.
++		cc, err := s.cimd.get(r.Context(), clientID)
++		if err != nil {
++			s.log.Warn("client metadata document rejected", "client_id", clientID, "error", err)
++			writeOAuthError(w, http.StatusBadRequest, "invalid_client", err.Error())
++			return
++		}
++		c, ok = cc, true
++		if u, err := url.Parse(clientID); err == nil {
++			cimdHost = u.Hostname()
++		}
++	}
+ 	if !ok {
+ 		writeOAuthError(w, http.StatusBadRequest, "invalid_client", "unknown client_id")
+ 		return
+@@ -79,13 +95,28 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
  	}
  
  	if s.upstream == nil {
@@ -23,7 +46,7 @@ index 4af08a9..a098ccf 100644
 +		if u, err := url.Parse(redirectURI); err == nil {
 +			host = u.Host
 +		}
-+		ok, err := s.consent(r.Context(), ConsentRequest{ClientID: clientID, ClientName: c.Name, RedirectHost: host})
++		ok, err := s.consent(r.Context(), ConsentRequest{ClientID: clientID, ClientName: c.Name, RedirectHost: host, ClientIDHost: cimdHost})
 +		if err != nil || !ok {
 +			s.log.Warn("oauth consent denied", "client_id", clientID, "client_name", c.Name, "error", err)
 +			redirectErr("access_denied", "the gateway owner did not approve this client")
@@ -32,15 +55,762 @@ index 4af08a9..a098ccf 100644
 +		g.Subject = "oauth:" + clientID
 +		g.Email = ""
 +		g.Claims = map[string]any{"sub": g.Subject, "client_name": c.Name}
++		if !c.cimd {
++			s.store.touchClient(clientID, s.now())
++		}
  		s.issueCode(w, r, g)
  		return
  	}
+@@ -178,7 +209,9 @@ func (s *Server) issueCode(w http.ResponseWriter, r *http.Request, g *grant) {
+ 	g.CodeIssued = s.now()
+ 	s.store.putCode(g)
+ 
+-	target, err := appendQuery(g.RedirectURI, map[string]string{"code": code, "state": g.State})
++	// iss (RFC 9207; required by the CIMD draft) lets the client check which
++	// server answered.
++	target, err := appendQuery(g.RedirectURI, map[string]string{"code": code, "state": g.State, "iss": s.issuer})
+ 	if err != nil {
+ 		// Registration validated the URI, so client input cannot reach this
+ 		// branch; fail closed rather than redirect somewhere odd.
+diff --git a/auth/authserver/cimd.go b/auth/authserver/cimd.go
+new file mode 100644
+index 0000000..6976e88
+--- /dev/null
++++ b/auth/authserver/cimd.go
+@@ -0,0 +1,392 @@
++package authserver
++
++// Local patch: OAuth Client ID Metadata Documents (CIMD), as the MCP
++// authorization spec (2025-11-25) and draft-ietf-oauth-client-id-metadata-
++// document describe. A client whose client_id is an https URL is not
++// registered here: its metadata document is fetched from that URL, checked,
++// and used as the client record. Claude's "Use Claude's published identity"
++// option uses this.
++//
++// The fetch is the risky part (the URL comes from an unauthenticated
++// request), so it is fenced in:
++//   - https only, no userinfo, a real path, no dot segments, no fragment or query
++//   - only hosts on an allowlist (default: claude.ai, plus a configured list)
++//   - the connection refuses private, loopback, link-local, CGNAT (tailnet),
++//     multicast and unspecified addresses, checked on the resolved IP at
++//     dial time so DNS rebinding cannot sneak past
++//   - no redirects, 5 s timeout, 64 KiB cap, Accept: application/json, 200 only
++//   - cached per Cache-Control (5 min .. 24 h, 1 h default); after a failure
++//     the same URL is not fetched again for 30 s; at most 10 fetches per
++//     host per minute; a stale good copy is used if a refetch fails
++//     transiently (the draft's SHOULD)
++
++import (
++	"context"
++	"crypto/tls"
++	"crypto/x509"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"net/url"
++	"os"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++)
++
++const (
++	cimdTimeout     = 5 * time.Second
++	cimdMaxBytes    = 64 << 10
++	cimdMinTTL      = 5 * time.Minute
++	cimdMaxTTL      = 24 * time.Hour
++	cimdDefaultTTL  = time.Hour
++	cimdRetryAfter  = 30 * time.Second
++	cimdHostPerMin  = 10
++	cimdStaleWindow = 24 * time.Hour
++)
++
++// DefaultCIMDHosts are trusted to publish client metadata documents: the host
++// of Claude's published client identities.
++var DefaultCIMDHosts = []string{"claude.ai"}
++
++// isURLClientID reports whether a client_id is a CIMD URL.
++func isURLClientID(id string) bool { return strings.HasPrefix(id, "https://") }
++
++type cimdEntry struct {
++	c       *client
++	expires time.Time
++	fetched time.Time
++}
++
++type cimdFetcher struct {
++	issuer string
++	hosts  map[string]bool
++	client *http.Client
++
++	// test hooks (set only by tests or by MCPGW_CIMD_TEST_* env, never by config)
++	allowLoopback bool
++
++	mu        sync.Mutex
++	cache     map[string]*cimdEntry
++	failed    map[string]failure
++	hostCalls map[string][]time.Time
++	now       func() time.Time
++}
++
++type failure struct {
++	at  time.Time
++	err error
++}
++
++func newCIMDFetcher(issuer string, extraHosts []string) *cimdFetcher {
++	f := &cimdFetcher{
++		issuer:    strings.TrimSuffix(issuer, "/"),
++		hosts:     map[string]bool{},
++		cache:     map[string]*cimdEntry{},
++		failed:    map[string]failure{},
++		hostCalls: map[string][]time.Time{},
++		now:       time.Now,
++	}
++	for _, h := range append(append([]string{}, DefaultCIMDHosts...), extraHosts...) {
++		if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
++			f.hosts[h] = true
++		}
++	}
++	var tlsCfg *tls.Config
++	// Test-only escape hatch for the end-to-end test against a local
++	// simulator: loopback addresses plus a private CA. Env only, loudly logged.
++	if os.Getenv("MCPGW_CIMD_TEST_ALLOW_LOOPBACK") == "1" {
++		f.allowLoopback = true
++		if caFile := os.Getenv("MCPGW_CIMD_TEST_CA"); caFile != "" {
++			if pem, err := os.ReadFile(caFile); err == nil {
++				pool := x509.NewCertPool()
++				pool.AppendCertsFromPEM(pem)
++				tlsCfg = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
++			}
++		}
++	}
++	dialer := &net.Dialer{Timeout: cimdTimeout, Control: nil}
++	f.client = &http.Client{
++		Timeout: cimdTimeout,
++		CheckRedirect: func(*http.Request, []*http.Request) error {
++			return http.ErrUseLastResponse // redirects are refused, not followed
++		},
++		Transport: &http.Transport{
++			Proxy:               nil,
++			TLSClientConfig:     tlsCfg,
++			TLSHandshakeTimeout: cimdTimeout,
++			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
++				host, port, err := net.SplitHostPort(addr)
++				if err != nil {
++					return nil, err
++				}
++				ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
++				if err != nil {
++					return nil, err
++				}
++				var lastErr error = fmt.Errorf("no usable address for %s", host)
++				for _, ip := range ips {
++					if !f.publicIP(ip.IP) {
++						lastErr = fmt.Errorf("refusing to fetch client metadata from non-public address %s", ip.IP)
++						continue
++					}
++					c, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.IP.String(), port))
++					if err == nil {
++						return c, nil
++					}
++					lastErr = err
++				}
++				return nil, lastErr
++			},
++		},
++	}
++	return f
++}
++
++var cgnat = &net.IPNet{IP: net.IP{100, 64, 0, 0}, Mask: net.CIDRMask(10, 32)}
++
++// publicIP refuses every address that is not on the public internet
++// (SSRF): private, loopback, link-local, CGNAT (Tailscale), multicast,
++// unspecified.
++func (f *cimdFetcher) publicIP(ip net.IP) bool {
++	if f.allowLoopback && ip.IsLoopback() {
++		return true
++	}
++	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
++		ip.IsInterfaceLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
++		return false
++	}
++	if v4 := ip.To4(); v4 != nil && (cgnat.Contains(v4) || v4[0] == 0) {
++		return false
++	}
++	return true
++}
++
++// checkClientIDURL applies the draft's rules for a Client Identifier URL.
++func (f *cimdFetcher) checkClientIDURL(raw string) (*url.URL, error) {
++	u, err := url.Parse(raw)
++	if err != nil {
++		return nil, errors.New("client_id is not a valid URL")
++	}
++	switch {
++	case u.Scheme != "https":
++		return nil, errors.New("client_id URL must use https")
++	case u.User != nil:
++		return nil, errors.New("client_id URL must not contain user info")
++	case u.Path == "" || u.Path == "/":
++		return nil, errors.New("client_id URL must have a path")
++	case u.Fragment != "" || strings.Contains(raw, "#"):
++		return nil, errors.New("client_id URL must not have a fragment")
++	case u.RawQuery != "":
++		return nil, errors.New("client_id URL must not have a query")
++	case strings.TrimSuffix(raw, "/") == f.issuer:
++		return nil, errors.New("client_id URL must not be this server")
++	}
++	for _, seg := range strings.Split(u.Path, "/") {
++		if seg == "." || seg == ".." {
++			return nil, errors.New("client_id URL must not contain dot segments")
++		}
++	}
++	if !f.hosts[strings.ToLower(u.Hostname())] {
++		return nil, fmt.Errorf("client metadata host %q is not on this gateway's allowlist (auth_server.cimd_hosts)", u.Hostname())
++	}
++	return u, nil
++}
++
++// cimdDoc is the subset of RFC 7591 metadata this server reads.
++type cimdDoc struct {
++	ClientID                 string          `json:"client_id"`
++	ClientName               string          `json:"client_name"`
++	RedirectURIs             []string        `json:"redirect_uris"`
++	GrantTypes               []string        `json:"grant_types"`
++	ResponseTypes            []string        `json:"response_types"`
++	TokenEndpointAuthMethod  string          `json:"token_endpoint_auth_method"`
++	TokenEndpointAuthMethods []string        `json:"token_endpoint_auth_methods_supported"`
++	ClientSecret             json.RawMessage `json:"client_secret"`
++	ClientSecretExpiresAt    json.RawMessage `json:"client_secret_expires_at"`
++}
++
++// validate turns a fetched document into a client record or says why not.
++func (f *cimdFetcher) validate(clientID string, body []byte) (*client, error) {
++	var d cimdDoc
++	if err := json.Unmarshal(body, &d); err != nil {
++		return nil, errors.New("client metadata document is not valid JSON")
++	}
++	if d.ClientID != clientID {
++		return nil, errors.New("client metadata document's client_id does not match its URL")
++	}
++	if len(d.ClientSecret) > 0 || len(d.ClientSecretExpiresAt) > 0 {
++		return nil, errors.New("client metadata document must not contain a client secret")
++	}
++	methods := d.TokenEndpointAuthMethods
++	if len(methods) == 0 && d.TokenEndpointAuthMethod != "" {
++		methods = []string{d.TokenEndpointAuthMethod}
++	}
++	if len(methods) > 0 { // absent = "none" (the draft forbids RFC 7591's default)
++		ok := false
++		for _, m := range methods {
++			if strings.HasPrefix(m, "client_secret") {
++				return nil, fmt.Errorf("client metadata document declares secret-based auth (%s)", m)
++			}
++			if m == "none" {
++				ok = true
++			}
++		}
++		if !ok {
++			return nil, errors.New("client metadata document offers no token endpoint auth method this server supports (none)")
++		}
++	}
++	if len(d.GrantTypes) > 0 && !hasString(d.GrantTypes, "authorization_code") {
++		return nil, errors.New("client metadata document does not allow authorization_code")
++	}
++	if len(d.ResponseTypes) > 0 && !hasString(d.ResponseTypes, "code") {
++		return nil, errors.New("client metadata document does not allow response_type code")
++	}
++	if len(d.RedirectURIs) == 0 {
++		return nil, errors.New("client metadata document has no redirect_uris")
++	}
++	for _, r := range d.RedirectURIs {
++		if err := validateRedirectURI(r); err != nil {
++			return nil, err
++		}
++	}
++	name := strings.TrimSpace(d.ClientName)
++	if name == "" {
++		u, _ := url.Parse(clientID)
++		name = u.Hostname()
++	}
++	if len(name) > 100 {
++		name = name[:100]
++	}
++	return &client{ID: clientID, RedirectURIs: d.RedirectURIs, Name: name, IssuedAt: f.now(), cimd: true}, nil
++}
++
++func hasString(xs []string, s string) bool {
++	for _, x := range xs {
++		if x == s {
++			return true
++		}
++	}
++	return false
++}
++
++// get returns the client record for a CIMD client_id, from cache or by
++// fetching its document.
++func (f *cimdFetcher) get(ctx context.Context, clientID string) (*client, error) {
++	u, err := f.checkClientIDURL(clientID)
++	if err != nil {
++		return nil, err
++	}
++	now := f.now()
++	f.mu.Lock()
++	e := f.cache[clientID]
++	if e != nil && now.Before(e.expires) {
++		f.mu.Unlock()
++		return e.c, nil
++	}
++	if fl, ok := f.failed[clientID]; ok && now.Sub(fl.at) < cimdRetryAfter {
++		f.mu.Unlock()
++		if e != nil && now.Sub(e.fetched) < cimdStaleWindow {
++			return e.c, nil
++		}
++		return nil, fl.err
++	}
++	host := strings.ToLower(u.Hostname())
++	calls := f.hostCalls[host][:0]
++	for _, t := range f.hostCalls[host] {
++		if now.Sub(t) < time.Minute {
++			calls = append(calls, t)
++		}
++	}
++	if len(calls) >= cimdHostPerMin {
++		f.hostCalls[host] = calls
++		f.mu.Unlock()
++		if e != nil {
++			return e.c, nil
++		}
++		return nil, errors.New("too many client metadata fetches for this host; try again in a minute")
++	}
++	f.hostCalls[host] = append(calls, now)
++	f.mu.Unlock()
++
++	c, ttl, err := f.fetch(ctx, clientID)
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	if err != nil {
++		f.failed[clientID] = failure{at: now, err: err}
++		if e != nil && now.Sub(e.fetched) < cimdStaleWindow && isTransient(err) {
++			return e.c, nil // stale-if-error: a network blip must not lock a known client out
++		}
++		return nil, err
++	}
++	delete(f.failed, clientID)
++	f.cache[clientID] = &cimdEntry{c: c, expires: now.Add(ttl), fetched: now}
++	return c, nil
++}
++
++type transientErr struct{ error }
++
++func isTransient(err error) bool {
++	var t transientErr
++	return errors.As(err, &t)
++}
++
++func (f *cimdFetcher) fetch(ctx context.Context, clientID string) (*client, time.Duration, error) {
++	ctx, cancel := context.WithTimeout(ctx, cimdTimeout)
++	defer cancel()
++	req, err := http.NewRequestWithContext(ctx, http.MethodGet, clientID, nil)
++	if err != nil {
++		return nil, 0, err
++	}
++	req.Header.Set("Accept", "application/json")
++	resp, err := f.client.Do(req)
++	if err != nil {
++		return nil, 0, transientErr{fmt.Errorf("fetching client metadata: %w", err)}
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode != http.StatusOK {
++		if resp.StatusCode >= 500 {
++			return nil, 0, transientErr{fmt.Errorf("client metadata URL answered HTTP %d", resp.StatusCode)}
++		}
++		return nil, 0, fmt.Errorf("client metadata URL answered HTTP %d (redirects are not followed)", resp.StatusCode)
++	}
++	body, err := io.ReadAll(io.LimitReader(resp.Body, cimdMaxBytes+1))
++	if err != nil {
++		return nil, 0, transientErr{fmt.Errorf("reading client metadata: %w", err)}
++	}
++	if len(body) > cimdMaxBytes {
++		return nil, 0, errors.New("client metadata document is larger than 64 KiB")
++	}
++	c, err := f.validate(clientID, body)
++	if err != nil {
++		return nil, 0, err
++	}
++	return c, cacheTTL(resp.Header.Get("Cache-Control")), nil
++}
++
++// cacheTTL reads max-age, clamped to [5 min, 24 h]; 1 h when absent.
++func cacheTTL(cc string) time.Duration {
++	ttl := cimdDefaultTTL
++	for _, part := range strings.Split(cc, ",") {
++		part = strings.TrimSpace(strings.ToLower(part))
++		if v, ok := strings.CutPrefix(part, "max-age="); ok {
++			if n, err := strconv.Atoi(v); err == nil {
++				ttl = time.Duration(n) * time.Second
++			}
++		}
++		if part == "no-store" || part == "no-cache" {
++			ttl = 0
++		}
++	}
++	if ttl < cimdMinTTL {
++		ttl = cimdMinTTL
++	}
++	if ttl > cimdMaxTTL {
++		ttl = cimdMaxTTL
++	}
++	return ttl
++}
+diff --git a/auth/authserver/cimd_test.go b/auth/authserver/cimd_test.go
+new file mode 100644
+index 0000000..fd7ac85
+--- /dev/null
++++ b/auth/authserver/cimd_test.go
+@@ -0,0 +1,329 @@
++package authserver
++
++import (
++	"context"
++	"crypto/tls"
++	"crypto/x509"
++	"encoding/json"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"net/url"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/hoophq/mcpproxy/config"
++)
++
++// metaServer publishes client metadata documents over TLS on 127.0.0.1.
++type metaServer struct {
++	srv  *httptest.Server
++	hits atomic.Int32
++	mu   sync.Mutex
++	docs map[string]func(base string) (int, http.Header, string)
++}
++
++func newMetaServer(t *testing.T) *metaServer {
++	m := &metaServer{docs: map[string]func(string) (int, http.Header, string){}}
++	m.srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		m.hits.Add(1)
++		m.mu.Lock()
++		f := m.docs[r.URL.Path]
++		m.mu.Unlock()
++		if f == nil {
++			http.NotFound(w, r)
++			return
++		}
++		code, h, body := f(m.srv.URL)
++		for k, v := range h {
++			w.Header()[k] = v
++		}
++		w.WriteHeader(code)
++		_, _ = w.Write([]byte(body))
++	}))
++	t.Cleanup(m.srv.Close)
++	return m
++}
++
++func (m *metaServer) doc(path string, f func(base string) (int, http.Header, string)) string {
++	m.mu.Lock()
++	m.docs[path] = f
++	m.mu.Unlock()
++	return m.srv.URL + path
++}
++
++func jsonDoc(fields map[string]any) func(string) (int, http.Header, string) {
++	return func(base string) (int, http.Header, string) {
++		b, _ := json.Marshal(fields)
++		return 200, http.Header{"Content-Type": {"application/json"}}, string(b)
++	}
++}
++
++// cimdServer is an auth server whose CIMD fetcher may reach the local TLS
++// metadata server (test-only: loopback allowed, its CA trusted).
++func cimdServer(t *testing.T, m *metaServer, consent ConsentFunc) *Server {
++	t.Helper()
++	s, err := New(config.AuthServer{Issuer: "https://gw.example", CIMDHosts: []string{"127.0.0.1"}}, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	s.cimd.allowLoopback = true
++	pool := x509.NewCertPool()
++	pool.AddCert(m.srv.Certificate())
++	s.cimd.client.Transport.(*http.Transport).TLSClientConfig = &tls.Config{RootCAs: pool}
++	if consent == nil {
++		consent = func(context.Context, ConsentRequest) (bool, error) { return true, nil }
++	}
++	s.SetConsent(consent)
++	return s
++}
++
++func authorize(s *Server, clientID, redirect string) *httptest.ResponseRecorder {
++	q := url.Values{"client_id": {clientID}, "redirect_uri": {redirect}, "response_type": {"code"},
++		"code_challenge": {mustChallenge()}, "code_challenge_method": {"S256"}, "state": {"st"}}
++	rec := httptest.NewRecorder()
++	s.Routes().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/authorize?"+q.Encode(), nil))
++	return rec
++}
++
++const cimdVerifier = "a-very-long-pkce-verifier-for-the-cimd-tests-0123456789"
++
++func mustChallenge() string { _, c := pkce(cimdVerifier); return c }
++
++func TestCIMDMetadataAdvertised(t *testing.T) {
++	s, _ := New(config.AuthServer{Issuer: "https://gw.example"}, nil)
++	rec := httptest.NewRecorder()
++	s.Routes().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/.well-known/oauth-authorization-server", nil))
++	var md map[string]any
++	_ = json.Unmarshal(rec.Body.Bytes(), &md)
++	if md["client_id_metadata_document_supported"] != true {
++		t.Fatalf("flag missing: %s", rec.Body)
++	}
++	if ms, _ := md["token_endpoint_auth_methods_supported"].([]any); len(ms) == 0 || ms[0] != "none" {
++		t.Fatalf("Claude needs none in token_endpoint_auth_methods_supported: %s", rec.Body)
++	}
++	if md["registration_endpoint"] == nil {
++		t.Fatal("DCR must stay advertised")
++	}
++	off := false
++	s2, _ := New(config.AuthServer{Issuer: "https://gw.example", CIMD: &off}, nil)
++	rec = httptest.NewRecorder()
++	s2.Routes().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/.well-known/oauth-authorization-server", nil))
++	if strings.Contains(rec.Body.String(), "client_id_metadata_document_supported") {
++		t.Fatal("cimd: false still advertised")
++	}
++}
++
++func TestCIMDFullFlow(t *testing.T) {
++	m := newMetaServer(t)
++	var got ConsentRequest
++	cid := m.doc("/oauth/claude-client", nil)
++	m.doc("/oauth/claude-client", jsonDoc(map[string]any{
++		"client_id": cid, "client_name": "Claude", "redirect_uris": []string{"https://claude.example/api/mcp/auth_callback"},
++		"grant_types": []string{"authorization_code", "refresh_token"}, "response_types": []string{"code"},
++		"token_endpoint_auth_method": "none",
++	}))
++	s := cimdServer(t, m, func(_ context.Context, r ConsentRequest) (bool, error) { got = r; return true, nil })
++	rec := authorize(s, cid, "https://claude.example/api/mcp/auth_callback")
++	loc, _ := url.Parse(rec.Header().Get("Location"))
++	code := loc.Query().Get("code")
++	if rec.Code != http.StatusFound || code == "" {
++		t.Fatalf("authorize: %d %s", rec.Code, rec.Body)
++	}
++	if loc.Query().Get("iss") != "https://gw.example" {
++		t.Fatalf("authorization response lacks iss: %s", loc)
++	}
++	if got.ClientName != "Claude" || got.ClientIDHost != "127.0.0.1" || got.ClientID != cid {
++		t.Fatalf("consent popup data: %+v", got)
++	}
++	form := url.Values{"grant_type": {"authorization_code"}, "code": {code}, "client_id": {cid},
++		"redirect_uri": {"https://claude.example/api/mcp/auth_callback"}, "code_verifier": {cimdVerifier}}
++	tr := httptest.NewRecorder()
++	req := httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(form.Encode()))
++	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
++	s.Routes().ServeHTTP(tr, req)
++	var tok tokenResponse
++	_ = json.Unmarshal(tr.Body.Bytes(), &tok)
++	if tr.Code != 200 || tok.AccessToken == "" || tok.RefreshToken == "" {
++		t.Fatalf("token: %d %s", tr.Code, tr.Body)
++	}
++	id, err := s.ValidateToken(context.Background(), tok.AccessToken)
++	if err != nil || id.Subject != "oauth:"+cid {
++		t.Fatalf("identity: %v %+v", err, id)
++	}
++	// A second authorize uses the cache: no second fetch.
++	before := m.hits.Load()
++	authorize(s, cid, "https://claude.example/api/mcp/auth_callback")
++	if m.hits.Load() != before {
++		t.Fatal("document fetched again inside its cache lifetime")
++	}
++	// CIMD clients are never written to the DCR clients file.
++	if _, ok := s.store.getClient(cid); ok {
++		t.Fatal("CIMD client stored as a registered client")
++	}
++}
++
++func TestCIMDRedirectChecks(t *testing.T) {
++	m := newMetaServer(t)
++	cid := m.doc("/cc", nil)
++	m.doc("/cc", jsonDoc(map[string]any{"client_id": cid, "client_name": "Claude Code",
++		"redirect_uris": []string{"http://localhost/callback", "http://127.0.0.1/callback"}}))
++	s := cimdServer(t, m, nil)
++	// Port-agnostic loopback (RFC 8252) for a CIMD native client.
++	if rec := authorize(s, cid, "http://localhost:53122/callback"); rec.Code != http.StatusFound || !strings.Contains(rec.Header().Get("Location"), "code=") {
++		t.Fatalf("loopback with port: %d %s", rec.Code, rec.Body)
++	}
++	for _, bad := range []string{"http://localhost:53122/other", "http://evil.example/callback", "https://localhost:1/callback"} {
++		if rec := authorize(s, cid, bad); rec.Code != http.StatusBadRequest || rec.Header().Get("Location") != "" {
++			t.Fatalf("redirect %s accepted or redirected: %d", bad, rec.Code)
++		}
++	}
++	// DCR clients keep exact matching.
++	s.store.putClient(&client{ID: "dcr1", RedirectURIs: []string{"http://localhost/callback"}, IssuedAt: time.Now()})
++	if rec := authorize(s, "dcr1", "http://localhost:53122/callback"); rec.Code != http.StatusBadRequest {
++		t.Fatalf("DCR loopback port relaxed: %d", rec.Code)
++	}
++}
++
++func TestCIMDRejectsBadDocuments(t *testing.T) {
++	m := newMetaServer(t)
++	s := cimdServer(t, m, nil)
++	redir := "https://app.example/cb"
++	cases := []struct {
++		path string
++		doc  func(string) (int, http.Header, string)
++		want string
++	}{
++		{"/mismatch", jsonDoc(map[string]any{"client_id": "https://other.example/x", "redirect_uris": []string{redir}}), "does not match"},
++		{"/secret", func(b string) (int, http.Header, string) {
++			return jsonDoc(map[string]any{"client_id": b + "/secret", "redirect_uris": []string{redir}, "client_secret": "s"})(b)
++		}, "client secret"},
++		{"/basic", func(b string) (int, http.Header, string) {
++			return jsonDoc(map[string]any{"client_id": b + "/basic", "redirect_uris": []string{redir}, "token_endpoint_auth_method": "client_secret_basic"})(b)
++		}, "secret-based"},
++		{"/noredir", func(b string) (int, http.Header, string) {
++			return jsonDoc(map[string]any{"client_id": b + "/noredir"})(b)
++		}, "no redirect_uris"},
++		{"/big", func(b string) (int, http.Header, string) {
++			return 200, nil, `{"client_id":"` + b + `/big","x":"` + strings.Repeat("a", 70<<10) + `"}`
++		}, "64 KiB"},
++		{"/moved", func(b string) (int, http.Header, string) {
++			return 302, http.Header{"Location": {"https://127.0.0.1/elsewhere"}}, ""
++		}, "HTTP 302"},
++		{"/notjson", func(string) (int, http.Header, string) { return 200, nil, "<html>" }, "not valid JSON"},
++		{"/implicit", func(b string) (int, http.Header, string) {
++			return jsonDoc(map[string]any{"client_id": b + "/implicit", "redirect_uris": []string{redir}, "response_types": []string{"token"}})(b)
++		}, "response_type code"},
++	}
++	for _, tc := range cases {
++		cid := m.doc(tc.path, tc.doc)
++		rec := authorize(s, cid, redir)
++		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), tc.want) || rec.Header().Get("Location") != "" {
++			t.Errorf("%s: want 400 %q without redirect, got %d %s", tc.path, tc.want, rec.Code, rec.Body)
++		}
++	}
++}
++
++func TestCIMDURLAndHostRules(t *testing.T) {
++	m := newMetaServer(t)
++	s := cimdServer(t, m, nil)
++	before := m.hits.Load()
++	for _, tc := range []struct{ id, want string }{
++		{"https://evil.example/client", "allowlist"},
++		{m.srv.URL + "/", "path"},
++		{m.srv.URL + "/a/../b", "dot segments"},
++		{m.srv.URL + "/a?x=1", "query"},
++		{"https://user@" + strings.TrimPrefix(m.srv.URL, "https://") + "/a", "user info"},
++		{"https://gw.example/client", "allowlist"},
++	} {
++		rec := authorize(s, tc.id, "https://app.example/cb")
++		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), tc.want) {
++			t.Errorf("%s: want %q, got %d %s", tc.id, tc.want, rec.Code, rec.Body)
++		}
++	}
++	if m.hits.Load() != before {
++		t.Fatal("a rejected client_id URL was fetched")
++	}
++	// http client_ids are not CIMD at all.
++	if rec := authorize(s, "http://127.0.0.1/x", "https://app.example/cb"); !strings.Contains(rec.Body.String(), "unknown client_id") {
++		t.Fatalf("http client_id: %s", rec.Body)
++	}
++}
++
++// SSRF: without the test escape hatch, loopback/private/tailnet addresses are
++// refused at dial time even when the host name is allowlisted.
++func TestCIMDRefusesNonPublicAddresses(t *testing.T) {
++	m := newMetaServer(t)
++	cid := m.doc("/c", jsonDoc(map[string]any{"client_id": "x", "redirect_uris": []string{"https://a.example/cb"}}))
++	s := cimdServer(t, m, nil)
++	s.cimd.allowLoopback = false
++	rec := authorize(s, cid, "https://a.example/cb")
++	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "non-public address") {
++		t.Fatalf("loopback fetched: %d %s", rec.Code, rec.Body)
++	}
++	f := s.cimd
++	for _, ip := range []string{"10.1.2.3", "192.168.1.1", "172.16.0.1", "100.101.102.103", "169.254.1.1", "::1", "fd00::1", "0.0.0.0"} {
++		if f.publicIP(parseIP(ip)) {
++			t.Errorf("%s counted as public", ip)
++		}
++	}
++	if !f.publicIP(parseIP("160.79.104.10")) {
++		t.Error("a public address was refused")
++	}
++}
++
++func TestCIMDNegativeCacheAndHostRateLimit(t *testing.T) {
++	m := newMetaServer(t)
++	s := cimdServer(t, m, nil)
++	cid := m.doc("/flaky", func(string) (int, http.Header, string) { return 503, nil, "" })
++	authorize(s, cid, "https://a.example/cb")
++	n := m.hits.Load()
++	authorize(s, cid, "https://a.example/cb")
++	if m.hits.Load() != n {
++		t.Fatal("refetched right after a failure")
++	}
++	for i := 0; i < cimdHostPerMin+2; i++ {
++		authorize(s, m.srv.URL+"/r"+string(rune('a'+i)), "https://a.example/cb")
++	}
++	rec := authorize(s, m.srv.URL+"/rz", "https://a.example/cb")
++	if !strings.Contains(rec.Body.String(), "too many client metadata fetches") {
++		t.Fatalf("no per-host limit: %s", rec.Body)
++	}
++}
++
++func TestDCRPrune(t *testing.T) {
++	dir := t.TempDir()
++	days := 30
++	cfg := config.AuthServer{Issuer: "https://gw.example", ClientsFile: dir + "/c.json", DCRPruneDays: &days}
++	s1, _ := New(cfg, nil)
++	now := s1.now()
++	s1.store.putClient(&client{ID: "old", IssuedAt: now.Add(-40 * 24 * time.Hour)})
++	s1.store.putClient(&client{ID: "old-but-used", IssuedAt: now.Add(-90 * 24 * time.Hour), LastUsed: now.Add(-24 * time.Hour)})
++	s1.store.putClient(&client{ID: "new", IssuedAt: now})
++	s2, _ := New(cfg, nil) // restart prunes
++	for id, want := range map[string]bool{"old": false, "old-but-used": true, "new": true} {
++		if _, ok := s2.store.getClient(id); ok != want {
++			t.Errorf("%s kept=%v, want %v", id, ok, want)
++		}
++	}
++	zero := 0
++	cfg.DCRPruneDays = &zero
++	s2.store.putClient(&client{ID: "ancient", IssuedAt: now.Add(-400 * 24 * time.Hour)})
++	s3, _ := New(cfg, nil)
++	if _, ok := s3.store.getClient("ancient"); !ok {
++		t.Error("dcr_prune_days: 0 still pruned")
++	}
++}
++
++func parseIP(s string) net.IP {
++	u, _ := url.Parse("http://[" + s + "]/")
++	if strings.Contains(s, ".") {
++		u, _ = url.Parse("http://" + s + "/")
++	}
++	return netParse(u.Hostname())
++}
++
++func netParse(h string) net.IP { return net.ParseIP(h) }
 diff --git a/auth/authserver/consent.go b/auth/authserver/consent.go
 new file mode 100644
-index 0000000..ce8fbaf
+index 0000000..5d35308
 --- /dev/null
 +++ b/auth/authserver/consent.go
-@@ -0,0 +1,16 @@
+@@ -0,0 +1,19 @@
 +package authserver
 +
 +import "context"
@@ -50,6 +820,9 @@ index 0000000..ce8fbaf
 +	ClientID     string
 +	ClientName   string
 +	RedirectHost string
++	// ClientIDHost (CIMD clients) is the host that published the client's
++	// metadata document, e.g. "claude.ai". Empty for DCR clients.
++	ClientIDHost string
 +}
 +
 +// ConsentFunc blocks until the gateway owner approves or denies.
@@ -59,7 +832,7 @@ index 0000000..ce8fbaf
 +func (s *Server) SetConsent(f ConsentFunc) { s.consent = f }
 diff --git a/auth/authserver/consent_test.go b/auth/authserver/consent_test.go
 new file mode 100644
-index 0000000..652b498
+index 0000000..abfb3b8
 --- /dev/null
 +++ b/auth/authserver/consent_test.go
 @@ -0,0 +1,91 @@
@@ -108,7 +881,7 @@ index 0000000..652b498
 +	if err != nil {
 +		t.Fatal(err)
 +	}
-+	s1.store.putClient(&client{ID: "c1", RedirectURIs: []string{"https://app.example/cb"}})
++	s1.store.putClient(&client{ID: "c1", RedirectURIs: []string{"https://app.example/cb"}, IssuedAt: s1.now()})
 +	access, err := s1.signAccessToken("c1", "oauth:c1", "", "", s1.now())
 +	if err != nil {
 +		t.Fatal(err)
@@ -203,10 +976,10 @@ index df6a43a..9f3e5b3 100644
  	}
  	return key, nil
 diff --git a/auth/authserver/server.go b/auth/authserver/server.go
-index 4d868cc..08c6de7 100644
+index 4d868cc..9291b71 100644
 --- a/auth/authserver/server.go
 +++ b/auth/authserver/server.go
-@@ -64,6 +64,10 @@ type Server struct {
+@@ -64,6 +64,15 @@ type Server struct {
  	store    *store
  	log      *slog.Logger
  
@@ -214,10 +987,15 @@ index 4d868cc..08c6de7 100644
 +	// nil means refuse: the server never auto-approves.
 +	consent ConsentFunc
 +
++	// cimd (local patch) resolves https client_ids; nil = CIMD off.
++	cimd *cimdFetcher
++	// pruneAge (local patch): DCR clients unused this long are dropped.
++	pruneAge time.Duration
++
  	// now is the clock, swappable in tests.
  	now func() time.Time
  }
-@@ -109,6 +113,13 @@ func New(cfg config.AuthServer, upstream UpstreamFederator) (*Server, error) {
+@@ -109,6 +118,26 @@ func New(cfg config.AuthServer, upstream UpstreamFederator) (*Server, error) {
  		log:      slog.Default().With("component", "authserver"),
  		now:      time.Now,
  	}
@@ -228,10 +1006,52 @@ index 4d868cc..08c6de7 100644
 +	if cfg.RefreshFile != "" {
 +		s.store.loadRefresh(cfg.RefreshFile, s.now())
 +	}
++	if cfg.CIMD == nil || *cfg.CIMD {
++		s.cimd = newCIMDFetcher(issuer, cfg.CIMDHosts)
++		if s.cimd.allowLoopback {
++			s.log.Warn("CIMD TEST MODE: client metadata may be fetched from loopback (MCPGW_CIMD_TEST_ALLOW_LOOPBACK=1); never use this in production")
++		}
++	}
++	s.pruneAge = 30 * 24 * time.Hour
++	if cfg.DCRPruneDays != nil {
++		s.pruneAge = time.Duration(*cfg.DCRPruneDays) * 24 * time.Hour
++	}
++	if n := s.store.pruneClients(s.now(), s.pruneAge); n > 0 {
++		s.log.Info("pruned stale OAuth clients (registered by DCR, unused)", "count", n, "unused_days", int(s.pruneAge.Hours()/24))
++	}
  	if cfg.SigningKeyFile == "" {
  		s.log.Warn("auth server signing key is ephemeral; set signing_key_file to survive restarts")
  	}
-@@ -224,7 +235,10 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
+@@ -144,6 +173,9 @@ type metadata struct {
+ 	CodeChallengeMethodsSupported     []string `json:"code_challenge_methods_supported"`
+ 	TokenEndpointAuthMethodsSupported []string `json:"token_endpoint_auth_methods_supported"`
+ 	IDTokenSigningAlgValuesSupported  []string `json:"id_token_signing_alg_values_supported,omitempty"`
++	// Local patch: CIMD support (MCP 2025-11-25) and RFC 9207 iss.
++	ClientIDMetadataDocumentSupported bool `json:"client_id_metadata_document_supported,omitempty"`
++	AuthorizationResponseIssSupported bool `json:"authorization_response_iss_parameter_supported,omitempty"`
+ }
+ 
+ func (s *Server) handleMetadata(w http.ResponseWriter, _ *http.Request) {
+@@ -162,6 +194,8 @@ func (s *Server) handleMetadata(w http.ResponseWriter, _ *http.Request) {
+ 		// "none": these clients are public and authenticate with PKCE.
+ 		TokenEndpointAuthMethodsSupported: []string{"none"},
+ 		IDTokenSigningAlgValuesSupported:  []string{"ES256"},
++		ClientIDMetadataDocumentSupported: s.cimd != nil,
++		AuthorizationResponseIssSupported: true,
+ 	})
+ }
+ 
+@@ -210,6 +244,9 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 	}
+ 
++	if n := s.store.pruneClients(s.now(), s.pruneAge); n > 0 {
++		s.log.Info("pruned stale OAuth clients (registered by DCR, unused)", "count", n, "unused_days", int(s.pruneAge.Hours()/24))
++	}
+ 	id, err := randomToken(24)
+ 	if err != nil {
+ 		s.log.Error("generate client id", "error", err)
+@@ -224,7 +261,10 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
  		Name:         req.ClientName,
  		IssuedAt:     now,
  	}
@@ -328,10 +1148,10 @@ index 8881bcb..8939d73 100644
  }
  
 diff --git a/auth/authserver/store.go b/auth/authserver/store.go
-index 5810490..93f2bbc 100644
+index 5810490..d823e06 100644
 --- a/auth/authserver/store.go
 +++ b/auth/authserver/store.go
-@@ -2,12 +2,18 @@ package authserver
+@@ -2,12 +2,19 @@ package authserver
  
  import (
  	"crypto/rand"
@@ -341,6 +1161,7 @@ index 5810490..93f2bbc 100644
 +	"encoding/json"
  	"fmt"
 +	"log/slog"
++	"net/url"
 +	"os"
  	"sync"
  	"time"
@@ -350,7 +1171,7 @@ index 5810490..93f2bbc 100644
  )
  
  // codeTTL bounds how long an authorization code stays redeemable. RFC 6749
-@@ -23,10 +29,10 @@ const grantTTL = 15 * time.Minute
+@@ -23,10 +30,15 @@ const grantTTL = 15 * time.Minute
  // secret: MCP clients are native and CLI apps that cannot keep one, so PKCE
  // is mandatory here.
  type client struct {
@@ -362,10 +1183,83 @@ index 5810490..93f2bbc 100644
 +	RedirectURIs []string  `json:"redirect_uris"`
 +	Name         string    `json:"name"`
 +	IssuedAt     time.Time `json:"issued_at"`
++	// LastUsed (local patch) drives pruning of stale DCR clients.
++	LastUsed time.Time `json:"last_used,omitempty"`
++	// cimd marks a client built from a fetched metadata document (never
++	// stored in the clients file).
++	cimd bool
  }
  
  // allowsRedirect reports whether uri was registered. The exact string match
-@@ -65,12 +71,12 @@ type grant struct {
+@@ -38,9 +50,67 @@ func (c *client) allowsRedirect(uri string) bool {
+ 			return true
+ 		}
+ 	}
++	// Local patch, CIMD clients only: a native app registers a loopback
++	// redirect without a port and listens on whatever port is free (RFC
++	// 8252 §7.3; Claude Code publishes http://localhost/callback). Dynamic
++	// clients keep exact matching.
++	if c.cimd {
++		got, err := url.Parse(uri)
++		if err != nil || got.Scheme != "http" || !isLoopbackHost(got.Hostname()) || got.User != nil || got.Fragment != "" {
++			return false
++		}
++		for _, u := range c.RedirectURIs {
++			reg, err := url.Parse(u)
++			if err != nil || reg.Scheme != "http" || reg.Port() != "" || !isLoopbackHost(reg.Hostname()) {
++				continue
++			}
++			if reg.Hostname() == got.Hostname() && reg.Path == got.Path && reg.RawQuery == got.RawQuery {
++				return true
++			}
++		}
++	}
+ 	return false
+ }
+ 
++func isLoopbackHost(h string) bool { return h == "localhost" || h == "127.0.0.1" || h == "::1" }
++
++// touchClient records that a DCR client was used (at most once an hour, to
++// keep writes rare), so pruning keeps clients in use.
++func (s *store) touchClient(id string, now time.Time) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	c, ok := s.clients[id]
++	if !ok || now.Sub(c.LastUsed) < time.Hour {
++		return
++	}
++	c.LastUsed = now
++	s.saveClientsLocked()
++}
++
++// pruneClients drops DCR clients not used (or registered) within maxAge.
++func (s *store) pruneClients(now time.Time, maxAge time.Duration) int {
++	if maxAge <= 0 {
++		return 0
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	n := 0
++	for id, c := range s.clients {
++		last := c.IssuedAt
++		if c.LastUsed.After(last) {
++			last = c.LastUsed
++		}
++		if now.Sub(last) > maxAge {
++			delete(s.clients, id)
++			n++
++		}
++	}
++	if n > 0 {
++		s.saveClientsLocked()
++	}
++	return n
++}
++
+ // grant is one in-flight authorization request. /authorize creates it,
+ // /authorize itself completes it when no upstream is configured or /callback
+ // does when federated, and /token consumes it once.
+@@ -65,12 +135,12 @@ type grant struct {
  // refreshGrant is what a refresh token stands for. Refresh tokens are opaque
  // random strings rather than JWTs, so revoking one deletes a map entry.
  type refreshGrant struct {
@@ -384,7 +1278,7 @@ index 5810490..93f2bbc 100644
  }
  
  // store holds every mutable piece of authorization state in memory. That
-@@ -90,6 +96,104 @@ type store struct {
+@@ -90,6 +160,104 @@ type store struct {
  	codes    map[string]*grant
  	refresh  map[string]*refreshGrant
  	upstream map[string]*outbound.Token // subject -> upstream tokens
@@ -489,7 +1383,7 @@ index 5810490..93f2bbc 100644
  }
  
  func newStore() *store {
-@@ -102,10 +206,15 @@ func newStore() *store {
+@@ -102,10 +270,15 @@ func newStore() *store {
  	}
  }
  
@@ -506,7 +1400,7 @@ index 5810490..93f2bbc 100644
  }
  
  func (s *store) getClient(id string) (*client, bool) {
-@@ -167,7 +276,8 @@ func (s *store) takeCode(code string, now time.Time) (*grant, bool) {
+@@ -167,7 +340,8 @@ func (s *store) takeCode(code string, now time.Time) (*grant, bool) {
  func (s *store) putRefresh(token string, rg *refreshGrant) {
  	s.mu.Lock()
  	defer s.mu.Unlock()
@@ -516,7 +1410,7 @@ index 5810490..93f2bbc 100644
  }
  
  // takeRefresh consumes a refresh token. Refresh tokens rotate: the caller
-@@ -175,11 +285,13 @@ func (s *store) putRefresh(token string, rg *refreshGrant) {
+@@ -175,11 +349,13 @@ func (s *store) putRefresh(token string, rg *refreshGrant) {
  func (s *store) takeRefresh(token string, now time.Time) (*refreshGrant, bool) {
  	s.mu.Lock()
  	defer s.mu.Unlock()
@@ -532,7 +1426,7 @@ index 5810490..93f2bbc 100644
  	if now.After(rg.Expires) {
  		return nil, false
  	}
-@@ -216,11 +328,16 @@ func (s *store) sweep(now time.Time) {
+@@ -216,11 +392,16 @@ func (s *store) sweep(now time.Time) {
  			delete(s.codes, code)
  		}
  	}
@@ -549,6 +1443,18 @@ index 5810490..93f2bbc 100644
  }
  
  // randomToken returns n bytes of cryptographic randomness as base64url. It is
+diff --git a/auth/authserver/token.go b/auth/authserver/token.go
+index f5a16fc..eb0b620 100644
+--- a/auth/authserver/token.go
++++ b/auth/authserver/token.go
+@@ -103,6 +103,7 @@ func (s *Server) refreshTokenGrant(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 
++	s.store.touchClient(rg.ClientID, s.now())
+ 	s.issueTokens(w, rg.ClientID, rg.Subject, rg.Email, scope, rg.Claims)
+ }
+ 
 diff --git a/auth/inbound/inbound.go b/auth/inbound/inbound.go
 index aa5bee8..2400e13 100644
 --- a/auth/inbound/inbound.go
@@ -1537,10 +2443,10 @@ index 0000000..2f81486
 +}
 diff --git a/cmd/mcpproxyd/consent.go b/cmd/mcpproxyd/consent.go
 new file mode 100644
-index 0000000..c3dc663
+index 0000000..6707663
 --- /dev/null
 +++ b/cmd/mcpproxyd/consent.go
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,63 @@
 +package main
 +
 +import (
@@ -1586,7 +2492,8 @@ index 0000000..c3dc663
 +		defer func() { mu.Lock(); pending = false; mu.Unlock() }()
 +
 +		args, _ := json.Marshal(map[string]string{
-+			"client_id": req.ClientID, "client_name": req.ClientName, "redirect_host": req.RedirectHost})
++			"client_id": req.ClientID, "client_name": req.ClientName, "redirect_host": req.RedirectHost,
++			"client_id_host": req.ClientIDHost})
 +		_, ch, err := held.Hold(ctx, gateway.HeldCall{
 +			Session: "oauth", User: "oauth:" + req.ClientID, Backend: "gateway",
 +			Tool: "oauth-consent", Args: args, Rule: "oauth-consent",
@@ -2055,7 +2962,7 @@ index 0000000..5e828b8
 +	mux.HandleFunc("/favicon.ico", h)
 +}
 diff --git a/cmd/mcpproxyd/main.go b/cmd/mcpproxyd/main.go
-index 75f897e..dc4d7e0 100644
+index 75f897e..77be217 100644
 --- a/cmd/mcpproxyd/main.go
 +++ b/cmd/mcpproxyd/main.go
 @@ -9,6 +9,7 @@ package main
@@ -2193,19 +3100,22 @@ index 75f897e..dc4d7e0 100644
  	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
  		w.WriteHeader(http.StatusOK)
  		_, _ = w.Write([]byte("ok"))
-@@ -173,6 +231,11 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -173,6 +231,14 @@ func run(cfgPath string, log *slog.Logger) error {
  		mux.Handle("/token", authSrv.Routes())
  		mux.Handle("/register", authSrv.Routes())
  		mux.Handle("/callback", authSrv.Routes())
-+		mux.HandleFunc("/.well-known/oauth-protected-resource", func(w http.ResponseWriter, _ *http.Request) {
++		prm := func(w http.ResponseWriter, _ *http.Request) {
 +			w.Header().Set("Content-Type", "application/json")
 +			_ = json.NewEncoder(w).Encode(map[string]any{
 +				"resource": authSrv.Issuer() + "/mcp", "authorization_servers": []string{authSrv.Issuer()}})
-+		})
++		}
++		mux.HandleFunc("/.well-known/oauth-protected-resource", prm)
++		// RFC 9728 §3.1: the path-suffixed form for the /mcp resource.
++		mux.HandleFunc("/.well-known/oauth-protected-resource/mcp", prm)
  	} else if cfg.Inbound.Mode == "oidc" {
  		// Serve RFC 9728 protected-resource metadata pointing at the
  		// external issuer, so MCP clients can discover where to
-@@ -188,7 +251,7 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -188,7 +254,7 @@ func run(cfgPath string, log *slog.Logger) error {
  	}
  	errCh := make(chan error, 1)
  	go func() { errCh <- srv.ListenAndServe() }()
@@ -2214,7 +3124,7 @@ index 75f897e..dc4d7e0 100644
  
  	select {
  	case <-ctx.Done():
-@@ -209,11 +272,25 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -209,11 +275,25 @@ func run(cfgPath string, log *slog.Logger) error {
  // own tokens; otherwise the configured inbound mode decides.
  func buildResolver(cfg *config.Config, authSrv *authserver.Server) (gateway.IdentityResolver, error) {
  	if authSrv != nil {
@@ -2240,7 +3150,7 @@ index 75f897e..dc4d7e0 100644
  			return authSrv.ValidateToken(r.Context(), tok)
  		}, nil
  	}
-@@ -252,7 +329,22 @@ func buildOutboundDeps(cfg *config.Config, authSrv *authserver.Server, log *slog
+@@ -252,7 +332,22 @@ func buildOutboundDeps(cfg *config.Config, authSrv *authserver.Server, log *slog
  	}
  	store, err := outbound.NewFileStore(stateDir+"/tokens.enc", stateDir+"/tokens.key")
  	if err != nil {
@@ -2812,7 +3722,7 @@ index 0000000..a98371f
 +	}
 +}
 diff --git a/config/config.go b/config/config.go
-index 421ef69..b95d000 100644
+index 421ef69..eff9de6 100644
 --- a/config/config.go
 +++ b/config/config.go
 @@ -15,6 +15,10 @@ import (
@@ -2951,7 +3861,7 @@ index 421ef69..b95d000 100644
  	// BlockSampling / BlockElicitation gate server-initiated requests.
  	// Default true (deny). nil means unset and resolves to true.
  	BlockSampling    *bool `yaml:"block_sampling,omitempty"`
-@@ -156,6 +257,13 @@ type AuthServer struct {
+@@ -156,6 +257,24 @@ type AuthServer struct {
  	SigningKeyFile string `yaml:"signing_key_file,omitempty"`
  	// AccessTokenTTL default 1h.
  	AccessTokenTTL time.Duration `yaml:"access_token_ttl,omitempty"`
@@ -2962,10 +3872,21 @@ index 421ef69..b95d000 100644
 +	// the token, never the token) so OAuth clients stay signed in across
 +	// restarts.
 +	RefreshFile string `yaml:"refresh_file,omitempty"`
++	// CIMD (local patch) accepts OAuth Client ID Metadata Documents: a
++	// client_id that is an https URL is fetched and used as the client.
++	// nil = on.
++	CIMD *bool `yaml:"cimd,omitempty"`
++	// CIMDHosts are allowed to publish client metadata documents, on top
++	// of the built-in default (claude.ai).
++	CIMDHosts []string `yaml:"cimd_hosts,omitempty"`
++	// DCRPruneDays drops dynamically registered clients not used for this
++	// many days (checked at start and before each registration). nil = 30,
++	// 0 = never.
++	DCRPruneDays *int `yaml:"dcr_prune_days,omitempty"`
  }
  
  // Optimizer configures semantic tool filtering.
-@@ -168,6 +276,13 @@ type Optimizer struct {
+@@ -168,6 +287,13 @@ type Optimizer struct {
  	Purpose string `yaml:"purpose,omitempty"`
  }
  
@@ -2979,7 +3900,7 @@ index 421ef69..b95d000 100644
  // Load reads and validates a YAML config, expanding ${ENV} references in
  // string values.
  func Load(path string) (*Config, error) {
-@@ -191,7 +306,8 @@ func (c *Config) Validate() error {
+@@ -191,7 +317,8 @@ func (c *Config) Validate() error {
  	if c.Listen == "" {
  		c.Listen = "127.0.0.1:8000"
  	}
@@ -2989,7 +3910,7 @@ index 421ef69..b95d000 100644
  		return fmt.Errorf("at least one backend is required")
  	}
  	for name, b := range c.Backends {
-@@ -207,6 +323,17 @@ func (c *Config) Validate() error {
+@@ -207,6 +334,17 @@ func (c *Config) Validate() error {
  		default:
  			return fmt.Errorf("backend %q: unknown transport %q", name, b.Transport)
  		}
@@ -3007,7 +3928,7 @@ index 421ef69..b95d000 100644
  	}
  	switch c.Inbound.Mode {
  	case "", "anonymous", "local", "static", "oidc", "github", "awssts":
-@@ -216,7 +343,7 @@ func (c *Config) Validate() error {
+@@ -216,7 +354,7 @@ func (c *Config) Validate() error {
  	if c.Inbound.Mode == "oidc" && c.Inbound.Issuer == "" {
  		return fmt.Errorf("inbound oidc requires issuer")
  	}
