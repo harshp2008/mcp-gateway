@@ -23,6 +23,15 @@ Failing before the run (all caused by the existing local patch, not by this run)
 
 Repo-level tests: `tests/oauth-test.py` needs a running gateway on :8765 and refers to a `trust.py` that no longer exists (stale; see bugs).
 
+## Resume run (started 22:20 IST, same day)
+
+Checked at start: `git status` clean, log = A 3691214, B 71d2a4b, D 2cc8650, C c2c7e92, H a9e7c69 on top of 4ef1d1c; live `mcp-gateway` and `mcp-gateway-approver` active; mains power (ADP1 online=1); `patches/mcpproxy.patch` = `git diff` of `.work/src` (index lines aside, 42 files).
+
+### R1. Final test counts (after A-H)
+- `go test -race -count=1 ./...` (run 1): packages 16 pass / 0 fail (+10 without test files); top-level tests 455 pass / 0 fail / 0 skipped; subtests 256 pass / 0 fail. `TestConcurrentPumpsKeepDropOldestOrder` passed, so no second run was needed for it.
+- Before (baseline, no race): 410 pass / 7 fail top-level, 254 / 2 subtests.
+- `tests/live_resilience.py` 28/28, `tests/live_pairing.py` 27/27, `tests/live_install.py` 17/17, `tests/qr_selftest.py` 5/5 (dev binary rebuilt from `.work/src` first).
+
 ## Running log
 
 ### Done
