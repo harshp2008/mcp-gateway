@@ -1841,7 +1841,11 @@ def devwatch_report(p):
 def cmd_devwatch(a):
     sub = a[0] if a else "status"
     if sub in ("proxy", "chrome"):
-        return load_module("devwatch_proxy").cli(a, HOME, load(), die)
+        def set_switch(on):
+            st = load()
+            st.setdefault("devwatch", {})["proxy"] = bool(on)
+            save(st)
+        return load_module("devwatch_proxy").cli(a, HOME, load(), die, devwatch_report, set_switch)
     dw = load_module("devwatch")
     s = load()
     hosts = dw.AI_HOSTS + devwatch_hosts(s)

@@ -7,3 +7,6 @@ sessions/
 *.log
 __pycache__/
 .work/
+# devwatch proxy (local CA keys, never commit): ~/.mcp-gateway/devwatch/
+devwatch/
+*.key
