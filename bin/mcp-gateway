@@ -493,6 +493,12 @@ def cmd_trust(a):
     elif sub == "add":
         if len(a) < 2:
             die("trust add SUBJECT [DAYS]")
+        if a[1].startswith("oauth:https://") and "#" not in a[1]:
+            # A CIMD client id is an app's published identity, shared by every account of that app: trusting it
+            # would let any future Claude.ai account in without a popup. The gateway ignores such entries anyway.
+            die(f"{a[1]} is an app's shared identity (every account of that app uses it), so it cannot be trusted.\n"
+                "Trust is per sign-in: click \"Approve & trust\" on the popup when you connect, or add the\n"
+                "per-sign-in credential the popup shows (oauth:<url>#<id>).")
         now = datetime.datetime.now(datetime.timezone.utc)
         e = {"trusted_at": now.isoformat(timespec="seconds")}
         if len(a) > 2:

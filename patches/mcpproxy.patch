@@ -1,5 +1,5 @@
 diff --git a/auth/authserver/authorize.go b/auth/authserver/authorize.go
-index 4af08a9..92e05ca 100644
+index 4af08a9..bc94e54 100644
 --- a/auth/authserver/authorize.go
 +++ b/auth/authserver/authorize.go
 @@ -22,6 +22,22 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
@@ -25,7 +25,7 @@ index 4af08a9..92e05ca 100644
  	if !ok {
  		writeOAuthError(w, http.StatusBadRequest, "invalid_client", "unknown client_id")
  		return
-@@ -79,13 +95,28 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
+@@ -79,13 +95,35 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
  	}
  
  	if s.upstream == nil {
@@ -46,13 +46,20 @@ index 4af08a9..92e05ca 100644
 +		if u, err := url.Parse(redirectURI); err == nil {
 +			host = u.Host
 +		}
-+		ok, err := s.consent(r.Context(), ConsentRequest{ClientID: clientID, ClientName: c.Name, RedirectHost: host, ClientIDHost: cimdHost})
++		subject, err := oauthSubject(clientID, c.cimd)
++		if err != nil {
++			s.log.Error("generate subject", "error", err)
++			redirectErr("server_error", "could not start authorization")
++			return
++		}
++		ok, err := s.consent(r.Context(), ConsentRequest{ClientID: clientID, ClientName: c.Name, RedirectHost: host,
++			ClientIDHost: cimdHost, Subject: subject})
 +		if err != nil || !ok {
 +			s.log.Warn("oauth consent denied", "client_id", clientID, "client_name", c.Name, "error", err)
 +			redirectErr("access_denied", "the gateway owner did not approve this client")
 +			return
 +		}
-+		g.Subject = "oauth:" + clientID
++		g.Subject = subject
 +		g.Email = ""
 +		g.Claims = map[string]any{"sub": g.Subject, "client_name": c.Name}
 +		if !c.cimd {
@@ -61,7 +68,7 @@ index 4af08a9..92e05ca 100644
  		s.issueCode(w, r, g)
  		return
  	}
-@@ -178,7 +209,9 @@ func (s *Server) issueCode(w http.ResponseWriter, r *http.Request, g *grant) {
+@@ -178,7 +216,9 @@ func (s *Server) issueCode(w http.ResponseWriter, r *http.Request, g *grant) {
  	g.CodeIssued = s.now()
  	s.store.putCode(g)
  
@@ -72,6 +79,32 @@ index 4af08a9..92e05ca 100644
  	if err != nil {
  		// Registration validated the URI, so client input cannot reach this
  		// branch; fail closed rather than redirect somewhere odd.
+@@ -264,3 +304,25 @@ func verifyPKCE(verifier, challenge string) bool {
+ 	sum := sha256.Sum256([]byte(verifier))
+ 	return base64.RawURLEncoding.EncodeToString(sum[:]) == challenge
+ }
++
++// oauthSubject is the identity an approved local authorization gets.
++//
++// A DCR client_id is minted per registration, so "oauth:<client_id>" is one
++// app on one account. A CIMD client_id is a published URL that EVERY user of
++// that app presents (all Claude.ai accounts share one), so keying identity,
++// and therefore trust, on it would let one "Approve & trust" admit every
++// future account of that app. CIMD subjects get a random per-authorization
++// suffix instead: "oauth:<client_id URL>#<id>". Refresh tokens carry the
++// subject, so it stays the same for as long as that sign-in lasts. '#' can
++// never appear in a CIMD client_id (fragments are refused), so a bare client
++// id can never equal a CIMD subject.
++func oauthSubject(clientID string, cimd bool) (string, error) {
++	if !cimd {
++		return "oauth:" + clientID, nil
++	}
++	id, err := randomToken(9)
++	if err != nil {
++		return "", err
++	}
++	return "oauth:" + clientID + "#" + id, nil
++}
 diff --git a/auth/authserver/cimd.go b/auth/authserver/cimd.go
 new file mode 100644
 index 0000000..6976e88
@@ -472,10 +505,10 @@ index 0000000..6976e88
 +}
 diff --git a/auth/authserver/cimd_test.go b/auth/authserver/cimd_test.go
 new file mode 100644
-index 0000000..fd7ac85
+index 0000000..9b2e02d
 --- /dev/null
 +++ b/auth/authserver/cimd_test.go
-@@ -0,0 +1,329 @@
+@@ -0,0 +1,401 @@
 +package authserver
 +
 +import (
@@ -629,8 +662,8 @@ index 0000000..fd7ac85
 +		t.Fatalf("token: %d %s", tr.Code, tr.Body)
 +	}
 +	id, err := s.ValidateToken(context.Background(), tok.AccessToken)
-+	if err != nil || id.Subject != "oauth:"+cid {
-+		t.Fatalf("identity: %v %+v", err, id)
++	if err != nil || !strings.HasPrefix(id.Subject, "oauth:"+cid+"#") || id.Subject != got.Subject {
++		t.Fatalf("identity: %v %+v (consent subject %q)", err, id, got.Subject)
 +	}
 +	// A second authorize uses the cache: no second fetch.
 +	before := m.hits.Load()
@@ -805,12 +838,84 @@ index 0000000..fd7ac85
 +}
 +
 +func netParse(h string) net.IP { return net.ParseIP(h) }
++
++// tokenFor runs authorize + code exchange and returns the token response.
++func tokenFor(t *testing.T, s *Server, cid, redirect string) tokenResponse {
++	t.Helper()
++	rec := authorize(s, cid, redirect)
++	loc, _ := url.Parse(rec.Header().Get("Location"))
++	if rec.Code != http.StatusFound || loc.Query().Get("code") == "" {
++		t.Fatalf("authorize: %d %s", rec.Code, rec.Body)
++	}
++	form := url.Values{"grant_type": {"authorization_code"}, "code": {loc.Query().Get("code")}, "client_id": {cid},
++		"redirect_uri": {redirect}, "code_verifier": {cimdVerifier}}
++	return postToken(t, s, form)
++}
++
++func postToken(t *testing.T, s *Server, form url.Values) tokenResponse {
++	t.Helper()
++	tr := httptest.NewRecorder()
++	req := httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(form.Encode()))
++	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
++	s.Routes().ServeHTTP(tr, req)
++	var tok tokenResponse
++	_ = json.Unmarshal(tr.Body.Bytes(), &tok)
++	if tr.Code != 200 || tok.AccessToken == "" {
++		t.Fatalf("token: %d %s", tr.Code, tr.Body)
++	}
++	return tok
++}
++
++// Every Claude.ai account presents the same CIMD client_id, so identity (and
++// the trust keyed on it) must be per authorization, stable across refresh,
++// and never the bare client id. DCR identities stay "oauth:<client_id>".
++func TestCIMDSubjectIsPerAuthorization(t *testing.T) {
++	m := newMetaServer(t)
++	const redirect = "https://claude.example/api/mcp/auth_callback"
++	cid := m.doc("/oauth/shared", nil)
++	m.doc("/oauth/shared", jsonDoc(map[string]any{
++		"client_id": cid, "client_name": "Claude", "redirect_uris": []string{redirect},
++		"grant_types": []string{"authorization_code", "refresh_token"}, "response_types": []string{"code"},
++		"token_endpoint_auth_method": "none",
++	}))
++	var asked []string
++	s := cimdServer(t, m, func(_ context.Context, r ConsentRequest) (bool, error) {
++		asked = append(asked, r.Subject)
++		return true, nil
++	})
++	subj := func(at string) string {
++		id, err := s.ValidateToken(context.Background(), at)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return id.Subject
++	}
++	a := tokenFor(t, s, cid, redirect)
++	b := tokenFor(t, s, cid, redirect)
++	sa, sb := subj(a.AccessToken), subj(b.AccessToken)
++	if sa == sb || sa == "oauth:"+cid || !strings.HasPrefix(sa, "oauth:"+cid+"#") || !strings.HasPrefix(sb, "oauth:"+cid+"#") {
++		t.Fatalf("subjects not per authorization: %q %q", sa, sb)
++	}
++	if len(asked) != 2 || asked[0] != sa || asked[1] != sb {
++		t.Fatalf("consent popup must carry the subject it approves: %q vs %q %q", asked, sa, sb)
++	}
++	r := postToken(t, s, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {a.RefreshToken}, "client_id": {cid}})
++	if subj(r.AccessToken) != sa {
++		t.Fatalf("refresh changed the subject: %q -> %q", sa, subj(r.AccessToken))
++	}
++	// DCR: unchanged.
++	s.store.putClient(&client{ID: "dcr-1", Name: "x", RedirectURIs: []string{redirect}})
++	d := tokenFor(t, s, "dcr-1", redirect)
++	if got := subj(d.AccessToken); got != "oauth:dcr-1" {
++		t.Fatalf("DCR subject changed: %q", got)
++	}
++}
 diff --git a/auth/authserver/consent.go b/auth/authserver/consent.go
 new file mode 100644
-index 0000000..5d35308
+index 0000000..1823dfd
 --- /dev/null
 +++ b/auth/authserver/consent.go
-@@ -0,0 +1,19 @@
+@@ -0,0 +1,23 @@
 +package authserver
 +
 +import "context"
@@ -823,6 +928,10 @@ index 0000000..5d35308
 +	// ClientIDHost (CIMD clients) is the host that published the client's
 +	// metadata document, e.g. "claude.ai". Empty for DCR clients.
 +	ClientIDHost string
++	// Subject is the identity the token will carry if approved; trust
++	// granted in the popup is keyed on it. Per authorization for CIMD
++	// clients (see oauthSubject), never the shared client id.
++	Subject string
 +}
 +
 +// ConsentFunc blocks until the gateway owner approves or denies.
@@ -2039,10 +2148,10 @@ index 0000000..fc64169
 +}
 diff --git a/checks/sessiongate.go b/checks/sessiongate.go
 new file mode 100644
-index 0000000..f5a46fc
+index 0000000..91751fa
 --- /dev/null
 +++ b/checks/sessiongate.go
-@@ -0,0 +1,207 @@
+@@ -0,0 +1,215 @@
 +package checks
 +
 +import (
@@ -2140,7 +2249,7 @@ index 0000000..f5a46fc
 +}
 +
 +func (t *trustFile) trusted(subject string) bool {
-+	if t == nil || t.path == "" || subject == "" {
++	if t == nil || t.path == "" || subject == "" || sharedOAuthClient(subject) {
 +		return false
 +	}
 +	t.mu.Lock()
@@ -2235,6 +2344,14 @@ index 0000000..f5a46fc
 +	}
 +}
 +
++// sharedOAuthClient reports a subject that is a bare CIMD client id
++// ("oauth:https://..." without the per-authorization "#id"). Such an id is
++// shared by every user of the app (all Claude.ai accounts present the same
++// one), so it is never trusted, whatever trusted.json says.
++func sharedOAuthClient(subject string) bool {
++	return strings.HasPrefix(subject, "oauth:https://") && !strings.Contains(subject, "#")
++}
++
 +// IsSessionGateRule reports whether a decision rule came from the gate.
 +func IsSessionGateRule(rule string) bool { return strings.HasPrefix(rule, NameSessionGate) }
 +
@@ -2249,6 +2366,56 @@ index 0000000..f5a46fc
 +		n = n[:60]
 +	}
 +	return n
++}
+diff --git a/checks/sessiongate_cimd_test.go b/checks/sessiongate_cimd_test.go
+new file mode 100644
+index 0000000..1bb3527
+--- /dev/null
++++ b/checks/sessiongate_cimd_test.go
+@@ -0,0 +1,44 @@
++package checks
++
++import (
++	"context"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/hoophq/mcpproxy/config"
++	"github.com/hoophq/mcpproxy/inspect"
++	"github.com/hoophq/mcpproxy/session"
++)
++
++// Trust for CIMD clients is per authorization ("oauth:<url>#<id>"). A bare
++// CIMD client id is shared by every user of the app, so it must never let a
++// session skip the gate, even when trusted.json lists it.
++func TestSessionGateNeverTrustsASharedCIMDClientID(t *testing.T) {
++	const cid = "https://claude.ai/oauth/mcp-oauth-client-metadata"
++	trust := filepath.Join(t.TempDir(), "trusted.json")
++	body := `{"oauth:` + cid + `": {"trusted_at": "2026-11-30T00:00:00Z"},
++	          "oauth:` + cid + `#owner-signin": {"trusted_at": "2026-11-30T00:00:00Z"},
++	          "oauth:dcr-client-1": {"trusted_at": "2026-11-30T00:00:00Z"}}`
++	if err := os.WriteFile(trust, []byte(body), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	g := NewSessionGate(config.Policy{SessionApproval: true, SessionTrustFile: trust})
++	cases := []struct {
++		subject string
++		allowed bool
++	}{
++		{"oauth:" + cid, false},                  // bare shared id: never, although listed
++		{"oauth:" + cid + "#owner-signin", true}, // the one approved sign-in
++		{"oauth:" + cid + "#other-account", false},
++		{"oauth:dcr-client-1", true}, // DCR ids are per registration: unchanged
++		{"oauth:dcr-client-2", false},
++	}
++	for _, c := range cases {
++		s := session.New("sid-"+c.subject, inspect.Identity{Subject: c.subject})
++		got := g.Inspect(context.Background(), s, callMsg(t, "terminal", "run_command", nil))
++		if (got.Verdict == inspect.Allow) != c.allowed {
++			t.Errorf("%s: verdict %v, want allowed=%v", c.subject, got.Verdict, c.allowed)
++		}
++	}
 +}
 diff --git a/cmd/mcpproxyd/check.go b/cmd/mcpproxyd/check.go
 new file mode 100644
@@ -2443,10 +2610,10 @@ index 0000000..2f81486
 +}
 diff --git a/cmd/mcpproxyd/consent.go b/cmd/mcpproxyd/consent.go
 new file mode 100644
-index 0000000..6707663
+index 0000000..7f57932
 --- /dev/null
 +++ b/cmd/mcpproxyd/consent.go
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,67 @@
 +package main
 +
 +import (
@@ -2494,8 +2661,12 @@ index 0000000..6707663
 +		args, _ := json.Marshal(map[string]string{
 +			"client_id": req.ClientID, "client_name": req.ClientName, "redirect_host": req.RedirectHost,
 +			"client_id_host": req.ClientIDHost})
++		user := req.Subject
++		if user == "" {
++			user = "oauth:" + req.ClientID
++		}
 +		_, ch, err := held.Hold(ctx, gateway.HeldCall{
-+			Session: "oauth", User: "oauth:" + req.ClientID, Backend: "gateway",
++			Session: "oauth", User: user, Backend: "gateway",
 +			Tool: "oauth-consent", Args: args, Rule: "oauth-consent",
 +		})
 +		if err != nil {

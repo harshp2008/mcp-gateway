@@ -99,6 +99,7 @@ Stops and removes the services, turns off only this gateway's Funnel paths, remo
 
 ## Security notes
 - Trusted client ⇒ full access to every backend (incl. the terminal). The popup is the gate; only approve what *you* just started. Keep the Funnel path-restricted.
+- **Claude's published identity (CIMD) is shared by every Claude.ai account**, so the gateway never trusts it as a whole. "Approve & trust" trusts that one sign-in (`oauth:https://claude.ai/…#<id>`, kept across token refreshes); another account connecting the same way gets its own popup. `mcp-gateway trust add oauth:https://…` without `#<id>` is refused, and such an entry in trusted.json is ignored. (Alternative not taken: trusting the app id itself, which would let any future Claude.ai account skip the session popup once it passed the consent popup.)
 - WhatsApp backend sends are not filtered by dcg.
 - Secrets live in `~/.mcp-gateway/gateway.env` (mode 600). Never commit it (see `.gitignore`).
 - The gateway is a patched build of mcpproxy v0.2.0 (`5566d29`); see `patches/mcpproxy.patch`.

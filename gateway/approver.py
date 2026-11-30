@@ -106,10 +106,15 @@ def ask_oauth(item):
     else:
         who = (f"App name (self-declared, can be fake): {a.get('client_name') or '(none)'}\n"
                f"Client id: {str(a.get('client_id'))[:10]}...\n")
+    if a.get("client_id_host"):
+        scope = ("Approving trusts only THIS sign-in (this one account's connection) until you revoke it "
+                 f"(mcp-gateway trust revoke {item.get('user')}). Any other account of the same app asks again.")
+    else:
+        scope = "Approving trusts this client until you revoke it (mcp-gateway trust revoke)."
     text = ("A NEW app wants OAuth access to your MCP gateway (full access: terminal, figma...).\n\n"
             + who + f"Redirects to: {a.get('redirect_host')}\n\n"
             "Only approve if YOU just started connecting this app (e.g. Gemini). "
-            "Approving trusts this client until you revoke it (mcp-gateway trust revoke). Dangerous terminal commands are blocked by dcg.")
+            + scope + " Dangerous terminal commands are blocked by dcg.")
     r = subprocess.run(["zenity", "--question", "--title=MCP gateway: NEW OAuth client", "--width=520",
                         "--ok-label=Approve & trust", "--cancel-label=Deny", "--timeout=280",
                         "--no-markup", f"--text={text}"], capture_output=True)
