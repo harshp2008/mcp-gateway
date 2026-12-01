@@ -105,6 +105,7 @@ class ProxyTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.root = tempfile.mkdtemp(prefix="w11c-sandbox.", dir="/tmp")
+        cls.addClassCleanup(lambda: sh("findmnt", cls.root).returncode != 0 and shutil.rmtree(cls.root, ignore_errors=True))
         cls.home = os.path.join(cls.root, "home")
         os.makedirs(cls.home)
         cls.hosts = ["ai.test"]

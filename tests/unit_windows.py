@@ -6,16 +6,30 @@ task XML (quoting, restart-forever, no secrets).
 
   python3 -I tests/unit_windows.py
 """
-import importlib.machinery, importlib.util, os, re, subprocess, sys, tempfile, unittest
+import atexit, importlib.machinery, importlib.util, os, re, shutil, subprocess, sys, tempfile, unittest
 import xml.etree.ElementTree as ET
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PS1 = open(os.path.join(REPO, "install.ps1")).read()
 SH = open(os.path.join(REPO, "install.sh")).read()
+_dirs = []
+
+
+def tmpdir():
+    d = tempfile.mkdtemp(prefix="w11c-sandbox.", dir="/tmp")
+    _dirs.append(d)
+    return d
+
+
+@atexit.register
+def _cleanup():
+    for d in _dirs:
+        if subprocess.run(["findmnt", d], capture_output=True).returncode != 0:   # never rm a mount point
+            shutil.rmtree(d, ignore_errors=True)
 
 
 def cli_module():
-    os.environ["MCPGW_HOME"] = tempfile.mkdtemp(prefix="w11c-sandbox.", dir="/tmp")
+    os.environ["MCPGW_HOME"] = tmpdir()
     loader = importlib.machinery.SourceFileLoader("mcpgw_cli", os.path.join(REPO, "bin", "mcp-gateway"))
     spec = importlib.util.spec_from_loader("mcpgw_cli", loader)
     m = importlib.util.module_from_spec(spec)
@@ -104,7 +118,7 @@ class Generated(unittest.TestCase):
         self.assertIn('-File "C:\\Users\\O\'Brien\\.mcp-gateway\\run-gateway.ps1"', args)
 
     def test_win_setup_prints_only_off_windows(self):
-        env = dict(os.environ, MCPGW_HOME=tempfile.mkdtemp(prefix="w11c-sandbox.", dir="/tmp"))
+        env = dict(os.environ, MCPGW_HOME=tmpdir())
         r = subprocess.run([sys.executable, "-I", os.path.join(REPO, "bin", "mcp-gateway"), "win-setup"], env=env,
                            capture_output=True, text=True)
         self.assertIn("printed only, nothing registered", r.stdout)
@@ -115,7 +129,7 @@ class Generated(unittest.TestCase):
         src = os.path.join(REPO, ".work", "src")
         if not (os.path.exists(go) and os.path.isdir(src)):
             self.skipTest("no Go toolchain / dev source")
-        out = os.path.join(tempfile.mkdtemp(prefix="w11c-sandbox.", dir="/tmp"), "mcpproxyd.exe")
+        out = os.path.join(tmpdir(), "mcpproxyd.exe")
         r = subprocess.run([go, "build", "-o", out, "./cmd/mcpproxyd"], cwd=src, capture_output=True, text=True,
                            env=dict(os.environ, GOOS="windows", GOARCH="amd64"))
         self.assertEqual(r.returncode, 0, r.stderr)
