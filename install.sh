@@ -379,7 +379,7 @@ if [ "$ROLE" = node ]; then
     say "        (on the hub: mcp-gateway connect)."
   else
     say "  Installed, but joining the hub failed (reason above)."
-    say "  Next: get a new code on the hub (mcp-gateway pair), then here:"
+    say "  Next: get a new code (hub website: Add device, or on the hub: mcp-gateway pair), then here:"
     say "        mcp-gateway join HUB_URL CODE"
   fi
 elif [ "$ROLE" = hub ]; then

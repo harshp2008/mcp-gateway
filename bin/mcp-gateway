@@ -1694,8 +1694,9 @@ def cmd_join(a):
     print("ok")
     print(f"\nSUCCESS: this computer is now device '{name}' ({label}) of the hub '{hub_name}'.")
     print("Both directions work: this computer reached the hub, and the hub reached this computer.")
-    print("Next: on the hub, `mcp-gateway pair` finishes by itself. Then use the HUB's connector in your apps\n"
-          "      (run `mcp-gateway connect` on the hub).")
+    print("Next: nothing more here. The hub adds this computer by itself within about 10 seconds (its website's\n"
+          "      Home page shows it; a `mcp-gateway pair` running on the hub finishes by itself). Then use the HUB's\n"
+          "      connector in your apps (the website's Connect apps page, or `mcp-gateway connect` on the hub).")
     # install.sh sets MCPGW_NO_WHOAMI: its own Desktop step does this (one restart), or --no-desktop was given.
     if not os.environ.get("MCPGW_NO_WHOAMI") and whoami_wanted(load()):
         print()

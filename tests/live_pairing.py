@@ -138,7 +138,7 @@ r = node.cli("join", hub.url, CODE, "--node-url", node.url)
 out = r.stdout + r.stderr
 check("join succeeds", r.returncode == 0 and "SUCCESS" in out, out)
 check("join output is [n/4] steps and ends with the next step", all(f"[{i}/4]" in out for i in range(1, 5)) and
-      out.strip().splitlines()[-1].strip().startswith("(run `mcp-gateway connect` on the hub)"), out)
+      out.strip().splitlines()[-1].strip().startswith("connector in your apps (the website's Connect apps page, or `mcp-gateway connect`"), out)
 rest, _ = pair.communicate(timeout=60)
 check("pair on the hub finishes by itself with SUCCESS", pair.returncode == 0 and "SUCCESS: device 'old-laptop'" in rest, rest)
 check("hub came back after applying the device", hub.wait_up())

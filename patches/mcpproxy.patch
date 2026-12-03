@@ -4296,7 +4296,7 @@ index 0000000..8e8762b
 +{{end}}
 diff --git a/cmd/mcpproxyd/hubweb/code.html b/cmd/mcpproxyd/hubweb/code.html
 new file mode 100644
-index 0000000..3cd9e3f
+index 0000000..1596c9c
 --- /dev/null
 +++ b/cmd/mcpproxyd/hubweb/code.html
 @@ -0,0 +1,25 @@
@@ -4312,7 +4312,7 @@ index 0000000..3cd9e3f
 +<h2>B. A fresh Linux computer</h2>
 +<p>Open a terminal on the new computer and run these four steps, one at a time (each asks for your password where it needs it).</p>
 +<p><b>1.</b> Tools the installer needs (Ubuntu / Debian):</p>
-+<div class="copy"><pre id="s1">sudo apt update && sudo apt install -y git curl zenity</pre><button type="button" data-copy="s1">Copy</button></div>
++<div class="copy"><pre id="s1">sudo apt update && sudo apt install -y git curl zenity pipx</pre><button type="button" data-copy="s1">Copy</button></div>
 +<p><b>2.</b> Tailscale (skip if <code>tailscale status</code> already works). Log in with the <b>same account</b> as this hub when it shows a link:</p>
 +<div class="copy"><pre id="s2">curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up</pre><button type="button" data-copy="s2">Copy</button></div>
 +<p><b>3.</b> Let mcp-gateway set up its private Tailscale address without sudo:</p>
