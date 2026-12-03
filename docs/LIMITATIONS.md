@@ -75,6 +75,15 @@ Future fix: normalise names per backend in `unifiedTools()`.
 Why: the approver shows one popup at a time.
 Workaround: answer or ignore; it closes by itself when another computer answers.
 
+**L17. A hung (not stopped) device shows as up until a call to it times out.**
+Why: `gateway_status` reports the last health result; a device whose gateway hangs (tested with SIGSTOP) still looked "UP" for the first 40 s. The call itself fails after 60 s ("Device X is offline … http2: timeout awaiting response headers") and the hub stays responsive the whole time (other calls answered in 0.3 s). A stopped or unreachable device is reported offline at once.
+Workaround: none needed for safety (nothing runs on the wrong computer); the first call after a hang takes up to 60 s.
+Future fix: probe `/healthz` with a short timeout before each device call, or lower the remote response-header timeout.
+
+**L18. A headless hub's approvals depend on the PC that answers them.**
+Why: the hub has no screen, so its OAuth-consent and session questions are answered by the remote approver on the owner's PC (`mcp-gateway approver remote add`). With that PC off or logged out, new sign-ins and new sessions of untrusted clients are refused at once (fail closed); already-trusted clients still reach online devices.
+Workaround: add the remote approver on a second computer too; the first answer wins.
+
 **L16. Session resume re-runs the client's initialize after a hub restart.**
 Why: needed so a chat keeps its computer. For an untrusted caller the session popup appears again (same as a new session).
 Workaround: none needed; `"resume": false` turns it off (then the client re-initializes as before).

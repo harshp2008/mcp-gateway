@@ -13,6 +13,8 @@ Hub and devices
   mcp-gateway role [standalone|hub|node]   show / change what this computer is
   mcp-gateway pair                 (hub) one-time code for adding a device
   mcp-gateway join HUB_URL CODE    (device) join a hub
+  mcp-gateway approver export [--remote]          (hub without a screen) one line for the PC, to stdout only
+  mcp-gateway approver remote add|list|remove     (PC) show a hub's approval popups on this computer
   mcp-gateway devices list | rename NAME "Display name" | forget NAME --yes | footer [NAME]
   mcp-gateway connect devices [--qr]   one connector URL per computer (multi-device)
   mcp-gateway whoami-config        (hub) snippets for the local device_whoami tool (prints only)
@@ -905,6 +907,9 @@ LEGACY_FUNNEL_PORTS = (10000,)   # older installs used :10000; uninstall cleans 
 FUNNEL_PATHS = ["/mcp", "/token", "/register", "/authorize", "/.well-known", "/icon.png", "/favicon.ico"]
 TAILNET_PORT = 8766        # tailnet-only (never public): hub <-> node traffic and the /join page
 TAILNET_PATHS = ["/mcp", "/healthz", "/join", "/pair", "/device"]   # /device: popups + reports (multi-device)
+# A hub also serves its approvals API on the tailnet, so a headless hub can be approved from the owner's PC
+# (`mcp-gateway approver export` on the hub, `mcp-gateway approver remote add` on the PC). Bearer token only.
+HUB_TAILNET_PATHS = ["/approvals"]
 
 
 def tailnet_dns():
@@ -946,10 +951,15 @@ def cmd_funnel(args):
                 "Next: mcp-gateway connect   (step-by-step for each app)")
 
 
+def tailnet_paths(s=None):
+    s = s if s is not None else load()
+    return TAILNET_PATHS + (HUB_TAILNET_PATHS if has_role(s, "hub") else [])
+
+
 def tailnet_serve():
     """Tailnet-only HTTPS (never public) for hub <-> node traffic: https://<this-pc>.<tailnet>.ts.net:8766"""
     dns = tailnet_dns()
-    for pth in TAILNET_PATHS:
+    for pth in tailnet_paths():
         _ts(["serve", "--bg", f"--https={TAILNET_PORT}", f"--set-path={pth}", f"http://127.0.0.1:{PORT}{pth}"])
     url = f"https://{dns}:{TAILNET_PORT}"
     s = load()
@@ -1009,7 +1019,7 @@ def cmd_uninstall(args):
                 subprocess.run(["tailscale", "funnel", f"--https={port}", f"--set-path={pth}", "off"],
                                capture_output=True, text=True, timeout=60)
         if s.get("tailnet_url"):
-            for pth in TAILNET_PATHS:
+            for pth in TAILNET_PATHS + HUB_TAILNET_PATHS:
                 subprocess.run(["tailscale", "serve", f"--https={TAILNET_PORT}", f"--set-path={pth}", "off"],
                                capture_output=True, text=True, timeout=60)
         print("funnel/serve paths of this gateway turned off")
@@ -1981,6 +1991,93 @@ def doctor_multidevice(s, rec, ts_status):
             "report problems; Linux is the tested platform")
 
 
+# ---------------------------------------------------------------- remote approver (headless hub)
+REMOTE_DIR = os.path.join(HOME, "remote-approvers")
+
+
+def cmd_approver(a):
+    """approver export                  (hub) one line for the PC: tailnet URL + approvals token, to stdout only
+    approver remote add [--label L]   (PC) read that line from stdin; popups for the hub on this computer
+    approver remote list | remove NAME"""
+    sub = a[0] if a else ""
+    if sub == "export":
+        s = load()
+        if not has_role(s, "hub"):
+            die("only a hub exports its approvals (this computer is not a hub)")
+        url = (s.get("tailnet_url") or "").rstrip("/")
+        tok = read_env().get("MCPPROXY_APPROVAL_TOKEN", "")
+        if not url or not tok:
+            die("no tailnet URL or approvals token yet: run `mcp-gateway role hub` first")
+        if sys.stdout.isatty() and "--force" not in a:
+            die("this prints a secret: pipe it to the PC instead, e.g.\n"
+                "  ssh HUB mcp-gateway approver export | mcp-gateway approver remote add\n(or add --force)")
+        print(f"mcpgw-approver {slug(machine_name(s))} {url} {tok}")
+        if "--remote" in a:
+            s["approver"] = "remote"
+            save(s)
+        return
+    if sub != "remote" or len(a) < 2:
+        die(cmd_approver.__doc__)
+    what = a[1]
+    units = os.path.expanduser("~/.config/systemd/user")
+    if what == "add":
+        line = sys.stdin.readline().split()
+        if len(line) != 4 or line[0] != "mcpgw-approver":
+            die("expected one line from `mcp-gateway approver export` on the hub, on stdin")
+        _, hub, url, tok = line
+        hub = slug(hub)
+        if not url.startswith("https://"):
+            die("the hub's approvals URL must be its tailnet https:// address")
+        label = a[a.index("--label") + 1] if "--label" in a else f"{hub.upper()} (hub)"
+        import urllib.request, urllib.error
+        req = urllib.request.Request(url + "/approvals/", headers={"Authorization": f"Bearer {tok}"})
+        try:
+            urllib.request.urlopen(req, timeout=10).read()
+        except (urllib.error.URLError, OSError) as e:
+            die(f"the hub's approvals API did not answer at {url}/approvals/ ({e}). "
+                "On the hub: tailscale serve must route /approvals (see docs).")
+        os.makedirs(REMOTE_DIR, mode=0o700, exist_ok=True)
+        envf = os.path.join(REMOTE_DIR, f"{hub}.env")
+        write_atomic(envf, f"MCPPROXY_APPROVAL_TOKEN={tok}\n")
+        os.makedirs(units, exist_ok=True)
+        unit = f"mcp-gateway-approver-{hub}.service"
+        write_atomic(os.path.join(units, unit), "\n".join([
+            "[Unit]", f"Description=MCP gateway approval popups for the hub {hub} (remote)",
+            "After=graphical-session.target", "PartOf=graphical-session.target", "StartLimitIntervalSec=0", "",
+            "[Service]", f"WorkingDirectory={HOME}", f"Environment=MCPGW_HOME={REMOTE_DIR}",
+            "Environment=MCPGW_REMOTE=1", f"Environment=MCPGW_URL={url}", f"Environment=\"MCP_LABEL={label}\"",
+            "Environment=MCPGW_NO_DEVWATCH=1", f"EnvironmentFile={envf}",
+            f"ExecStart=/usr/bin/python3 -I {HOME}/approver.py", "Restart=always", "RestartSec=5", "",
+            "[Install]", "WantedBy=graphical-session.target", ""]), mode=0o644)
+        sctl("daemon-reload")
+        r = sctl("enable", "--now", unit)
+        if r.returncode != 0:
+            die(f"could not start {unit}: {r.stderr.strip()}")
+        print(f"Popups for the hub '{hub}' now appear on this computer ({unit}).")
+        print("When this computer is off or logged out, the hub refuses every request that needs a click.")
+    elif what == "list":
+        for f in sorted(glob_mod(os.path.join(REMOTE_DIR, "*.env"))):
+            n = os.path.basename(f)[:-4]
+            act = sctl("is-active", f"mcp-gateway-approver-{n}.service").stdout.strip()
+            print(f"{n}: {act}")
+    elif what == "remove" and len(a) > 2:
+        hub = slug(a[2])
+        unit = f"mcp-gateway-approver-{hub}.service"
+        sctl("disable", "--now", unit)
+        for f in (os.path.join(units, unit), os.path.join(REMOTE_DIR, f"{hub}.env")):
+            if os.path.exists(f):
+                os.remove(f)
+        sctl("daemon-reload")
+        print(f"removed {unit}")
+    else:
+        die(cmd_approver.__doc__)
+
+
+def glob_mod(p):
+    import glob
+    return glob.glob(p)
+
+
 def cmd_doctor(args):
     """Read-only health check. One line per check; every FAIL names the one command that fixes it."""
     as_json = "--json" in args
@@ -2007,7 +2104,12 @@ def cmd_doctor(args):
     unit_dir = os.path.expanduser("~/.config/systemd/user")
     unit = f"{unit_dir}/mcp-gateway.service"
     mine = os.path.exists(unit) and HOME in open(unit).read()
+    remote_ok = s.get("approver") == "remote"
     for u in (() if IS_WINDOWS else ("mcp-gateway", "mcp-gateway-approver")):
+        if u == "mcp-gateway-approver" and remote_ok:
+            rec("ok", "approvals are answered from another computer (settings.json \"approver\": \"remote\"); "
+                "with that computer off, every request that needs a click is refused at once")
+            continue
         if not mine:
             rec("warn", f"{u}: no service installed for {HOME}", "./install.sh")
             continue
@@ -2281,7 +2383,7 @@ def main():
              "connect": cmd_connect, "info": cmd_connect, "status": cmd_status, "extension": lambda r: make_ext(r), "desktop": cmd_desktop, "funnel": cmd_funnel, "uninstall": cmd_uninstall, "remove": cmd_uninstall,
              "doctor": cmd_doctor, "pair": cmd_pair, "join": cmd_join, "devices": cmd_devices, "role": cmd_role,
              "debug": cmd_debug, "whoami-server": cmd_whoami_server, "whoami-config": cmd_whoami_config,
-             "devwatch": cmd_devwatch, "win-setup": cmd_win_setup}
+             "devwatch": cmd_devwatch, "win-setup": cmd_win_setup, "approver": cmd_approver}
     if c in table:
         table[c](rest)
     elif c == "render":

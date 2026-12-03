@@ -125,13 +125,18 @@ ROLE_TO_SET="$ROLE"; [ -z "$ROLE" ] && ROLE="${EXISTING_ROLE:-standalone}"
 # ------------------------------------------------------------------ steps
 check_tools() {
   local missing=""
-  for t in git python3 curl tar; do command -v "$t" >/dev/null 2>&1 || missing="$missing $t"; done
+  local need="git python3 curl tar"
+  [ -n "${MCPGW_PROXYD:-}" ] && need="python3 curl"   # prebuilt gateway: nothing is fetched or built here
+  for t in $need; do command -v "$t" >/dev/null 2>&1 || missing="$missing $t"; done
   [ "$SERVICES" = 1 ] && { command -v systemctl >/dev/null 2>&1 || missing="$missing systemctl"; }
   [ -z "$missing" ] || { echo "missing:$missing"; return 1; }
   command -v zenity >/dev/null 2>&1 || echo "WARNING: zenity not found - approval popups need it (sudo apt install zenity)"
   case "$(uname -m)" in
     x86_64) GOARCH=amd64; DCG_TARGET=x86_64-unknown-linux-musl;;
     aarch64|arm64) GOARCH=arm64; DCG_TARGET=aarch64-unknown-linux-gnu;;
+    # 32-bit ARM (e.g. an old TV box as an always-on hub): Go builds for it, dcg has no build for it.
+    # dcg only guards a terminal backend, so this is fine for a hub without one (--no-backends).
+    armv7l|armv6l) GOARCH=arm; DCG_TARGET="";;
     *) echo "unsupported CPU $(uname -m)"; return 1;;
   esac
   mkdir -p "$HOME_DIR/bin" "$HOME_DIR/app" "$HOME/.local/bin"
@@ -156,6 +161,7 @@ backup_state() {
 
 go_toolchain() {
   local want=1.26.2 have
+  if [ -n "${MCPGW_PROXYD:-}" ]; then echo "prebuilt gateway given (MCPGW_PROXYD): no Go needed"; return 0; fi
   ver_ge() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -1)" = "$2" ]; }
   if [ -n "${MCPGW_GO:-}" ]; then GO="$MCPGW_GO"; "$GO" version; return; fi
   have=$(go env GOVERSION 2>/dev/null | sed 's/^go//' || true)
@@ -179,6 +185,14 @@ for r in json.load(sys.stdin):
 
 build_gateway() {
   local SRC="$HOME_DIR/src"
+  if [ -n "${MCPGW_PROXYD:-}" ]; then
+    # Built elsewhere from the same patch, e.g. on a laptop for a small ARM hub:
+    #   GOOS=linux GOARCH=arm GOARM=7 CGO_ENABLED=0 go build -o mcpproxyd ./cmd/mcpproxyd
+    install -m 755 "$MCPGW_PROXYD" "$HOME_DIR/bin/mcpproxyd.new" || return 1
+    "$HOME_DIR/bin/mcpproxyd.new" -version || return 1
+    mv -f "$HOME_DIR/bin/mcpproxyd.new" "$HOME_DIR/bin/mcpproxyd"
+    return 0
+  fi
   [ -d "$SRC/.git" ] || git clone "$UPSTREAM" "$SRC" || return 1
   git -C "$SRC" fetch -q origin 2>/dev/null || true
   git -C "$SRC" checkout -q -f "$UPSTREAM_COMMIT" || return 1
@@ -192,6 +206,12 @@ build_gateway() {
 install_dcg() {
   # download + verify checksum, never run its own installer
   [ -x "$HOME_DIR/bin/dcg" ] && { echo "dcg present"; return 0; }
+  if [ -z "$DCG_TARGET" ] && [ -z "${MCPGW_DCG:-}" ]; then
+    if [ "$BACKENDS" = 1 ] && [ "$OPENTERM" = 1 ]; then
+      echo "no dcg build for $(uname -m): a terminal backend here would be unguarded. Use --no-backends (hub) or MCPGW_DCG=/path/to/dcg"; return 1
+    fi
+    echo "no dcg build for $(uname -m); not needed without a terminal backend"; return 0
+  fi
   if [ -n "${MCPGW_DCG:-}" ]; then install -m 755 "$MCPGW_DCG" "$HOME_DIR/bin/dcg"; return; fi
   local t="$TMPD/dcg" b
   mkdir -p "$t"; b="https://github.com/Dicklesworthstone/destructive_command_guard/releases/download/$DCG_VERSION"
@@ -224,13 +244,18 @@ install_files() {
 configure() {
   [ -f "$HOME_DIR/settings.json" ] || echo '{"name":"","public_url":"","role":"standalone","backends":{},"clients":[]}' > "$HOME_DIR/settings.json"
   chmod 600 "$HOME_DIR/settings.json"
-  python3 -I - "$HOME_DIR/settings.json" "$NAME" "$URL" <<'PY'
+  python3 -I - "$HOME_DIR/settings.json" "$NAME" "$URL" "$ROLE_TO_SET" <<'PY'
 import json, os, sys
-p, n, u = sys.argv[1:]
+p, n, u, r = sys.argv[1:]
 s = json.load(open(p))
 if n: s["name"] = n
 if u: s["public_url"] = u.rstrip("/")
-s.setdefault("role", "standalone")     # hub: `mcp-gateway role hub` after Tailscale is up; node: set by `join`
+s.setdefault("role", "standalone")     # node: set by `join`
+if r == "hub" and "hub" not in s["role"].split("+"):
+    # A hub may have no backends of its own (only devices). The config check accepts that only with the
+    # hub's pairing block, so the role is set before the first render; `mcp-gateway role hub` (run at the
+    # end) then adds its tailnet address.
+    s["role"] = "+".join(sorted((set(s["role"].split("+")) - {"standalone"}) | {"hub"}))
 tmp = p + ".tmp"
 with open(tmp, "w") as f:
     json.dump(s, f, indent=2); f.flush(); os.fsync(f.fileno())
@@ -272,8 +297,13 @@ start_services() {
   systemctl --user daemon-reload || return 1
   systemctl --user enable mcp-gateway.service || return 1
   systemctl --user restart mcp-gateway.service || return 1
-  systemctl --user enable mcp-gateway-approver.service 2>/dev/null || true
-  systemctl --user restart mcp-gateway-approver.service 2>/dev/null || echo "(the approval popups start with your desktop session)"
+  if python3 -I -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("approver") == "remote" else 1)' "$HOME_DIR/settings.json" 2>/dev/null; then
+    # approvals are answered from another computer (mcp-gateway approver export --remote): no local popups
+    systemctl --user disable --now mcp-gateway-approver.service 2>/dev/null || true
+  else
+    systemctl --user enable mcp-gateway-approver.service 2>/dev/null || true
+    systemctl --user restart mcp-gateway-approver.service 2>/dev/null || echo "(the approval popups start with your desktop session)"
+  fi
   for _ in $(seq 1 60); do curl -fsS -m 1 http://127.0.0.1:8765/healthz >/dev/null 2>&1 && return 0; sleep 0.5; done
   echo "gateway did not answer on 127.0.0.1:8765 within 30 s"; return 1
 }

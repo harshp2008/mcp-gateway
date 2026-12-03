@@ -26,6 +26,12 @@ Then add **one** connector for the hub in Claude.ai / Gemini. With one device it
 
 Check everything at any time: `mcp-gateway doctor`.
 
+**A hub on a small always-on box without a screen** (for example an old 32-bit ARM TV box running Debian; tested on one, see its notes in [rk3188-tvbox-debian](https://github.com/harshp2008/rk3188-tvbox-debian)):
+1. Build the gateway on your PC for the box (`GOOS=linux GOARCH=arm GOARM=7 CGO_ENABLED=0 go build ./cmd/mcpproxyd` in the patched source) and copy it over.
+2. On the box, as an ordinary user (not root): `MCPGW_PROXYD=/path/to/mcpproxyd ./install.sh --role hub --no-backends --no-desktop --no-funnel --url https://<box>.<tailnet>.ts.net` (no Go, no git, no dcg needed: a hub without its own terminal runs no shell).
+3. As root, once: `tailscale funnel` / `tailscale serve` for the paths `mcp-gateway funnel` would set (or `tailscale set --operator=<user>` and let the CLI do it).
+4. Approvals from your PC: `ssh <box> mcp-gateway approver export --remote | mcp-gateway approver remote add` on the PC. Popups for the hub then appear on the PC; with the PC off, the hub refuses everything that needs a click.
+
 ## Roles, with examples
 
 | Role | What it is | Example |
@@ -138,6 +144,7 @@ Common cases:
 | `mcp-gateway doctor [--no-probe] [--json]` | read-only check of everything, with the fix for each problem |
 | `mcp-gateway role [standalone\|hub\|node]` | show / change what this computer is |
 | `mcp-gateway pair` / `join URL CODE` | add a device (hub / device side) |
+| `mcp-gateway approver export [--remote]` / `approver remote add\|list\|remove` | a hub without a screen: its popups on your PC (hub side / PC side) |
 | `mcp-gateway devices list\|rename NAME "Name"\|forget NAME --yes\|footer` | the hub's computers, their display names, the result footer |
 | `mcp-gateway connect devices [--qr]` / `whoami-config` | one connector URL per computer / device_whoami snippets |
 | `mcp-gateway devwatch status\|once`, `devwatch proxy ...`, `devwatch chrome` | activity hint; optional narrow proxy (off by default) |
@@ -180,7 +187,7 @@ Stops and removes the services, turns off only this gateway's Funnel paths, remo
 - A trusted client has full access to every server (including the terminal). The popup is the gate: only approve what *you* just started.
 - **Claude's published identity (CIMD) is shared by every Claude.ai account**, so the gateway never trusts it as a whole. "Approve & trust" trusts that one sign-in (`oauth:https://claude.ai/…#<id>`, kept across token refreshes). `mcp-gateway trust add oauth:https://…` without `#<id>` is refused, and such an entry in trusted.json is ignored (`doctor` warns about it). The alternative, not taken: trusting the app id itself, which would let *any* future Claude.ai account skip the session popup once it got past the consent popup.
 - CIMD documents are fetched only from allowlisted hosts (default claude.ai), over https, never from private/loopback/Tailscale addresses, no redirects, at most 64 KiB.
-- Device links (hub to node) use the Tailscale network only (`tailscale serve`, port 8766), never Funnel.
+- Device links (hub to node) use the Tailscale network only (`tailscale serve`, port 8766), never Funnel. A hub also serves its approvals API there (bearer token), so a headless hub can be approved from your PC; never over Funnel.
 - WhatsApp sends are not filtered by dcg.
 - Secrets live in `~/.mcp-gateway/gateway.env` (mode 600). Never commit it.
 
@@ -192,6 +199,7 @@ Stops and removes the services, turns off only this gateway's Funnel paths, remo
 - `tests/live_cimd.py`: CIMD and DCR end to end with a local HTTPS stand-in for claude.ai (port 18775).
 - `tests/live_multidevice.py`: a real hub and two real devices side by side (ports 18785-18787), paired with `pair`/`join`: one tool name per tool, scoped URLs, the picker popups, device_whoami, a hub restart, a device dying mid-call, doctor, trace.
 - `tests/unit_multidevice.py`, `tests/unit_proxy.py`, `tests/unit_windows.py`: activity hint scoring and its privacy schema, popup texts, CLI; the proxy against local fake HTTPS servers; the Windows installer text and generated scripts.
+- `tests/unit_remote_approver.py`: the approver's remote mode against a fake hub (trust recorded on the hub, never locally; refusal = approved once), the 32-bit ARM / prebuilt installer path, hub-only tailnet paths.
 - `tests/qr_selftest.py`: the built-in QR encoder (needs OpenCV).
 - `tests/oauth-test.py`: OAuth + consent against an already running *test* gateway (`MCPGW_TEST_URL`, `MCPGW_HOME`); it changes trust entries, so never point it at the live one.
 

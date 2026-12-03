@@ -12,6 +12,10 @@ import datetime, json, os, shutil, subprocess, sys, threading, time, urllib.erro
 
 HOME_DIR = os.environ.get("MCPGW_HOME", os.path.expanduser("~/.mcp-gateway"))
 BASE = os.environ.get("MCPGW_URL", "http://127.0.0.1:8765")
+# Remote mode: this approver answers for a gateway on ANOTHER computer (a headless hub, reached over the
+# tailnet at MCPGW_URL). It never reads or writes this computer's own gateway files: the token comes only
+# from the environment, and "Approve & trust" is recorded on the hub (POST /approvals/<id>/trust).
+REMOTE = bool(os.environ.get("MCPGW_REMOTE"))
 IS_WINDOWS = sys.platform.startswith("win")
 seen = set()
 
@@ -20,7 +24,7 @@ def token():
     """From the service environment, else straight from gateway.env (first boot: the file may be
     written after systemd read it)."""
     t = os.environ.get("MCPPROXY_APPROVAL_TOKEN")
-    if t:
+    if t or REMOTE:
         return t
     try:
         for line in open(os.path.join(HOME_DIR, "gateway.env")):
@@ -48,7 +52,7 @@ def api(method, path):
 def this_computer():
     """This machine's display name (MCP_LABEL from gateway.env), used when an item names none."""
     lab = os.environ.get("MCP_LABEL")
-    if not lab:
+    if not lab and not REMOTE:
         try:
             for line in open(os.path.join(HOME_DIR, "gateway.env")):
                 if line.startswith("MCP_LABEL="):
@@ -289,6 +293,15 @@ def answer(item, res):
         print(time.strftime("%F %T"), iid, item.get("tool") or item.get("rule"), "CLOSED (question gone)", flush=True)
         return
     ok = res in (True, "trust", "once")
+    if res == "trust" and REMOTE:
+        # record trust on the hub while the question is still pending (afterwards it is gone)
+        try:
+            api("POST", f"/approvals/{iid}/trust")
+        except urllib.error.HTTPError as e:
+            why = e.read().decode("utf-8", "replace").strip()[:200]
+            notify("Approved once, not trusted", f"The hub refused to remember this client ({e.code}: {why}).")
+            print(time.strftime("%F %T"), iid, "trust refused by the hub:", e.code, why, flush=True)
+            res = "once"
     try:
         api("POST", f"/approvals/{iid}/{'approve' if ok else 'reject'}")
     except urllib.error.HTTPError as e:
@@ -298,7 +311,7 @@ def answer(item, res):
             print(time.strftime("%F %T"), iid, "answer arrived too late (already resolved); nothing changed", flush=True)
             return
         raise
-    if res == "trust":
+    if res == "trust" and not REMOTE:
         trust_subject(str(item.get("user")))
     print(time.strftime("%F %T"), iid, item.get("tool") or item.get("rule"), res if isinstance(res, str) else ("APPROVED" if ok else "DENIED"), flush=True)
 
@@ -308,7 +321,7 @@ def devwatch_runner():
     """Keeps `mcp-gateway devwatch run` going (Linux, multi-device only). It exits by itself when there is
     nothing to do (no hub, watchdog off); then it is retried every 10 minutes."""
     cli = os.path.join(HOME_DIR, "bin", "mcp-gateway")
-    if IS_WINDOWS or os.environ.get("MCPGW_NO_DEVWATCH") or not os.path.exists(cli):
+    if IS_WINDOWS or REMOTE or os.environ.get("MCPGW_NO_DEVWATCH") or not os.path.exists(cli):
         return
     while True:
         start = time.time()

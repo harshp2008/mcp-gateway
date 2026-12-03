@@ -18,7 +18,7 @@ Claude Desktop / Code ─────────────┼──► mcppro
 - `gateway/approver.py`: the popups. "Approve & trust" writes the request's subject to `trusted.json`.
 - State in `~/.mcp-gateway`: `settings.json` (+`.bak`), `gateway.env` (+`.bak`, secrets, mode 600), `config.yaml` (generated), `trusted.json`, `oauth-clients.json`, `oauth-refresh.json` (hashes only), `oauth-signing-key.pem`, `backend-status.json`, `catalogs/`, `sessions/`, `pairing/`.
 
-## The patch (`patches/mcpproxy.patch`, 43 files)
+## The patch (`patches/mcpproxy.patch`, 53 files)
 
 | Area | Files | What the patch adds |
 |---|---|---|
@@ -28,6 +28,7 @@ Claude Desktop / Code ─────────────┼──► mcppro
 | OAuth | `auth/authserver/{authorize,cimd,consent,server,token}.go`, `cmd/mcpproxyd/consent.go` | No IdP: every `/authorize` waits for the owner's popup. CIMD (URL client ids, allowlisted hosts, SSRF-safe fetch, cache). `iss` in responses. DCR pruning. CIMD subjects are per sign-in (`oauth:<url>#<id>`). |
 | Checks | `checks/{sessiongate,cmdguard,label,approval,checks}.go` | Session gate (popup per new session unless trusted; never trusts a bare CIMD id). dcg on terminal tools. `[RUNS ON: <machine>]` label. |
 | Roles | `cmd/mcpproxyd/pairing.go`, `backend/remote.go`, `gateway/http.go`, `auth/inbound/*.go` | Hub pairing endpoints. Device backends with health URL and cached catalogs. Remote sessions closed with DELETE. |
+| Remote approver | `cmd/mcpproxyd/remotetrust.go` | `POST /approvals/{id}/trust`: an approver on another computer (a headless hub approved from the owner's PC) records "Approve & trust" for the subject of ONE pending OAuth-consent or session question, with the local approver's rules (approvals token; session questions only for `client:` subjects; never a bare CIMD id; torn trust file set aside, fail closed). |
 | Misc | `cmd/mcpproxyd/icon.go`, `mcp/mcp.go`, `cmd/mcpproxyd/main.go` | Icon. Wiring. |
 
 ### Regenerating the patch
@@ -56,6 +57,8 @@ One binary for every role; the role is configuration (`settings.json` → `confi
 - **standalone**: local backends only.
 - **node**: standalone plus `tailscale serve` on port 8766 (tailnet only, never Funnel) for `/mcp` and `/healthz`. It trusts `client:hub-<hub>` (the hub's token).
 - **hub**: a `pairing:` block, plus one `kind: device` backend per device (streamable HTTP to the node's tailnet URL, bearer token from `gateway.env`, `health_url`). Device tools are prefixed `<device>_…` and keep the device's own `[RUNS ON: …]` label. A device that is down keeps its tools listed (from `catalogs/<device>.json`) and answers "Device X is offline (last seen …)".
+
+A hub also serves `/approvals` on its tailnet port (never Funnel), so a hub without a desktop can be approved from the owner's PC: `mcp-gateway approver export --remote` on the hub prints one line (tailnet URL + approvals token) that `mcp-gateway approver remote add` on the PC reads from stdin; it installs a second approver service there (`MCPGW_REMOTE=1`, `MCPGW_URL=<hub>:8766`). In remote mode `approver.py` takes its token only from the environment, never writes the PC's own trust list, and records trust on the hub (`POST /approvals/<id>/trust`, before approving). When that PC is off or logged out, the hub's heartbeat expires (20 s) and every request that needs a click is refused at once.
 
 Pairing (`mcp-gateway pair` on the hub, `mcp-gateway join URL CODE` on the device):
 

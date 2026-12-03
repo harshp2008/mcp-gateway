@@ -3540,10 +3540,10 @@ index 0000000..076dafc
 +}
 diff --git a/cmd/mcpproxyd/heartbeat.go b/cmd/mcpproxyd/heartbeat.go
 new file mode 100644
-index 0000000..41e1cf6
+index 0000000..b56476e
 --- /dev/null
 +++ b/cmd/mcpproxyd/heartbeat.go
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,62 @@
 +package main
 +
 +// Local patch: fail closed, fast and clearly when the approval popup service
@@ -3599,7 +3599,8 @@ index 0000000..41e1cf6
 +				seen = fmt.Sprintf("last checked in %s ago", age.Round(time.Second))
 +			}
 +			return "", nil, fmt.Errorf("approval service not running (the approval popup service %s), so this needs-approval request was refused. "+
-+				"On the gateway computer run: systemctl --user start mcp-gateway-approver (it needs the desktop session). "+
++				"On the gateway computer run: systemctl --user start mcp-gateway-approver (it needs the desktop session); "+
++				"for a hub approved from another computer (mcp-gateway approver remote), that computer must be on and logged in. "+
 +				"Already-trusted clients and everything else keep working", seen)
 +		}
 +	}
@@ -3713,7 +3714,7 @@ index 0000000..5e828b8
 +	mux.HandleFunc("/favicon.ico", h)
 +}
 diff --git a/cmd/mcpproxyd/main.go b/cmd/mcpproxyd/main.go
-index 75f897e..4cf4bb6 100644
+index 75f897e..017c05a 100644
 --- a/cmd/mcpproxyd/main.go
 +++ b/cmd/mcpproxyd/main.go
 @@ -9,6 +9,7 @@ package main
@@ -3818,7 +3819,7 @@ index 75f897e..4cf4bb6 100644
  	hooks := inspect.Hooks{} // standalone: guardrails/redaction via future plugins
  	pipeline := checks.Assemble(cfg.Policy, hooks, sink, true)
  	if cfg.Optimizer != nil && cfg.Optimizer.TopK > 0 {
-@@ -141,25 +186,60 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -141,25 +186,64 @@ func run(cfgPath string, log *slog.Logger) error {
  	}
  
  	// ---- gateway ----------------------------------------------------------
@@ -3874,6 +3875,10 @@ index 75f897e..4cf4bb6 100644
 +		mux.HandleFunc("POST /device/report", handleDeviceReport(cfg, gw, log))
 +	}
 +	registerIcon(mux)
++	// Local patch: "Approve & trust" from an approver on another computer
++	// (a headless hub approved from the owner's PC), see remotetrust.go.
++	mux.Handle("POST /approvals/{id}/trust", hb.wrap(newRemoteTrust(heldStore,
++		cfg.Approvals.APIToken, cfg.Policy.SessionTrustFile, log)))
 +	mux.Handle("/approvals/", hb.wrap(http.StripPrefix("/approvals",
 +		approval.NewAPI(heldStore, cfg.Approvals.APIToken))))
 +	if cfg.Pairing != nil {
@@ -3882,7 +3887,7 @@ index 75f897e..4cf4bb6 100644
  	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
  		w.WriteHeader(http.StatusOK)
  		_, _ = w.Write([]byte("ok"))
-@@ -173,6 +253,24 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -173,6 +257,24 @@ func run(cfgPath string, log *slog.Logger) error {
  		mux.Handle("/token", authSrv.Routes())
  		mux.Handle("/register", authSrv.Routes())
  		mux.Handle("/callback", authSrv.Routes())
@@ -3907,7 +3912,7 @@ index 75f897e..4cf4bb6 100644
  	} else if cfg.Inbound.Mode == "oidc" {
  		// Serve RFC 9728 protected-resource metadata pointing at the
  		// external issuer, so MCP clients can discover where to
-@@ -188,7 +286,7 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -188,7 +290,7 @@ func run(cfgPath string, log *slog.Logger) error {
  	}
  	errCh := make(chan error, 1)
  	go func() { errCh <- srv.ListenAndServe() }()
@@ -3916,7 +3921,7 @@ index 75f897e..4cf4bb6 100644
  
  	select {
  	case <-ctx.Done():
-@@ -209,11 +307,25 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -209,11 +311,25 @@ func run(cfgPath string, log *slog.Logger) error {
  // own tokens; otherwise the configured inbound mode decides.
  func buildResolver(cfg *config.Config, authSrv *authserver.Server) (gateway.IdentityResolver, error) {
  	if authSrv != nil {
@@ -3942,7 +3947,7 @@ index 75f897e..4cf4bb6 100644
  			return authSrv.ValidateToken(r.Context(), tok)
  		}, nil
  	}
-@@ -252,7 +364,22 @@ func buildOutboundDeps(cfg *config.Config, authSrv *authserver.Server, log *slog
+@@ -252,7 +368,22 @@ func buildOutboundDeps(cfg *config.Config, authSrv *authserver.Server, log *slog
  	}
  	store, err := outbound.NewFileStore(stateDir+"/tokens.enc", stateDir+"/tokens.key")
  	if err != nil {
@@ -4511,6 +4516,318 @@ index 0000000..a98371f
 +	resp.Body.Close()
 +	if strings.Contains(b.String(), "<script>") {
 +		t.Fatal("join page reflects markup")
++	}
++}
+diff --git a/cmd/mcpproxyd/remotetrust.go b/cmd/mcpproxyd/remotetrust.go
+new file mode 100644
+index 0000000..68acdf5
+--- /dev/null
++++ b/cmd/mcpproxyd/remotetrust.go
+@@ -0,0 +1,135 @@
++package main
++
++// Local patch: "Approve & trust" from a REMOTE approver.
++//
++// The local approver (approver.py on the gateway computer) records trust by
++// writing the trust file itself. A hub on a headless computer (no desktop, no
++// popups) is approved from the owner's PC instead: approver.py runs there with
++// MCPGW_URL pointing at the hub's tailnet-only address, and it cannot write
++// the hub's files. POST /approvals/{id}/trust lets it record trust for the
++// subject of ONE pending question, with the same rules the local approver
++// follows:
++//
++//   - the caller must hold the approvals API token (the same bearer the
++//     approver already uses to answer questions);
++//   - the id must be a still-pending OAuth consent or session-gate question;
++//     tool approvals and device popups are never "trust" questions;
++//   - a session-gate question is trustable only for static-token subjects
++//     ("client:NAME"), as the local popup offers "Trust" only for those;
++//   - a bare CIMD client id ("oauth:https://..." without "#id") is shared by
++//     every account of an app and is never written (the session gate would
++//     ignore it anyway).
++//
++// The trust file format is the local approver's: {"<subject>": {"trusted_at":
++// "<RFC 3339 UTC>"}}. A torn (unparsable) file is moved aside and a fresh list
++// started (fail closed: nobody else is trusted), as approver.py does.
++
++import (
++	"crypto/subtle"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io/fs"
++	"log/slog"
++	"net/http"
++	"os"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/hoophq/mcpproxy/approval"
++	"github.com/hoophq/mcpproxy/checks"
++	"github.com/hoophq/mcpproxy/internal/atomicfile"
++)
++
++type remoteTrust struct {
++	store *approval.Store
++	token string
++	path  string
++	log   *slog.Logger
++	now   func() time.Time
++	mu    sync.Mutex
++}
++
++func newRemoteTrust(store *approval.Store, token, path string, log *slog.Logger) *remoteTrust {
++	return &remoteTrust{store: store, token: token, path: path, log: log, now: time.Now}
++}
++
++// trustable returns the subject to record for a pending question, or an
++// error that explains why this question cannot be trusted.
++func trustable(v approval.PendingView) (string, error) {
++	subject := v.User
++	if subject == "" {
++		return "", errors.New("question has no subject")
++	}
++	switch {
++	case v.Tool == "oauth-consent":
++	case strings.HasPrefix(v.Rule, checks.NameSessionGate):
++		if !strings.HasPrefix(subject, "client:") {
++			return "", errors.New("only static-token clients (client:NAME) can be trusted from a session question; this one is allowed for 1 hour at most")
++		}
++	default:
++		return "", errors.New("not a trust question (tool approvals and device popups are answered one by one)")
++	}
++	if strings.HasPrefix(subject, "oauth:https://") && !strings.Contains(subject, "#") {
++		return "", errors.New("a shared app identity (CIMD client id without #id) is never trusted as a whole")
++	}
++	return subject, nil
++}
++
++func (t *remoteTrust) ServeHTTP(w http.ResponseWriter, r *http.Request) {
++	want := []byte("Bearer " + t.token)
++	if t.token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), want) != 1 {
++		http.Error(w, "unauthorized", http.StatusUnauthorized)
++		return
++	}
++	if t.path == "" {
++		http.Error(w, "this gateway has no trust file (policy.session_trust_file)", http.StatusConflict)
++		return
++	}
++	id := r.PathValue("id")
++	v, ok := t.store.Get(id)
++	if !ok {
++		http.Error(w, "unknown or already answered question", http.StatusNotFound)
++		return
++	}
++	subject, err := trustable(v)
++	if err != nil {
++		http.Error(w, err.Error(), http.StatusForbidden)
++		return
++	}
++	if err := t.record(subject); err != nil {
++		t.log.Error("remote trust: could not write the trust file", "err", err)
++		http.Error(w, "could not write the trust file", http.StatusInternalServerError)
++		return
++	}
++	t.log.Info("remote trust recorded", "approval_id", id, "subject", subject)
++	w.WriteHeader(http.StatusNoContent)
++}
++
++func (t *remoteTrust) record(subject string) error {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	d := map[string]any{}
++	b, err := os.ReadFile(t.path)
++	switch {
++	case errors.Is(err, fs.ErrNotExist):
++	case err != nil:
++		return err
++	default:
++		if json.Unmarshal(b, &d) != nil || d == nil {
++			aside := fmt.Sprintf("%s.corrupt-%s", t.path, t.now().Format("20060102T150405"))
++			if err := os.Rename(t.path, aside); err != nil {
++				return err
++			}
++			t.log.Warn("trust list was corrupt; moved aside", "to", aside)
++			d = map[string]any{}
++		}
++	}
++	d[subject] = map[string]string{"trusted_at": t.now().UTC().Format(time.RFC3339)}
++	out, err := json.MarshalIndent(d, "", "  ")
++	if err != nil {
++		return err
++	}
++	return atomicfile.Write(t.path, out, 0o600)
++}
+diff --git a/cmd/mcpproxyd/remotetrust_test.go b/cmd/mcpproxyd/remotetrust_test.go
+new file mode 100644
+index 0000000..9e3056e
+--- /dev/null
++++ b/cmd/mcpproxyd/remotetrust_test.go
+@@ -0,0 +1,165 @@
++package main
++
++import (
++	"context"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/hoophq/mcpproxy/approval"
++	"github.com/hoophq/mcpproxy/gateway"
++)
++
++func trustServer(t *testing.T, path string) (*httptest.Server, *approval.Store) {
++	t.Helper()
++	store := approval.New(time.Minute, nil)
++	mux := http.NewServeMux()
++	hb := &approverHeartbeat{token: "appr", window: time.Minute, inner: store}
++	mux.Handle("POST /approvals/{id}/trust", hb.wrap(newRemoteTrust(store, "appr", path, quietLogger())))
++	mux.Handle("/approvals/", hb.wrap(http.StripPrefix("/approvals", approval.NewAPI(store, "appr"))))
++	srv := httptest.NewServer(mux)
++	t.Cleanup(srv.Close)
++	return srv, store
++}
++
++func hold(t *testing.T, s *approval.Store, c gateway.HeldCall) string {
++	t.Helper()
++	id, _, err := s.Hold(context.Background(), c)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return id
++}
++
++func postTrust(t *testing.T, url, token, id string) int {
++	t.Helper()
++	req, _ := http.NewRequest(http.MethodPost, url+"/approvals/"+id+"/trust", nil)
++	if token != "" {
++		req.Header.Set("Authorization", "Bearer "+token)
++	}
++	resp, err := http.DefaultClient.Do(req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	resp.Body.Close()
++	return resp.StatusCode
++}
++
++func readTrust(t *testing.T, path string) map[string]map[string]string {
++	t.Helper()
++	b, err := os.ReadFile(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	m := map[string]map[string]string{}
++	if err := json.Unmarshal(b, &m); err != nil {
++		t.Fatal(err)
++	}
++	return m
++}
++
++func TestRemoteTrustRecordsOnlyTheQuestionsSubject(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "trusted.json")
++	if err := os.WriteFile(path, []byte(`{"client:old": {"trusted_at": "2026-01-01T00:00:00Z"}}`), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	srv, store := trustServer(t, path)
++	consent := hold(t, store, gateway.HeldCall{Session: "oauth", User: "oauth:abc123", Tool: "oauth-consent", Rule: "oauth-consent"})
++	cimd := hold(t, store, gateway.HeldCall{Session: "oauth", User: "oauth:https://claude.ai/x#7", Tool: "oauth-consent", Rule: "oauth-consent"})
++	sess := hold(t, store, gateway.HeldCall{Session: "s1", User: "client:claude-code", Rule: "session-gate|Claude Code"})
++
++	for _, id := range []string{consent, cimd, sess} {
++		if c := postTrust(t, srv.URL, "appr", id); c != http.StatusNoContent {
++			t.Fatalf("%s: got %d", id, c)
++		}
++	}
++	m := readTrust(t, path)
++	for _, s := range []string{"client:old", "oauth:abc123", "oauth:https://claude.ai/x#7", "client:claude-code"} {
++		if _, ok := m[s]; !ok {
++			t.Errorf("missing %s in %v", s, m)
++		}
++	}
++	if len(m) != 4 {
++		t.Errorf("unexpected entries: %v", m)
++	}
++	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o600 {
++		t.Errorf("mode %v", fi.Mode().Perm())
++	}
++	// recording trust does not answer the question: the approver still approves
++	if _, ok := store.Get(consent); !ok {
++		t.Error("trust must not resolve the question")
++	}
++}
++
++func TestRemoteTrustRefusals(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "trusted.json")
++	srv, store := trustServer(t, path)
++	bare := hold(t, store, gateway.HeldCall{Session: "oauth", User: "oauth:https://claude.ai/oauth/claude-code-client-metadata", Tool: "oauth-consent", Rule: "oauth-consent"})
++	oauthSess := hold(t, store, gateway.HeldCall{Session: "s2", User: "oauth:abc", Rule: "session-gate|Gemini"})
++	tool := hold(t, store, gateway.HeldCall{Session: "s3", User: "client:x", Tool: "terminal/run_command", Rule: "approval"})
++	pick := hold(t, store, gateway.HeldCall{Session: "s4", User: "client:hub-home", Tool: "device-pick", Rule: "device-pick"})
++	answered := hold(t, store, gateway.HeldCall{Session: "oauth", User: "oauth:zzz", Tool: "oauth-consent", Rule: "oauth-consent"})
++	_ = store.Resolve(answered, true)
++
++	cases := []struct {
++		name, token, id string
++		want            int
++	}{
++		{"no token", "", bare, http.StatusUnauthorized},
++		{"wrong token", "nope", bare, http.StatusUnauthorized},
++		{"bare CIMD id", "appr", bare, http.StatusForbidden},
++		{"oauth session question", "appr", oauthSess, http.StatusForbidden},
++		{"tool approval", "appr", tool, http.StatusForbidden},
++		{"device popup", "appr", pick, http.StatusForbidden},
++		{"already answered", "appr", answered, http.StatusNotFound},
++		{"unknown id", "appr", "does-not-exist", http.StatusNotFound},
++	}
++	for _, c := range cases {
++		if got := postTrust(t, srv.URL, c.token, c.id); got != c.want {
++			t.Errorf("%s: got %d want %d", c.name, got, c.want)
++		}
++	}
++	if _, err := os.Stat(path); err == nil {
++		t.Fatalf("nothing may be written, got %v", readTrust(t, path))
++	}
++}
++
++func TestRemoteTrustTornFileFailsClosed(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "trusted.json")
++	if err := os.WriteFile(path, []byte(`{"client:evil": {"trusted_at": "x"`), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	srv, store := trustServer(t, path)
++	id := hold(t, store, gateway.HeldCall{Session: "oauth", User: "oauth:new", Tool: "oauth-consent", Rule: "oauth-consent"})
++	if c := postTrust(t, srv.URL, "appr", id); c != http.StatusNoContent {
++		t.Fatalf("got %d", c)
++	}
++	m := readTrust(t, path)
++	if len(m) != 1 || m["oauth:new"] == nil {
++		t.Fatalf("want only the new subject, got %v", m)
++	}
++	ents, _ := os.ReadDir(dir)
++	aside := 0
++	for _, e := range ents {
++		if strings.HasPrefix(e.Name(), "trusted.json.corrupt-") {
++			aside++
++		}
++	}
++	if aside != 1 {
++		t.Fatalf("torn file not kept aside: %v", ents)
++	}
++}
++
++func TestRemoteTrustNoTrustFile(t *testing.T) {
++	srv, store := trustServer(t, "")
++	id := hold(t, store, gateway.HeldCall{Session: "oauth", User: "oauth:a", Tool: "oauth-consent", Rule: "oauth-consent"})
++	if c := postTrust(t, srv.URL, "appr", id); c != http.StatusConflict {
++		t.Fatalf("got %d", c)
 +	}
 +}
 diff --git a/config/config.go b/config/config.go
