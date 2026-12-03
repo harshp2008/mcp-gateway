@@ -12,7 +12,7 @@ Future fix: per-sign-in device allowlists in `gateway/devices.go` (`effectiveCap
 
 **L2. Session-id stability is unverified.**
 Why: the scope is keyed by the MCP `Mcp-Session-Id`. Whether claude.ai / Gemini keep one id per chat, per turn, or share one across chats was not observable here.
-Workaround: the sticky device per sign-in (4 h) and the footer on every result; `mcp-gateway debug trace on` + `show` tells you what your apps do (docs/MORNING-CHECKLIST.md step 1).
+Workaround: the footer on every result; `mcp-gateway debug trace on` + `show` tells you what your apps do (docs/MORNING-CHECKLIST.md step 1). The sticky device per sign-in is only a suggestion in the refusal now (see L20).
 Future fix: if an app shares ids across chats, key scopes by (session, something per chat) once one is found; if it rotates per turn, raise `sticky_hours`.
 
 **L3. Which apps let you set a header or add the same server twice is unverified.**
@@ -88,8 +88,11 @@ Workaround: add the remote approver on a second computer too; the first answer w
 Why: needed so a chat keeps its computer. For an untrusted caller the session popup appears again (same as a new session).
 Workaround: none needed; `"resume": false` turns it off (then the client re-initializes as before).
 
-**L19. `devices_remove` then `devices_use` moves a chat to another computer without a popup.**
-Why: removing the only computer leaves the chat with none, and the first computer of a chat is bound without a popup (the user is assumed to have named it). So a chat bound to A can end up on B with no click. Direct use of B (a `device` argument, `devices_use`, `devices_add`) is still refused or asks. Confirmed by a probe test on 2026-12-03.
-Workaround: the footer on every result says which computer ran it.
-Future fix: remember that a chat has had a computer, and ask on the new one even after all were removed (needs a new hub build).
+**L19. FIXED 2026-12-03: `devices_remove` then `devices_use` moved a chat to another computer without a popup.**
+Fix: a chat remembers every computer it had (`bound` in the scope). After `devices_remove`, `devices_use` of one of those needs no popup; any other computer needs the popup there, and `device_whoami` from another computer is refused. Tests: `TestMDRemoveThenUseAnotherComputerNeedsThePopup`, live_multidevice.
+
+**L20. A chat whose app changes its MCP session id is asked again.**
+Why: since 2026-12-03 nothing is guessed from the sign-in's last computer, so a new session id means a new chat: one more `device_whoami` call (Desktop, Code) or one more question (browser, phone).
+Workaround: none needed where device_whoami is wired. `mcp-gateway debug trace on` shows whether an app keeps one id per chat.
+Future fix: if an app turns out to rotate ids per turn, key scopes by something per chat.
 

@@ -6087,10 +6087,10 @@ index 0000000..2c86090
 +}
 diff --git a/gateway/devices.go b/gateway/devices.go
 new file mode 100644
-index 0000000..700f16a
+index 0000000..d31fbec
 --- /dev/null
 +++ b/gateway/devices.go
-@@ -0,0 +1,1358 @@
+@@ -0,0 +1,1384 @@
 +package gateway
 +
 +// Local patch: several computers behind one hub ("multi-device").
@@ -6103,10 +6103,16 @@ index 0000000..700f16a
 +//   - `device` given: it must be allowed in this chat, else a plain refusal.
 +//   - no `device`: the current device, or the only allowed one; with several
 +//     allowed and none current, a plain refusal that lists them.
-+//   - no device chosen yet: a scoped connector URL / X-Device header, the
-+//     last device of the same sign-in (sticky), a clear watchdog winner, a
-+//     popup on every online device, or a session code for device_whoami.
-+//     Nothing runs until one of those picked a device.
++//   - no device chosen yet: a scoped connector URL / X-Device header, or the
++//     only device there is. Otherwise the call is refused AT ONCE with a
++//     session code for device_whoami and "ask the user, then devices_use";
++//     a popup on every online device runs in the background ("popup" mode).
++//     The last device of the same sign-in (sticky) and the watchdog's
++//     activity hint are never acted on: the last one is only named in the
++//     refusal as a suggestion for the user (2026-12-03: a new chat had run
++//     on the sign-in's last computer without being asked).
++//   - a chat that had a device and lost it (devices_remove) can go back to
++//     one it had, but a different computer needs the popup there.
 +//
 +// It never falls back to another device on its own. Every result ends with
 +// a footer naming where it ran. This is a seatbelt against running a command
@@ -6142,11 +6148,15 @@ index 0000000..700f16a
 +	PickerTimeout         time.Duration // default 60s
 +	CodeTTL               time.Duration // default 60s
 +	HintAge               time.Duration // default 2m
-+	FirstCall             string        // "popup" (default) or "code"
-+	Footer                bool
-+	Watchdog              bool
-+	Resume                bool
-+	HintHigh, HintLow     float64 // default 0.7 / 0.3
++	// FirstCall: "popup" (default) answers a chat with no device at once
++	// and shows "Use THIS computer?" on every online device in the
++	// background; "code" answers at once with no popups. The first call is
++	// never held any more: the session code must reach the chat at once.
++	FirstCall         string
++	Footer            bool
++	Watchdog          bool
++	Resume            bool
++	HintHigh, HintLow float64 // default 0.7 / 0.3
 +	// Ask shows "use THIS computer?" on one device and returns the answer.
 +	// nil: no popups can be shown (every choice falls back to the chat).
 +	Ask DeviceAsker
@@ -6687,19 +6697,9 @@ index 0000000..700f16a
 +	if len(eligible) == 0 {
 +		return "", "Nothing ran: none of your computers is online right now (" + md.offlineList(capIDs) + "). Ask the user to start the one they want."
 +	}
-+	stickyDev, _, hasSticky := md.sticky.get(who)
-+	hasSticky = hasSticky && slices.Contains(eligible, stickyDev)
-+	if hasSticky && !md.otherMoreActive(stickyDev, eligible) {
-+		md.bind(sid, who, stickyDev, "sticky", false)
-+		return stickyDev, ""
-+	}
-+	// The sticky device and the watchdog disagree: ask, never guess.
-+	if !hasSticky && md.opts.Watchdog {
-+		if w := md.clearWinner(eligible); w != "" {
-+			md.bind(sid, who, w, "watchdog", false)
-+			return w, ""
-+		}
-+	}
++	// Never a guess: not the sign-in's last device, not the activity hint.
++	// The chat says where it is (device_whoami), the user says it
++	// (devices_use) or clicks the popup on that computer.
 +	return md.pick(ctx, c, capIDs, eligible)
 +}
 +
@@ -6726,6 +6726,7 @@ index 0000000..700f16a
 +		if !slices.Contains(s.Allowed, dev) {
 +			s.Allowed = append(s.Allowed, dev)
 +		}
++		s.Bound = union(s.Bound, s.Allowed)
 +		s.Current = dev
 +		s.How = how
 +		s.Announced = false
@@ -6745,6 +6746,25 @@ index 0000000..700f16a
 +	}
 +	md.log.Info("device chosen for a chat", "session", sidKey(sid)[:12], "device", dev, "how", how)
 +	return sc
++}
++
++func union(a, b []string) []string {
++	out := slices.Clone(a)
++	for _, x := range b {
++		if !slices.Contains(out, x) {
++			out = append(out, x)
++		}
++	}
++	return out
++}
++
++// boundOf: every device the chat was ever allowed (scopes written before
++// Bound existed only have Allowed).
++func boundOf(sc *Scope) []string {
++	if sc == nil {
++		return nil
++	}
++	return union(sc.Bound, sc.Allowed)
 +}
 +
 +// boundWaiter is closed when the chat gets a device.
@@ -6783,42 +6803,6 @@ index 0000000..700f16a
 +	return h, true
 +}
 +
-+// clearWinner returns the one device whose fresh score is high while every
-+// other eligible device is low; "" when unsure (then the popup decides).
-+func (md *multiDevice) clearWinner(eligible []string) string {
-+	winner := ""
-+	for _, id := range eligible {
-+		h, _ := md.hint(id)
-+		switch {
-+		case h.Score >= md.opts.HintHigh:
-+			if winner != "" {
-+				return ""
-+			}
-+			winner = id
-+		case h.Score >= md.opts.HintLow:
-+			return "" // a second plausible device: ask instead of guessing
-+		}
-+	}
-+	return winner
-+}
-+
-+// otherMoreActive: another device looks clearly more active than d.
-+func (md *multiDevice) otherMoreActive(d string, eligible []string) bool {
-+	if !md.opts.Watchdog {
-+		return false
-+	}
-+	hd, _ := md.hint(d)
-+	for _, id := range eligible {
-+		if id == d {
-+			continue
-+		}
-+		if h, ok := md.hint(id); ok && h.Score >= md.opts.HintHigh && h.Score > hd.Score {
-+			return true
-+		}
-+	}
-+	return false
-+}
-+
 +// ---- picker popups and session codes ----------------------------------------
 +
 +func randomCode() string {
@@ -6829,12 +6813,19 @@ index 0000000..700f16a
 +	return fmt.Sprintf("%06d", n.Int64())
 +}
 +
-+// newCode issues a fresh single-use code for the session (any older code of
-+// the same session stops working).
++// newCode returns the session's single-use code: the one it already has
++// while that has at least a third of its life left (so two refusals in a
++// row, e.g. parallel tool calls, do not void the code the AI is about to
++// report), else a fresh one (the older code stops working).
 +func (md *multiDevice) newCode(sid string) string {
 +	md.mu.Lock()
 +	defer md.mu.Unlock()
 +	now := md.now()
++	for code, pc := range md.codes {
++		if pc.sid == sid && pc.expires.Sub(now) >= md.opts.CodeTTL/3 {
++			return code
++		}
++	}
 +	for code, pc := range md.codes {
 +		if pc.sid == sid || now.After(pc.expires) {
 +			delete(md.codes, code)
@@ -6856,64 +6847,74 @@ index 0000000..700f16a
 +	code := md.newCode(sid)
 +	names := md.labels(capIDs)
 +	s := "No device chosen yet for this chat, so nothing ran."
++	if code != "" {
++		s += fmt.Sprintf(" Session code %s: if you have a tool named device_whoami (a local tool on the computer this chat runs on; "+
++			"if it is not in your tool list, search your tools for \"device_whoami\"), call it now with code %s, then repeat this same call. "+
++			"Do not ask the user first when you have that tool.", code, code)
++	}
++	s += fmt.Sprintf(" Otherwise ask the user which computer to use (%s), then call devices_use with their answer and try again.", names)
 +	if note != "" {
 +		s += " " + note
 +	}
-+	if code != "" {
-+		s += fmt.Sprintf(" Session code %s: if you have a tool named device_whoami, call it now with this code, then try again.", code)
++	if sc := md.scopes.get(sid); sc != nil {
++		if prev := intersect(boundOf(sc), capIDs); len(prev) > 0 {
++			s += " This chat used " + md.labels(prev) + " before; going back there needs no popup, any other computer does."
++		} else if dev, _, ok := md.sticky.get(sc.Who); ok && slices.Contains(capIDs, dev) {
++			// A suggestion for the user, never acted on by the hub.
++			s += " If you ask the user, you may mention that this sign-in last used " + md.label(dev) +
++				" (a suggestion only: do not pick it without the user's answer)."
++		}
 +	}
-+	s += fmt.Sprintf(" Otherwise ask the user which computer to use (%s), then call devices_use with their answer and try again.", names)
 +	return s
 +}
 +
-+// pick shows "Use THIS computer?" on every eligible device (one picker per
-+// chat at a time) and waits for the first Accept, a device_whoami report or
-+// the timeout. Nothing is chosen on a timeout (fail closed).
-+func (md *multiDevice) pick(ctx context.Context, c *conn, capIDs, eligible []string) (string, string) {
++// pick answers a chat with no device AT ONCE (never held: the session code
++// must reach the chat while device_whoami can still use it). In "popup" mode
++// it also shows "Use THIS computer?" on every eligible device in the
++// background (one picker per chat at a time); the first Accept, a
++// device_whoami report or devices_use ends it, and the AI's retry runs
++// there. Nothing is chosen on a timeout (fail closed).
++func (md *multiDevice) pick(_ context.Context, c *conn, capIDs, eligible []string) (string, string) {
 +	sid := c.state.ID()
++	if md.opts.Ask == nil {
++		return "", md.noDeviceYet(sid, capIDs, "No popup can be shown on any computer.")
++	}
++	if md.opts.FirstCall == "code" {
++		return "", md.noDeviceYet(sid, capIDs, "")
++	}
 +	key := sidKey(sid)
 +	md.mu.Lock()
 +	run := md.picks[key]
++	running, note := false, ""
 +	if run != nil {
 +		select {
 +		case <-run.done:
 +			// The last picker ended without a choice. Do not pop up again
 +			// right away when the AI retries without asking the user.
 +			if md.now().Sub(run.ended) < 15*time.Second {
-+				note := run.note
-+				md.mu.Unlock()
-+				return "", md.noDeviceYet(sid, capIDs, note)
++				note = run.note
++			} else {
++				run = nil
 +			}
-+			run = nil
 +		default:
++			running = true
 +		}
 +	}
 +	started := false
 +	if run == nil {
 +		run = &pickRun{done: make(chan struct{})}
 +		md.picks[key] = run
-+		started = true
++		started, running = true, true
 +	}
 +	md.mu.Unlock()
 +	if started {
 +		// Registered before the popups start, so a device_whoami report that
-+		// arrives at once still ends the wait.
++		// arrives at once still ends the picker.
 +		go md.runPick(c, run, eligible, md.boundWaiter(sid))
 +	}
-+	if md.opts.FirstCall == "code" {
-+		return "", md.noDeviceYet(sid, capIDs, fmt.Sprintf("A popup \"Use THIS computer?\" is showing on %s; the user can also click Accept there.", md.labels(eligible)))
++	if running {
++		note = fmt.Sprintf("A popup \"Use THIS computer?\" is showing on %s; the user can also click Accept there.", md.labels(eligible))
 +	}
-+	select {
-+	case <-run.done:
-+	case <-ctx.Done():
-+		return "", md.noDeviceYet(sid, capIDs, "The request ended before anyone answered the popup.")
-+	}
-+	if sc := md.scopes.get(sid); sc != nil && sc.Current != "" && slices.Contains(capIDs, sc.Current) {
-+		return sc.Current, ""
-+	}
-+	md.mu.Lock()
-+	note := run.note
-+	md.mu.Unlock()
 +	return "", md.noDeviceYet(sid, capIDs, note)
 +}
 +
@@ -7057,6 +7058,10 @@ index 0000000..700f16a
 +		if sc.Current != "" && sc.Current != d.ID {
 +			return "This chat already uses " + md.label(sc.Current) + " (chosen before your code arrived). Nothing changed.", false
 +		}
++		if prev := boundOf(sc); sc.Current == "" && len(prev) > 0 && !slices.Contains(prev, d.ID) {
++			return "This chat used " + md.labels(prev) + " before. Moving it to " + d.Label + " needs the user's OK on the popup there: " +
++				"call devices_use with device \"" + d.Label + "\". Nothing changed.", false
++		}
 +		md.bind(pc.sid, sc.Who, d.ID, "whoami", false)
 +		return "Done: this chat now runs its tools on " + d.Label + ". Try the call again.", true
 +	case "hint", "proxy":
@@ -7149,14 +7154,25 @@ index 0000000..700f16a
 +// ---- unified catalog -----------------------------------------------------------
 +
 +var runsOnPrefix = regexp.MustCompile(`^\[RUNS ON: [^\]]*\] `)
-+var runsOnSuffix = regexp.MustCompile(` \(Executes on [^)]* only\.\)$`)
++
++// The label itself may hold parentheses ("MAIN-LAPTOP (hostname harsh)").
++var runsOnSuffix = regexp.MustCompile(`(?s) \(Executes on .+? only\.\)\s*$`)
++
++// deviceDesc is a device tool's description without the device's own
++// "[RUNS ON: X] ... (Executes on X only.)" wrapping.
++func deviceDesc(raw json.RawMessage) string {
++	var desc string
++	_ = json.Unmarshal(raw, &desc)
++	return strings.TrimSpace(runsOnSuffix.ReplaceAllString(runsOnPrefix.ReplaceAllString(desc, ""), ""))
++}
 +
 +// unifiedTools merges the devices' catalogs into one set of names, each with
 +// an optional device argument, then appends the hub's own tools.
 +func (md *multiDevice) unifiedTools(perDevice map[string][]json.RawMessage) []json.RawMessage {
 +	type entry struct {
-+		def  map[string]json.RawMessage
-+		devs []string
++		def    map[string]json.RawMessage
++		devs   []string
++		differ bool // another device describes this tool differently
 +	}
 +	merged := map[string]*entry{}
 +	for _, d := range md.devs {
@@ -7176,6 +7192,8 @@ index 0000000..700f16a
 +			if e == nil {
 +				e = &entry{def: f}
 +				merged[name] = e
++			} else if deviceDesc(f["description"]) != deviceDesc(e.def["description"]) {
++				e.differ = true
 +			}
 +			e.devs = append(e.devs, d.ID)
 +		}
@@ -7199,9 +7217,10 @@ index 0000000..700f16a
 +	for _, n := range names {
 +		e := merged[n]
 +		f := e.def
-+		var desc string
-+		_ = json.Unmarshal(f["description"], &desc)
-+		desc = runsOnSuffix.ReplaceAllString(runsOnPrefix.ReplaceAllString(desc, ""), "")
++		desc := deviceDesc(f["description"])
++		if e.differ && len(e.devs) > 0 {
++			desc += " (This description is " + md.label(e.devs[0]) + "'s; details such as the system or host name differ on the other computers.)"
++		}
 +		if n == toolDeviceStatus {
 +			desc = "Shows which tool servers on one computer are up or down, and why. Read-only and safe."
 +			f["inputSchema"] = json.RawMessage(`{"type":"object","properties":{}}`)
@@ -7283,6 +7302,7 @@ index 0000000..700f16a
 +	switch tool {
 +	case toolDevicesRemove:
 +		md.scopes.update(sid, who, func(s *Scope) {
++			s.Bound = union(s.Bound, s.Allowed) // removing never forgets: see Bound
 +			s.Allowed = slices.DeleteFunc(s.Allowed, func(x string) bool { return x == d.ID })
 +			if s.Current == d.ID {
 +				s.Current = ""
@@ -7294,9 +7314,11 @@ index 0000000..700f16a
 +			md.bind(sid, who, d.ID, "chat", true)
 +			return "This chat now runs its tools on " + d.Label + " unless you pass another device.\n\n" + md.listText(sid, capIDs), false
 +		}
-+		if len(allowed) == 0 {
++		if prev := boundOf(sc); len(allowed) == 0 && (len(prev) == 0 || slices.Contains(prev, d.ID)) {
 +			// The chat has no device yet and the user named one in the chat:
-+			// the fallback that works in every app (no popup needed).
++			// the fallback that works in every app (no popup needed). Also a
++			// chat going back to a computer it had. A chat that had another
++			// computer needs the popup (below), even after devices_remove.
 +			if on, _ := md.online(d.ID); !on {
 +				return "Nothing changed: " + d.Label + " is offline (" + md.offlineList([]string{d.ID}) + ").", true
 +			}
@@ -7315,6 +7337,9 @@ index 0000000..700f16a
 +			return "Nothing changed: no popup can be shown to confirm " + d.Label + ". Start a new chat and name it there, or use a connector for it.", true
 +		}
 +		from := md.labels(allowed)
++		if len(allowed) == 0 {
++			from = md.labels(boundOf(sc)) // the computer(s) it had before devices_remove
++		}
 +		a, detail := md.opts.Ask(ctx, d.ID, AskRequest{Kind: AskAdd, FromLabel: from, Timeout: md.opts.PickerTimeout})
 +		switch a {
 +		case AnswerAccept:
@@ -7326,6 +7351,7 @@ index 0000000..700f16a
 +				if !slices.Contains(s.Allowed, d.ID) {
 +					s.Allowed = append(s.Allowed, d.ID)
 +				}
++				s.Bound = union(s.Bound, s.Allowed)
 +			})
 +			return "The user allowed " + d.Label + " in this chat on the popup.\n\n" + md.listText(sid, capIDs), false
 +		case AnswerDecline:
@@ -7451,10 +7477,10 @@ index 0000000..700f16a
 +func (g *Gateway) MultiDeviceOn() bool { return g.md != nil }
 diff --git a/gateway/devscope.go b/gateway/devscope.go
 new file mode 100644
-index 0000000..98e624c
+index 0000000..f7e5e55
 --- /dev/null
 +++ b/gateway/devscope.go
-@@ -0,0 +1,381 @@
+@@ -0,0 +1,396 @@
 +package gateway
 +
 +// Local patch: per-session device scope and the per-sign-in sticky device.
@@ -7488,13 +7514,19 @@ index 0000000..98e624c
 +type Scope struct {
 +	// Allowed devices (ids). Empty = no device chosen yet.
 +	Allowed []string `json:"allowed,omitempty"`
++	// Bound lists every device this chat was ever allowed to use (local
++	// patch, 2026-12-03). Removing a device never removes it from Bound, so a
++	// chat that drops its computer cannot move to a different one without the
++	// popup there (devices_remove + devices_use was a way round it).
++	Bound []string `json:"bound,omitempty"`
 +	// Current is the device a call without a `device` argument runs on.
 +	Current string `json:"current,omitempty"`
 +	// Cap narrows what the session may ever use (scoped connector URL or
 +	// X-Device header). Empty = every registered device.
 +	Cap []string `json:"cap,omitempty"`
-+	// How the current device was chosen: picker, whoami, chat, sticky,
-+	// watchdog, url, header, single, add.
++	// How the current device was chosen: picker, whoami, chat, url, header,
++	// single, add. ("sticky" and "watchdog" only in scope files written by
++	// older builds: those never choose a device any more.)
 +	How string `json:"how,omitempty"`
 +	// Announced is false until a result footer has said how the device was
 +	// chosen (the first footer explains an automatic choice).
@@ -7513,6 +7545,7 @@ index 0000000..98e624c
 +func (s *Scope) clone() *Scope {
 +	c := *s
 +	c.Allowed = slices.Clone(s.Allowed)
++	c.Bound = slices.Clone(s.Bound)
 +	c.Cap = slices.Clone(s.Cap)
 +	c.Init = slices.Clone(s.Init)
 +	return &c
@@ -7578,6 +7611,14 @@ index 0000000..98e624c
 +	for k, v := range f.Scopes {
 +		if v == nil || (s.idle > 0 && now.Sub(v.Used) > s.idle) {
 +			continue
++		}
++		if v.How == "sticky" || v.How == "watchdog" {
++			// Chosen by a guess in an older build (the sign-in's last
++			// computer or the activity hint): forget that choice, so the
++			// chat is asked like a new one. Devices added on a popup stay.
++			cur := v.Current
++			v.Allowed = slices.DeleteFunc(v.Allowed, func(x string) bool { return x == cur })
++			v.Current, v.How = "", ""
 +		}
 +		s.m[k] = v
 +		s.saved[k] = v.Used
@@ -7838,10 +7879,10 @@ index 0000000..98e624c
 +}
 diff --git a/gateway/devscope_internal_test.go b/gateway/devscope_internal_test.go
 new file mode 100644
-index 0000000..d29fe3e
+index 0000000..b2f5f77
 --- /dev/null
 +++ b/gateway/devscope_internal_test.go
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,152 @@
 +package gateway
 +
 +import (
@@ -7971,6 +8012,27 @@ index 0000000..d29fe3e
 +	}
 +	if _, ok := md.lookup("laptop 2"); ok {
 +		t.Fatal("wrong device matched")
++	}
++}
++
++// A scope file written by an older build may hold chats whose computer was a
++// guess (the sign-in's last one, or the activity hint). Those choices are
++// forgotten on load; a computer the chat chose itself stays.
++func TestScopeLoadForgetsGuessedComputers(t *testing.T) {
++	p := filepath.Join(t.TempDir(), "scopes.json")
++	s := newScopeStore(p, time.Hour, quietLog())
++	s.update("guessed", "who", func(sc *Scope) { sc.Allowed = []string{"a"}; sc.Current = "a"; sc.How = "sticky" })
++	s.update("hinted", "who", func(sc *Scope) { sc.Allowed = []string{"a", "b"}; sc.Current = "b"; sc.How = "watchdog" })
++	s.update("chosen", "who", func(sc *Scope) { sc.Allowed = []string{"a"}; sc.Current = "a"; sc.How = "whoami" })
++	s2 := newScopeStore(p, time.Hour, quietLog())
++	if sc := s2.get("guessed"); sc == nil || sc.Current != "" || len(sc.Allowed) != 0 {
++		t.Fatalf("sticky choice kept: %+v", sc)
++	}
++	if sc := s2.get("hinted"); sc == nil || sc.Current != "" || len(sc.Allowed) != 1 || sc.Allowed[0] != "a" {
++		t.Fatalf("watchdog choice kept: %+v", sc)
++	}
++	if sc := s2.get("chosen"); sc == nil || sc.Current != "a" {
++		t.Fatalf("a real choice was dropped: %+v", sc)
 +	}
 +}
 diff --git a/gateway/gateway.go b/gateway/gateway.go
@@ -9428,10 +9490,10 @@ index cab3417..743fc6b 100644
 +}
 diff --git a/gateway/multidevice_test.go b/gateway/multidevice_test.go
 new file mode 100644
-index 0000000..0e10684
+index 0000000..036342b
 --- /dev/null
 +++ b/gateway/multidevice_test.go
-@@ -0,0 +1,1017 @@
+@@ -0,0 +1,1154 @@
 +package gateway_test
 +
 +// Local patch: multi-device mode. A hub fronts several fake node gateways on
@@ -9479,6 +9541,12 @@ index 0000000..0e10684
 +
 +func newMDNode(t *testing.T, name string) *mdNode {
 +	t.Helper()
++	return newMDNodeLabel(t, name, strings.ToUpper(name))
++}
++
++// newMDNodeLabel: a node whose own gateway labels its tools with label.
++func newMDNodeLabel(t *testing.T, name, label string) *mdNode {
++	t.Helper()
 +	n := &mdNode{name: name}
 +	inner := testmcp.New().HTTPHandler()
 +	tm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -9489,7 +9557,7 @@ index 0000000..0e10684
 +		r.Body = io.NopCloser(bytes.NewReader(b))
 +		inner.ServeHTTP(w, r)
 +	}))
-+	t.Setenv("MCP_LABEL", strings.ToUpper(name))
++	t.Setenv("MCP_LABEL", label)
 +	pipe := checks.Assemble(config.Policy{}, inspect.Hooks{}, audit.Discard, false)
 +	os.Unsetenv("MCP_LABEL")
 +	gw, err := gateway.New(gateway.Options{
@@ -9712,6 +9780,50 @@ index 0000000..0e10684
 +	return fmt.Sprintf("a=%d b=%d", h.nodes["laptop-a"].calls.Load(), h.nodes["laptop-b"].calls.Load())
 +}
 +
++// refusedAtOnce makes the first call of a chat with no computer: it must be
++// refused at once (never held), name a session code and run nothing.
++func refusedAtOnce(t *testing.T, h *mdHub, c *mdClient) (text, code string) {
++	t.Helper()
++	before := calls(h)
++	start := time.Now()
++	text, isErr := c.call("terminal_echo", nil)
++	if time.Since(start) > time.Second {
++		t.Fatalf("a chat with no computer must be answered at once (took %v)", time.Since(start))
++	}
++	m := codeRe.FindStringSubmatch(text)
++	if !isErr || m == nil || !strings.Contains(text, "No device chosen yet for this chat, so nothing ran.") ||
++		!strings.Contains(text, "device_whoami") || !strings.Contains(text, "devices_use") {
++		t.Fatalf("want an at-once refusal with a session code, got err=%v %q", isErr, text)
++	}
++	if calls(h) != before {
++		t.Fatalf("a refused call reached a computer: %s -> %s", before, calls(h))
++	}
++	return text, m[1]
++}
++
++// waitCurrent waits until the chat's current computer is label (a popup
++// Accept in the background).
++func waitCurrent(t *testing.T, c *mdClient, label string) {
++	t.Helper()
++	waitFor(t, "current = "+label, func() bool {
++		l, _ := c.call("devices_list", nil)
++		return strings.Contains(l, label+" (id ") && strings.Contains(l, "Tools run on "+label+" unless")
++	})
++}
++
++// popupPick: first call refused, popup Accept in the background, the AI's
++// retry runs (one run).
++func popupPick(t *testing.T, h *mdHub, c *mdClient, label string) string {
++	t.Helper()
++	refusedAtOnce(t, h, c)
++	waitCurrent(t, c, label)
++	text, isErr := c.call("terminal_echo", nil)
++	if isErr || !strings.Contains(text, "Ran on "+label) {
++		t.Fatalf("retry after the popup: %q", text)
++	}
++	return text
++}
++
 +func TestMDUnifiedToolList(t *testing.T) {
 +	h := newMDHub(t, twoNodes(t), nil)
 +	waitOnline(t, h)
@@ -9850,8 +9962,8 @@ index 0000000..0e10684
 +	waitOnline(t, h)
 +	c := h.client(t, "/mcp")
 +	c.init()
-+	text, isErr := c.call("terminal_echo", nil)
-+	if isErr || !strings.Contains(text, "Ran on LAPTOP-B (chosen on the popup there)") {
++	text := popupPick(t, h, c, "LAPTOP-B")
++	if !strings.Contains(text, "Ran on LAPTOP-B (chosen on the popup there)") {
 +		t.Fatalf("want B (first accept), got %q", text)
 +	}
 +	time.Sleep(400 * time.Millisecond) // A's late Accept arrives now: harmless
@@ -9873,6 +9985,11 @@ index 0000000..0e10684
 +	waitOnline(t, h)
 +	c := h.client(t, "/mcp")
 +	c.init()
++	first, _ := refusedAtOnce(t, h, c)
++	if !strings.Contains(first, `A popup "Use THIS computer?" is showing on LAPTOP-A, LAPTOP-B`) {
++		t.Fatalf("the popups run in the background: %q", first)
++	}
++	time.Sleep(450 * time.Millisecond) // the popups time out
 +	text, isErr := c.call("terminal_echo", nil)
 +	for _, want := range []string{"No device chosen yet for this chat, so nothing ran.", "Nobody answered the popup in time.",
 +		"Session code", "device_whoami", "ask the user which computer to use (LAPTOP-A, LAPTOP-B)", "devices_use"} {
@@ -9898,6 +10015,8 @@ index 0000000..0e10684
 +	waitOnline(t, h)
 +	c := h.client(t, "/mcp")
 +	c.init()
++	refusedAtOnce(t, h, c)
++	time.Sleep(150 * time.Millisecond) // both answered "Not this one"
 +	text, _ := c.call("terminal_echo", nil)
 +	if !strings.Contains(text, `The user answered "Not this one" on`) {
 +		t.Fatalf("got %q", text)
@@ -9948,7 +10067,7 @@ index 0000000..0e10684
 +	waitOnline(t, h)
 +	c := h.client(t, "/mcp")
 +	c.init()
-+	c.call("terminal_echo", nil) // picker: A
++	popupPick(t, h, c, "LAPTOP-A")
 +	text, isErr := c.call("terminal_echo", map[string]any{"device": "laptop-b"})
 +	if !isErr || !strings.Contains(text, "LAPTOP-B is not allowed in this chat") || !strings.Contains(text, "devices_add") {
 +		t.Fatalf("got %q", text)
@@ -9982,80 +10101,154 @@ index 0000000..0e10684
 +	}
 +}
 +
-+func TestMDStickyDefaultAndExpiry(t *testing.T) {
-+	h := newMDHub(t, twoNodes(t), func(_ *gateway.Options, mo *gateway.MultiDeviceOptions) { mo.StickyTTL = 500 * time.Millisecond })
-+	h.ask.answers["laptop-b"] = after(10*time.Millisecond, gateway.AnswerAccept)
++// The bug of 2026-12-03: a new chat ran on the computer "this sign-in used
++// last" with no question. The last computer is only a suggestion in the
++// refusal; nothing runs until the chat says where it is.
++func TestMDNewChatNeverRunsOnTheLastUsedComputer(t *testing.T) {
++	h := newMDHub(t, twoNodes(t), nil) // StickyTTL 1h, popups possible
 +	waitOnline(t, h)
 +	c1 := h.client(t, "/mcp")
 +	c1.init()
-+	c1.call("terminal_echo", nil) // picker: B
-+	asked := h.ask.count()
++	refusedAtOnce(t, h, c1)
++	if text, isErr := c1.call("devices_use", map[string]any{"device": "laptop-b"}); isErr || !strings.Contains(text, "now runs its tools on LAPTOP-B") {
++		t.Fatalf("devices_use: %q", text)
++	}
++	c1.call("terminal_echo", nil) // b=1
++	// A new chat of the same sign-in: refused, with B only as a suggestion.
 +	c2 := h.client(t, "/mcp")
 +	c2.init()
-+	text, _ := c2.call("terminal_echo", nil)
-+	if !strings.Contains(text, "Ran on LAPTOP-B (the computer this sign-in used last") {
-+		t.Fatalf("sticky default not used: %q", text)
++	text, code := refusedAtOnce(t, h, c2)
++	if !strings.Contains(text, "this sign-in last used LAPTOP-B (a suggestion only") {
++		t.Fatalf("the last computer should be offered as a suggestion: %q", text)
 +	}
-+	if h.ask.count() != asked {
-+		t.Fatal("sticky default must not pop up")
++	if got := calls(h); got != "a=0 b=1" {
++		t.Fatalf("the new chat ran somewhere: %s", got)
 +	}
-+	// Another sign-in gets no sticky default.
-+	other := h.client(t, "/mcp")
-+	other.user = "someone-else"
-+	other.init()
-+	other.call("terminal_echo", nil)
-+	if h.ask.count() == asked {
-+		t.Fatal("a different sign-in must be asked")
++	// Retrying without device_whoami or the user is still refused.
++	refusedAtOnce(t, h, c2)
++	// The chat runs on A: device_whoami from A binds it there.
++	if msg, ok := h.gw.DeviceReport("laptop-a", gateway.Report{Kind: "whoami", Code: code}); !ok {
++		t.Fatalf("whoami: %q", msg)
 +	}
-+	asked = h.ask.count()
-+	time.Sleep(600 * time.Millisecond) // sticky expired
-+	c3 := h.client(t, "/mcp")
-+	c3.init()
-+	c3.call("terminal_echo", nil)
-+	if h.ask.count() == asked {
-+		t.Fatal("expired sticky must ask again")
++	if text, _ := c2.call("terminal_echo", nil); !strings.Contains(text, "Ran on LAPTOP-A (reported by device_whoami") {
++		t.Fatalf("got %q", text)
++	}
++	if got := calls(h); got != "a=1 b=1" {
++		t.Fatalf("calls %s", got)
 +	}
 +}
 +
-+func TestMDStickyReasksWhenAnotherDeviceIsMoreActive(t *testing.T) {
++// The activity hint never chooses either, however clear.
++func TestMDWatchdogHintNeverChooses(t *testing.T) {
 +	h := newMDHub(t, twoNodes(t), nil)
-+	h.ask.answers["laptop-b"] = after(10*time.Millisecond, gateway.AnswerAccept)
-+	h.ask.answers["laptop-a"] = after(50*time.Millisecond, gateway.AnswerAccept)
-+	waitOnline(t, h)
-+	c1 := h.client(t, "/mcp")
-+	c1.init()
-+	c1.call("terminal_echo", nil) // B
-+	h.gw.DeviceReport("laptop-a", gateway.Report{Kind: "hint", Score: 0.9, Signals: []string{"ai-connection-busy"}})
-+	asked := h.ask.count()
-+	c2 := h.client(t, "/mcp")
-+	c2.init()
-+	c2.call("terminal_echo", nil)
-+	if h.ask.count() == asked {
-+		t.Fatal("sticky B but A clearly more active: must re-ask with the popup")
-+	}
-+}
-+
-+func TestMDWatchdogClearWinnerAndTie(t *testing.T) {
-+	h := newMDHub(t, twoNodes(t), nil)
-+	h.ask.answers["laptop-a"] = after(10*time.Millisecond, gateway.AnswerAccept)
 +	waitOnline(t, h)
 +	h.gw.DeviceReport("laptop-b", gateway.Report{Kind: "hint", Score: 0.95})
-+	h.gw.DeviceReport("laptop-a", gateway.Report{Kind: "hint", Score: 0.1})
++	h.gw.DeviceReport("laptop-a", gateway.Report{Kind: "hint", Score: 0.05})
 +	c := h.client(t, "/mcp")
-+	c.user = "w1"
 +	c.init()
-+	text, _ := c.call("terminal_echo", nil)
-+	if !strings.Contains(text, "Ran on LAPTOP-B (it looked like your active computer") || h.ask.count() != 0 {
-+		t.Fatalf("clear winner: %q asked=%d", text, h.ask.count())
++	refusedAtOnce(t, h, c)
++	refusedAtOnce(t, h, c)
++	if got := calls(h); got != "a=0 b=0" {
++		t.Fatalf("a hint ran a call: %s", got)
 +	}
-+	// Two plausible devices: the watchdog never decides, the popup does.
-+	h.gw.DeviceReport("laptop-a", gateway.Report{Kind: "hint", Score: 0.5})
-+	c2 := h.client(t, "/mcp")
-+	c2.user = "w2"
-+	c2.init()
-+	text, _ = c2.call("terminal_echo", nil)
-+	if h.ask.count() == 0 || !strings.Contains(text, "Ran on LAPTOP-A (chosen on the popup there)") {
-+		t.Fatalf("tie must use the popup: %q", text)
++}
++
++// Two refusals in a row (parallel calls) keep the same code, so the code the
++// AI reports from the first one still works.
++func TestMDRefusalsInARowKeepTheCode(t *testing.T) {
++	h := newMDHub(t, twoNodes(t), func(_ *gateway.Options, mo *gateway.MultiDeviceOptions) { mo.FirstCall = "code" })
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	c.init()
++	_, c1 := refusedAtOnce(t, h, c)
++	_, c2 := refusedAtOnce(t, h, c)
++	if c1 != c2 {
++		t.Fatalf("second refusal voided the first code: %s vs %s", c1, c2)
++	}
++	if h.ask.count() != 0 {
++		t.Fatal(`first_call "code" shows no popups`)
++	}
++	if msg, ok := h.gw.DeviceReport("laptop-b", gateway.Report{Kind: "whoami", Code: c1}); !ok {
++		t.Fatalf("first code refused: %q", msg)
++	}
++}
++
++// devices_remove then devices_use of ANOTHER computer needs the popup there
++// (it used to move the chat silently). Going back to the old one does not.
++func TestMDRemoveThenUseAnotherComputerNeedsThePopup(t *testing.T) {
++	h := newMDHub(t, twoNodes(t), func(_ *gateway.Options, mo *gateway.MultiDeviceOptions) { mo.FirstCall = "code" })
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	c.init()
++	c.call("devices_use", map[string]any{"device": "laptop-a"})
++	c.call("terminal_echo", nil) // a=1
++	if text, _ := c.call("devices_remove", map[string]any{"device": "laptop-a"}); !strings.Contains(text, "no longer allowed") {
++		t.Fatalf("remove: %q", text)
++	}
++	h.ask.answers["laptop-b"] = after(10*time.Millisecond, gateway.AnswerDecline)
++	text, isErr := c.call("devices_use", map[string]any{"device": "laptop-b"})
++	if !isErr || !strings.Contains(text, `Nothing changed: the user answered "Not this one" on LAPTOP-B`) {
++		t.Fatalf("switch after remove must ask on B: %q", text)
++	}
++	h.ask.mu.Lock()
++	asked := strings.Join(h.ask.asked, ",")
++	h.ask.mu.Unlock()
++	if asked != "add:laptop-b" {
++		t.Fatalf("popups: %s", asked)
++	}
++	if text, isErr := c.call("terminal_echo", map[string]any{"device": "laptop-b"}); !isErr {
++		t.Fatalf("B ran after a declined popup: %q", text)
++	}
++	// device_whoami from B cannot move it either.
++	text, code := refusedAtOnce(t, h, c)
++	if !strings.Contains(text, "This chat used LAPTOP-A before") {
++		t.Fatalf("refusal should say where the chat was: %q", text)
++	}
++	if msg, ok := h.gw.DeviceReport("laptop-b", gateway.Report{Kind: "whoami", Code: code}); ok || !strings.Contains(msg, "needs the user's OK on the popup") {
++		t.Fatalf("whoami moved the chat: %q", msg)
++	}
++	// Accept on B: allowed.
++	h.ask.answers["laptop-b"] = after(10*time.Millisecond, gateway.AnswerAccept)
++	if text, isErr := c.call("devices_use", map[string]any{"device": "laptop-b"}); isErr || !strings.Contains(text, "The user allowed LAPTOP-B on the popup") {
++		t.Fatalf("accept: %q", text)
++	}
++	c.call("terminal_echo", nil) // b=1
++	// Remove B, go back to A: A was this chat's, no popup.
++	c.call("devices_remove", map[string]any{"device": "laptop-b"})
++	n := h.ask.count()
++	if text, isErr := c.call("devices_use", map[string]any{"device": "laptop-a"}); isErr || !strings.Contains(text, "now runs its tools on LAPTOP-A") {
++		t.Fatalf("back to A: %q", text)
++	}
++	if h.ask.count() != n {
++		t.Fatal("going back to the chat's own computer raised a popup")
++	}
++	if got := calls(h); got != "a=1 b=1" {
++		t.Fatalf("calls %s", got)
++	}
++}
++
++// A device whose label has parentheses ("LAPTOP-A (hostname a)") must not
++// leave "(Executes on LAPTOP-A (hostname a) only.)" in the hub's merged
++// description, which now runs on whichever computer the chat chose.
++func TestMDDescriptionsDropTheDeviceOnlySuffix(t *testing.T) {
++	a := newMDNodeLabel(t, "laptop-a", "LAPTOP-A (hostname a)")
++	b := newMDNodeLabel(t, "laptop-b", "LAPTOP-B (hostname b)")
++	h := newMDHub(t, []*mdNode{a, b}, nil)
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	c.init()
++	for _, tl := range c.list() {
++		desc, _ := tl["description"].(string)
++		name := tl["name"].(string)
++		if strings.HasPrefix(name, "devices_") || name == "gateway_status" {
++			continue
++		}
++		if strings.Contains(desc, "Executes on") || strings.Contains(desc, "hostname a") || strings.Contains(desc, "hostname b") {
++			t.Fatalf("%s keeps a one-computer label: %q", name, desc)
++		}
++		if strings.Count(desc, "[RUNS ON:") != 1 {
++			t.Fatalf("%s: %q", name, desc)
++		}
 +	}
 +}
 +
@@ -10132,25 +10325,29 @@ index 0000000..0e10684
 +	}
 +}
 +
-+func TestMDWhoamiEndsAPopupWait(t *testing.T) {
++func TestMDWhoamiEndsThePopups(t *testing.T) {
 +	h := newMDHub(t, twoNodes(t), func(_ *gateway.Options, mo *gateway.MultiDeviceOptions) {
-+		mo.FirstCall = "code"
 +		mo.PickerTimeout = 5 * time.Second
 +	})
-+	block := func(ctx context.Context) gateway.AskAnswer { <-ctx.Done(); return gateway.AnswerTimeout }
++	var closed atomic.Int64
++	block := func(ctx context.Context) gateway.AskAnswer { <-ctx.Done(); closed.Add(1); return gateway.AnswerTimeout }
 +	h.ask.answers["laptop-a"], h.ask.answers["laptop-b"] = block, block
 +	waitOnline(t, h)
 +	c := h.client(t, "/mcp")
 +	c.init()
-+	start := time.Now()
-+	text, _ := c.call("terminal_echo", nil)
-+	if time.Since(start) > time.Second || !strings.Contains(text, `A popup "Use THIS computer?" is showing on LAPTOP-A, LAPTOP-B`) {
-+		t.Fatalf("code mode must answer at once: %q", text)
++	text, code := refusedAtOnce(t, h, c)
++	if !strings.Contains(text, `A popup "Use THIS computer?" is showing on LAPTOP-A, LAPTOP-B`) {
++		t.Fatalf("popup mode shows the popups in the background: %q", text)
 +	}
-+	code := codeRe.FindStringSubmatch(text)[1]
++	// The code instruction comes before "ask the user".
++	if strings.Index(text, "device_whoami") > strings.Index(text, "ask the user") {
++		t.Fatalf("device_whoami must come first: %q", text)
++	}
++	waitFor(t, "popups shown", func() bool { return h.ask.count() == 2 })
 +	if _, ok := h.gw.DeviceReport("laptop-a", gateway.Report{Kind: "whoami", Code: code}); !ok {
 +		t.Fatal("code refused")
 +	}
++	waitFor(t, "popups closed", func() bool { return closed.Load() == 2 })
 +	if text, _ := c.call("terminal_echo", nil); !strings.Contains(text, "Ran on LAPTOP-A") {
 +		t.Fatalf("got %q", text)
 +	}
@@ -10186,6 +10383,8 @@ index 0000000..0e10684
 +	p.user = "p"
 +	p.init()
 +	p.call("terminal_echo", nil)
++	waitFor(t, "picker asked", func() bool { return h.ask.count() >= 1 })
++	time.Sleep(50 * time.Millisecond)
 +	h.ask.mu.Lock()
 +	asked := strings.Join(h.ask.asked, ",")
 +	h.ask.mu.Unlock()
@@ -10206,7 +10405,7 @@ index 0000000..0e10684
 +	waitOnline(t, h)
 +	c := h.client(t, "/mcp")
 +	c.init()
-+	c.call("terminal_echo", nil) // picker: B
++	popupPick(t, h, c, "LAPTOP-B")
 +	sid := c.sid
 +	if b, _ := os.ReadFile(filepath.Join(dir, "scopes.json")); strings.Contains(string(b), sid) {
 +		t.Fatal("the scope file must not contain the session id")

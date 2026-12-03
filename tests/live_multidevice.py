@@ -80,7 +80,7 @@ class Instance:
         be = {"command": [sys.executable, "-I", WHERE], "env": {"WHO": name}}
         backends = {"probe": be, "probe2": dict(be)}   # two backends: tool names like probe_where everywhere
         json.dump({"name": name, "public_url": "", "role": role, "backends": backends, "clients": [],
-                   "multidevice": {"picker_seconds": 6, "sticky_hours": 0}},
+                   "multidevice": {"picker_seconds": 6, "sticky_hours": 4}},
                   open(os.path.join(self.home, "settings.json"), "w"))
         self.env = dict(os.environ, MCPGW_HOME=self.home, MCPGW_PORT=str(port), MCPGW_NO_NOTIFY="1",
                         MCPGW_TAILNET_URL=self.url,
@@ -221,8 +221,15 @@ p = Client(hub.url, HT)
 p.initialize()
 t0 = time.time()
 _, r = p.call("probe_where")
-check("picker: laptop-2's Accept wins, the call runs there", "I am laptop-2" in r["text"] and "chosen on the popup there" in r["text"], r)
-check("picker answered within seconds", time.time() - t0 < 6, time.time() - t0)
+check("a new chat is refused at once with a session code (never held, nothing ran)",
+      r["isError"] and "Session code" in r["text"] and "I am" not in r["text"] and time.time() - t0 < 3, (r, time.time() - t0))
+for _ in range(40):              # the popups run in the background; the person clicks on laptop-2
+    _, r = p.call("probe_where")
+    if "I am" in r.get("text", "") or "Not this one" in r.get("text", ""):
+        break
+    time.sleep(0.25)
+check("picker: laptop-2's Accept wins, the retry runs there", "I am laptop-2" in r["text"] and "chosen on the popup there" in r["text"], r)
+check("picker answered within seconds", time.time() - t0 < 8, time.time() - t0)
 pick_items = [it for it in n2.items if it.get("tool") == "device-pick"]
 check("the popup item names the computer (device field)", pick_items and pick_items[0].get("device", "").startswith("LAPTOP-2"), n2.items)
 check("laptop-1 got the same question (and said Not this one)", any(it.get("tool") == "device-pick" for it in n1.items), n1.items)
@@ -242,7 +249,9 @@ t0 = time.time()
 _, r = w.call("probe_where")
 m = re.search(r"Session code ([0-9]{6})", r["text"])
 check("no answer: nothing ran, session code + ask-the-user text", r["isError"] and m and "ask the user" in r["text"] and "I am" not in r["text"], r)
-check("popup wait ends after picker_seconds", 5 < time.time() - t0 < 15, time.time() - t0)
+check("the session code comes at once (the call is not held for the popups)", time.time() - t0 < 3, time.time() - t0)
+check("same sign-in used laptop-2 last: only a suggestion, never run there",
+      "last used LAPTOP-2 (a suggestion only" in r["text"] and "I am laptop-2" not in r["text"], r["text"])
 msgs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "x", "version": "1"}}},
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
@@ -257,6 +266,19 @@ out = n2.cli("whoami-server", stdin="\n".join(json.dumps(x) for x in msgs) + "\n
 lines = [json.loads(l) for l in out.stdout.splitlines() if l.strip()]
 check("the same code again is refused (single use)", lines and lines[-1]["result"]["isError"] and "not valid" in lines[-1]["result"]["content"][0]["text"], out.stdout)
 check("the code is not in any log", m and not any(m.group(1) in open(i.home + "/gw.log").read() for i in (hub, n1, n2)))
+
+# ---- devices_remove then devices_use of another computer needs the popup there
+n2.policy = lambda it: "reject" if it.get("tool") == "device-add" else None
+_, r = w.call("devices_remove", {"device": "laptop-1"})
+check("devices_remove laptop-1", "no longer allowed" in r["text"], r)
+_, r = w.call("devices_use", {"device": "laptop-2"})
+check("then devices_use laptop-2 asks on laptop-2 (declined: nothing changed)",
+      r["isError"] and "Not this one" in r["text"] and any(it.get("tool") == "device-add" for it in n2.items), (r, n2.items[-3:]))
+_, r = w.call("probe_where")
+check("the chat did not move to laptop-2", "I am laptop-2" not in r.get("text", ""), r)
+n2.policy = lambda it: None
+_, r = w.call("devices_use", {"device": "laptop-1"})
+check("going back to laptop-1 (its own computer) needs no popup", not r["isError"] and "LAPTOP-1" in r["text"], r)
 
 # ---- devwatch: only score + signal names leave the computer, and the hub takes them
 r = n2.cli("devwatch", "once")

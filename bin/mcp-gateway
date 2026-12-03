@@ -215,8 +215,10 @@ def render(quiet=False):
         env["MCP_INSTRUCTIONS"] = (
             f"This is a hub ({name.upper()}) that fronts several computers: {', '.join(md_labels(s))}. "
             "Every tool has ONE name and an optional `device` argument. A chat uses one computer unless the user "
-            "asks for another: never guess the computer. If a tool result says no computer is chosen yet, ask the "
-            "user which one (or call device_whoami if you have it). Every result ends with \"Ran on <computer>\". "
+            "asks for another: never guess the computer. If a tool result says no device is chosen yet and gives a "
+            "session code, call device_whoami with that code if you have that tool (search your tools for it), then "
+            "repeat the call; only if you do not have it, ask the user which computer. "
+            "Every result ends with \"Ran on <computer>\". "
             "Call devices_list to see the computers and which one this chat uses.")
     elif s.get("devices"):
         env["MCP_INSTRUCTIONS"] = (
@@ -293,13 +295,15 @@ MD_DEFAULTS = {
     "enabled": "auto",        # "auto" = on when 2+ devices are paired to this hub; true / false to force
     "footer": True,           # "Ran on <computer>. Allowed in this chat: ..." under every result
     "picker_seconds": 60,     # how long the "Use THIS computer?" popups wait (no answer = nothing runs)
-    "first_call": "popup",    # "popup": hold the first call while the popups are open; "code": answer at once
+    "first_call": "popup",    # a chat with no computer is always answered at once with a session code; "popup" also
+                              # shows "Use THIS computer?" on every online computer meanwhile, "code" shows none
     "code_seconds": 60,       # lifetime of a device_whoami session code
-    "sticky_hours": 4,        # suggest the last computer of the same sign-in for this long (0 = off)
+    "sticky_hours": 4,        # name the last computer of the same sign-in as a suggestion in the refusal (0 = off);
+                              # never used to choose it
     "scope_idle_hours": 12,   # forget a chat's computer after this long without use
-    "watchdog": True,         # use the activity hints of `mcp-gateway devwatch` (a hint only)
-    "hint_high": 0.7,         # a clear winner needs at least this score ...
-    "hint_low": 0.3,          # ... while every other computer stays below this one
+    "watchdog": True,         # collect the activity hints of `mcp-gateway devwatch` (shown in gateway_status; never chooses)
+    "hint_high": 0.7,         # activity-hint thresholds, kept for old configs: hints never choose a computer
+    "hint_low": 0.3,
     "resume": True,           # a chat keeps its computer across a hub restart
     "hub_label": "",          # display name of the hub itself as a computer (default: its name)
 }
@@ -1505,7 +1509,12 @@ def cmd_role(a):
 
 
 def cmd_pair(a):
-    """Hub: print a one-time code (8 chars, 10 minutes, single use) and wait for the device to join."""
+    """Hub: print a one-time code (8 chars, 10 minutes, single use) and wait for the device to join.
+
+    Usage: mcp-gateway pair [--yes] [--no-qr]
+      --yes    make this computer a hub first without asking, if it is not one yet
+      --no-qr  do not print the QR code of the join link
+    On the device: mcp-gateway join <hub URL> <CODE>  (or ./install.sh --role node --hub <URL> --code <CODE>)"""
     import glob, hashlib
     s = load()
     if not has_role(s, "hub"):
@@ -2537,6 +2546,14 @@ def main():
     if not a or a[0] in ("-h", "--help", "help"):
         print(__doc__); return
     c, rest = a[0], a[1:]
+    if any(x in ("-h", "--help") for x in rest):
+        # Help never runs the command (`pair --help` used to create a real pairing code).
+        fn = {"pair": cmd_pair, "join": cmd_join, "devices": cmd_devices, "role": cmd_role, "desktop": cmd_desktop,
+              "connect": cmd_connect, "doctor": cmd_doctor, "debug": cmd_debug, "devwatch": cmd_devwatch,
+              "approver": cmd_approver, "uninstall": cmd_uninstall, "whoami-config": cmd_whoami_config}.get(c)
+        doc = (fn.__doc__ or "").strip() if fn else ""
+        print(f"mcp-gateway {c}: {doc}" if doc else f"mcp-gateway {c}: no help for this command; see: mcp-gateway help")
+        return
     table = {"name": cmd_name, "url": cmd_url, "backend": cmd_backend, "client": cmd_client, "trust": cmd_trust,
              "connect": cmd_connect, "info": cmd_connect, "status": cmd_status, "extension": lambda r: make_ext(r), "desktop": cmd_desktop, "funnel": cmd_funnel, "uninstall": cmd_uninstall, "remove": cmd_uninstall,
              "doctor": cmd_doctor, "pair": cmd_pair, "join": cmd_join, "devices": cmd_devices, "role": cmd_role,

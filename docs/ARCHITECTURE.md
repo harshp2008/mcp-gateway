@@ -82,7 +82,7 @@ Off unless 2+ devices are paired to a hub (`multidevice.enabled` overrides). Off
  hub mcpproxyd  /mcp  /mcp/d/<id>  /mcp/all          mcp-gateway whoami-server (device_whoami)
    │ session gate (popup) ── first, always                        │ POST /device/report {kind:whoami, code}
    │ device scope per Mcp-Session-Id ◄────────────────────────────┘ (tailnet, Laptop 2's own pairing token)
-   │   ├ URL / X-Device  ├ sticky (per sign-in, 4 h)  ├ watchdog clear winner
+   │   ├ URL / X-Device  ├ else: refused at once + session code (sticky = suggestion only; watchdog never chooses)
    │   └ picker: POST /device/ask ──► each online device's /device/ask ──► its approver popup
    │                                   "Use THIS computer?"  (first Accept wins, others close)
    ▼                                              ▲

@@ -226,6 +226,27 @@ class CLI(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertIn('"detail":"on"', r.stdout)
 
+    def test_pair_help_shows_help_and_creates_no_code(self):
+        # `mcp-gateway pair --help` used to ignore --help and create a real pairing code.
+        with Sandbox() as sb:
+            sb.settings(HUB2)
+            for flag in ("--help", "-h"):
+                r = sb.cli("pair", flag)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("Usage: mcp-gateway pair", r.stdout)
+                self.assertNotIn("mcp-gateway join https://", r.stdout)
+            codes = os.path.join(sb.home, "pairing", "codes")
+            self.assertEqual(os.listdir(codes) if os.path.isdir(codes) else [], [])
+
+    def test_hub_instructions_put_device_whoami_before_asking(self):
+        with Sandbox() as sb:
+            sb.settings(HUB2)
+            sb.cli("render")
+            env = open(os.path.join(sb.home, "gateway.env")).read()
+            line = [l for l in env.splitlines() if l.startswith("MCP_INSTRUCTIONS=")][0]
+            self.assertIn("call device_whoami with that code", line)
+            self.assertLess(line.index("device_whoami"), line.index("ask the user which computer"))
+
     def test_bad_settings_values_fall_back_to_defaults(self):
         with Sandbox() as sb:
             sb.settings(dict(HUB2, multidevice={"footer": "yes", "picker_seconds": "x", "enabled": "maybe", "sticky_hours": 0,
