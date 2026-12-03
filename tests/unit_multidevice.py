@@ -245,7 +245,72 @@ class CLI(unittest.TestCase):
             env = open(os.path.join(sb.home, "gateway.env")).read()
             line = [l for l in env.splitlines() if l.startswith("MCP_INSTRUCTIONS=")][0]
             self.assertIn("call device_whoami with that code", line)
-            self.assertLess(line.index("device_whoami"), line.index("ask the user which computer"))
+            self.assertLess(line.index("device_whoami"), line.index("ask the user"))
+            self.assertIn("Every result starts with", line)
+
+    def test_hub_website_default_and_mode_render(self):
+        """Default computer + mode reach config.yaml; the website is on only for a hub with a tailnet URL."""
+        with Sandbox() as sb:
+            sb.settings(HUB2)
+            sb.cli("render")
+            cfg = open(os.path.join(sb.home, "config.yaml")).read()
+            self.assertIn("  mode: relaxed", cfg)                 # the default mode
+            self.assertNotIn("default_device:", cfg)              # no default unless chosen
+            self.assertNotIn("\nweb:", cfg)                       # no tailnet URL yet: no website
+            sb.settings(dict(HUB2, tailnet_url="https://home.example.ts.net:8766",
+                             multidevice={"default_device": "Laptop 1", "mode": "bogus"},
+                             web_allowed_logins=["me@example.com", 3], repo_branch="hub-x"))
+            sb.cli("render")
+            cfg = open(os.path.join(sb.home, "config.yaml")).read()
+            self.assertIn('  default_device: "laptop-1"', cfg)    # display name resolved to the id
+            self.assertIn("  mode: strict", cfg)                  # unknown mode = the safe one
+            self.assertIn('\nweb:\n  origin: "https://home.example.ts.net:8766"', cfg)
+            self.assertIn('  connector_url: "https://home.example.ts.net/mcp"', cfg)
+            self.assertIn('    - "me@example.com"', cfg)
+            self.assertNotIn("- 3", cfg)
+            self.assertIn('  repo_branch: "hub-x"', cfg)
+            sb.settings(dict(HUB2, tailnet_url="https://home.example.ts.net:8766", web=False))
+            sb.cli("render")
+            self.assertNotIn("\nweb:", open(os.path.join(sb.home, "config.yaml")).read())
+            sb.settings(dict(HUB2, role="node", tailnet_url="https://home.example.ts.net:8766"))
+            sb.cli("render")
+            self.assertNotIn("\nweb:", open(os.path.join(sb.home, "config.yaml")).read())
+
+    def test_hub_serves_the_website_on_the_tailnet_only(self):
+        src = open(CLI_PATH).read()   # read the constants: importing the CLI would touch its home folder
+        ns = {}
+        for name in ("FUNNEL_PATHS", "TAILNET_PATHS", "HUB_TAILNET_PATHS"):
+            line = [l for l in src.splitlines() if l.startswith(name + " = ")][0]
+            ns[name] = eval(line.split("=", 1)[1].split("#")[0].strip())
+        self.assertIn("/hub", ns["HUB_TAILNET_PATHS"])
+        for p in ("/hub", "/approvals", "/join", "/pair", "/device"):
+            self.assertNotIn(p, ns["FUNNEL_PATHS"])
+
+    def test_devices_default_and_mode(self):
+        with Sandbox() as sb:
+            sb.settings(dict(HUB2, tailnet_url="https://home.example.ts.net:8766"))
+            r = sb.cli("devices", "default", "Laptop 1")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            prefs = json.load(open(os.path.join(sb.home, "hub-prefs.json")))
+            self.assertEqual((prefs["default_device"], prefs["mode"], prefs["updated_by"]), ("laptop-1", "relaxed", "cli"))
+            self.assertEqual(oct(os.stat(os.path.join(sb.home, "hub-prefs.json")).st_mode & 0o777), "0o600")
+            self.assertIn('default_device: "laptop-1"', open(os.path.join(sb.home, "config.yaml")).read())
+            self.assertEqual(sb.cli("devices", "mode", "strict").returncode, 0)
+            out = sb.cli("devices", "list").stdout
+            self.assertIn("default computer: Laptop 1", out)
+            self.assertIn("mode: strict", out)
+            self.assertIn("website (tailnet only): https://home.example.ts.net:8766/hub/", out)
+            self.assertNotEqual(sb.cli("devices", "default", "nope").returncode, 0)
+            self.assertNotEqual(sb.cli("devices", "mode", "loose").returncode, 0)
+            # The website's later choice wins over settings.json (same rule as the daemon).
+            json.dump({"default_device": "laptop-2", "mode": "relaxed", "updated_by": "owner@example.com"},
+                      open(os.path.join(sb.home, "hub-prefs.json"), "w"))
+            out = sb.cli("devices", "list").stdout
+            self.assertIn("default computer: LAPTOP-2", out)
+            self.assertIn("mode: relaxed", out)
+            self.assertEqual(sb.cli("devices", "default", "none").returncode, 0)
+            self.assertEqual(json.load(open(os.path.join(sb.home, "hub-prefs.json")))["default_device"], "")
+            self.assertIn("default computer: (none", sb.cli("devices", "list").stdout)
 
     def test_bad_settings_values_fall_back_to_defaults(self):
         with Sandbox() as sb:

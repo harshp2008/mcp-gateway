@@ -80,7 +80,8 @@ class Instance:
         be = {"command": [sys.executable, "-I", WHERE], "env": {"WHO": name}}
         backends = {"probe": be, "probe2": dict(be)}   # two backends: tool names like probe_where everywhere
         json.dump({"name": name, "public_url": "", "role": role, "backends": backends, "clients": [],
-                   "multidevice": {"picker_seconds": 6, "sticky_hours": 4}},
+                   # strict mode, popups at once: this file covers the popup flow (relaxed: live_relaxed checks)
+                   "multidevice": {"picker_seconds": 6, "sticky_hours": 4, "mode": "strict", "popup_delay_seconds": 0}},
                   open(os.path.join(self.home, "settings.json"), "w"))
         self.env = dict(os.environ, MCPGW_HOME=self.home, MCPGW_PORT=str(port), MCPGW_NO_NOTIFY="1",
                         MCPGW_TAILNET_URL=self.url,

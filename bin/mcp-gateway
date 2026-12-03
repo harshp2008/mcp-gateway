@@ -215,10 +215,13 @@ def render(quiet=False):
         env["MCP_INSTRUCTIONS"] = (
             f"This is a hub ({name.upper()}) that fronts several computers: {', '.join(md_labels(s))}. "
             "Every tool has ONE name and an optional `device` argument. A chat uses one computer unless the user "
-            "asks for another: never guess the computer. If a tool result says no device is chosen yet and gives a "
+            "names another: never guess the computer. If a tool result says no computer is chosen yet and gives a "
             "session code, call device_whoami with that code if you have that tool (search your tools for it), then "
-            "repeat the call; only if you do not have it, ask the user which computer. "
-            "Every result ends with \"Ran on <computer>\". "
+            "repeat the call; if you do not have it, do what that result says (repeat the call to use the user's "
+            "default computer, or ask the user if there is none). "
+            "Every result starts with \"Ran on <computer>\"; tell the user which computer it ran on. "
+            "devices_probe asks every computer one read-only question (does a path exist, list a folder, first lines "
+            "of a file, hostname) in one call. "
             "Call devices_list to see the computers and which one this chat uses.")
     elif s.get("devices"):
         env["MCP_INSTRUCTIONS"] = (
@@ -279,6 +282,7 @@ def render(quiet=False):
               "  access_token_ttl: 12h"]
         y += auth_extra_yaml(s)
     y += multidevice_yaml(s, name)
+    y += web_yaml(s)
     y += ["", "trace:", f"  dir: {HOME}/debug"]
     if has_role(s, "hub"):
         y += ["", "pairing:", f"  codes_dir: {PAIR_CODES}", f"  results_dir: {PAIR_RESULTS}",
@@ -306,7 +310,16 @@ MD_DEFAULTS = {
     "hint_low": 0.3,
     "resume": True,           # a chat keeps its computer across a hub restart
     "hub_label": "",          # display name of the hub itself as a computer (default: its name)
+    "default_device": "",     # the computer a chat runs on when it does not report its own (device_whoami);
+                              # a choice, never "last used". "" = none (the chat is asked). The website can change it.
+    "mode": "relaxed",        # "relaxed": a chat moves between ENROLLED computers with no popup; "strict": a popup
+                              # for every new computer in a chat. Either way only `pair` / the website enrols one.
+    "popup_delay_seconds": 20,  # strict mode: how long a new chat may take to report its computer (device_whoami)
+                              # before the "Use THIS computer?" popups show (0 = at once)
 }
+MD_MODES = ("relaxed", "strict")
+REPO_URL = "https://github.com/harshp2008/mcp-gateway"   # what a fresh computer clones (the website's Add-a-device page)
+HUB_PREFS = f"{HOME}/hub-prefs.json"   # what the website (or `devices default/mode`) chose; wins over settings.json
 
 
 def md_settings(s):
@@ -360,7 +373,35 @@ def multidevice_yaml(s, name):
           f"  watchdog: {'true' if m['watchdog'] else 'false'}",
           f"  resume: {'true' if m['resume'] else 'false'}",
           f"  hint_high: {min(1.0, max(0.05, float(m['hint_high'])))}",
-          f"  hint_low: {min(1.0, max(0.01, float(m['hint_low'])))}"]
+          f"  hint_low: {min(1.0, max(0.01, float(m['hint_low'])))}",
+          f"  mode: {m['mode'] if m['mode'] in MD_MODES else 'strict'}",
+          f"  prefs_file: {HUB_PREFS}",
+          f"  popup_delay: {int(min(120, max(0, m['popup_delay_seconds'])) * 1000) or 1}ms"]
+    d = find_device(s, m["default_device"]) if m["default_device"] else None
+    if d:
+        y.append(f"  default_device: {q(d)}")
+    return y
+
+
+def web_yaml(s):
+    """The hub's website (/hub on the tailnet-only port). On for a hub with a tailnet URL; "web": false turns it off.
+    settings.json "web_allowed_logins": ["me@example.com"] limits it to those Tailscale logins (default: anyone
+    signed in to this tailnet; tagged machines never have a login and are always refused). "repo_branch": "x" makes
+    the Add-a-device page clone that branch (default: the repository's default branch)."""
+    origin = (s.get("tailnet_url") or "").rstrip("/")
+    if not has_role(s, "hub") or s.get("web") is False or not origin.startswith("https://"):
+        return []
+    q = json.dumps
+    y = ["", "web:", f"  origin: {q(origin)}", f"  repo_url: {q(s.get('repo_url') or REPO_URL)}", "  restart_on_join: true"]
+    br = s.get("repo_branch")
+    if isinstance(br, str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._/-]{0,99}", br):   # the branch a fresh computer clones
+        y.append(f"  repo_branch: {q(br)}")
+    if s.get("public_url"):
+        y.append(f"  connector_url: {q(s['public_url'].rstrip('/') + '/mcp')}")
+    logins = [x for x in (s.get("web_allowed_logins") or []) if isinstance(x, str) and x.strip()]
+    if logins:
+        y.append("  allowed_logins:")
+        y += [f"    - {q(x.strip())}" for x in logins]
     return y
 
 
@@ -1055,7 +1096,9 @@ TAILNET_PORT = 8766        # tailnet-only (never public): hub <-> node traffic a
 TAILNET_PATHS = ["/mcp", "/healthz", "/join", "/pair", "/device"]   # /device: popups + reports (multi-device)
 # A hub also serves its approvals API on the tailnet, so a headless hub can be approved from the owner's PC
 # (`mcp-gateway approver export` on the hub, `mcp-gateway approver remote add` on the PC). Bearer token only.
-HUB_TAILNET_PATHS = ["/approvals"]
+# /hub is the hub's own website (home, add a device, connect apps, approvals, chats, settings): tailnet only too,
+# and the daemon itself refuses any request without a Tailscale identity or from another origin.
+HUB_TAILNET_PATHS = ["/approvals", "/hub"]
 
 
 def tailnet_dns():
@@ -1684,6 +1727,41 @@ def find_device(s, name):
     return None
 
 
+def md_prefs(s):
+    """(default device id or "", mode) in effect: the website's choice (hub-prefs.json) wins over settings.json,
+    the same rule as the daemon (gateway/devprefs.go)."""
+    m = md_settings(s)
+    d = find_device(s, m["default_device"]) if m["default_device"] else None
+    mode = m["mode"] if m["mode"] in MD_MODES else "strict"
+    try:
+        f = json.load(open(HUB_PREFS))
+    except FileNotFoundError:
+        return d or "", mode
+    except (OSError, ValueError):
+        return d or "", mode   # the daemon moves a damaged file aside and uses settings.json too
+    if isinstance(f, dict):
+        if f.get("mode"):
+            mode = f["mode"] if f["mode"] in MD_MODES else "strict"
+        if f.get("default_device") or f.get("updated_by"):
+            d = f.get("default_device") or ""
+    return d or "", mode
+
+
+def md_set_prefs(s, default=None, mode=None):
+    """Write a choice to settings.json AND hub-prefs.json (so it wins over an older website choice)."""
+    cur_d, cur_m = md_prefs(s)
+    new = {"default_device": cur_d if default is None else default, "mode": cur_m if mode is None else mode,
+           "updated_by": "cli", "updated": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    md = s.setdefault("multidevice", {})
+    md["default_device"], md["mode"] = new["default_device"], new["mode"]
+    write_atomic(HUB_PREFS, json.dumps(new, indent=2) + "\n")
+    try:
+        os.chmod(HUB_PREFS, 0o600)
+    except OSError:
+        pass
+    save(s); render(); restart()
+
+
 def cmd_devices(a):
     s = load()
     sub = a[0] if a else "list"
@@ -1708,7 +1786,15 @@ def cmd_devices(a):
                   + (f"   last seen {seen}" if seen else ""))
         if not devs:
             print("  (no devices paired yet: mcp-gateway pair)")
-        elif on:
+        if devs and has_role(s, "hub"):
+            dd, mode = md_prefs(s)
+            dl = (devs.get(dd, {}).get("label") or dd.upper()) if dd else "(none: a chat that does not report its computer is asked)"
+            print(f"\ndefault computer: {dl}\nmode: {mode}"
+                  + ("  (chats move between these computers with no popup)" if mode == "relaxed"
+                     else "  (a popup for every new computer in a chat)"))
+            if web_yaml(s):
+                print(f"website (tailnet only): {s['tailnet_url'].rstrip('/')}/hub/")
+        if devs and on:
             first = sorted(devs.items())[0]
             lab = first[1].get("label") or first[0].upper()
             print("\nEvery tool result ends with a line like:\n  " + md_footer_example(s, lab, [lab]))
@@ -1744,12 +1830,30 @@ def cmd_devices(a):
         save(s); render(); restart()
         print(f"device '{d}' removed from this hub. On that device you can also revoke the hub:\n"
               f"  mcp-gateway trust revoke client:hub-{machine_name(s)}")
+    elif sub == "default":
+        if len(a) < 2:
+            die('devices default NAME | none   (the computer a chat runs on when it does not report its own)')
+        if a[1].lower() in ("none", "off", ""):
+            md_set_prefs(s, default="")
+            print("no default computer: a chat that does not report its computer is asked which one.")
+            return
+        d = find_device(s, " ".join(a[1:]))
+        if d is None:
+            die(f"no device called '{' '.join(a[1:])}' (see: mcp-gateway devices list)")
+        md_set_prefs(s, default=d)
+        print(f"default computer: {devs[d].get('label') or d.upper()}. New chats that do not report their computer run there.")
+    elif sub == "mode":
+        if len(a) < 2 or a[1] not in MD_MODES:
+            die("devices mode relaxed | strict\n  relaxed: a chat moves between your enrolled computers with no popup\n"
+                "  strict:  a popup on the computer for every new computer in a chat")
+        md_set_prefs(s, mode=a[1])
+        print(f"mode: {a[1]}")
     elif sub == "footer":
         d = find_device(s, a[1]) if len(a) > 1 else (sorted(devs)[0] if devs else None)
         lab = (devs.get(d, {}).get("label") or (d or "").upper()) if d else machine_name(s).upper()
         print(md_footer_example(s, lab, [lab]))
     else:
-        die('devices list | rename NAME "Display name" | forget NAME --yes | footer [NAME]')
+        die('devices list | default NAME|none | mode relaxed|strict | rename NAME "Display name" | forget NAME --yes | footer [NAME]')
 
 
 # ---------------------------------------------------------------- debug trace

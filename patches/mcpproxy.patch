@@ -2717,10 +2717,10 @@ index 0000000..193c56c
 +}
 diff --git a/cmd/mcpproxyd/devices.go b/cmd/mcpproxyd/devices.go
 new file mode 100644
-index 0000000..0838d8d
+index 0000000..ee8b337
 --- /dev/null
 +++ b/cmd/mcpproxyd/devices.go
-@@ -0,0 +1,269 @@
+@@ -0,0 +1,274 @@
 +package main
 +
 +// Local patch: the daemon side of multi-device mode.
@@ -2793,7 +2793,12 @@ index 0000000..0838d8d
 +		FirstCall: m.FirstCall,
 +		Footer:    boolOr(m.Footer, true), Watchdog: boolOr(m.Watchdog, true), Resume: boolOr(m.Resume, true),
 +		HintHigh: m.HintHigh, HintLow: m.HintLow,
-+		Ask: ask,
++		Ask:           ask,
++		PrefsFile:     m.PrefsFile,
++		DefaultDevice: m.DefaultDevice,
++		Mode:          m.Mode,
++		PopupDelay:    m.PopupDelay,
++		InitCodeTTL:   m.InitCodeTTL,
 +	}
 +}
 +
@@ -3540,10 +3545,10 @@ index 0000000..076dafc
 +}
 diff --git a/cmd/mcpproxyd/heartbeat.go b/cmd/mcpproxyd/heartbeat.go
 new file mode 100644
-index 0000000..b56476e
+index 0000000..1e0b686
 --- /dev/null
 +++ b/cmd/mcpproxyd/heartbeat.go
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,67 @@
 +package main
 +
 +// Local patch: fail closed, fast and clearly when the approval popup service
@@ -3568,6 +3573,10 @@ index 0000000..b56476e
 +	window time.Duration
 +	last   atomic.Int64 // unix nanos of the last authenticated poll
 +	inner  gateway.HeldStore
++	// web reports whether the hub's website Approvals page is open (local
++	// patch, 2026-12-03): it can answer too, e.g. from a phone while the
++	// PC with the popup service is off.
++	web func() bool
 +}
 +
 +// wrap records authenticated polls of the approvals API.
@@ -3593,18 +3602,1262 @@ index 0000000..b56476e
 +// Hold implements gateway.HeldStore.
 +func (h *approverHeartbeat) Hold(ctx context.Context, c gateway.HeldCall) (string, <-chan bool, error) {
 +	if h.window > 0 {
-+		if ok, age := h.alive(); !ok {
++		if ok, age := h.alive(); !ok && (h.web == nil || !h.web()) {
 +			seen := "has not checked in since the gateway started"
 +			if age > 0 {
 +				seen = fmt.Sprintf("last checked in %s ago", age.Round(time.Second))
 +			}
 +			return "", nil, fmt.Errorf("approval service not running (the approval popup service %s), so this needs-approval request was refused. "+
 +				"On the gateway computer run: systemctl --user start mcp-gateway-approver (it needs the desktop session); "+
-+				"for a hub approved from another computer (mcp-gateway approver remote), that computer must be on and logged in. "+
++				"for a hub approved from another computer (mcp-gateway approver remote), that computer must be on and logged in, "+
++				"or open the hub's website Approvals page (https://<hub>:8766/hub/approvals, e.g. on your phone) and try again. "+
 +				"Already-trusted clients and everything else keep working", seen)
 +		}
 +	}
 +	return h.inner.Hold(ctx, c)
++}
+diff --git a/cmd/mcpproxyd/hubweb.go b/cmd/mcpproxyd/hubweb.go
+new file mode 100644
+index 0000000..c26370c
+--- /dev/null
++++ b/cmd/mcpproxyd/hubweb.go
+@@ -0,0 +1,570 @@
++package main
++
++// Local patch (2026-12-03, CC-hub-website-and-seamless-devices): the hub's own
++// website, /hub on the TAILNET-ONLY port (tailscale serve :8766, never
++// Funnel). Mobile-first server-rendered pages, no build step:
++//
++//	/hub/            home: computers, online/offline, last seen, default
++//	/hub/add         add a device: one-time code (10 min, single use), the
++//	                 commands, copy buttons, QR
++//	/hub/connect     the connector URL and short steps per app
++//	/hub/approvals   pending questions with big Approve / Deny buttons
++//	/hub/chats       chats with their computers, add / remove
++//	/hub/settings    default computer, relaxed / strict
++//
++// Who may use it (every request, fail closed):
++//   - the TCP peer is loopback (tailscale serve proxies from 127.0.0.1);
++//   - Tailscale-User-Login is set: tailscale serve adds it only for requests
++//     from a tailnet user's device (it removes any copy the client sent);
++//     Funnel traffic never has it, and /hub is not on Funnel at all;
++//   - when allowed_logins is set, that login is in it;
++//   - the Host is the website's own (web.origin).
++//
++// Forged requests (CSRF): every POST needs Origin == web.origin (or, with no
++// Origin header, Sec-Fetch-Site: same-origin) AND a token bound to the login
++// (HMAC; the key is derived from the hub's approval token, so a page left
++// open on a phone still works after the hub restarts, e.g. after a join). Responses: no-store, frame-ancestors
++// 'none', a CSP that allows only this site's own script and style.
++
++import (
++	"context"
++	"crypto/hmac"
++	"crypto/rand"
++	"crypto/sha256"
++	"embed"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"html/template"
++	"io/fs"
++	"log/slog"
++	"net"
++	"net/http"
++	"net/url"
++	"regexp"
++	"slices"
++	"strings"
++	"sync/atomic"
++	"time"
++
++	"github.com/hoophq/mcpproxy/approval"
++	"github.com/hoophq/mcpproxy/checks"
++	"github.com/hoophq/mcpproxy/config"
++	"github.com/hoophq/mcpproxy/gateway"
++)
++
++//go:embed hubweb
++var hubwebFS embed.FS
++
++const webPresence = 20 * time.Second
++
++type hubWeb struct {
++	cfg     config.Web
++	host    string // origin host[:port]
++	hubName string
++	joinURL string
++	gw      *gateway.Gateway
++	store   *approval.Store
++	trust   *remoteTrust
++	pair    *pairing
++	log     *slog.Logger
++	secret  []byte
++	seen    atomic.Int64 // last Approvals page poll (unix nanos)
++	pages   map[string]*template.Template
++	static  http.Handler
++	now     func() time.Time
++}
++
++// parseOrigin checks web.origin: https://host[:port], nothing else.
++func parseOrigin(o string) (string, error) {
++	u, err := url.Parse(o)
++	if err != nil || u.Scheme != "https" || u.Host == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.User != nil {
++		return "", errors.New("web.origin must be https://<host>[:port] with nothing after it")
++	}
++	return strings.ToLower(u.Host), nil
++}
++
++// seed is a long-lived secret of the hub (its approval token); the CSRF key is
++// derived from it one way. Empty seed: a random key (forms break at restart).
++var (
++	safeRepoURL = regexp.MustCompile(`^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$`)
++	safeBranch  = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._/-]{0,99}$`)
++)
++
++func newHubWeb(cfg config.Web, hubName, joinURL string, gw *gateway.Gateway, store *approval.Store, trust *remoteTrust, pair *pairing, seed string, log *slog.Logger) (*hubWeb, error) {
++	host, err := parseOrigin(cfg.Origin)
++	if err != nil {
++		return nil, err
++	}
++	cfg.Origin = strings.TrimSuffix(cfg.Origin, "/")
++	if joinURL == "" {
++		joinURL = cfg.Origin
++	}
++	if cfg.RepoURL == "" {
++		cfg.RepoURL = "https://github.com/harshp2008/mcp-gateway"
++	}
++	// Both end up in a command the owner pastes into a shell: plain characters only.
++	if !safeRepoURL.MatchString(cfg.RepoURL) {
++		return nil, fmt.Errorf("web.repo_url %q: want https://host/path with letters, digits and . _ ~ / - only", cfg.RepoURL)
++	}
++	if cfg.RepoBranch != "" && !safeBranch.MatchString(cfg.RepoBranch) {
++		return nil, fmt.Errorf("web.repo_branch %q: letters, digits and . _ / - only", cfg.RepoBranch)
++	}
++	w := &hubWeb{cfg: cfg, host: host, hubName: hubName, joinURL: strings.TrimSuffix(joinURL, "/"), gw: gw, store: store,
++		trust: trust, pair: pair, log: log, secret: make([]byte, 32), pages: map[string]*template.Template{}, now: time.Now}
++	if len(seed) >= 16 {
++		m := hmac.New(sha256.New, []byte(seed))
++		m.Write([]byte("mcpproxy hub website csrf key v1"))
++		w.secret = m.Sum(nil)
++	} else if _, err := rand.Read(w.secret); err != nil {
++		return nil, err
++	}
++	funcs := template.FuncMap{
++		"ago":   w.ago,
++		"clock": func(t time.Time) string { return t.UTC().Format(time.RFC3339) },
++		"utc":   func(t time.Time) string { return t.UTC().Format("15:04 UTC") },
++		"has":   func(xs []string, x string) bool { return slices.Contains(xs, x) },
++		"short": func(s string) string { return s[:min(8, len(s))] },
++	}
++	base, err := template.New("base").Funcs(funcs).ParseFS(hubwebFS, "hubweb/base.html")
++	if err != nil {
++		return nil, err
++	}
++	for _, p := range []string{"home", "add", "code", "connect", "approvals", "chats", "settings", "error"} {
++		t, err := template.Must(base.Clone()).ParseFS(hubwebFS, "hubweb/"+p+".html")
++		if err != nil {
++			return nil, err
++		}
++		w.pages[p] = t
++	}
++	sub, _ := fs.Sub(hubwebFS, "hubweb/static")
++	w.static = http.StripPrefix("/hub/static/", http.FileServer(http.FS(sub)))
++	return w, nil
++}
++
++// present reports whether an Approvals page polled recently.
++func (w *hubWeb) present() bool {
++	l := w.seen.Load()
++	return l != 0 && time.Since(time.Unix(0, l)) <= webPresence
++}
++
++func (w *hubWeb) routes(mux *http.ServeMux) {
++	mux.Handle("/hub", w.guard(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
++		http.Redirect(rw, r, "/hub/", http.StatusSeeOther)
++	})))
++	mux.Handle("/hub/", w.guard(http.HandlerFunc(w.serve)))
++}
++
++// ---- who may call ----------------------------------------------------------------
++
++func isLoopback(remote string) bool {
++	h, _, err := net.SplitHostPort(remote)
++	if err != nil {
++		h = remote
++	}
++	ip := net.ParseIP(h)
++	return ip != nil && ip.IsLoopback()
++}
++
++// who returns the caller's Tailscale login, or why the request is refused.
++func (w *hubWeb) who(r *http.Request) (string, string) {
++	if !isLoopback(r.RemoteAddr) {
++		return "", "not through tailscale serve"
++	}
++	if r.Header.Get("Tailscale-Funnel-Request") != "" {
++		return "", "public (Funnel) request"
++	}
++	login := strings.TrimSpace(r.Header.Get("Tailscale-User-Login"))
++	if login == "" || len(login) > 200 || strings.ContainsAny(login, "\r\n\t ") {
++		return "", "no Tailscale identity (open this page from a device on your tailnet, through https://<hub>:8766/hub/)"
++	}
++	if len(w.cfg.AllowedLogins) > 0 && !slices.ContainsFunc(w.cfg.AllowedLogins, func(a string) bool { return strings.EqualFold(a, login) }) {
++		return "", "this Tailscale login is not allowed here"
++	}
++	host := strings.ToLower(r.Host)
++	if xf := r.Header.Get("X-Forwarded-Host"); xf != "" {
++		host = strings.ToLower(xf)
++	}
++	if host != w.host && strings.TrimSuffix(host, ":443") != w.host {
++		return "", "wrong host"
++	}
++	return login, ""
++}
++
++func (w *hubWeb) secure(rw http.ResponseWriter) {
++	h := rw.Header()
++	h.Set("Cache-Control", "no-store")
++	h.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
++	h.Set("X-Frame-Options", "DENY")
++	h.Set("X-Content-Type-Options", "nosniff")
++	// same-origin, not no-referrer: with no-referrer Chrome sends "Origin: null"
++	// on form posts, which the CSRF check must refuse. Nothing leaves the site.
++	h.Set("Referrer-Policy", "same-origin")
++	h.Set("Cross-Origin-Opener-Policy", "same-origin")
++	h.Set("Cross-Origin-Resource-Policy", "same-origin")
++}
++
++func (w *hubWeb) guard(next http.Handler) http.Handler {
++	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
++		w.secure(rw)
++		login, why := w.who(r)
++		if why != "" {
++			w.log.Warn("hub website: request refused", "why", why, "path", trimPath(r.URL.Path))
++			http.Error(rw, "Forbidden: "+why+".", http.StatusForbidden)
++			return
++		}
++		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodPost {
++			http.Error(rw, "method not allowed", http.StatusMethodNotAllowed)
++			return
++		}
++		if r.Method == http.MethodPost {
++			if why := w.sameOrigin(r); why != "" {
++				w.log.Warn("hub website: cross-site POST refused", "by", login, "why", why, "path", trimPath(r.URL.Path))
++				http.Error(rw, "Forbidden: "+why+".", http.StatusForbidden)
++				return
++			}
++			r.Body = http.MaxBytesReader(rw, r.Body, 8<<10)
++			if err := r.ParseForm(); err != nil {
++				http.Error(rw, "bad form", http.StatusBadRequest)
++				return
++			}
++			if !hmac.Equal([]byte(r.PostForm.Get("csrf")), []byte(w.csrf(login))) {
++				w.log.Warn("hub website: POST without a valid page token refused", "by", login, "path", trimPath(r.URL.Path))
++				w.render(rw, r, http.StatusForbidden, "error", login, map[string]any{"Msg": "This page was out of date (the hub may have restarted). Go back, reload the page and try again."})
++				return
++			}
++		}
++		next.ServeHTTP(rw, r.WithContext(withLogin(r.Context(), login)))
++	})
++}
++
++func trimPath(p string) string {
++	if len(p) > 80 {
++		return p[:80]
++	}
++	return p
++}
++
++// sameOrigin is the CSRF origin check for POSTs.
++func (w *hubWeb) sameOrigin(r *http.Request) string {
++	// "null" (privacy-sensitive contexts) says nothing about the sender: the
++	// browser's own Sec-Fetch-Site decides then (a page cannot set it).
++	if o := r.Header.Get("Origin"); o != "" && o != "null" {
++		if !strings.EqualFold(strings.TrimSuffix(o, "/"), w.cfg.Origin) {
++			return "request from another site (Origin " + trimPath(o) + ")"
++		}
++		return ""
++	}
++	if r.Header.Get("Sec-Fetch-Site") == "same-origin" {
++		return ""
++	}
++	return "request from another site or without an Origin header"
++}
++
++func (w *hubWeb) csrf(login string) string {
++	m := hmac.New(sha256.New, w.secret)
++	m.Write([]byte("hubweb-csrf\x00" + login))
++	return hex.EncodeToString(m.Sum(nil))
++}
++
++// ---- pages -------------------------------------------------------------------------
++
++func (w *hubWeb) ago(t time.Time) string {
++	if t.IsZero() {
++		return "never"
++	}
++	d := w.now().Sub(t)
++	switch {
++	case d < 0:
++		return "just now"
++	case d < time.Minute:
++		return fmt.Sprintf("%ds ago", int(d.Seconds()))
++	case d < time.Hour:
++		return fmt.Sprintf("%d min ago", int(d.Minutes()))
++	case d < 48*time.Hour:
++		return fmt.Sprintf("%dh %dm ago", int(d.Hours()), int(d.Minutes())%60)
++	}
++	return fmt.Sprintf("%d days ago", int(d.Hours()/24))
++}
++
++type pageData struct {
++	Hub, Login, CSRF, Tab, Flash string
++	Pending                      int
++	D                            map[string]any
++}
++
++var flashes = map[string]string{
++	"approved": "Approved.", "denied": "Denied.", "trusted": "Approved, and this sign-in is trusted from now on.",
++	"gone": "That question was already answered or has expired.", "saved": "Saved.",
++	"allowed": "Computer added to the chat.", "removed": "Computer removed from the chat.",
++}
++
++func (w *hubWeb) pendingCount() int {
++	return len(w.store.List()) + len(w.gw.WebQuestions())
++}
++
++func (w *hubWeb) render(rw http.ResponseWriter, r *http.Request, status int, page, login string, d map[string]any) {
++	t := w.pages[page]
++	pd := pageData{Hub: w.hubName, Login: login, CSRF: w.csrf(login), Tab: page, Flash: flashes[r.URL.Query().Get("ok")],
++		Pending: w.pendingCount(), D: d}
++	rw.Header().Set("Content-Type", "text/html; charset=utf-8")
++	rw.WriteHeader(status)
++	if err := t.ExecuteTemplate(rw, "base", pd); err != nil {
++		w.log.Error("hub website: template", "page", page, "err", err)
++	}
++}
++
++func (w *hubWeb) fail(rw http.ResponseWriter, r *http.Request, status int, msg string) {
++	w.render(rw, r, status, "error", loginOf(r.Context()), map[string]any{"Msg": msg})
++}
++
++func (w *hubWeb) serve(rw http.ResponseWriter, r *http.Request) {
++	login := loginOf(r.Context())
++	p := strings.TrimPrefix(r.URL.Path, "/hub")
++	if strings.HasPrefix(p, "/static/") && r.Method == http.MethodGet {
++		w.static.ServeHTTP(rw, r)
++		return
++	}
++	get := r.Method == http.MethodGet || r.Method == http.MethodHead
++	switch {
++	case p == "/" && get:
++		w.home(rw, r, login)
++	case p == "/add" && get:
++		w.render(rw, r, 200, "add", login, map[string]any{"MultiDevice": w.gw.MultiDeviceOn(), "Devices": len(w.gw.WebDevices())})
++	case p == "/add" && !get:
++		w.makeCode(rw, r, login)
++	case p == "/connect" && get:
++		w.render(rw, r, 200, "connect", login, map[string]any{"URL": w.cfg.ConnectorURL})
++	case p == "/approvals" && get:
++		w.seen.Store(time.Now().UnixNano())
++		w.render(rw, r, 200, "approvals", login, map[string]any{"Items": w.items(), "Questions": w.gw.WebQuestions()})
++	case p == "/api/pending" && get:
++		w.seen.Store(time.Now().UnixNano())
++		ids := []string{}
++		for _, it := range w.store.List() {
++			ids = append(ids, it.ID)
++		}
++		for _, q := range w.gw.WebQuestions() {
++			ids = append(ids, q.ID)
++		}
++		slices.Sort(ids)
++		rw.Header().Set("Content-Type", "application/json")
++		_ = json.NewEncoder(rw).Encode(map[string]any{"ids": ids})
++	case strings.HasPrefix(p, "/approvals/") && !get:
++		w.answer(rw, r, login, strings.TrimPrefix(p, "/approvals/"))
++	case strings.HasPrefix(p, "/questions/") && !get:
++		w.answerQuestion(rw, r, login, strings.TrimPrefix(p, "/questions/"))
++	case p == "/chats" && get:
++		w.render(rw, r, 200, "chats", login, map[string]any{"Chats": w.gw.WebChats(), "Devices": w.gw.WebDevices(), "MultiDevice": w.gw.MultiDeviceOn(), "Mode": modeOf(w.gw)})
++	case strings.HasPrefix(p, "/chats/") && !get:
++		w.chatEdit(rw, r, login, strings.TrimPrefix(p, "/chats/"))
++	case p == "/settings" && get:
++		prefs, err := w.gw.WebPrefs()
++		w.render(rw, r, 200, "settings", login, map[string]any{"Prefs": prefs, "Err": errText(err), "Devices": w.gw.WebDevices()})
++	case p == "/settings" && !get:
++		w.saveSettings(rw, r, login)
++	default:
++		w.fail(rw, r, http.StatusNotFound, "No such page.")
++	}
++}
++
++func errText(err error) string {
++	if err == nil {
++		return ""
++	}
++	return err.Error()
++}
++
++func (w *hubWeb) home(rw http.ResponseWriter, r *http.Request, login string) {
++	prefs, _ := w.gw.WebPrefs()
++	devs := w.gw.WebDevices()
++	if !w.gw.MultiDeviceOn() {
++		// One paired computer (or none): list the device backends anyway.
++		for _, st := range w.gw.Snapshot() {
++			if st.Kind == "device" {
++				devs = append(devs, gateway.DeviceView{ID: st.Name, Label: st.Label, Online: st.State != gateway.StateDown,
++					State: string(st.State), LastSeen: st.LastSeen})
++			}
++		}
++	}
++	w.render(rw, r, 200, "home", login, map[string]any{"Devices": devs, "Prefs": prefs, "MultiDevice": w.gw.MultiDeviceOn()})
++}
++
++// ---- add a device ------------------------------------------------------------------
++
++func (w *hubWeb) makeCode(rw http.ResponseWriter, r *http.Request, login string) {
++	if w.pair == nil {
++		w.fail(rw, r, http.StatusConflict, "This computer is not a hub (no pairing configured).")
++		return
++	}
++	code, exp, err := w.pair.newWebCode(login)
++	if err != nil {
++		w.fail(rw, r, http.StatusTooManyRequests, "No code was made: "+err.Error()+".")
++		return
++	}
++	shown := code[:4] + "-" + code[4:]
++	link := w.joinURL + "/join?code=" + shown
++	svg, _ := qrSVG(link)
++	w.render(rw, r, 200, "code", login, map[string]any{
++		"Code": shown, "Expires": exp, "Hub": w.joinURL, "Link": link, "Repo": w.cfg.RepoURL, "Branch": w.cfg.RepoBranch,
++		"QR": template.HTML(svg), "Restart": w.cfg.RestartOnJoin,
++	})
++}
++
++// ---- approvals -----------------------------------------------------------------------
++
++type item struct {
++	ID, Kind, Title, Device, Who, Detail string
++	Args                                 string
++	CanTrust                             bool
++	Created                              time.Time
++}
++
++func (w *hubWeb) items() []item {
++	var out []item
++	for _, v := range w.store.List() {
++		it := item{ID: v.ID, Device: strings.SplitN(v.Device, " (hostname", 2)[0], Who: v.User, Created: v.Created}
++		if it.Device == "" {
++			it.Device = w.hubName
++		}
++		var a map[string]any
++		_ = json.Unmarshal(v.Args, &a)
++		str := func(k string) string { s, _ := a[k].(string); return s }
++		switch {
++		case v.Tool == "oauth-consent":
++			it.Kind = "oauth"
++			it.Title = "NEW app wants to connect: " + nonEmptyStr(str("client_name"), "(no name)")
++			if h := str("client_id_host"); h != "" {
++				it.Detail = "Identity published at " + h + ". Redirects to " + str("redirect_host") + ". Approve only if YOU just started connecting this app."
++			} else {
++				it.Detail = "The name is self-declared (can be fake). Redirects to " + str("redirect_host") + ". Approve only if YOU just started connecting this app."
++			}
++		case v.Tool == "device-pick" || v.Tool == "device-add":
++			it.Kind = "device"
++			it.Title = "Use " + it.Device + " for a chat?"
++			if v.Tool == "device-add" {
++				it.Title = "Allow " + it.Device + " in a chat that uses " + nonEmptyStr(str("from"), "another computer") + "?"
++			}
++		case strings.HasPrefix(v.Rule, checks.NameSessionGate):
++			it.Kind = "session"
++			_, client, _ := strings.Cut(v.Rule, "|")
++			it.Title = "New chat session: " + nonEmptyStr(client, "unknown app")
++			it.Detail = "Allows this app's new session for up to 1 hour."
++		default:
++			it.Kind = "tool"
++			it.Title = "Run " + v.Tool + " on " + it.Device + "?"
++			if b, err := json.MarshalIndent(json.RawMessage(v.Args), "", "  "); err == nil {
++				it.Args = string(b)
++				if len(it.Args) > 1500 {
++					it.Args = it.Args[:1500] + "\n…(cut)"
++				}
++			}
++		}
++		if _, err := trustable(v); err == nil && w.trust != nil && w.trust.path != "" {
++			it.CanTrust = true
++		}
++		out = append(out, it)
++	}
++	return out
++}
++
++func (w *hubWeb) answer(rw http.ResponseWriter, r *http.Request, login, id string) {
++	action := r.PostForm.Get("action")
++	v, ok := w.store.Get(id)
++	if !ok {
++		http.Redirect(rw, r, "/hub/approvals?ok=gone", http.StatusSeeOther)
++		return
++	}
++	var err error
++	flash := "approved"
++	switch action {
++	case "approve":
++		err = w.store.Resolve(id, true)
++	case "deny":
++		err, flash = w.store.Resolve(id, false), "denied"
++	case "trust":
++		subject, terr := trustable(v)
++		if terr != nil || w.trust == nil {
++			w.fail(rw, r, http.StatusForbidden, "This question cannot be trusted permanently: "+errText(terr))
++			return
++		}
++		if err := w.trust.record(subject); err != nil {
++			w.log.Error("hub website: could not write the trust file", "err", err)
++			w.fail(rw, r, http.StatusInternalServerError, "Nothing changed: the trust list could not be written.")
++			return
++		}
++		err, flash = w.store.Resolve(id, true), "trusted"
++	default:
++		w.fail(rw, r, http.StatusBadRequest, "Unknown answer.")
++		return
++	}
++	if err != nil {
++		http.Redirect(rw, r, "/hub/approvals?ok=gone", http.StatusSeeOther)
++		return
++	}
++	w.log.Info("hub website: question answered", "by", login, "answer", action, "tool", v.Tool, "rule", v.Rule, "subject", v.User)
++	http.Redirect(rw, r, "/hub/approvals?ok="+flash, http.StatusSeeOther)
++}
++
++func (w *hubWeb) answerQuestion(rw http.ResponseWriter, r *http.Request, login, id string) {
++	accept := r.PostForm.Get("action") == "accept"
++	if a := r.PostForm.Get("action"); a != "accept" && a != "decline" {
++		w.fail(rw, r, http.StatusBadRequest, "Unknown answer.")
++		return
++	}
++	if _, err := w.gw.WebAnswer(id, accept, login); err != nil {
++		http.Redirect(rw, r, "/hub/approvals?ok=gone", http.StatusSeeOther)
++		return
++	}
++	flash := "approved"
++	if !accept {
++		flash = "denied"
++	}
++	http.Redirect(rw, r, "/hub/approvals?ok="+flash, http.StatusSeeOther)
++}
++
++// ---- chats and settings ---------------------------------------------------------------
++
++func (w *hubWeb) chatEdit(rw http.ResponseWriter, r *http.Request, login, key string) {
++	dev := r.PostForm.Get("device")
++	var err error
++	flash := "allowed"
++	switch r.PostForm.Get("action") {
++	case "allow":
++		err = w.gw.WebChatAllow(key, dev, login)
++	case "remove":
++		err, flash = w.gw.WebChatRemove(key, dev, login), "removed"
++	default:
++		err = errors.New("unknown action")
++	}
++	if err != nil {
++		w.fail(rw, r, http.StatusBadRequest, "Nothing changed: "+err.Error()+".")
++		return
++	}
++	http.Redirect(rw, r, "/hub/chats?ok="+flash, http.StatusSeeOther)
++}
++
++func (w *hubWeb) saveSettings(rw http.ResponseWriter, r *http.Request, login string) {
++	if _, err := w.gw.WebSetPrefs(r.PostForm.Get("default"), r.PostForm.Get("mode"), login); err != nil {
++		w.fail(rw, r, http.StatusBadRequest, "Nothing changed: "+err.Error()+".")
++		return
++	}
++	http.Redirect(rw, r, "/hub/settings?ok=saved", http.StatusSeeOther)
++}
++
++type loginKey struct{}
++
++func withLogin(ctx context.Context, login string) context.Context {
++	return context.WithValue(ctx, loginKey{}, login)
++}
++
++func loginOf(ctx context.Context) string {
++	s, _ := ctx.Value(loginKey{}).(string)
++	return s
++}
++
++func modeOf(g *gateway.Gateway) string {
++	p, _ := g.WebPrefs()
++	return p.Mode
++}
+diff --git a/cmd/mcpproxyd/hubweb/add.html b/cmd/mcpproxyd/hubweb/add.html
+new file mode 100644
+index 0000000..673f2e6
+--- /dev/null
++++ b/cmd/mcpproxyd/hubweb/add.html
+@@ -0,0 +1,8 @@
++{{define "title"}}Add a device{{end}}
++{{define "content"}}
++<h1>Add a computer</h1>
++<p>Make a one-time code, then paste the command shown on the <b>new</b> computer. The code works once and for 10 minutes. It is shown only once.</p>
++<form method="post" action="/hub/add"><input type="hidden" name="csrf" value="{{.CSRF}}">
++<button class="big primary" type="submit">Make a one-time code</button></form>
++<p class="muted">Linux computers (Ubuntu, Debian, Fedora...). The new computer must use the same Tailscale account as this hub.</p>
++{{end}}
+diff --git a/cmd/mcpproxyd/hubweb/approvals.html b/cmd/mcpproxyd/hubweb/approvals.html
+new file mode 100644
+index 0000000..be03952
+--- /dev/null
++++ b/cmd/mcpproxyd/hubweb/approvals.html
+@@ -0,0 +1,27 @@
++{{define "title"}}Approvals{{end}}
++{{define "content"}}
++<h1>Approvals</h1>
++<p class="muted live" id="live">While this page is open, questions also wait for you here (this page refreshes by itself).</p>
++{{if and (not .D.Items) (not .D.Questions)}}<p class="card">Nothing is waiting.</p>{{end}}
++{{range .D.Questions}}
++<section class="card ask">
++<h2>{{if eq .Kind "add"}}Allow {{.DeviceLabel}} in a chat that uses {{with .From}}{{.}}{{else}}another computer{{end}}?{{else}}Use {{.DeviceLabel}} for a new chat?{{end}}</h2>
++<p class="muted">Asked <time datetime="{{clock .Created}}">{{utc .Created}}</time>. The same question is on {{.DeviceLabel}}'s screen; the first answer wins.</p>
++<form method="post" action="/hub/questions/{{.ID}}" class="buttons"><input type="hidden" name="csrf" value="{{$.CSRF}}">
++<button class="big primary" name="action" value="accept">Allow {{.DeviceLabel}}</button>
++<button class="big" name="action" value="decline">Not this one</button></form>
++</section>
++{{end}}
++{{range .D.Items}}
++<section class="card ask">
++<h2>{{.Title}}</h2>
++{{with .Detail}}<p>{{.}}</p>{{end}}
++<p class="muted">On {{.Device}} · from {{.Who}} · <time datetime="{{clock .Created}}">{{utc .Created}}</time></p>
++{{with .Args}}<pre class="args">{{.}}</pre>{{end}}
++<form method="post" action="/hub/approvals/{{.ID}}" class="buttons"><input type="hidden" name="csrf" value="{{$.CSRF}}">
++{{if eq .Kind "oauth"}}{{if .CanTrust}}<button class="big primary" name="action" value="trust">Approve &amp; trust</button>{{end}}<button class="big{{if not .CanTrust}} primary{{end}}" name="action" value="approve">Approve once</button>
++{{else}}<button class="big primary" name="action" value="approve">Approve</button>{{if .CanTrust}}<button class="big" name="action" value="trust">Approve &amp; trust</button>{{end}}{{end}}
++<button class="big deny" name="action" value="deny">Deny</button></form>
++</section>
++{{end}}
++{{end}}
+diff --git a/cmd/mcpproxyd/hubweb/base.html b/cmd/mcpproxyd/hubweb/base.html
+new file mode 100644
+index 0000000..d589cbf
+--- /dev/null
++++ b/cmd/mcpproxyd/hubweb/base.html
+@@ -0,0 +1,23 @@
++{{define "base"}}<!doctype html>
++<html lang="en"><head><meta charset="utf-8">
++<meta name="viewport" content="width=device-width,initial-scale=1">
++<meta name="color-scheme" content="light dark">
++<title>{{block "title" .}}Hub{{end}} · {{.Hub}}</title>
++<link rel="stylesheet" href="/hub/static/style.css">
++<script src="/hub/static/app.js" defer></script>
++</head><body data-tab="{{.Tab}}">
++<header><a class="brand" href="/hub/">{{.Hub}}</a><span class="who" title="Tailscale login">{{.Login}}</span></header>
++<nav>
++<a href="/hub/" {{if eq .Tab "home"}}aria-current="page"{{end}}>Home</a>
++<a href="/hub/approvals" {{if eq .Tab "approvals"}}aria-current="page"{{end}}>Approvals{{if .Pending}} <b class="badge">{{.Pending}}</b>{{end}}</a>
++<a href="/hub/add" {{if or (eq .Tab "add") (eq .Tab "code")}}aria-current="page"{{end}}>Add device</a>
++<a href="/hub/connect" {{if eq .Tab "connect"}}aria-current="page"{{end}}>Connect apps</a>
++<a href="/hub/chats" {{if eq .Tab "chats"}}aria-current="page"{{end}}>Chats</a>
++<a href="/hub/settings" {{if eq .Tab "settings"}}aria-current="page"{{end}}>Settings</a>
++</nav>
++<main>
++{{if .Flash}}<p class="flash" role="status">{{.Flash}}</p>{{end}}
++{{block "content" .}}{{end}}
++</main>
++<footer>Private page: only devices on your tailnet can open it.</footer>
++</body></html>{{end}}
+diff --git a/cmd/mcpproxyd/hubweb/chats.html b/cmd/mcpproxyd/hubweb/chats.html
+new file mode 100644
+index 0000000..8e8762b
+--- /dev/null
++++ b/cmd/mcpproxyd/hubweb/chats.html
+@@ -0,0 +1,20 @@
++{{define "title"}}Chats{{end}}
++{{define "content"}}
++<h1>Chats</h1>
++{{if not .D.MultiDevice}}<p class="card">Chats are tracked once two or more computers have joined.</p>{{end}}
++{{if and .D.MultiDevice (not .D.Chats)}}<p class="card">No chats yet.</p>{{end}}
++{{if and .D.MultiDevice .D.Chats}}<p class="muted">{{if eq .D.Mode "relaxed"}}Relaxed mode: a chat may use every computer you have not removed from it.{{else}}Strict mode: a chat uses only the computers allowed in it (popup or Add here).{{end}}</p>{{end}}
++{{range $c := .D.Chats}}
++<section class="card">
++<h2>{{with $c.Client}}{{.}}{{else}}Chat{{end}} <span class="muted small">#{{short $c.Key}}</span></h2>
++<p class="muted">Started <time datetime="{{clock $c.Created}}">{{utc $c.Created}}</time> · last used {{ago $c.Used}}{{if not $c.Current}} · no computer yet (it runs on the default){{end}}</p>
++<ul class="list">
++{{range $.D.Devices}}
++<li class="row"><span class="grow">{{.Label}}{{if eq $c.Current .ID}} <span class="tag">current</span>{{end}}{{if has $c.Denied .ID}} <span class="tag warn">removed by you</span>{{end}}</span>
++<form method="post" action="/hub/chats/{{$c.Key}}"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="device" value="{{.ID}}">
++{{if has $c.Usable .ID}}<button name="action" value="remove">Remove</button>{{else}}<button name="action" value="allow">Add</button>{{end}}</form></li>
++{{end}}
++</ul>
++</section>
++{{end}}
++{{end}}
+diff --git a/cmd/mcpproxyd/hubweb/code.html b/cmd/mcpproxyd/hubweb/code.html
+new file mode 100644
+index 0000000..3cd9e3f
+--- /dev/null
++++ b/cmd/mcpproxyd/hubweb/code.html
+@@ -0,0 +1,25 @@
++{{define "title"}}Your code{{end}}
++{{define "content"}}
++<h1>Code: <span class="code">{{.D.Code}}</span></h1>
++<p>Works once, until <time datetime="{{clock .D.Expires}}">{{utc .D.Expires}}</time> (10 minutes). This page will not show it again.</p>
++
++<h2>A. The computer already has mcp-gateway</h2>
++<p>Run this in a terminal on that computer:</p>
++<div class="copy"><pre id="c1">mcp-gateway join {{.D.Hub}} {{.D.Code}}</pre><button type="button" data-copy="c1">Copy</button></div>
++
++<h2>B. A fresh Linux computer</h2>
++<p>Open a terminal on the new computer and run these four steps, one at a time (each asks for your password where it needs it).</p>
++<p><b>1.</b> Tools the installer needs (Ubuntu / Debian):</p>
++<div class="copy"><pre id="s1">sudo apt update && sudo apt install -y git curl zenity</pre><button type="button" data-copy="s1">Copy</button></div>
++<p><b>2.</b> Tailscale (skip if <code>tailscale status</code> already works). Log in with the <b>same account</b> as this hub when it shows a link:</p>
++<div class="copy"><pre id="s2">curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up</pre><button type="button" data-copy="s2">Copy</button></div>
++<p><b>3.</b> Let mcp-gateway set up its private Tailscale address without sudo:</p>
++<div class="copy"><pre id="s3">sudo tailscale set --operator=$USER</pre><button type="button" data-copy="s3">Copy</button></div>
++<p><b>4.</b> Install and join (takes a few minutes; it downloads and builds the gateway):</p>
++<div class="copy"><pre id="s4">git clone{{with .D.Branch}} -b {{.}}{{end}} {{.D.Repo}} mcp-gateway && cd mcp-gateway && ./install.sh --role node --hub {{.D.Hub}} --code {{.D.Code}}</pre><button type="button" data-copy="s4">Copy</button></div>
++<p>It ends with <b>SUCCESS</b>. {{if .D.Restart}}This hub then restarts by itself (about 10 seconds) and the computer appears on <a href="/hub/">Home</a>.{{else}}Then run <code>mcp-gateway restart</code> on the hub.{{end}}</p>
++
++<h2>Or scan</h2>
++<p class="muted">The QR opens the same instructions on a device that can scan it (the join link: {{.D.Link}}).</p>
++<div class="qr">{{.D.QR}}</div>
++{{end}}
+diff --git a/cmd/mcpproxyd/hubweb/connect.html b/cmd/mcpproxyd/hubweb/connect.html
+new file mode 100644
+index 0000000..17d86a9
+--- /dev/null
++++ b/cmd/mcpproxyd/hubweb/connect.html
+@@ -0,0 +1,20 @@
++{{define "title"}}Connect apps{{end}}
++{{define "content"}}
++<h1>Connect your apps</h1>
++{{if .D.URL}}
++<p>Every app uses the same connector URL:</p>
++<div class="copy"><pre id="u">{{.D.URL}}</pre><button type="button" data-copy="u">Copy</button></div>
++<h2>Claude (claude.ai, phone app, Claude Desktop)</h2>
++<ol><li>On claude.ai: Settings → Connectors → <b>Add custom connector</b>.</li>
++<li>Name it (e.g. "{{.Hub}}"), paste the URL, <b>Add</b>, then <b>Connect</b>.</li>
++<li>A question "NEW app wants to connect" appears on <a href="/hub/approvals">Approvals</a> (and on your PC's popup). Approve it.</li>
++<li>The connector then works in the phone app and Claude Desktop on the same account, too.</li></ol>
++<h2>Claude Code</h2>
++<div class="copy"><pre id="cc">claude mcp add --transport http {{.Hub}} {{.D.URL}}</pre><button type="button" data-copy="cc">Copy</button></div>
++<p>Then run <code>/mcp</code> in Claude Code, pick it, sign in, and approve the question here.</p>
++<h2>Gemini CLI</h2>
++<p>Add to <code>~/.gemini/settings.json</code>, then start <code>gemini</code> and run <code>/mcp auth {{.Hub}}</code>; approve the question here.</p>
++<div class="copy"><pre id="gm">"mcpServers": { "{{.Hub}}": { "httpUrl": "{{.D.URL}}" } }</pre><button type="button" data-copy="gm">Copy</button></div>
++<p class="muted">Which computer a chat uses: a chat on a computer with Claude Desktop reports it by itself (device_whoami); phone and web chats use your <a href="/hub/settings">default computer</a>. Say "use the old laptop" in a chat to switch.</p>
++{{else}}<p class="card">This hub has no public connector URL yet. On the hub run <code>mcp-gateway funnel</code>.</p>{{end}}
++{{end}}
+diff --git a/cmd/mcpproxyd/hubweb/error.html b/cmd/mcpproxyd/hubweb/error.html
+new file mode 100644
+index 0000000..2a5b548
+--- /dev/null
++++ b/cmd/mcpproxyd/hubweb/error.html
+@@ -0,0 +1,2 @@
++{{define "title"}}Error{{end}}
++{{define "content"}}<p class="card alert">{{.D.Msg}}</p><p><a href="/hub/">Home</a></p>{{end}}
+diff --git a/cmd/mcpproxyd/hubweb/home.html b/cmd/mcpproxyd/hubweb/home.html
+new file mode 100644
+index 0000000..51f50fd
+--- /dev/null
++++ b/cmd/mcpproxyd/hubweb/home.html
+@@ -0,0 +1,19 @@
++{{define "title"}}Home{{end}}
++{{define "content"}}
++<h1>Your computers</h1>
++{{if .Pending}}<a class="card alert" href="/hub/approvals">{{.Pending}} question(s) waiting for you → Approvals</a>{{end}}
++{{if not .D.Devices}}<p class="card">No computer has joined this hub yet. <a href="/hub/add">Add one</a>.</p>{{end}}
++<ul class="list">
++{{range .D.Devices}}
++<li class="card dev">
++  <span class="dot {{if .Online}}on{{else}}off{{end}}" aria-hidden="true"></span>
++  <div class="grow"><b>{{.Label}}</b>{{if .Default}} <span class="tag">default</span>{{end}}{{if .Hub}} <span class="tag">this hub</span>{{end}}
++  <div class="muted">{{if .Online}}online{{else}}OFFLINE{{end}} · last seen {{if .LastSeen.IsZero}}not yet{{else}}<time datetime="{{clock .LastSeen}}">{{utc .LastSeen}}</time> ({{ago .LastSeen}}){{end}}</div></div>
++</li>
++{{end}}
++</ul>
++{{if .D.MultiDevice}}
++<p class="muted">Default computer for chats that do not say where they are (phone, web): <b>{{if .D.Prefs.DefaultDevice}}{{range .D.Devices}}{{if .Default}}{{.Label}}{{end}}{{end}}{{else}}none{{end}}</b>.
++Mode: <b>{{.D.Prefs.Mode}}</b>. <a href="/hub/settings">Change</a></p>
++{{end}}
++{{end}}
+diff --git a/cmd/mcpproxyd/hubweb/settings.html b/cmd/mcpproxyd/hubweb/settings.html
+new file mode 100644
+index 0000000..6ece9c8
+--- /dev/null
++++ b/cmd/mcpproxyd/hubweb/settings.html
+@@ -0,0 +1,18 @@
++{{define "title"}}Settings{{end}}
++{{define "content"}}
++<h1>Settings</h1>
++{{if .D.Err}}<p class="card">{{.D.Err}}</p>{{else}}
++<form method="post" action="/hub/settings" class="card">
++<input type="hidden" name="csrf" value="{{.CSRF}}">
++<h2>Default computer</h2>
++<p class="muted">Used by chats that cannot say which computer they are on (phone, claude.ai on the web). Every result starts with "Ran on ..." so you always see where it ran.</p>
++<label class="opt"><input type="radio" name="default" value="" {{if not .D.Prefs.DefaultDevice}}checked{{end}}> None (the chat asks you)</label>
++{{range .D.Devices}}<label class="opt"><input type="radio" name="default" value="{{.ID}}" {{if .Default}}checked{{end}}> {{.Label}}</label>{{end}}
++<h2>Mode</h2>
++<label class="opt"><input type="radio" name="mode" value="relaxed" {{if eq .D.Prefs.Mode "relaxed"}}checked{{end}}> <span><b>Relaxed</b>: a chat moves between your computers with no popup.</span></label>
++<label class="opt"><input type="radio" name="mode" value="strict" {{if eq .D.Prefs.Mode "strict"}}checked{{end}}> <span><b>Strict</b>: a computer new to a chat shows a popup first.</span></label>
++<p class="muted">In both modes a chat can only use computers you enrolled (Add device, or <code>mcp-gateway pair</code> on the hub).</p>
++<button class="big primary" type="submit">Save</button>
++{{with .D.Prefs.UpdatedBy}}<p class="muted">Last changed by {{.}}.</p>{{end}}
++</form>{{end}}
++{{end}}
+diff --git a/cmd/mcpproxyd/hubweb/static/app.js b/cmd/mcpproxyd/hubweb/static/app.js
+new file mode 100644
+index 0000000..b6bced9
+--- /dev/null
++++ b/cmd/mcpproxyd/hubweb/static/app.js
+@@ -0,0 +1,41 @@
++// Hub website: copy buttons, local times, and (Approvals page) a poll that
++// keeps this page counted as "someone can answer" and reloads it when the
++// list of questions changes. No framework, no build step.
++(function () {
++  "use strict";
++  document.querySelectorAll("button[data-copy]").forEach(function (b) {
++    b.addEventListener("click", function () {
++      var el = document.getElementById(b.getAttribute("data-copy"));
++      if (!el) return;
++      var text = el.textContent;
++      var done = function () { var t = b.textContent; b.textContent = "Copied"; setTimeout(function () { b.textContent = t; }, 1500); };
++      if (navigator.clipboard && window.isSecureContext) {
++        navigator.clipboard.writeText(text).then(done, function () { select(el); });
++      } else { select(el); }
++    });
++  });
++  function select(el) {
++    var r = document.createRange(); r.selectNodeContents(el);
++    var s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
++  }
++  document.querySelectorAll("time[datetime]").forEach(function (t) {
++    var d = new Date(t.getAttribute("datetime"));
++    if (!isNaN(d)) t.textContent = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
++  });
++  if (document.body.getAttribute("data-tab") !== "approvals") return;
++  var last = null;
++  function poll() {
++    if (document.hidden) return;
++    fetch("/hub/api/pending", { credentials: "same-origin", cache: "no-store" })
++      .then(function (r) { return r.ok ? r.json() : null; })
++      .then(function (j) {
++        if (!j) return;
++        var key = j.ids.join(",");
++        if (last !== null && key !== last) location.replace("/hub/approvals");
++        last = key;
++      }).catch(function () {});
++  }
++  poll();
++  setInterval(poll, 3000);
++  document.addEventListener("visibilitychange", poll);
++})();
+diff --git a/cmd/mcpproxyd/hubweb/static/style.css b/cmd/mcpproxyd/hubweb/static/style.css
+new file mode 100644
+index 0000000..960fc9f
+--- /dev/null
++++ b/cmd/mcpproxyd/hubweb/static/style.css
+@@ -0,0 +1,33 @@
++:root{--bg:#f6f7f9;--fg:#15171a;--muted:#5d6470;--card:#fff;--line:#dde1e6;--acc:#1f6feb;--ok:#1a7f37;--bad:#cf222e;--warn:#9a6700}
++@media (prefers-color-scheme:dark){:root{--bg:#0e1116;--fg:#e6e9ee;--muted:#9aa4b2;--card:#161b22;--line:#2d333b;--acc:#4493f8;--ok:#3fb950;--bad:#f85149;--warn:#d29922}}
++*{box-sizing:border-box}
++body{margin:0;font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--fg);-webkit-text-size-adjust:100%}
++header{display:flex;justify-content:space-between;align-items:center;gap:.5rem;padding:.75rem 1rem;border-bottom:1px solid var(--line);background:var(--card)}
++.brand{font-weight:700;color:var(--fg);text-decoration:none}.who{color:var(--muted);font-size:.8rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:55%}
++nav{display:grid;grid-template-columns:repeat(3,1fr);gap:.25rem;padding:.5rem;background:var(--card);border-bottom:1px solid var(--line)}
++@media (min-width:640px){nav{display:flex;flex-wrap:wrap;position:sticky;top:0;z-index:1}}
++nav a{padding:.55rem .7rem;border-radius:999px;color:var(--fg);text-decoration:none;font-size:.95rem;min-height:44px;display:flex;align-items:center;justify-content:center;text-align:center}
++nav a[aria-current]{background:var(--acc);color:#fff}
++.badge{background:var(--bad);color:#fff;border-radius:999px;padding:0 .45rem;font-size:.8rem;margin-left:.3rem}
++main{max-width:40rem;margin:0 auto;padding:1rem}
++h1{font-size:1.4rem;margin:.25rem 0 1rem}h2{font-size:1.1rem;margin:1.2rem 0 .5rem}.card h2{margin-top:0}
++.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:1rem;margin:0 0 .75rem;display:block;color:var(--fg);text-decoration:none}
++.alert{border-color:var(--warn)}.flash{background:var(--ok);color:#fff;padding:.6rem 1rem;border-radius:8px}
++.list{list-style:none;padding:0;margin:0}.dev{display:flex;gap:.75rem;align-items:center}.grow{flex:1;min-width:0}
++.row{display:flex;align-items:center;gap:.5rem;padding:.4rem 0;border-top:1px solid var(--line)}
++.dot{width:14px;height:14px;border-radius:50%;flex:0 0 auto}.dot.on{background:var(--ok)}.dot.off{background:var(--bad)}
++.tag{font-size:.75rem;border:1px solid var(--acc);color:var(--acc);border-radius:999px;padding:0 .45rem}.tag.warn{border-color:var(--warn);color:var(--warn)}
++.muted{color:var(--muted)}.small{font-size:.8rem;font-weight:400}
++pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:.75rem;white-space:pre-wrap;word-break:break-all;font-size:.9rem;margin:0}
++.copy{display:flex;gap:.5rem;align-items:stretch;margin:.25rem 0 .75rem}.copy pre{flex:1}
++button{font:inherit;min-height:44px;padding:.5rem 1rem;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer}
++button.big{min-height:56px;font-size:1.1rem;font-weight:600;flex:1}
++button.primary{background:var(--acc);border-color:var(--acc);color:#fff}button.deny{color:var(--bad);border-color:var(--bad)}
++.buttons{display:flex;flex-wrap:wrap;gap:.5rem;margin-top:.75rem}.buttons button{min-width:8rem}
++form > button.big{width:100%}
++.code{font-family:ui-monospace,monospace;letter-spacing:.1em}
++.qr{background:#fff;padding:.5rem;border-radius:8px;max-width:280px}.qr svg{width:100%;height:auto;display:block}
++.opt{display:flex;gap:.6rem;align-items:center;padding:.6rem 0;min-height:44px}.opt input{width:22px;height:22px;flex:0 0 auto}
++.args{max-height:14rem;overflow:auto}
++footer{color:var(--muted);font-size:.8rem;text-align:center;padding:1.5rem 1rem}
++a{color:var(--acc)}
+diff --git a/cmd/mcpproxyd/hubweb_test.go b/cmd/mcpproxyd/hubweb_test.go
+new file mode 100644
+index 0000000..1348f85
+--- /dev/null
++++ b/cmd/mcpproxyd/hubweb_test.go
+@@ -0,0 +1,359 @@
++package main
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"log/slog"
++	"net/http"
++	"net/http/httptest"
++	"net/url"
++	"os"
++	"path/filepath"
++	"regexp"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/hoophq/mcpproxy/approval"
++	"github.com/hoophq/mcpproxy/config"
++	"github.com/hoophq/mcpproxy/gateway"
++)
++
++const testOrigin = "https://hub.example-tailnet.ts.net:8766"
++
++type lockedBuf struct {
++	mu sync.Mutex
++	b  bytes.Buffer
++}
++
++func (l *lockedBuf) Write(p []byte) (int, error) {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	return l.b.Write(p)
++}
++func (l *lockedBuf) String() string { l.mu.Lock(); defer l.mu.Unlock(); return l.b.String() }
++
++type webT struct {
++	w     *hubWeb
++	mux   *http.ServeMux
++	store *approval.Store
++	dir   string
++	logs  *lockedBuf
++	hb    *approverHeartbeat
++}
++
++func newWebT(t *testing.T, allowed ...string) *webT {
++	t.Helper()
++	dir := t.TempDir()
++	logs := &lockedBuf{}
++	log := slog.New(slog.NewTextHandler(logs, nil))
++	gw, err := gateway.New(gateway.Options{AllowNoBackends: true, Logger: log})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { gw.Close() })
++	store := approval.New(time.Minute, nil)
++	hb := &approverHeartbeat{token: "tok", window: 20 * time.Second, inner: store}
++	pair := newPairing(config.Pairing{CodesDir: filepath.Join(dir, "codes"), ResultsDir: filepath.Join(dir, "results"), HubName: "hub"}, nil, log)
++	rt := newRemoteTrust(store, "tok", filepath.Join(dir, "trusted.json"), log)
++	w, err := newHubWeb(config.Web{Origin: testOrigin, AllowedLogins: allowed, ConnectorURL: "https://hub.example-tailnet.ts.net/mcp"},
++		"hub", testOrigin, gw, store, rt, pair, "tok-0123456789abcdef", log)
++	if err != nil {
++		t.Fatal(err)
++	}
++	hb.web = w.present
++	mux := http.NewServeMux()
++	w.routes(mux)
++	return &webT{w: w, mux: mux, store: store, dir: dir, logs: logs, hb: hb}
++}
++
++// req builds a request as tailscale serve delivers it from the owner's phone.
++func (wt *webT) req(method, path string, form url.Values, mod func(*http.Request)) *httptest.ResponseRecorder {
++	var body *strings.Reader
++	if form != nil {
++		body = strings.NewReader(form.Encode())
++	} else {
++		body = strings.NewReader("")
++	}
++	r := httptest.NewRequest(method, path, body)
++	r.RemoteAddr = "127.0.0.1:50000"
++	r.Host = "hub.example-tailnet.ts.net:8766"
++	r.Header.Set("Tailscale-User-Login", "owner@example.com")
++	if method == http.MethodPost {
++		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
++		r.Header.Set("Origin", testOrigin)
++	}
++	if mod != nil {
++		mod(r)
++	}
++	rec := httptest.NewRecorder()
++	wt.mux.ServeHTTP(rec, r)
++	return rec
++}
++
++func (wt *webT) token() string { return wt.w.csrf("owner@example.com") }
++
++// The form token survives a hub restart (same seed), differs per login and per hub.
++func TestHubWebTokenSurvivesRestart(t *testing.T) {
++	a, b := newWebT(t), newWebT(t)
++	if a.token() != b.token() || a.token() == a.w.csrf("other@example.com") {
++		t.Fatal("same seed must give the same token; another login another one")
++	}
++	c, err := newHubWeb(config.Web{Origin: testOrigin}, "hub", testOrigin, nil, nil, nil, nil, "another-seed-0123456789", slog.Default())
++	if err != nil || c.csrf("owner@example.com") == a.token() {
++		t.Fatal("another hub's seed must give another token")
++	}
++}
++
++func TestHubWebOnlyTailnetUsers(t *testing.T) {
++	wt := newWebT(t)
++	if rec := wt.req("GET", "/hub/", nil, nil); rec.Code != 200 {
++		t.Fatalf("owner: %d %s", rec.Code, rec.Body)
++	}
++	cases := map[string]func(*http.Request){
++		"no Tailscale identity":   func(r *http.Request) { r.Header.Del("Tailscale-User-Login") },
++		"not via tailscale serve": func(r *http.Request) { r.RemoteAddr = "100.64.0.9:1234" },
++		"Funnel request":          func(r *http.Request) { r.Header.Set("Tailscale-Funnel-Request", "?1") },
++		"another host":            func(r *http.Request) { r.Host = "evil.example" },
++		"forwarded other host":    func(r *http.Request) { r.Header.Set("X-Forwarded-Host", "evil.example") },
++		"login with spaces":       func(r *http.Request) { r.Header.Set("Tailscale-User-Login", "a b") },
++	}
++	for name, mod := range cases {
++		for _, p := range []string{"/hub/", "/hub/approvals", "/hub/api/pending", "/hub/static/app.js", "/hub"} {
++			if rec := wt.req("GET", p, nil, mod); rec.Code != http.StatusForbidden {
++				t.Fatalf("%s %s: %d", name, p, rec.Code)
++			}
++		}
++	}
++	only := newWebT(t, "someone-else@example.com")
++	if rec := only.req("GET", "/hub/", nil, nil); rec.Code != http.StatusForbidden {
++		t.Fatalf("login not in allowed_logins: %d", rec.Code)
++	}
++	ok := newWebT(t, "OWNER@example.com")
++	if rec := ok.req("GET", "/hub/", nil, nil); rec.Code != 200 {
++		t.Fatalf("allowed login (any case): %d", rec.Code)
++	}
++}
++
++func TestHubWebHeaders(t *testing.T) {
++	wt := newWebT(t)
++	rec := wt.req("GET", "/hub/", nil, nil)
++	h := rec.Header()
++	if h.Get("Referrer-Policy") != "same-origin" {
++		t.Fatalf("Referrer-Policy %q (no-referrer makes Chrome send Origin: null on posts)", h.Get("Referrer-Policy"))
++	}
++	if !strings.Contains(h.Get("Content-Security-Policy"), "frame-ancestors 'none'") || h.Get("X-Frame-Options") != "DENY" ||
++		h.Get("Cache-Control") != "no-store" || strings.Contains(h.Get("Content-Security-Policy"), "unsafe-inline") {
++		t.Fatalf("headers: %v", h)
++	}
++	if rec := wt.req("GET", "/hub/static/app.js", nil, nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), "use strict") {
++		t.Fatalf("static: %d", rec.Code)
++	}
++	for _, bad := range []string{"/hub/static/../hubweb.go", "/hub/nope", "/hub/static/base.html"} {
++		if rec := wt.req("GET", bad, nil, nil); rec.Code == 200 {
++			t.Fatalf("%s served", bad)
++		}
++	}
++	if _, err := parseOrigin("http://hub:8766"); err == nil {
++		t.Fatal("http origin accepted")
++	}
++	for _, bad := range []config.Web{{Origin: testOrigin, RepoURL: "https://x/y;id"}, {Origin: testOrigin, RepoURL: "http://x/y"},
++		{Origin: testOrigin, RepoBranch: "-b main"}, {Origin: testOrigin, RepoBranch: "a b"}, {Origin: testOrigin, RepoBranch: "$(id)"}} {
++		if _, err := newHubWeb(bad, "hub", testOrigin, nil, nil, nil, nil, "", slog.Default()); err == nil {
++			t.Fatalf("unsafe repo setting accepted: %+v", bad)
++		}
++	}
++	if _, err := parseOrigin(testOrigin + "/hub"); err == nil {
++		t.Fatal("origin with a path accepted")
++	}
++}
++
++func TestHubWebRefusesForgedPosts(t *testing.T) {
++	wt := newWebT(t)
++	_, ch, _ := wt.store.Hold(context.Background(), gateway.HeldCall{Session: "s", User: "client:x", Tool: "terminal_run_command", Rule: "approval"})
++	id := wt.store.List()[0].ID
++	form := url.Values{"csrf": {wt.token()}, "action": {"approve"}}
++	forged := map[string]func(*http.Request){
++		"other site":         func(r *http.Request) { r.Header.Set("Origin", "https://evil.example") },
++		"no origin":          func(r *http.Request) { r.Header.Del("Origin") },
++		"no origin, cross":   func(r *http.Request) { r.Header.Del("Origin"); r.Header.Set("Sec-Fetch-Site", "cross-site") },
++		"http origin":        func(r *http.Request) { r.Header.Set("Origin", "http://hub.example-tailnet.ts.net:8766") },
++		"null origin":        func(r *http.Request) { r.Header.Set("Origin", "null") },
++		"null origin, cross": func(r *http.Request) { r.Header.Set("Origin", "null"); r.Header.Set("Sec-Fetch-Site", "cross-site") },
++	}
++	for name, mod := range forged {
++		if rec := wt.req("POST", "/hub/approvals/"+id, form, mod); rec.Code != http.StatusForbidden {
++			t.Fatalf("%s: %d", name, rec.Code)
++		}
++	}
++	otherHub, _ := newHubWeb(config.Web{Origin: testOrigin}, "hub", testOrigin, nil, nil, nil, nil, "another-seed-0123456789", slog.Default())
++	for _, tok := range []string{"", "x", otherHub.csrf("owner@example.com"), wt.w.csrf("other@example.com")} {
++		f := url.Values{"csrf": {tok}, "action": {"approve"}}
++		if rec := wt.req("POST", "/hub/approvals/"+id, f, nil); rec.Code != http.StatusForbidden {
++			t.Fatalf("token %q: %d", tok, rec.Code)
++		}
++	}
++	select {
++	case <-ch:
++		t.Fatal("a forged request answered the question")
++	default:
++	}
++	// Same-origin without an Origin header (some browsers) still works with the token.
++	rec := wt.req("POST", "/hub/approvals/"+id, form, func(r *http.Request) { r.Header.Del("Origin"); r.Header.Set("Sec-Fetch-Site", "same-origin") })
++	if rec.Code != http.StatusSeeOther || !<-ch {
++		t.Fatalf("real answer: %d", rec.Code)
++	}
++	// Chrome sends "Origin: null" on some same-site form posts; Sec-Fetch-Site decides then.
++	_, ch2, _ := wt.store.Hold(context.Background(), gateway.HeldCall{Session: "s2", User: "client:x", Tool: "t", Rule: "approval"})
++	id2 := wt.store.List()[0].ID
++	rec = wt.req("POST", "/hub/approvals/"+id2, form, func(r *http.Request) { r.Header.Set("Origin", "null"); r.Header.Set("Sec-Fetch-Site", "same-origin") })
++	if rec.Code != http.StatusSeeOther || !<-ch2 {
++		t.Fatalf("Origin null from the same site: %d", rec.Code)
++	}
++	if !strings.Contains(wt.logs.String(), "hub website: question answered") || !strings.Contains(wt.logs.String(), "by=owner@example.com") {
++		t.Fatal("answer not logged with who")
++	}
++}
++
++func TestHubWebApproveDenyTrust(t *testing.T) {
++	wt := newWebT(t)
++	args, _ := json.Marshal(map[string]string{"client_id": "https://claude.ai/oauth/meta", "client_name": "<script>alert(1)</script>Claude",
++		"redirect_host": "claude.ai", "client_id_host": "claude.ai"})
++	_, consent, _ := wt.store.Hold(context.Background(), gateway.HeldCall{Session: "oauth", User: "oauth:https://claude.ai/oauth/meta#abc",
++		Backend: "gateway", Tool: "oauth-consent", Args: args, Rule: "oauth-consent"})
++	_, tool, _ := wt.store.Hold(context.Background(), gateway.HeldCall{Session: "s", User: "client:x", Tool: "terminal_write_file",
++		Rule: "approval", Args: json.RawMessage(`{"path":"/tmp/x"}`), Device: "Main laptop (hostname harsh)"})
++	page := wt.req("GET", "/hub/approvals", nil, nil).Body.String()
++	if strings.Contains(page, "<script>alert") || !strings.Contains(page, "&lt;script&gt;") {
++		t.Fatal("an app name was not escaped")
++	}
++	if !strings.Contains(page, "NEW app wants to connect") || !strings.Contains(page, "Run terminal_write_file on Main laptop?") ||
++		!strings.Contains(page, `value="trust"`) || strings.Count(page, `value="deny"`) != 2 {
++		t.Fatalf("page: %s", page)
++	}
++	var cid, tid string
++	for _, v := range wt.store.List() {
++		if v.Tool == "oauth-consent" {
++			cid = v.ID
++		} else {
++			tid = v.ID
++		}
++	}
++	// "trust" is refused for a tool approval (one by one only).
++	if rec := wt.req("POST", "/hub/approvals/"+tid, url.Values{"csrf": {wt.token()}, "action": {"trust"}}, nil); rec.Code != http.StatusForbidden {
++		t.Fatalf("trust on a tool call: %d", rec.Code)
++	}
++	if rec := wt.req("POST", "/hub/approvals/"+tid, url.Values{"csrf": {wt.token()}, "action": {"deny"}}, nil); rec.Code != http.StatusSeeOther || <-tool {
++		t.Fatal("deny")
++	}
++	if rec := wt.req("POST", "/hub/approvals/"+cid, url.Values{"csrf": {wt.token()}, "action": {"trust"}}, nil); rec.Code != http.StatusSeeOther || !<-consent {
++		t.Fatal("approve & trust")
++	}
++	b, _ := os.ReadFile(filepath.Join(wt.dir, "trusted.json"))
++	if !strings.Contains(string(b), "oauth:https://claude.ai/oauth/meta#abc") {
++		t.Fatalf("trust file: %s", b)
++	}
++	// Answering again: the question is gone.
++	if rec := wt.req("POST", "/hub/approvals/"+cid, url.Values{"csrf": {wt.token()}, "action": {"approve"}}, nil); rec.Header().Get("Location") != "/hub/approvals?ok=gone" {
++		t.Fatalf("second answer: %v", rec.Header())
++	}
++}
++
++// The Approvals page open on a phone lets a question wait even when the PC's
++// popup service is off; with neither, it is refused at once (fail closed).
++func TestHubWebCountsAsAnApprover(t *testing.T) {
++	wt := newWebT(t)
++	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
++	defer cancel()
++	if _, _, err := wt.hb.Hold(ctx, gateway.HeldCall{Tool: "x"}); err == nil {
++		t.Fatal("no approver and no website: must be refused at once")
++	}
++	wt.req("GET", "/hub/api/pending", nil, nil)
++	if _, _, err := wt.hb.Hold(ctx, gateway.HeldCall{Tool: "x"}); err != nil {
++		t.Fatalf("website open: %v", err)
++	}
++	wt.w.seen.Store(time.Now().Add(-time.Minute).UnixNano())
++	if _, _, err := wt.hb.Hold(ctx, gateway.HeldCall{Tool: "x"}); err == nil {
++		t.Fatal("website closed a minute ago: must be refused")
++	}
++	// A refused (non-tailnet) poll never counts.
++	wt.req("GET", "/hub/api/pending", nil, func(r *http.Request) { r.Header.Del("Tailscale-User-Login") })
++	if wt.w.present() {
++		t.Fatal("a refused request counted as presence")
++	}
++}
++
++var codeOnPage = regexp.MustCompile(`Code: <span class="code">([A-Z2-9]{4}-[A-Z2-9]{4})</span>`)
++
++func TestHubWebMakesOneTimeCodes(t *testing.T) {
++	wt := newWebT(t)
++	if rec := wt.req("GET", "/hub/add", nil, nil); !strings.Contains(rec.Body.String(), "Make a one-time code") {
++		t.Fatal("add page")
++	}
++	rec := wt.req("POST", "/hub/add", url.Values{"csrf": {wt.token()}}, nil)
++	page := rec.Body.String()
++	m := codeOnPage.FindStringSubmatch(page)
++	if rec.Code != 200 || m == nil {
++		t.Fatalf("code page: %d %s", rec.Code, page)
++	}
++	code := m[1]
++	for _, want := range []string{"mcp-gateway join " + testOrigin + " " + code, "./install.sh --role node --hub " + testOrigin + " --code " + code,
++		"sudo tailscale set --operator=$USER", "<svg ", "git clone https://github.com/harshp2008/mcp-gateway mcp-gateway && cd mcp-gateway"} {
++		if !strings.Contains(page, want) {
++			t.Fatalf("code page lacks %q", want)
++		}
++	}
++	files, _ := filepath.Glob(filepath.Join(wt.dir, "codes", "*.json"))
++	if len(files) != 1 || filepath.Base(files[0]) != codeHash(code)+".json" {
++		t.Fatalf("code file: %v", files)
++	}
++	b, _ := os.ReadFile(files[0])
++	var meta struct {
++		Expires time.Time `json:"expires"`
++		By      string    `json:"by"`
++	}
++	_ = json.Unmarshal(b, &meta)
++	if meta.By != "web" || meta.Expires.Sub(time.Now()) > 10*time.Minute || meta.Expires.Sub(time.Now()) < 9*time.Minute {
++		t.Fatalf("meta: %+v", meta)
++	}
++	if strings.Contains(string(b), strings.ReplaceAll(code, "-", "")) || strings.Contains(wt.logs.String(), strings.ReplaceAll(code, "-", "")) ||
++		strings.Contains(wt.logs.String(), code) {
++		t.Fatal("the code itself was written to disk or the log")
++	}
++	if !strings.Contains(wt.logs.String(), "pairing code created") || !strings.Contains(wt.logs.String(), "by=owner@example.com") {
++		t.Fatal("not logged who/when")
++	}
++	wt.req("POST", "/hub/add", url.Values{"csrf": {wt.token()}}, nil)
++	wt.req("POST", "/hub/add", url.Values{"csrf": {wt.token()}}, nil)
++	if rec := wt.req("POST", "/hub/add", url.Values{"csrf": {wt.token()}}, nil); rec.Code != http.StatusTooManyRequests {
++		t.Fatalf("4th open code: %d", rec.Code)
++	}
++	if rec := wt.req("POST", "/hub/add", url.Values{}, nil); rec.Code != http.StatusForbidden {
++		t.Fatalf("code without token: %d", rec.Code)
++	}
++}
++
++// A code made on the website is accepted by /pair/register exactly like a
++// CLI code (it is only checked up to the device probe here: the probe fails
++// on purpose, so the code must stay unspent).
++func TestHubWebCodeIsAPairingCode(t *testing.T) {
++	wt := newWebT(t)
++	code, _, err := wt.w.pair.newWebCode("owner@example.com")
++	if err != nil {
++		t.Fatal(err)
++	}
++	mux := http.NewServeMux()
++	wt.w.pair.routes(mux)
++	body, _ := json.Marshal(map[string]string{"code": code, "name": "new-pc", "url": "http://127.0.0.1:1/mcp", "token": strings.Repeat("t", 20)})
++	r := httptest.NewRequest("POST", "/pair/register", bytes.NewReader(body))
++	rec := httptest.NewRecorder()
++	mux.ServeHTTP(rec, r)
++	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "cannot reach the device") {
++		t.Fatalf("register: %d %s", rec.Code, rec.Body)
++	}
++	if files, _ := filepath.Glob(filepath.Join(wt.dir, "codes", "*.json")); len(files) != 1 {
++		t.Fatal("the code was spent although the device could not be reached")
++	}
 +}
 diff --git a/cmd/mcpproxyd/icon.go b/cmd/mcpproxyd/icon.go
 new file mode 100644
@@ -3714,7 +4967,7 @@ index 0000000..5e828b8
 +	mux.HandleFunc("/favicon.ico", h)
 +}
 diff --git a/cmd/mcpproxyd/main.go b/cmd/mcpproxyd/main.go
-index 75f897e..017c05a 100644
+index 75f897e..fcc5839 100644
 --- a/cmd/mcpproxyd/main.go
 +++ b/cmd/mcpproxyd/main.go
 @@ -9,6 +9,7 @@ package main
@@ -3725,15 +4978,16 @@ index 75f897e..017c05a 100644
  	"errors"
  	"flag"
  	"fmt"
-@@ -16,6 +17,7 @@ import (
+@@ -16,6 +17,8 @@ import (
  	"net/http"
  	"os"
  	"os/signal"
 +	"strings"
++	"sync/atomic"
  	"syscall"
  	"time"
  
-@@ -29,6 +31,7 @@ import (
+@@ -29,6 +32,7 @@ import (
  	"github.com/hoophq/mcpproxy/config"
  	"github.com/hoophq/mcpproxy/gateway"
  	"github.com/hoophq/mcpproxy/inspect"
@@ -3741,7 +4995,7 @@ index 75f897e..017c05a 100644
  	"github.com/hoophq/mcpproxy/optimizer"
  	"github.com/hoophq/mcpproxy/telemetry"
  	"github.com/hoophq/mcpproxy/wal"
-@@ -42,12 +45,39 @@ func main() {
+@@ -42,12 +46,39 @@ func main() {
  	cfgPath := flag.String("config", "config.yaml", "path to YAML config")
  	debug := flag.Bool("debug", false, "debug logging")
  	showVersion := flag.Bool("version", false, "print version and exit")
@@ -3781,7 +5035,7 @@ index 75f897e..017c05a 100644
  
  	lvl := slog.LevelInfo
  	if *debug {
-@@ -74,11 +104,20 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -74,11 +105,20 @@ func run(cfgPath string, log *slog.Logger) error {
  	// ---- audit sinks --------------------------------------------------
  	sinks := audit.MultiSink{newLogSink(log)}
  	if cfg.WALDir != "" {
@@ -3804,7 +5058,7 @@ index 75f897e..017c05a 100644
  	}
  	var sink audit.Sink = sinks
  
-@@ -132,8 +171,14 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -132,8 +172,14 @@ func run(cfgPath string, log *slog.Logger) error {
  
  	// ---- approvals -------------------------------------------------------
  	heldStore := approval.New(cfg.Approvals.Timeout, sink)
@@ -3819,12 +5073,18 @@ index 75f897e..017c05a 100644
  	hooks := inspect.Hooks{} // standalone: guardrails/redaction via future plugins
  	pipeline := checks.Assemble(cfg.Policy, hooks, sink, true)
  	if cfg.Optimizer != nil && cfg.Optimizer.TopK > 0 {
-@@ -141,25 +186,64 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -141,25 +187,99 @@ func run(cfgPath string, log *slog.Logger) error {
  	}
  
  	// ---- gateway ----------------------------------------------------------
 +	notifier := newOwnerNotifier(cfg.Resilience, log)
-+	var gwRef *gateway.Gateway // set below; the asker only runs after start
++	var gwRef *gateway.Gateway        // set below; the asker only runs after start
++	var webRef atomic.Pointer[hubWeb] // the hub website, when configured
++	webPresent := func() bool {
++		w := webRef.Load()
++		return w != nil && w.present()
++	}
++	hb.web = webPresent
 +	asker := deviceAsker(cfg, hb, func() string {
 +		if gwRef == nil {
 +			return ""
@@ -3850,7 +5110,7 @@ index 75f897e..017c05a 100644
 +		ProbeOnStart:        boolOr(cfg.Resilience.ProbeOnStart, true),
 +		AllowNoBackends:     cfg.Pairing != nil,
 +
-+		MultiDevice: buildMultiDevice(cfg, asker),
++		MultiDevice: withWebPresent(buildMultiDevice(cfg, asker), webPresent),
 +		Trace:       gateway.TraceOptions{Dir: cfg.Trace.Dir, MaxBytes: cfg.Trace.MaxBytes},
  	})
  	if err != nil {
@@ -3881,13 +5141,42 @@ index 75f897e..017c05a 100644
 +		cfg.Approvals.APIToken, cfg.Policy.SessionTrustFile, log)))
 +	mux.Handle("/approvals/", hb.wrap(http.StripPrefix("/approvals",
 +		approval.NewAPI(heldStore, cfg.Approvals.APIToken))))
++	var pair *pairing
 +	if cfg.Pairing != nil {
-+		newPairing(*cfg.Pairing, cfg.Backends, log).routes(mux)
++		pair = newPairing(*cfg.Pairing, cfg.Backends, log)
++		pair.routes(mux)
++	}
++	// Local patch (2026-12-03): the hub's tailnet-only website (/hub).
++	if cfg.Web != nil {
++		hubName, joinURL := "", ""
++		if cfg.Pairing != nil {
++			hubName, joinURL = cfg.Pairing.HubName, cfg.Pairing.JoinURL
++		}
++		if hubName == "" {
++			hubName = strings.TrimPrefix(os.Getenv("MCP_SERVER_NAME"), "mcp-")
++		}
++		rt := newRemoteTrust(heldStore, cfg.Approvals.APIToken, cfg.Policy.SessionTrustFile, log)
++		hw, err := newHubWeb(*cfg.Web, hubName, joinURL, gw, heldStore, rt, pair, cfg.Approvals.APIToken, log)
++		if err != nil {
++			// Fail closed for the website only: the hub keeps serving.
++			log.Error("hub website off: bad web settings", "err", err)
++		} else {
++			hw.routes(mux)
++			webRef.Store(hw)
++			if pair != nil && cfg.Web.RestartOnJoin {
++				pair.onWebJoin = func(name string) {
++					log.Info("hub website: a computer joined with a website code; restarting to add it", "device", name)
++					time.Sleep(2 * time.Second) // let the join answer reach the computer
++					stop()
++				}
++			}
++			log.Info("hub website on", "origin", cfg.Web.Origin, "path", "/hub/")
++		}
 +	}
  	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
  		w.WriteHeader(http.StatusOK)
  		_, _ = w.Write([]byte("ok"))
-@@ -173,6 +257,24 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -173,6 +293,24 @@ func run(cfgPath string, log *slog.Logger) error {
  		mux.Handle("/token", authSrv.Routes())
  		mux.Handle("/register", authSrv.Routes())
  		mux.Handle("/callback", authSrv.Routes())
@@ -3912,7 +5201,7 @@ index 75f897e..017c05a 100644
  	} else if cfg.Inbound.Mode == "oidc" {
  		// Serve RFC 9728 protected-resource metadata pointing at the
  		// external issuer, so MCP clients can discover where to
-@@ -188,7 +290,7 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -188,7 +326,7 @@ func run(cfgPath string, log *slog.Logger) error {
  	}
  	errCh := make(chan error, 1)
  	go func() { errCh <- srv.ListenAndServe() }()
@@ -3921,7 +5210,7 @@ index 75f897e..017c05a 100644
  
  	select {
  	case <-ctx.Done():
-@@ -209,11 +311,25 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -209,11 +347,25 @@ func run(cfgPath string, log *slog.Logger) error {
  // own tokens; otherwise the configured inbound mode decides.
  func buildResolver(cfg *config.Config, authSrv *authserver.Server) (gateway.IdentityResolver, error) {
  	if authSrv != nil {
@@ -3947,7 +5236,7 @@ index 75f897e..017c05a 100644
  			return authSrv.ValidateToken(r.Context(), tok)
  		}, nil
  	}
-@@ -252,7 +368,22 @@ func buildOutboundDeps(cfg *config.Config, authSrv *authserver.Server, log *slog
+@@ -252,7 +404,22 @@ func buildOutboundDeps(cfg *config.Config, authSrv *authserver.Server, log *slog
  	}
  	store, err := outbound.NewFileStore(stateDir+"/tokens.enc", stateDir+"/tokens.key")
  	if err != nil {
@@ -3971,12 +5260,24 @@ index 75f897e..017c05a 100644
  	}
  	deps := outbound.Deps{
  		Store:      store,
+@@ -300,3 +467,11 @@ func (s *logSink) Emit(_ context.Context, ev audit.Event) {
+ 	}
+ 	s.log.Info(string(ev.Type), attrs...)
+ }
++
++// withWebPresent tells multi-device mode whether the hub website is open.
++func withWebPresent(o *gateway.MultiDeviceOptions, f func() bool) *gateway.MultiDeviceOptions {
++	if o != nil {
++		o.WebPresent = f
++	}
++	return o
++}
 diff --git a/cmd/mcpproxyd/pairing.go b/cmd/mcpproxyd/pairing.go
 new file mode 100644
-index 0000000..786ab5e
+index 0000000..cc99175
 --- /dev/null
 +++ b/cmd/mcpproxyd/pairing.go
-@@ -0,0 +1,335 @@
+@@ -0,0 +1,410 @@
 +package main
 +
 +// Local patch: hub side of device pairing.
@@ -3997,6 +5298,7 @@ index 0000000..786ab5e
 +import (
 +	"bytes"
 +	"context"
++	"crypto/rand"
 +	"crypto/sha256"
 +	"encoding/hex"
 +	"encoding/json"
@@ -4004,6 +5306,7 @@ index 0000000..786ab5e
 +	"html"
 +	"io"
 +	"log/slog"
++	"math/big"
 +	"net"
 +	"net/http"
 +	"net/url"
@@ -4040,6 +5343,68 @@ index 0000000..786ab5e
 +	wrong   []time.Time
 +	calls   []time.Time
 +	lockout time.Time
++	// local patch (2026-12-03): codes made on the hub's website.
++	webCodes []time.Time
++	// onWebJoin runs after a computer joined with a website code (the
++	// website restarts the hub so it picks the computer up).
++	onWebJoin func(name string)
++}
++
++// pairAlphabet: no 0/O, 1/I/L (the CLI's CODE_ALPHABET).
++const pairAlphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
++
++const (
++	webCodeTTL     = 10 * time.Minute
++	webCodesOpen   = 3  // codes from the website still valid at once
++	webCodesHourly = 10 // codes from the website per hour
++)
++
++// newWebCode makes a one-time code exactly like `mcp-gateway pair` (8
++// characters, 10 minutes, single use, only its SHA-256 on disk), marked as
++// made on the website. The code itself is returned once and never logged.
++func (p *pairing) newWebCode(by string) (string, time.Time, error) {
++	p.mu.Lock()
++	now := time.Now()
++	if now.Before(p.lockout) {
++		p.mu.Unlock()
++		return "", time.Time{}, fmt.Errorf("pairing is locked for %s after too many wrong codes", time.Until(p.lockout).Round(time.Minute))
++	}
++	keep := p.webCodes[:0]
++	open := 0
++	for _, t := range p.webCodes {
++		if now.Sub(t) < time.Hour {
++			keep = append(keep, t)
++			if now.Sub(t) < webCodeTTL {
++				open++
++			}
++		}
++	}
++	p.webCodes = keep
++	if open >= webCodesOpen || len(keep) >= webCodesHourly {
++		p.mu.Unlock()
++		return "", time.Time{}, fmt.Errorf("too many codes: at most %d at a time and %d per hour; use one of the codes already made or wait", webCodesOpen, webCodesHourly)
++	}
++	p.webCodes = append(p.webCodes, now)
++	p.mu.Unlock()
++	b := make([]byte, 8)
++	for i := range b {
++		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(pairAlphabet))))
++		if err != nil {
++			return "", time.Time{}, err
++		}
++		b[i] = pairAlphabet[n.Int64()]
++	}
++	code := string(b)
++	exp := now.Add(webCodeTTL).UTC()
++	meta, _ := json.Marshal(map[string]string{"expires": exp.Format(time.RFC3339), "by": "web"})
++	if err := os.MkdirAll(p.cfg.CodesDir, 0o700); err != nil {
++		return "", time.Time{}, err
++	}
++	if err := atomicfile.Write(filepath.Join(p.cfg.CodesDir, codeHash(code)+".json"), meta, 0o600); err != nil {
++		return "", time.Time{}, err
++	}
++	p.log.Info("hub website: pairing code created (10 minutes, single use)", "by", by, "expires", exp.Format(time.RFC3339))
++	return code, exp, nil
 +}
 +
 +func newPairing(cfg config.Pairing, backends map[string]config.Backend, log *slog.Logger) *pairing {
@@ -4191,6 +5556,7 @@ index 0000000..786ab5e
 +	b, err := os.ReadFile(codeFile)
 +	var meta struct {
 +		Expires time.Time `json:"expires"`
++		By      string    `json:"by"`
 +	}
 +	if err != nil || json.Unmarshal(b, &meta) != nil {
 +		p.wrongCode()
@@ -4249,7 +5615,10 @@ index 0000000..786ab5e
 +		p.fail(w, http.StatusInternalServerError, "the hub could not save the device: "+err.Error())
 +		return
 +	}
-+	p.log.Info("pairing: device paired", "device", req.Name, "url", req.URL)
++	p.log.Info("pairing: device paired", "device", req.Name, "url", req.URL, "code_from", nonEmptyStr(meta.By, "cli"))
++	if meta.By == "web" && p.onWebJoin != nil {
++		go p.onWebJoin(req.Name)
++	}
 +	w.Header().Set("Content-Type", "application/json")
 +	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "hub_name": p.cfg.HubName, "device": req.Name})
 +}
@@ -4311,6 +5680,13 @@ index 0000000..786ab5e
 +		}
 +	}
 +	return nil
++}
++
++func nonEmptyStr(s, def string) string {
++	if s == "" {
++		return def
++	}
++	return s
 +}
 diff --git a/cmd/mcpproxyd/pairing_test.go b/cmd/mcpproxyd/pairing_test.go
 new file mode 100644
@@ -4516,6 +5892,424 @@ index 0000000..a98371f
 +	resp.Body.Close()
 +	if strings.Contains(b.String(), "<script>") {
 +		t.Fatal("join page reflects markup")
++	}
++}
+diff --git a/cmd/mcpproxyd/qr.go b/cmd/mcpproxyd/qr.go
+new file mode 100644
+index 0000000..d70065d
+--- /dev/null
++++ b/cmd/mcpproxyd/qr.go
+@@ -0,0 +1,343 @@
++package main
++
++// Local patch (2026-12-03): a compact QR encoder (byte mode, error correction
++// M, versions 1-20) for the hub website's Add-a-device page. A Go port of the
++// CLI's offline encoder (bin/mcp-gateway, qr_matrix; ISO/IEC 18004, same
++// structure as Nayuki's reference implementation). Output is inline SVG, so
++// the page needs no script and no image request.
++
++import (
++	"errors"
++	"fmt"
++	"strings"
++)
++
++var qrEccM = [...]int{-1, 10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26, 26, 26}
++var qrBlocksM = [...]int{-1, 1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10, 11, 13, 14, 16}
++
++func qrRawModules(ver int) int {
++	r := (16*ver+128)*ver + 64
++	if ver >= 2 {
++		na := ver/7 + 2
++		r -= (25*na-10)*na - 55
++		if ver >= 7 {
++			r -= 36
++		}
++	}
++	return r
++}
++
++func gfMul(x, y int) int {
++	z := 0
++	for i := 7; i >= 0; i-- {
++		z = (z << 1) ^ ((z >> 7) * 0x11D)
++		z ^= ((y >> i) & 1) * x
++	}
++	return z
++}
++
++func rsDivisor(deg int) []int {
++	res := make([]int, deg)
++	res[deg-1] = 1
++	root := 1
++	for i := 0; i < deg; i++ {
++		for j := 0; j < deg; j++ {
++			res[j] = gfMul(res[j], root)
++			if j+1 < deg {
++				res[j] ^= res[j+1]
++			}
++		}
++		root = gfMul(root, 2)
++	}
++	return res
++}
++
++func rsRemainder(data, div []int) []int {
++	res := make([]int, len(div))
++	for _, b := range data {
++		f := b ^ res[0]
++		res = append(res[1:], 0)
++		for i, c := range div {
++			res[i] ^= gfMul(c, f)
++		}
++	}
++	return res
++}
++
++// qrMatrix returns the QR code for text (true = dark), row by row.
++func qrMatrix(text string) ([][]bool, error) {
++	data := []byte(text)
++	ver, capBytes, cc := 0, 0, 0
++	for v := 1; v <= 20; v++ {
++		c := qrRawModules(v)/8 - qrEccM[v]*qrBlocksM[v]
++		n := 8
++		if v >= 10 {
++			n = 16
++		}
++		if 4+n+8*len(data) <= c*8 {
++			ver, capBytes, cc = v, c, n
++			break
++		}
++	}
++	if ver == 0 {
++		return nil, errors.New("text too long for a QR code")
++	}
++	var bits []int
++	put := func(v, n int) {
++		for i := n - 1; i >= 0; i-- {
++			bits = append(bits, (v>>i)&1)
++		}
++	}
++	put(4, 4)
++	put(len(data), cc)
++	for _, b := range data {
++		put(int(b), 8)
++	}
++	put(0, min(4, capBytes*8-len(bits)))
++	put(0, (8-len(bits)%8)%8)
++	for pad := 0xEC; len(bits) < capBytes*8; pad ^= 0xEC ^ 0x11 {
++		put(pad, 8)
++	}
++	cw := make([]int, 0, len(bits)/8)
++	for i := 0; i < len(bits); i += 8 {
++		v := 0
++		for _, b := range bits[i : i+8] {
++			v = v<<1 | b
++		}
++		cw = append(cw, v)
++	}
++	nb, ecl := qrBlocksM[ver], qrEccM[ver]
++	raw := qrRawModules(ver) / 8
++	nshort, slen := nb-raw%nb, raw/nb
++	div := rsDivisor(ecl)
++	var blocks [][]int
++	k := 0
++	for i := 0; i < nb; i++ {
++		n := slen - ecl
++		if i >= nshort {
++			n++
++		}
++		dat := append([]int(nil), cw[k:k+n]...)
++		k += n
++		ecc := rsRemainder(dat, div)
++		if i < nshort {
++			dat = append(dat, 0)
++		}
++		blocks = append(blocks, append(dat, ecc...))
++	}
++	var final []int
++	for i := 0; i < len(blocks[0]); i++ {
++		for j, blk := range blocks {
++			if i != slen-ecl || j >= nshort {
++				final = append(final, blk[i])
++			}
++		}
++	}
++	size := ver*4 + 17
++	mod := make([][]bool, size)
++	fn := make([][]bool, size)
++	for i := range mod {
++		mod[i] = make([]bool, size)
++		fn[i] = make([]bool, size)
++	}
++	setf := func(x, y int, d bool) { mod[y][x] = d; fn[y][x] = true }
++	for i := 0; i < size; i++ {
++		setf(6, i, i%2 == 0)
++		setf(i, 6, i%2 == 0)
++	}
++	abs := func(a int) int {
++		if a < 0 {
++			return -a
++		}
++		return a
++	}
++	for _, c := range [][2]int{{3, 3}, {size - 4, 3}, {3, size - 4}} {
++		for dy := -4; dy <= 4; dy++ {
++			for dx := -4; dx <= 4; dx++ {
++				x, y := c[0]+dx, c[1]+dy
++				if x >= 0 && x < size && y >= 0 && y < size {
++					m := max(abs(dx), abs(dy))
++					setf(x, y, m != 2 && m != 4)
++				}
++			}
++		}
++	}
++	if ver > 1 {
++		na := ver/7 + 2
++		step := (ver*4 + na*2 + 1) / (na*2 - 2) * 2
++		pos := []int{6}
++		var rest []int
++		for i := 0; i < na-1; i++ {
++			rest = append(rest, size-7-i*step)
++		}
++		for i := len(rest) - 1; i >= 0; i-- {
++			pos = append(pos, rest[i])
++		}
++		last := len(pos) - 1
++		for i, a := range pos {
++			for j, b := range pos {
++				if (i == 0 && j == 0) || (i == 0 && j == last) || (i == last && j == 0) {
++					continue
++				}
++				for dy := -2; dy <= 2; dy++ {
++					for dx := -2; dx <= 2; dx++ {
++						setf(a+dx, b+dy, max(abs(dx), abs(dy)) != 1)
++					}
++				}
++			}
++		}
++	}
++	formatBits := func(mask int) {
++		d := mask // level M = 0b00
++		r := d
++		for i := 0; i < 10; i++ {
++			r = (r << 1) ^ ((r >> 9) * 0x537)
++		}
++		fb := ((d << 10) | r) ^ 0x5412
++		g := func(i int) bool { return (fb>>i)&1 == 1 }
++		for i := 0; i < 6; i++ {
++			setf(8, i, g(i))
++		}
++		setf(8, 7, g(6))
++		setf(8, 8, g(7))
++		setf(7, 8, g(8))
++		for i := 9; i < 15; i++ {
++			setf(14-i, 8, g(i))
++		}
++		for i := 0; i < 8; i++ {
++			setf(size-1-i, 8, g(i))
++		}
++		for i := 8; i < 15; i++ {
++			setf(8, size-15+i, g(i))
++		}
++		setf(8, size-8, true)
++	}
++	formatBits(0)
++	if ver >= 7 {
++		r := ver
++		for i := 0; i < 12; i++ {
++			r = (r << 1) ^ ((r >> 11) * 0x1F25)
++		}
++		vb := ver<<12 | r
++		for i := 0; i < 18; i++ {
++			bit := (vb>>i)&1 == 1
++			a, b := size-11+i%3, i/3
++			setf(a, b, bit)
++			setf(b, a, bit)
++		}
++	}
++	i := 0
++	for right := size - 1; right >= 1; right -= 2 {
++		if right == 6 {
++			right = 5
++		}
++		for vert := 0; vert < size; vert++ {
++			for j := 0; j < 2; j++ {
++				x := right - j
++				y := vert
++				if ((right + 1) & 2) == 0 {
++					y = size - 1 - vert
++				}
++				if !fn[y][x] && i < len(final)*8 {
++					mod[y][x] = (final[i>>3]>>(7-(i&7)))&1 == 1
++					i++
++				}
++			}
++		}
++	}
++	masks := []func(x, y int) bool{
++		func(x, y int) bool { return (x+y)%2 == 0 },
++		func(x, y int) bool { return y%2 == 0 },
++		func(x, y int) bool { return x%3 == 0 },
++		func(x, y int) bool { return (x+y)%3 == 0 },
++		func(x, y int) bool { return (x/3+y/2)%2 == 0 },
++		func(x, y int) bool { return x*y%2+x*y%3 == 0 },
++		func(x, y int) bool { return (x*y%2+x*y%3)%2 == 0 },
++		func(x, y int) bool { return ((x+y)%2+x*y%3)%2 == 0 },
++	}
++	apply := func(m int) {
++		for y := 0; y < size; y++ {
++			for x := 0; x < size; x++ {
++				if !fn[y][x] && masks[m](x, y) {
++					mod[y][x] = !mod[y][x]
++				}
++			}
++		}
++	}
++	penalty := func() int {
++		p := 0
++		line := func(get func(int) bool) {
++			run, prev, first := 0, false, true
++			for k := 0; k < size; k++ {
++				c := get(k)
++				if !first && c == prev {
++					run++
++				} else {
++					run = 1
++				}
++				prev, first = c, false
++				if run == 5 {
++					p += 3
++				} else if run > 5 {
++					p++
++				}
++			}
++		}
++		for y := 0; y < size; y++ {
++			line(func(x int) bool { return mod[y][x] })
++		}
++		for x := 0; x < size; x++ {
++			line(func(y int) bool { return mod[y][x] })
++		}
++		for y := 0; y < size-1; y++ {
++			for x := 0; x < size-1; x++ {
++				c := mod[y][x]
++				if c == mod[y][x+1] && c == mod[y+1][x] && c == mod[y+1][x+1] {
++					p += 3
++				}
++			}
++		}
++		dark := 0
++		for y := range mod {
++			for _, c := range mod[y] {
++				if c {
++					dark++
++				}
++			}
++		}
++		p += abs(dark*20-size*size*10) / (size * size) * 10
++		return p
++	}
++	best, bestP := 0, -1
++	for m := 0; m < 8; m++ {
++		apply(m)
++		formatBits(m)
++		if p := penalty(); bestP < 0 || p < bestP {
++			best, bestP = m, p
++		}
++		apply(m)
++	}
++	apply(best)
++	formatBits(best)
++	return mod, nil
++}
++
++// qrSVG renders text as an inline SVG QR code (dark on white, quiet zone 4).
++func qrSVG(text string) (string, error) {
++	m, err := qrMatrix(text)
++	if err != nil {
++		return "", err
++	}
++	n := len(m) + 8
++	var b strings.Builder
++	fmt.Fprintf(&b, `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" shape-rendering="crispEdges" role="img" aria-label="QR code of the join link"><rect width="%d" height="%d" fill="#fff"/><path fill="#000" d="`, n, n, n, n)
++	for y, row := range m {
++		for x, dark := range row {
++			if dark {
++				fmt.Fprintf(&b, "M%d %dh1v1h-1z", x+4, y+4)
++			}
++		}
++	}
++	b.WriteString(`"/></svg>`)
++	return b.String(), nil
++}
+diff --git a/cmd/mcpproxyd/qr_test.go b/cmd/mcpproxyd/qr_test.go
+new file mode 100644
+index 0000000..5631854
+--- /dev/null
++++ b/cmd/mcpproxyd/qr_test.go
+@@ -0,0 +1,63 @@
++package main
++
++import (
++	"encoding/json"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++// The Go encoder must give exactly the CLI's matrices (the CLI's encoder is
++// verified by decoding with OpenCV in tests/qr_selftest.py).
++func TestQRMatchesTheCLIEncoder(t *testing.T) {
++	cli := os.Getenv("MCPGW_CLI")
++	if cli == "" {
++		cli, _ = filepath.Abs("../../../../bin/mcp-gateway")
++	}
++	if _, err := os.Stat(cli); err != nil {
++		t.Skip("CLI not found; set MCPGW_CLI")
++	}
++	samples := []string{"x", "https://hub.example-tailnet.ts.net:8766/join?code=ABCD-EFGH",
++		"https://a-much-longer-hostname-for-testing.example-tailnet.ts.net:8766/join?code=K7QX-M2PA&name=old-laptop",
++		strings.Repeat("A", 200)}
++	script := `import importlib.machinery, importlib.util, json, sys
++l = importlib.machinery.SourceFileLoader("cli", sys.argv[1]); s = importlib.util.spec_from_loader("cli", l)
++m = importlib.util.module_from_spec(s); l.exec_module(m)
++print(json.dumps([m.qr_matrix(x) for x in json.loads(sys.stdin.read())]))`
++	in, _ := json.Marshal(samples)
++	cmd := exec.Command("python3", "-I", "-c", script, cli)
++	cmd.Stdin = strings.NewReader(string(in))
++	out, err := cmd.Output()
++	if err != nil {
++		t.Skip("python3 not usable: ", err)
++	}
++	var want [][][]bool
++	if err := json.Unmarshal(out, &want); err != nil {
++		t.Fatal(err)
++	}
++	for i, s := range samples {
++		got, err := qrMatrix(s)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if len(got) != len(want[i]) {
++			t.Fatalf("%q: size %d, CLI %d", s, len(got), len(want[i]))
++		}
++		for y := range got {
++			for x := range got[y] {
++				if got[y][x] != want[i][y][x] {
++					t.Fatalf("%q: module (%d,%d) differs from the CLI", s, x, y)
++				}
++			}
++		}
++	}
++	if _, err := qrMatrix(strings.Repeat("A", 1000)); err == nil {
++		t.Fatal("too long text accepted")
++	}
++	svg, _ := qrSVG("x")
++	if !strings.HasPrefix(svg, "<svg ") || strings.Contains(svg, "<script") {
++		t.Fatalf("svg: %q", svg[:60])
 +	}
 +}
 diff --git a/cmd/mcpproxyd/remotetrust.go b/cmd/mcpproxyd/remotetrust.go
@@ -4831,7 +6625,7 @@ index 0000000..9e3056e
 +	}
 +}
 diff --git a/config/config.go b/config/config.go
-index 421ef69..1f65edd 100644
+index 421ef69..834f921 100644
 --- a/config/config.go
 +++ b/config/config.go
 @@ -15,6 +15,10 @@ import (
@@ -4845,7 +6639,7 @@ index 421ef69..1f65edd 100644
  	// Inbound selects how callers authenticate to the gateway.
  	Inbound Inbound `yaml:"inbound"`
  
-@@ -39,6 +43,119 @@ type Config struct {
+@@ -39,6 +43,154 @@ type Config struct {
  
  	// Optimizer enables semantic tool filtering.
  	Optimizer *Optimizer `yaml:"optimizer,omitempty"`
@@ -4861,6 +6655,8 @@ index 421ef69..1f65edd 100644
 +	// MultiDevice (local patch) turns on device scoping for a hub that
 +	// fronts several computers. Absent = off (today's behaviour).
 +	MultiDevice *MultiDevice `yaml:"multidevice,omitempty"`
++	// Web (local patch): the hub's tailnet-only website.
++	Web *Web `yaml:"web,omitempty"`
 +
 +	// Trace (local patch) is the debug session trace (`mcp-gateway debug
 +	// trace on|off|show`). It writes only while the flag file in Dir holds
@@ -4909,6 +6705,39 @@ index 421ef69..1f65edd 100644
 +	// Resume re-creates a session the hub forgot (restart, idle reaper)
 +	// when its persisted scope matches the caller. nil = on.
 +	Resume *bool `yaml:"resume,omitempty"`
++	// Local patch (2026-12-03): the owner's default computer for chats that
++	// do not report theirs, and the mode ("relaxed": moving between enrolled
++	// computers needs no popup; "strict", the default: it does). PrefsFile
++	// keeps what the hub's website changes (it wins over these two).
++	DefaultDevice string        `yaml:"default_device,omitempty"`
++	Mode          string        `yaml:"mode,omitempty"`
++	PrefsFile     string        `yaml:"prefs_file,omitempty"`
++	PopupDelay    time.Duration `yaml:"popup_delay,omitempty"`
++	InitCodeTTL   time.Duration `yaml:"init_code_ttl,omitempty"`
++}
++
++// Web (local patch, 2026-12-03) is the hub's own website under /hub: home,
++// add a device, connect apps, approvals, chats, settings. It is served on
++// the tailnet-only port through tailscale serve and answers only requests
++// that carry a Tailscale identity (Tailscale-User-Login), on its own origin.
++type Web struct {
++	// Origin is the website's exact origin, e.g.
++	// https://hub.example.ts.net:8766. Required.
++	Origin string `yaml:"origin"`
++	// AllowedLogins limits the website to these Tailscale logins (empty =
++	// any user of the tailnet; tagged devices never have a login).
++	AllowedLogins []string `yaml:"allowed_logins,omitempty"`
++	// ConnectorURL is the public MCP URL apps add (https://<hub>/mcp).
++	ConnectorURL string `yaml:"connector_url,omitempty"`
++	// RepoURL is what a fresh computer clones.
++	RepoURL string `yaml:"repo_url,omitempty"`
++	// RepoBranch is the branch it clones (empty = the repository's default).
++	RepoBranch string `yaml:"repo_branch,omitempty"`
++	// RestartOnJoin: after a computer joins with a code made on the
++	// website, the hub exits so its service manager restarts it with the
++	// new computer (systemd Restart=always). Off: the page says to run
++	// `mcp-gateway restart`.
++	RestartOnJoin bool `yaml:"restart_on_join,omitempty"`
 +}
 +
 +// Trace (local patch): debug session trace.
@@ -4965,7 +6794,7 @@ index 421ef69..1f65edd 100644
  }
  
  // Inbound authentication modes.
-@@ -49,6 +166,11 @@ type Inbound struct {
+@@ -49,6 +201,11 @@ type Inbound struct {
  	// Static bearer token (mode=static). Env expansion applies.
  	Token string `yaml:"token,omitempty"`
  
@@ -4977,7 +6806,7 @@ index 421ef69..1f65edd 100644
  	// OIDC settings (mode=oidc).
  	Issuer   string   `yaml:"issuer,omitempty"`
  	Audience string   `yaml:"audience,omitempty"`
-@@ -84,6 +206,23 @@ type Backend struct {
+@@ -84,6 +241,23 @@ type Backend struct {
  
  	// Policy overrides global policy for this backend.
  	Policy *Policy `yaml:"policy,omitempty"`
@@ -5001,7 +6830,7 @@ index 421ef69..1f65edd 100644
  }
  
  // OAuthClient is manual outbound OAuth configuration.
-@@ -107,6 +246,27 @@ type Policy struct {
+@@ -107,6 +281,27 @@ type Policy struct {
  	// ApprovalTools require human approval before execution (globs).
  	ApprovalTools []string `yaml:"approval_tools,omitempty"`
  
@@ -5029,7 +6858,7 @@ index 421ef69..1f65edd 100644
  	// BlockSampling / BlockElicitation gate server-initiated requests.
  	// Default true (deny). nil means unset and resolves to true.
  	BlockSampling    *bool `yaml:"block_sampling,omitempty"`
-@@ -156,6 +316,24 @@ type AuthServer struct {
+@@ -156,6 +351,24 @@ type AuthServer struct {
  	SigningKeyFile string `yaml:"signing_key_file,omitempty"`
  	// AccessTokenTTL default 1h.
  	AccessTokenTTL time.Duration `yaml:"access_token_ttl,omitempty"`
@@ -5054,7 +6883,7 @@ index 421ef69..1f65edd 100644
  }
  
  // Optimizer configures semantic tool filtering.
-@@ -168,6 +346,13 @@ type Optimizer struct {
+@@ -168,6 +381,13 @@ type Optimizer struct {
  	Purpose string `yaml:"purpose,omitempty"`
  }
  
@@ -5068,7 +6897,7 @@ index 421ef69..1f65edd 100644
  // Load reads and validates a YAML config, expanding ${ENV} references in
  // string values.
  func Load(path string) (*Config, error) {
-@@ -191,7 +376,8 @@ func (c *Config) Validate() error {
+@@ -191,7 +411,8 @@ func (c *Config) Validate() error {
  	if c.Listen == "" {
  		c.Listen = "127.0.0.1:8000"
  	}
@@ -5078,7 +6907,7 @@ index 421ef69..1f65edd 100644
  		return fmt.Errorf("at least one backend is required")
  	}
  	for name, b := range c.Backends {
-@@ -207,6 +393,17 @@ func (c *Config) Validate() error {
+@@ -207,6 +428,17 @@ func (c *Config) Validate() error {
  		default:
  			return fmt.Errorf("backend %q: unknown transport %q", name, b.Transport)
  		}
@@ -5096,7 +6925,7 @@ index 421ef69..1f65edd 100644
  	}
  	switch c.Inbound.Mode {
  	case "", "anonymous", "local", "static", "oidc", "github", "awssts":
-@@ -216,7 +413,7 @@ func (c *Config) Validate() error {
+@@ -216,7 +448,7 @@ func (c *Config) Validate() error {
  	if c.Inbound.Mode == "oidc" && c.Inbound.Issuer == "" {
  		return fmt.Errorf("inbound oidc requires issuer")
  	}
@@ -5106,7 +6935,7 @@ index 421ef69..1f65edd 100644
  	}
  	if c.Approvals.Timeout == 0 {
 diff --git a/gateway/conn.go b/gateway/conn.go
-index 3287427..f3daed5 100644
+index 3287427..8866914 100644
 --- a/gateway/conn.go
 +++ b/gateway/conn.go
 @@ -3,7 +3,9 @@ package gateway
@@ -5175,7 +7004,7 @@ index 3287427..f3daed5 100644
  func (bc *backendConn) addWaiter(key string) chan []byte {
  	ch := make(chan []byte, 1)
  	bc.mu.Lock()
-@@ -74,6 +107,12 @@ type conn struct {
+@@ -74,6 +107,18 @@ type conn struct {
  	// killReason is the first kill's reason, set before it tears the
  	// session down, so any teardown that wins the race ends it as killed.
  	killReason atomic.Pointer[string]
@@ -5185,10 +7014,16 @@ index 3287427..f3daed5 100644
 +	initParams  json.RawMessage
 +	initialized atomic.Bool  // the client sent notifications/initialized
 +	reinitSeq   atomic.Int64 // ids for gateway-originated initialize calls
++
++	// local patch (multi-device): the default computer named in this
++	// session's tool descriptions, fixed at its first tools/list so a change
++	// on the website never alters a tool the client already saw (that would
++	// be a rug pull and kill the session).
++	descDefault atomic.Pointer[string]
  }
  
  func (c *conn) touch() {
-@@ -114,7 +153,13 @@ func (c *conn) shutdown() {
+@@ -114,7 +159,13 @@ func (c *conn) shutdown() {
  	c.shutOnce.Do(func() {
  		close(c.done)
  		for _, bc := range c.backends {
@@ -5203,7 +7038,7 @@ index 3287427..f3daed5 100644
  		}
  		ev := audit.Event{
  			Time: time.Now(), Type: audit.EventSessionEnd,
-@@ -136,30 +181,171 @@ func (c *conn) kill(reason string) {
+@@ -136,30 +187,171 @@ func (c *conn) kill(reason string) {
  	c.shutdown()
  }
  
@@ -5384,7 +7219,7 @@ index 3287427..f3daed5 100644
  	env, err := jsonrpc.Parse(raw)
  	if err != nil {
  		c.g.log.Warn("unparseable message from backend", "backend", bc.name, "err", err)
-@@ -178,7 +364,7 @@ func (c *conn) dispatchFromBackend(bc *backendConn, raw []byte) {
+@@ -178,7 +370,7 @@ func (c *conn) dispatchFromBackend(bc *backendConn, raw []byte) {
  		return
  	}
  	// Server-initiated request or notification → S2C pipeline → SSE.
@@ -5393,7 +7228,7 @@ index 3287427..f3daed5 100644
  	if !ok {
  		return // denied; error already sent back to backend if request
  	}
-@@ -256,7 +442,9 @@ func (c *conn) dropS2C(m s2cMsg) {
+@@ -256,7 +448,9 @@ func (c *conn) dropS2C(m s2cMsg) {
  					defer func() { <-m.bc.replies }()
  					ctx, cancel := context.WithTimeout(ctx, dropReplyTimeout)
  					defer cancel()
@@ -5404,7 +7239,7 @@ index 3287427..f3daed5 100644
  				}()
  			default:
  				c.g.log.Debug("drop reply skipped, limit reached", "sid", c.state.ID(), "backend", m.bc.name)
-@@ -274,7 +462,7 @@ func (c *conn) dropS2C(m s2cMsg) {
+@@ -274,7 +468,7 @@ func (c *conn) dropS2C(m s2cMsg) {
  
  // inspectS2C runs the pipeline on a server-initiated message. Returns the
  // (possibly mutated) serialized message and whether to forward it.
@@ -5413,7 +7248,7 @@ index 3287427..f3daed5 100644
  	ctx := c.callerContext()
  	m := &inspect.Msg{Dir: inspect.S2C, Backend: bc.name, Env: env}
  	dec := c.runPipeline(ctx, m)
-@@ -288,8 +476,8 @@ func (c *conn) inspectS2C(bc *backendConn, env *jsonrpc.Message) ([]byte, bool)
+@@ -288,8 +482,8 @@ func (c *conn) inspectS2C(bc *backendConn, env *jsonrpc.Message) ([]byte, bool)
  	case inspect.Deny:
  		// Answer the server's request with an error so it stops waiting.
  		if env.IsRequest() && dec.Reply != nil {
@@ -5424,7 +7259,7 @@ index 3287427..f3daed5 100644
  			}
  		}
  		return nil, false
-@@ -357,46 +545,59 @@ func coalesce(a, b string) string {
+@@ -357,46 +551,59 @@ func coalesce(a, b string) string {
  
  // routeTool resolves an aggregated tool name "backend_tool" to (backendConn,
  // bare tool name). A single-backend gateway routes everything to that backend
@@ -5497,7 +7332,7 @@ index 3287427..f3daed5 100644
  		return nil, err
  	}
  	select {
-@@ -404,8 +605,8 @@ func (c *conn) roundTrip(ctx context.Context, bc *backendConn, env *jsonrpc.Mess
+@@ -404,8 +611,8 @@ func (c *conn) roundTrip(ctx context.Context, bc *backendConn, env *jsonrpc.Mess
  		return jsonrpc.Parse(respRaw)
  	case <-ctx.Done():
  		return nil, ctx.Err()
@@ -5508,7 +7343,7 @@ index 3287427..f3daed5 100644
  	case <-c.done:
  		return nil, fmt.Errorf("session closed")
  	}
-@@ -418,23 +619,44 @@ func coalesceErr(err error) error {
+@@ -418,23 +625,44 @@ func coalesceErr(err error) error {
  	return err
  }
  
@@ -5563,7 +7398,7 @@ index 3287427..f3daed5 100644
  		}
  		var res mcp.InitializeResult
  		if err := json.Unmarshal(resp.Result, &res); err == nil {
-@@ -446,12 +668,47 @@ func (c *conn) fanoutInitialize(ctx context.Context, env *jsonrpc.Message) (*jso
+@@ -446,12 +674,50 @@ func (c *conn) fanoutInitialize(ctx context.Context, env *jsonrpc.Message) (*jso
  		if first == nil {
  			first = resp
  		}
@@ -5606,6 +7441,9 @@ index 3287427..f3daed5 100644
 +			res.ServerInfo = mcp.Implementation{Name: name, Version: "0.1.0"}
 +			if ins := os.Getenv("MCP_INSTRUCTIONS"); ins != "" {
 +				res.Instructions = ins
++				if c.g.md != nil {
++					res.Instructions += c.g.md.initInstructions(c.state.ID(), reqScopeFrom(ctx))
++				}
 +			} else if lbl := os.Getenv("MCP_LABEL"); lbl != "" {
 +				res.Instructions = "This gateway controls ONE specific computer: " + lbl +
 +					". Every tool here runs on " + lbl + " and nowhere else. If the user asked for a different computer, do not use these tools."
@@ -5614,7 +7452,7 @@ index 3287427..f3daed5 100644
  			if b, err := json.Marshal(res); err == nil {
  				first.Result = b
  			}
-@@ -467,57 +724,180 @@ func (c *conn) fanoutInitialize(ctx context.Context, env *jsonrpc.Message) (*jso
+@@ -467,57 +733,184 @@ func (c *conn) fanoutInitialize(ctx context.Context, env *jsonrpc.Message) (*jso
  	return first, nil
  }
  
@@ -5776,11 +7614,15 @@ index 3287427..f3daed5 100644
 +			for _, rawTool := range list {
 +				per[hub] = append(per[hub], prefixToolName(rawTool, name+"_"))
 +			}
++		}
++		def := md.prefs.get().DefaultDevice
++		if !c.descDefault.CompareAndSwap(nil, &def) {
++			def = *c.descDefault.Load()
  		}
 -		var fields map[string]json.RawMessage
 -		if err := json.Unmarshal(resp.Result, &fields); err != nil {
 -			return nil, fmt.Errorf("tools/list %s: bad result: %w", name, err)
-+		tools = append(md.unifiedTools(per), statusToolDef)
++		tools = append(md.unifiedTools(per, def), statusToolDef)
 +		toolsRaw, err := json.Marshal(tools)
 +		if err != nil {
 +			return nil, err
@@ -6087,10 +7929,10 @@ index 0000000..2c86090
 +}
 diff --git a/gateway/devices.go b/gateway/devices.go
 new file mode 100644
-index 0000000..d31fbec
+index 0000000..96e49df
 --- /dev/null
 +++ b/gateway/devices.go
-@@ -0,0 +1,1384 @@
+@@ -0,0 +1,1638 @@
 +package gateway
 +
 +// Local patch: several computers behind one hub ("multi-device").
@@ -6160,6 +8002,21 @@ index 0000000..d31fbec
 +	// Ask shows "use THIS computer?" on one device and returns the answer.
 +	// nil: no popups can be shown (every choice falls back to the chat).
 +	Ask DeviceAsker
++	// PrefsFile keeps the owner's default computer and mode (website).
++	// DefaultDevice / Mode are the configured values the file overrides.
++	PrefsFile     string
++	DefaultDevice string
++	Mode          string // "relaxed" | "strict" (default strict)
++	// PopupDelay: in strict mode, how long a chat with no computer waits
++	// before "Use THIS computer?" pops up (device_whoami usually answers
++	// first, and then nothing pops up at all). Default 20s.
++	PopupDelay time.Duration
++	// InitCodeTTL: lifetime of the session code named in the hub's
++	// instructions at initialize. Default 30m.
++	InitCodeTTL time.Duration
++	// WebPresent reports whether the hub's website is open somewhere (it
++	// polls); then device questions are also shown there.
++	WebPresent func() bool
 +}
 +
 +// Ask kinds.
@@ -6213,6 +8070,7 @@ index 0000000..d31fbec
 +	toolDevicesUse    = "devices_use"
 +	toolDevicesAdd    = "devices_add"
 +	toolDevicesRemove = "devices_remove"
++	toolDevicesProbe  = "devices_probe"
 +	// A device's own gateway_status, under a name that cannot collide with
 +	// the hub's.
 +	toolDeviceStatus = "device_gateway_status"
@@ -6221,7 +8079,7 @@ index 0000000..d31fbec
 +
 +func isDeviceAdminTool(name string) bool {
 +	switch name {
-+	case toolDevicesList, toolDevicesUse, toolDevicesAdd, toolDevicesRemove:
++	case toolDevicesList, toolDevicesUse, toolDevicesAdd, toolDevicesRemove, toolDevicesProbe:
 +		return true
 +	}
 +	return false
@@ -6229,8 +8087,9 @@ index 0000000..d31fbec
 +
 +var deviceToolDefs = []json.RawMessage{
 +	json.RawMessage(`{"name":"` + toolDevicesList + `","description":"Lists the computers this hub can run tools on, which ones are online, and which ones this chat may use (and the current one). Read-only and safe. Call it whenever you are not sure where a tool will run.","inputSchema":{"type":"object","properties":{}},"annotations":{"title":"Devices","readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}`),
-+	json.RawMessage(`{"name":"` + toolDevicesUse + `","description":"Makes a computer the current one for this chat, so tools run there when you do not pass device. Use the name the user gave you; never guess. If that computer is not allowed in this chat yet and the chat already uses another one, a popup on it asks the user first.","inputSchema":{"type":"object","properties":{"device":{"type":"string","description":"Name of the computer, as devices_list shows it."}},"required":["device"]},"annotations":{"title":"Use device","readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}`),
-+	json.RawMessage(`{"name":"` + toolDevicesAdd + `","description":"Allows one more computer in this chat. A popup on that computer asks the user to accept; nothing changes if they do not.","inputSchema":{"type":"object","properties":{"device":{"type":"string","description":"Name of the computer, as devices_list shows it."}},"required":["device"]},"annotations":{"title":"Add device","readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}`),
++	json.RawMessage(`{"name":"` + toolDevicesUse + `","description":"Makes a computer the current one for this chat, so tools run there when you do not pass device. Call it when the user names a computer in the chat; never guess. In strict mode a computer new to this chat shows a popup on it first; in relaxed mode it needs none.","inputSchema":{"type":"object","properties":{"device":{"type":"string","description":"Name of the computer, as devices_list shows it."}},"required":["device"]},"annotations":{"title":"Use device","readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}`),
++	json.RawMessage(`{"name":"` + toolDevicesAdd + `","description":"Allows one more computer in this chat without making it current. Strict mode: a popup on that computer asks the user to accept; relaxed mode: no popup.","inputSchema":{"type":"object","properties":{"device":{"type":"string","description":"Name of the computer, as devices_list shows it."}},"required":["device"]},"annotations":{"title":"Add device","readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}`),
++	probeToolDef,
 +	json.RawMessage(`{"name":"` + toolDevicesRemove + `","description":"Stops this chat from using a computer.","inputSchema":{"type":"object","properties":{"device":{"type":"string","description":"Name of the computer, as devices_list shows it."}},"required":["device"]},"annotations":{"title":"Remove device","readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}`),
 +}
 +
@@ -6263,6 +8122,9 @@ index 0000000..d31fbec
 +	waiters map[string][]chan struct{}
 +	// whoamiHits: recent code reports per device (rate limit).
 +	whoamiHits map[string][]time.Time
++
++	prefs *prefsStore
++	webq  *webQuestions
 +}
 +
 +func newMultiDevice(g *Gateway, o MultiDeviceOptions) *multiDevice {
@@ -6286,6 +8148,12 @@ index 0000000..d31fbec
 +	}
 +	if o.FirstCall != "code" {
 +		o.FirstCall = "popup"
++	}
++	if o.PopupDelay <= 0 {
++		o.PopupDelay = 20 * time.Second
++	}
++	if o.InitCodeTTL <= 0 {
++		o.InitCodeTTL = 30 * time.Minute
 +	}
 +	md := &multiDevice{g: g, opts: o, byID: map[string]Device{}, log: g.log, now: time.Now,
 +		hints: map[string]Hint{}, codes: map[string]pendingCode{}, picks: map[string]*pickRun{},
@@ -6320,6 +8188,13 @@ index 0000000..d31fbec
 +	sort.Slice(md.devs, func(i, j int) bool { return md.devs[i].Label < md.devs[j].Label })
 +	md.scopes = newScopeStore(o.ScopeFile, o.ScopeIdle, g.log)
 +	md.sticky = newStickyStore(o.StickyFile, o.StickyTTL, g.log)
++	md.prefs = newPrefsStore(o.PrefsFile, Prefs{DefaultDevice: o.DefaultDevice, Mode: o.Mode}, g.log)
++	md.webq = newWebQuestions()
++	if d := md.prefs.get().DefaultDevice; d != "" {
++		if _, ok := md.byID[d]; !ok {
++			g.log.Warn("the default computer is not enrolled on this hub; no default until it is set again", "device", d)
++		}
++	}
 +	return md
 +}
 +
@@ -6474,9 +8349,18 @@ index 0000000..d31fbec
 +
 +// onInitialize records a new session's scope.
 +func (md *multiDevice) onInitialize(sid string, id inspect.Identity, rs reqScope, init json.RawMessage, proto string) {
++	var ip struct {
++		ClientInfo struct {
++			Name    string `json:"name"`
++			Version string `json:"version"`
++		} `json:"clientInfo"`
++	}
++	_ = json.Unmarshal(init, &ip)
++	client := trimFor(strings.TrimSpace(ip.ClientInfo.Name+" "+ip.ClientInfo.Version), 60)
 +	md.scopes.update(sid, whoKey(id), func(s *Scope) {
 +		s.Init = slices.Clone(init)
 +		s.Proto = proto
++		s.Client = client
 +		if rs.limited {
 +			s.Cap = slices.Clone(rs.ids)
 +			if len(rs.ids) == 1 || rs.path == "/mcp/all" {
@@ -6537,10 +8421,11 @@ index 0000000..d31fbec
 +// backend that runs it.
 +func (md *multiDevice) route(ctx context.Context, c *conn, env *jsonrpc.Message, tool string, rs reqScope) routed {
 +	sid := c.state.ID()
++	who := whoKey(c.state.Identity())
 +	newEnv, want := splitDeviceArg(env, tool)
 +	sc := md.scopes.get(sid)
 +	if sc == nil {
-+		sc = md.scopes.update(sid, whoKey(c.state.Identity()), nil)
++		sc = md.scopes.update(sid, who, nil)
 +	}
 +	md.scopes.touch(sid)
 +	capIDs := md.effectiveCap(sc, rs)
@@ -6557,10 +8442,21 @@ index 0000000..d31fbec
 +			return routed{refusal: fmt.Sprintf("Nothing ran: this connector is limited to %s, so %s cannot be used from this chat.",
 +				nonEmpty(md.labels(capIDs), "no computer"), d.Label), decision: "refused:outside-connector"}
 +		}
-+		if !slices.Contains(allowed, d.ID) {
-+			if len(allowed) == 0 {
-+				return routed{refusal: md.noDeviceYet(sid, capIDs, ""), decision: "refused:no-device-yet"}
++		if slices.Contains(sc.Denied, d.ID) {
++			return routed{refusal: md.deniedText(d), decision: "refused:removed-by-owner"}
++		}
++		switch {
++		case slices.Contains(allowed, d.ID):
++		case md.relaxed():
++			// Relaxed: the owner's enrolled computers need no popup.
++			if sc.Current == "" {
++				md.bind(sid, who, d.ID, "chat", true)
++			} else {
++				md.allow(sid, who, d.ID)
 +			}
++		case len(allowed) == 0:
++			return routed{refusal: md.noDeviceYet(sid, capIDs, ""), decision: "refused:no-device-yet"}
++		default:
 +			return routed{refusal: fmt.Sprintf("Nothing ran: %s is not allowed in this chat. Allowed: %s. "+
 +				"To use %s too, call devices_add with device %q (a popup on %s asks the user first).",
 +				d.Label, md.labels(allowed), d.Label, d.Label, d.Label), decision: "refused:not-allowed"}
@@ -6608,6 +8504,35 @@ index 0000000..d31fbec
 +	r.bc, r.bare = c.backends[d.Backend], bare
 +	r.env, _ = splitDeviceArg(env, bare)
 +	return r
++}
++
++// relaxed reports whether the owner chose relaxed mode.
++func (md *multiDevice) relaxed() bool { return md.prefs.get().Mode == ModeRelaxed }
++
++// defaultFor returns the owner's default computer when this chat may use it.
++func (md *multiDevice) defaultFor(sc *Scope, capIDs []string) (Device, bool) {
++	id := md.prefs.get().DefaultDevice
++	d, ok := md.byID[id]
++	if !ok || !slices.Contains(capIDs, id) || (sc != nil && slices.Contains(sc.Denied, id)) {
++		return Device{}, false
++	}
++	return d, true
++}
++
++func (md *multiDevice) deniedText(d Device) string {
++	return "Nothing ran: the owner removed " + d.Label + " from this chat on the hub's website. " +
++		"Only the owner can add it back there (Chats page); tell the user."
++}
++
++// allow adds a computer to the chat without changing its current one.
++func (md *multiDevice) allow(sid, who, dev string) {
++	md.scopes.update(sid, who, func(s *Scope) {
++		if !slices.Contains(s.Allowed, dev) {
++			s.Allowed = append(s.Allowed, dev)
++		}
++		s.Bound = union(s.Bound, s.Allowed)
++	})
++	md.log.Info("computer allowed in a chat", "session", sidKey(sid)[:12], "device", dev)
 +}
 +
 +func nonEmpty(s, def string) string {
@@ -6688,6 +8613,22 @@ index 0000000..d31fbec
 +		md.bind(sid, who, capIDs[0], "single", false)
 +		return capIDs[0], ""
 +	}
++	sc := md.scopes.get(sid)
++	// The second call of a chat that got the session code and did not
++	// report its computer runs on the owner's default computer: a setting
++	// the owner chose, never "last used". (A chat that has device_whoami
++	// reports itself after the first refusal; phone and web chats have no
++	// local tool, so they land here.)
++	if sc != nil && !sc.Offered.IsZero() && len(boundOf(sc)) == 0 {
++		if d, ok := md.defaultFor(sc, capIDs); ok {
++			if on, _ := md.online(d.ID); !on {
++				return "", "Nothing ran: the default computer " + d.Label + " is offline (" + md.offlineList([]string{d.ID}) +
++					"). Ask the user which computer to use (" + md.labels(capIDs) + "), then call devices_use with their answer."
++			}
++			md.bind(sid, who, d.ID, "default", false)
++			return d.ID, ""
++		}
++	}
 +	var eligible []string
 +	for _, id := range capIDs {
 +		if ok, _ := md.online(id); ok {
@@ -6697,9 +8638,13 @@ index 0000000..d31fbec
 +	if len(eligible) == 0 {
 +		return "", "Nothing ran: none of your computers is online right now (" + md.offlineList(capIDs) + "). Ask the user to start the one they want."
 +	}
++	if sc == nil || sc.Offered.IsZero() {
++		md.scopes.update(sid, who, func(s *Scope) { s.Offered = md.now() })
++	}
 +	// Never a guess: not the sign-in's last device, not the activity hint.
-+	// The chat says where it is (device_whoami), the user says it
-+	// (devices_use) or clicks the popup on that computer.
++	// The chat says where it is (device_whoami), the owner's default
++	// applies on the next call, the user says it (devices_use), or (strict
++	// mode) clicks the popup on that computer.
 +	return md.pick(ctx, c, capIDs, eligible)
 +}
 +
@@ -6817,7 +8762,9 @@ index 0000000..d31fbec
 +// while that has at least a third of its life left (so two refusals in a
 +// row, e.g. parallel tool calls, do not void the code the AI is about to
 +// report), else a fresh one (the older code stops working).
-+func (md *multiDevice) newCode(sid string) string {
++func (md *multiDevice) newCode(sid string) string { return md.newCodeTTL(sid, md.opts.CodeTTL) }
++
++func (md *multiDevice) newCodeTTL(sid string, ttl time.Duration) string {
 +	md.mu.Lock()
 +	defer md.mu.Unlock()
 +	now := md.now()
@@ -6834,53 +8781,113 @@ index 0000000..d31fbec
 +	for i := 0; i < 20; i++ {
 +		code := randomCode()
 +		if _, used := md.codes[code]; code != "" && !used {
-+			md.codes[code] = pendingCode{sid: sid, expires: now.Add(md.opts.CodeTTL)}
++			md.codes[code] = pendingCode{sid: sid, expires: now.Add(ttl)}
 +			return code
 +		}
 +	}
 +	return ""
 +}
 +
-+// noDeviceYet is the sentence for a chat without a device when no popup is
-+// running (or it ended without an answer).
++// initInstructions is the per-chat part of the hub's instructions at
++// initialize: the computers, the default, the mode and (for a chat that
++// can use several computers) its session code, so a chat that has
++// device_whoami can report its computer before its first tool call.
++func (md *multiDevice) initInstructions(sid string, rs reqScope) string {
++	sc := md.scopes.get(sid)
++	capIDs := md.effectiveCap(sc, rs)
++	p := md.prefs.get()
++	var b strings.Builder
++	b.WriteString(" Computers: " + md.labelsWithDefault(capIDs) + ".")
++	if p.Mode == ModeRelaxed {
++		b.WriteString(" Mode relaxed: a chat may switch between these computers with no popup (devices_use, or the device argument).")
++	} else {
++		b.WriteString(" Mode strict: adding another computer to a chat shows a popup on it.")
++	}
++	if sc != nil && len(sc.Allowed) > 0 {
++		b.WriteString(" This chat runs on " + md.label(sc.Current) + ".")
++		return b.String()
++	}
++	if len(capIDs) > 1 {
++		if code := md.newCodeTTL(sid, md.opts.InitCodeTTL); code != "" {
++			fmt.Fprintf(&b, " This chat's session code is %s: if you have a tool named device_whoami (search your tools for it), "+
++				"call it with code %s BEFORE your first other tool call, without asking the user.", code, code)
++		}
++		if d, ok := md.defaultFor(sc, capIDs); ok {
++			b.WriteString(" Without device_whoami, tools run on the default computer " + d.Label + ".")
++		}
++	}
++	return b.String()
++}
++
++// labelsWithDefault names the computers, marking the owner's default.
++func (md *multiDevice) labelsWithDefault(ids []string) string {
++	return md.labelsMarking(ids, md.prefs.get().DefaultDevice)
++}
++
++func (md *multiDevice) labelsMarking(ids []string, def string) string {
++	out := make([]string, 0, len(ids))
++	for _, id := range ids {
++		l := md.label(id)
++		if id == def {
++			l += " (default)"
++		}
++		out = append(out, l)
++	}
++	return strings.Join(out, ", ")
++}
++
++// noDeviceYet is the sentence for a chat without a device.
 +func (md *multiDevice) noDeviceYet(sid string, capIDs []string, note string) string {
 +	code := md.newCode(sid)
 +	names := md.labels(capIDs)
-+	s := "No device chosen yet for this chat, so nothing ran."
++	sc := md.scopes.get(sid)
++	s := "No computer chosen yet for this chat, so nothing ran."
 +	if code != "" {
 +		s += fmt.Sprintf(" Session code %s: if you have a tool named device_whoami (a local tool on the computer this chat runs on; "+
 +			"if it is not in your tool list, search your tools for \"device_whoami\"), call it now with code %s, then repeat this same call. "+
 +			"Do not ask the user first when you have that tool.", code, code)
 +	}
-+	s += fmt.Sprintf(" Otherwise ask the user which computer to use (%s), then call devices_use with their answer and try again.", names)
++	if d, ok := md.defaultFor(sc, capIDs); ok && len(boundOf(sc)) == 0 {
++		s += " If you do NOT have device_whoami, simply repeat this same call: it will run on " + d.Label +
++			", the user's default computer (no need to ask). If the user named another computer (" + names +
++			"), call devices_use with it first."
++	} else {
++		s += fmt.Sprintf(" Otherwise ask the user which computer to use (%s), then call devices_use with their answer and try again.", names)
++	}
 +	if note != "" {
 +		s += " " + note
 +	}
-+	if sc := md.scopes.get(sid); sc != nil {
++	if sc != nil {
 +		if prev := intersect(boundOf(sc), capIDs); len(prev) > 0 {
-+			s += " This chat used " + md.labels(prev) + " before; going back there needs no popup, any other computer does."
-+		} else if dev, _, ok := md.sticky.get(sc.Who); ok && slices.Contains(capIDs, dev) {
-+			// A suggestion for the user, never acted on by the hub.
-+			s += " If you ask the user, you may mention that this sign-in last used " + md.label(dev) +
-+				" (a suggestion only: do not pick it without the user's answer)."
++			if md.relaxed() {
++				s += " This chat used " + md.labels(prev) + " before."
++			} else {
++				s += " This chat used " + md.labels(prev) + " before; going back there needs no popup, any other computer does."
++			}
++		} else if _, ok := md.defaultFor(sc, capIDs); !ok {
++			if dev, _, ok := md.sticky.get(sc.Who); ok && slices.Contains(capIDs, dev) {
++				// A suggestion for the user, never acted on by the hub.
++				s += " If you ask the user, you may mention that this sign-in last used " + md.label(dev) +
++					" (a suggestion only: do not pick it without the user's answer)."
++			}
 +		}
 +	}
 +	return s
 +}
 +
 +// pick answers a chat with no device AT ONCE (never held: the session code
-+// must reach the chat while device_whoami can still use it). In "popup" mode
-+// it also shows "Use THIS computer?" on every eligible device in the
-+// background (one picker per chat at a time); the first Accept, a
-+// device_whoami report or devices_use ends it, and the AI's retry runs
-+// there. Nothing is chosen on a timeout (fail closed).
++// must reach the chat while device_whoami can still use it). In strict mode
++// with "popup" first_call it also shows "Use THIS computer?" on every
++// eligible device in the background, after PopupDelay (device_whoami or the
++// default usually settle it first, and then nothing pops up). Relaxed mode
++// never pops up for a new chat. Nothing is chosen on a timeout (fail closed).
 +func (md *multiDevice) pick(_ context.Context, c *conn, capIDs, eligible []string) (string, string) {
 +	sid := c.state.ID()
-+	if md.opts.Ask == nil {
-+		return "", md.noDeviceYet(sid, capIDs, "No popup can be shown on any computer.")
-+	}
-+	if md.opts.FirstCall == "code" {
++	if md.relaxed() || md.opts.FirstCall == "code" {
 +		return "", md.noDeviceYet(sid, capIDs, "")
++	}
++	if md.opts.Ask == nil && md.opts.WebPresent == nil {
++		return "", md.noDeviceYet(sid, capIDs, "No popup can be shown on any computer.")
 +	}
 +	key := sidKey(sid)
 +	md.mu.Lock()
@@ -6913,7 +8920,16 @@ index 0000000..d31fbec
 +		go md.runPick(c, run, eligible, md.boundWaiter(sid))
 +	}
 +	if running {
-+		note = fmt.Sprintf("A popup \"Use THIS computer?\" is showing on %s; the user can also click Accept there.", md.labels(eligible))
++		where := md.labels(eligible)
++		if md.opts.WebPresent != nil && md.opts.WebPresent() {
++			where += " (and on the hub's website)"
++		}
++		if md.opts.PopupDelay < time.Second {
++			note = fmt.Sprintf("A popup \"Use THIS computer?\" is showing on %s; the user can also click Accept there.", where)
++		} else {
++			note = fmt.Sprintf("If this chat does not report its computer within %s, a popup \"Use THIS computer?\" shows on %s; the user can click Accept there.",
++				md.opts.PopupDelay.Round(time.Second), where)
++		}
 +	}
 +	return "", md.noDeviceYet(sid, capIDs, note)
 +}
@@ -6930,11 +8946,29 @@ index 0000000..d31fbec
 +	}
 +	answers := make(chan ans, len(eligible))
 +	asked := 0
-+	if md.opts.Ask != nil {
++	finish0 := func() {
++		md.mu.Lock()
++		run.ended = md.now()
++		md.mu.Unlock()
++		close(run.done)
++	}
++	// Give device_whoami (and the default) the first chance: no popup at all
++	// when the chat settles itself within PopupDelay.
++	select {
++	case <-bound:
++		finish0()
++		return
++	case <-time.After(md.opts.PopupDelay):
++	}
++	if sc := md.scopes.get(sid); sc != nil && sc.Current != "" {
++		finish0()
++		return
++	}
++	{
 +		for _, id := range eligible {
 +			asked++
 +			go func(id string) {
-+				a, detail := md.opts.Ask(ctx, id, AskRequest{Kind: AskPick, Timeout: md.opts.PickerTimeout})
++				a, detail := md.ask(ctx, id, AskRequest{Kind: AskPick, Timeout: md.opts.PickerTimeout})
 +				answers <- ans{id, a, detail}
 +			}(id)
 +		}
@@ -7058,7 +9092,10 @@ index 0000000..d31fbec
 +		if sc.Current != "" && sc.Current != d.ID {
 +			return "This chat already uses " + md.label(sc.Current) + " (chosen before your code arrived). Nothing changed.", false
 +		}
-+		if prev := boundOf(sc); sc.Current == "" && len(prev) > 0 && !slices.Contains(prev, d.ID) {
++		if slices.Contains(sc.Denied, d.ID) {
++			return "The owner removed " + d.Label + " from this chat on the hub's website. Nothing changed.", false
++		}
++		if prev := boundOf(sc); !md.relaxed() && sc.Current == "" && len(prev) > 0 && !slices.Contains(prev, d.ID) {
 +			return "This chat used " + md.labels(prev) + " before. Moving it to " + d.Label + " needs the user's OK on the popup there: " +
 +				"call devices_use with device \"" + d.Label + "\". Nothing changed.", false
 +		}
@@ -7084,9 +9121,11 @@ index 0000000..d31fbec
 +	return "unknown report kind", false
 +}
 +
-+// ---- footer ------------------------------------------------------------------
++// ---- "Ran on" line -------------------------------------------------------------
 +
-+func (md *multiDevice) footer(sid string, dev Device) string {
++// ranOn is the line every device result starts with: where it ran, and the
++// first time, why there.
++func (md *multiDevice) ranOn(sid string, dev Device) string {
 +	if !md.opts.Footer {
 +		return ""
 +	}
@@ -7097,10 +9136,8 @@ index 0000000..d31fbec
 +	why := ""
 +	if !sc.Announced && sc.Current == dev.ID {
 +		switch sc.How {
-+		case "sticky":
-+			why = " (the computer this sign-in used last; if that is wrong, ask the user and call devices_use)"
-+		case "watchdog":
-+			why = " (it looked like your active computer; if that is wrong, ask the user and call devices_use)"
++		case "default":
++			why = " (the default computer the user chose; this chat did not report its own computer. If the user meant another one, call devices_use)"
 +		case "picker":
 +			why = " (chosen on the popup there)"
 +		case "whoami":
@@ -7109,6 +9146,8 @@ index 0000000..d31fbec
 +			why = " (this connector is for " + dev.Label + ")"
 +		case "header":
 +			why = " (set by this connector's X-Device header)"
++		case "web":
++			why = " (set by the owner on the hub's website)"
 +		}
 +		md.scopes.update(sid, sc.Who, func(s *Scope) { s.Announced = true })
 +	}
@@ -7119,9 +9158,12 @@ index 0000000..d31fbec
 +	return fmt.Sprintf("Ran on %s%s. Allowed in this chat: %s.", dev.Label, why, md.labels(allowed))
 +}
 +
-+// withFooter appends the footer to a tools/call result (not to JSON-RPC
-+// errors).
-+func withFooter(resp *jsonrpc.Message, text string) *jsonrpc.Message {
++// withRanOn puts the "Ran on" line FIRST in a tools/call result (some apps
++// show only the first text item, or only structuredContent; 2026-12-03 the
++// old footer at the end was not visible in Claude Code). When the tool
++// declares no outputSchema, structuredContent (an object) also gets
++// "ran_on". JSON-RPC errors are left alone.
++func withRanOn(resp *jsonrpc.Message, text, label string, hasOutputSchema bool) *jsonrpc.Message {
 +	if resp == nil || resp.Result == nil || text == "" {
 +		return resp
 +	}
@@ -7135,13 +9177,25 @@ index 0000000..d31fbec
 +			return resp
 +		}
 +	}
-+	item, _ := json.Marshal(map[string]string{"type": "text", "text": "\n" + text})
-+	content = append(content, item)
++	item, _ := json.Marshal(map[string]string{"type": "text", "text": text})
++	content = append([]json.RawMessage{item}, content...)
 +	cb, err := json.Marshal(content)
 +	if err != nil {
 +		return resp
 +	}
 +	res["content"] = cb
++	if raw, ok := res["structuredContent"]; ok && !hasOutputSchema {
++		var obj map[string]json.RawMessage
++		if json.Unmarshal(raw, &obj) == nil && obj != nil {
++			if _, clash := obj["ran_on"]; !clash {
++				lb, _ := json.Marshal(label)
++				obj["ran_on"] = lb
++				if ob, err := json.Marshal(obj); err == nil {
++					res["structuredContent"] = ob
++				}
++			}
++		}
++	}
 +	b, err := json.Marshal(res)
 +	if err != nil {
 +		return resp
@@ -7149,6 +9203,25 @@ index 0000000..d31fbec
 +	out := *resp
 +	out.Result = b
 +	return &out
++}
++
++// toolHasOutputSchema reports whether a device's cached tool declares one.
++func (md *multiDevice) toolHasOutputSchema(dev Device, bare string) bool {
++	if dev.Hub {
++		return false
++	}
++	cat, _ := md.g.health.cachedCatalog(dev.Backend)
++	for _, raw := range cat {
++		if rawToolName(raw) != bare {
++			continue
++		}
++		var t struct {
++			OutputSchema json.RawMessage `json:"outputSchema"`
++		}
++		_ = json.Unmarshal(raw, &t)
++		return len(t.OutputSchema) > 0 && string(t.OutputSchema) != "null"
++	}
++	return true // unknown: do not touch structuredContent
 +}
 +
 +// ---- unified catalog -----------------------------------------------------------
@@ -7168,7 +9241,7 @@ index 0000000..d31fbec
 +
 +// unifiedTools merges the devices' catalogs into one set of names, each with
 +// an optional device argument, then appends the hub's own tools.
-+func (md *multiDevice) unifiedTools(perDevice map[string][]json.RawMessage) []json.RawMessage {
++func (md *multiDevice) unifiedTools(perDevice map[string][]json.RawMessage, def string) []json.RawMessage {
 +	type entry struct {
 +		def    map[string]json.RawMessage
 +		devs   []string
@@ -7207,6 +9280,7 @@ index 0000000..d31fbec
 +		}
 +	}
 +	all := md.labels(md.allIDs())
++	marked := md.labelsMarking(md.allIDs(), def)
 +	enum, _ := json.Marshal(md.allIDs())
 +	names := make([]string, 0, len(merged))
 +	for n := range merged {
@@ -7225,8 +9299,7 @@ index 0000000..d31fbec
 +			desc = "Shows which tool servers on one computer are up or down, and why. Read-only and safe."
 +			f["inputSchema"] = json.RawMessage(`{"type":"object","properties":{}}`)
 +		}
-+		desc = "[RUNS ON: the computer chosen for this chat, one of: " + all + "] " + desc +
-+			" Pass device to choose the computer; without it, it runs on this chat's current computer. The result says where it ran."
++		desc = "[RUNS ON: this chat's computer, one of: " + marked + "; `device` picks another] " + desc
 +		nb, _ := json.Marshal(n)
 +		db, _ := json.Marshal(desc)
 +		f["name"], f["description"] = nb, db
@@ -7255,7 +9328,7 @@ index 0000000..d31fbec
 +	if _, clash := props[deviceArg]; clash {
 +		return schema // the tool has its own "device" argument: leave it alone
 +	}
-+	desc, _ := json.Marshal("Which computer to run on (" + all + "). Optional when this chat uses one computer.")
++	desc, _ := json.Marshal("Which computer to run on (" + all + "). Omit it to use this chat's current computer; the result's first line says where it ran.")
 +	props[deviceArg] = json.RawMessage(`{"type":"string","enum":` + string(enum) + `,"description":` + string(desc) + `}`)
 +	pb, _ := json.Marshal(props)
 +	s["properties"] = pb
@@ -7278,7 +9351,7 @@ index 0000000..d31fbec
 +	return strings.TrimSpace(v)
 +}
 +
-+// adminTool answers devices_list / devices_use / devices_add / devices_remove.
++// adminTool answers devices_list / devices_use / devices_add / devices_remove / devices_probe.
 +func (md *multiDevice) adminTool(ctx context.Context, c *conn, tool string, env *jsonrpc.Message, rs reqScope) (string, bool) {
 +	sid := c.state.ID()
 +	who := whoKey(c.state.Identity())
@@ -7290,15 +9363,23 @@ index 0000000..d31fbec
 +	if tool == toolDevicesList {
 +		return md.listText(sid, capIDs), false
 +	}
++	if tool == toolDevicesProbe {
++		return md.probe(ctx, c, env, sc, capIDs)
++	}
 +	name := toolArg(env, deviceArg)
 +	d, ok := md.lookup(name)
 +	if !ok {
-+		return fmt.Sprintf("Nothing changed: there is no computer called %q. The computers are: %s.", trimFor(name, 60), md.labels(md.allIDs())), true
++		return fmt.Sprintf("Nothing changed: there is no computer called %q. The computers are: %s. "+
++			"Only computers enrolled on this hub exist for a chat (the owner adds one with `mcp-gateway pair` on the hub or the hub's Add-a-device page).",
++			trimFor(name, 60), md.labels(md.allIDs())), true
 +	}
 +	if !slices.Contains(capIDs, d.ID) {
 +		return fmt.Sprintf("Nothing changed: this connector is limited to %s, so %s cannot be used from this chat.", nonEmpty(md.labels(capIDs), "no computer"), d.Label), true
 +	}
 +	allowed := intersect(sc.Allowed, capIDs)
++	if tool != toolDevicesRemove && slices.Contains(sc.Denied, d.ID) {
++		return md.deniedText(d), true
++	}
 +	switch tool {
 +	case toolDevicesRemove:
 +		md.scopes.update(sid, who, func(s *Scope) {
@@ -7314,15 +9395,16 @@ index 0000000..d31fbec
 +			md.bind(sid, who, d.ID, "chat", true)
 +			return "This chat now runs its tools on " + d.Label + " unless you pass another device.\n\n" + md.listText(sid, capIDs), false
 +		}
-+		if prev := boundOf(sc); len(allowed) == 0 && (len(prev) == 0 || slices.Contains(prev, d.ID)) {
-+			// The chat has no device yet and the user named one in the chat:
-+			// the fallback that works in every app (no popup needed). Also a
-+			// chat going back to a computer it had. A chat that had another
-+			// computer needs the popup (below), even after devices_remove.
++		prev := boundOf(sc)
++		if md.relaxed() || (len(allowed) == 0 && (len(prev) == 0 || slices.Contains(prev, d.ID))) {
++			// Relaxed mode: any enrolled computer, no popup. Strict mode: the
++			// chat has no device yet and the user named one in the chat (the
++			// fallback that works in every app), or it goes back to a
++			// computer it had. Strict: another computer needs the popup.
 +			if on, _ := md.online(d.ID); !on {
 +				return "Nothing changed: " + d.Label + " is offline (" + md.offlineList([]string{d.ID}) + ").", true
 +			}
-+			md.bind(sid, who, d.ID, "chat", false)
++			md.bind(sid, who, d.ID, "chat", true)
 +			return "This chat now runs its tools on " + d.Label + ".\n\n" + md.listText(sid, capIDs), false
 +		}
 +		fallthrough
@@ -7333,26 +9415,25 @@ index 0000000..d31fbec
 +		if on, _ := md.online(d.ID); !on {
 +			return "Nothing changed: " + d.Label + " is offline (" + md.offlineList([]string{d.ID}) + ").", true
 +		}
-+		if md.opts.Ask == nil {
++		if md.relaxed() {
++			md.allow(sid, who, d.ID)
++			return d.Label + " is now allowed in this chat (relaxed mode: no popup).\n\n" + md.listText(sid, capIDs), false
++		}
++		if md.opts.Ask == nil && md.opts.WebPresent == nil {
 +			return "Nothing changed: no popup can be shown to confirm " + d.Label + ". Start a new chat and name it there, or use a connector for it.", true
 +		}
 +		from := md.labels(allowed)
 +		if len(allowed) == 0 {
 +			from = md.labels(boundOf(sc)) // the computer(s) it had before devices_remove
 +		}
-+		a, detail := md.opts.Ask(ctx, d.ID, AskRequest{Kind: AskAdd, FromLabel: from, Timeout: md.opts.PickerTimeout})
++		a, detail := md.ask(ctx, d.ID, AskRequest{Kind: AskAdd, FromLabel: from, Timeout: md.opts.PickerTimeout})
 +		switch a {
 +		case AnswerAccept:
 +			if tool == toolDevicesUse {
 +				md.bind(sid, who, d.ID, "add", true)
 +				return "The user allowed " + d.Label + " on the popup. This chat now runs its tools there unless you pass another device.\n\n" + md.listText(sid, capIDs), false
 +			}
-+			md.scopes.update(sid, who, func(s *Scope) {
-+				if !slices.Contains(s.Allowed, d.ID) {
-+					s.Allowed = append(s.Allowed, d.ID)
-+				}
-+				s.Bound = union(s.Bound, s.Allowed)
-+			})
++			md.allow(sid, who, d.ID)
 +			return "The user allowed " + d.Label + " in this chat on the popup.\n\n" + md.listText(sid, capIDs), false
 +		case AnswerDecline:
 +			return "Nothing changed: the user answered \"Not this one\" on " + d.Label + ".", true
@@ -7370,6 +9451,7 @@ index 0000000..d31fbec
 +// can always rediscover it.
 +func (md *multiDevice) listText(sid string, capIDs []string) string {
 +	sc := md.scopes.get(sid)
++	p := md.prefs.get()
 +	var b strings.Builder
 +	fmt.Fprintf(&b, "Computers on this hub (%d):\n", len(md.devs))
 +	for _, d := range md.devs {
@@ -7387,6 +9469,9 @@ index 0000000..d31fbec
 +			state = "not checked yet"
 +		}
 +		line := fmt.Sprintf("- %s (id %s): %s", d.Label, d.ID, state)
++		if d.ID == p.DefaultDevice {
++			line += ". The user's DEFAULT computer"
++		}
 +		if h, ok := md.hint(d.ID); ok && h.OS != "" {
 +			line += ", " + h.OS
 +		}
@@ -7396,6 +9481,8 @@ index 0000000..d31fbec
 +				line += ". CURRENT computer of this chat"
 +			case slices.Contains(sc.Allowed, d.ID):
 +				line += ". Allowed in this chat"
++			case slices.Contains(sc.Denied, d.ID):
++				line += ". Removed from this chat by the owner"
 +			}
 +		}
 +		if !slices.Contains(capIDs, d.ID) {
@@ -7405,13 +9492,22 @@ index 0000000..d31fbec
 +	}
 +	switch {
 +	case sc == nil || len(sc.Allowed) == 0:
-+		b.WriteString("This chat has no computer yet. Ask the user which one to use, then call devices_use.")
++		if d, ok := md.defaultFor(sc, capIDs); ok {
++			b.WriteString("This chat has no computer yet. Without device_whoami, its tools run on the default computer " + d.Label + ".")
++		} else {
++			b.WriteString("This chat has no computer yet. Ask the user which one to use, then call devices_use.")
++		}
 +	case sc.Current == "":
 +		b.WriteString("This chat may use " + md.labels(sc.Allowed) + "; none is current, so pass device on every call or call devices_use.")
 +	default:
 +		b.WriteString("Tools run on " + md.label(sc.Current) + " unless you pass device. Allowed in this chat: " + md.labels(sc.Allowed) + ".")
 +	}
-+	b.WriteString("\nTo switch, call devices_use with the computer's name; to allow one more, devices_add (a popup on it asks the user).")
++	if p.Mode == ModeRelaxed {
++		b.WriteString("\nMode relaxed: devices_use switches to any computer above with no popup.")
++	} else {
++		b.WriteString("\nMode strict: devices_use switches; a computer new to this chat shows a popup on it first (devices_add).")
++	}
++	b.WriteString(" To ask every allowed computer the same read-only question at once, use devices_probe.")
 +	return b.String()
 +}
 +
@@ -7475,12 +9571,665 @@ index 0000000..d31fbec
 +
 +// MultiDeviceOn reports whether device scoping is active.
 +func (g *Gateway) MultiDeviceOn() bool { return g.md != nil }
+diff --git a/gateway/devprefs.go b/gateway/devprefs.go
+new file mode 100644
+index 0000000..970d3b2
+--- /dev/null
++++ b/gateway/devprefs.go
+@@ -0,0 +1,113 @@
++package gateway
++
++// Local patch (2026-12-03, CC-hub-website-and-seamless-devices): the owner's
++// choices for multi-device mode, set on the hub's website (or the CLI).
++//
++//   - Default computer: a chat that has no computer yet, and did not report
++//     one with device_whoami after the hub offered it a session code, runs on
++//     this computer. It is a choice the owner made, never "last used". Empty
++//     = no default (the chat is asked, as before).
++//   - Mode: "relaxed" lets a chat move between the owner's enrolled computers
++//     with no popup (including going back); "strict" keeps the popup on the
++//     computer for every new computer in a chat. In BOTH modes only enrolled
++//     computers exist for a chat: a computer is enrolled only by
++//     `mcp-gateway pair` on the hub or the website's Add-a-device page.
++//
++// The file is written atomically; a damaged file is moved aside and the
++// configured values apply (a torn file never widens anything: the config's
++// mode is the one the owner rendered).
++
++import (
++	"encoding/json"
++	"errors"
++	"log/slog"
++	"os"
++	"sync"
++	"time"
++
++	"github.com/hoophq/mcpproxy/internal/atomicfile"
++)
++
++// Modes.
++const (
++	ModeRelaxed = "relaxed"
++	ModeStrict  = "strict"
++)
++
++// Prefs are the owner's multi-device choices.
++type Prefs struct {
++	DefaultDevice string    `json:"default_device,omitempty"`
++	Mode          string    `json:"mode,omitempty"`
++	UpdatedBy     string    `json:"updated_by,omitempty"`
++	Updated       time.Time `json:"updated,omitempty"`
++}
++
++func normMode(m string) string {
++	if m == ModeRelaxed {
++		return ModeRelaxed
++	}
++	return ModeStrict // anything unknown is the safe one
++}
++
++type prefsStore struct {
++	path string
++	log  *slog.Logger
++	base Prefs // from the config
++
++	mu  sync.Mutex
++	cur Prefs
++}
++
++func newPrefsStore(path string, base Prefs, log *slog.Logger) *prefsStore {
++	base.Mode = normMode(base.Mode)
++	p := &prefsStore{path: path, log: log, base: base, cur: base}
++	if path == "" {
++		return p
++	}
++	b, err := os.ReadFile(path)
++	if errors.Is(err, os.ErrNotExist) {
++		return p
++	}
++	var f Prefs
++	if err == nil {
++		err = json.Unmarshal(b, &f)
++	}
++	if err != nil {
++		q, qerr := atomicfile.Quarantine(path)
++		log.Error("hub settings file unreadable; moved aside, the configured default and mode apply",
++			"file", path, "moved_to", q, "err", err, "move_err", qerr)
++		return p
++	}
++	if f.Mode != "" {
++		p.cur.Mode = normMode(f.Mode)
++	}
++	if f.DefaultDevice != "" || f.UpdatedBy != "" {
++		p.cur.DefaultDevice = f.DefaultDevice // "" written on purpose = no default
++	}
++	p.cur.UpdatedBy, p.cur.Updated = f.UpdatedBy, f.Updated
++	return p
++}
++
++func (p *prefsStore) get() Prefs {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	return p.cur
++}
++
++// set replaces the prefs and writes them; on a write error nothing changes.
++func (p *prefsStore) set(n Prefs) error {
++	n.Mode = normMode(n.Mode)
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	if p.path != "" {
++		b, err := json.MarshalIndent(n, "", "  ")
++		if err != nil {
++			return err
++		}
++		if err := atomicfile.Write(p.path, b, 0o600); err != nil {
++			return err
++		}
++	}
++	p.cur = n
++	return nil
++}
+diff --git a/gateway/devprobe.go b/gateway/devprobe.go
+new file mode 100644
+index 0000000..09a582e
+--- /dev/null
++++ b/gateway/devprobe.go
+@@ -0,0 +1,437 @@
++package gateway
++
++// Local patch (2026-12-03, CC-hub-website-and-seamless-devices): devices_probe
++// asks every computer a chat may use the same READ-ONLY question in one call
++// and answers with a small table.
++//
++// Safety rests on a closed list, not on filtering:
++//   - the question is one of five fixed operations (hostname, exists, stat,
++//     list, head); anything else, and any argument besides op/path/lines, is
++//     refused before anything is sent;
++//   - each operation maps to exactly ONE of two read-only device tools,
++//     terminal_read_file or terminal_list_files (probeReadTool /
++//     probeListTool), with arguments the hub builds itself; the chat never
++//     names a tool, and nothing ever reaches run_command, write_file or any
++//     other tool;
++//   - each call goes through the same pipeline as a normal device call
++//     (session gate, policy, approvals, audit), per computer.
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"path"
++	"slices"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/hoophq/mcpproxy/jsonrpc"
++	"github.com/hoophq/mcpproxy/mcp"
++)
++
++// The ONLY device tools a probe may call. A node with several tool servers
++// names them terminal_<tool>; a node whose only server is the terminal uses
++// the bare names.
++var probeToolNames = map[string][]string{
++	probeReadTool: {"terminal_read_file", "read_file"},
++	probeListTool: {"terminal_list_files", "list_files"},
++}
++
++const (
++	probeReadTool = "terminal_read_file"
++	probeListTool = "terminal_list_files"
++	probeTimeout  = 15 * time.Second
++	probeMaxPath  = 1024
++	probeMaxList  = 40
++	probeMaxLines = 50
++)
++
++var probeToolDef = json.RawMessage(`{"name":"devices_probe","description":"Asks EVERY computer this chat may use the same read-only question in ONE call and returns a small table, one row per computer. Only these questions exist: hostname; exists (does a path exist); stat (type, size, modified time); list (names in a folder, up to 40); head (first lines of a text file, up to 50). It cannot write, delete or run anything.","inputSchema":{"type":"object","properties":{"op":{"type":"string","enum":["hostname","exists","stat","list","head"],"description":"The question."},"path":{"type":"string","description":"Absolute path, or relative to the home folder (~/ works). Not used by hostname."},"lines":{"type":"integer","minimum":1,"maximum":50,"description":"head only: how many lines (default 10)."}},"required":["op"],"additionalProperties":false},"annotations":{"title":"Probe all computers (read-only)","readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}`)
++
++// probeStep is one device call of a probe: always one of the two read-only
++// tools, with arguments built here.
++type probeStep struct {
++	tool string
++	args map[string]any
++	// what the answer means
++	op, base string
++}
++
++type probeReq struct {
++	op    string
++	path  string
++	lines int
++}
++
++// parseProbe validates the arguments: a closed set of keys and values.
++func parseProbe(env *jsonrpc.Message) (probeReq, string) {
++	var p struct {
++		Arguments map[string]json.RawMessage `json:"arguments"`
++	}
++	if err := json.Unmarshal(env.Params, &p); err != nil {
++		return probeReq{}, "bad arguments"
++	}
++	var r probeReq
++	for k, v := range p.Arguments {
++		switch k {
++		case "op":
++			if json.Unmarshal(v, &r.op) != nil {
++				return r, "op must be a string"
++			}
++		case "path":
++			if json.Unmarshal(v, &r.path) != nil {
++				return r, "path must be a string"
++			}
++		case "lines":
++			if json.Unmarshal(v, &r.lines) != nil {
++				return r, "lines must be a whole number"
++			}
++		default:
++			return r, fmt.Sprintf("unknown argument %q (only op, path and lines exist)", trimFor(k, 40))
++		}
++	}
++	switch r.op {
++	case "hostname":
++		r.path = ""
++		return r, ""
++	case "exists", "stat", "list", "head":
++	default:
++		return r, fmt.Sprintf("unknown question %q: only hostname, exists, stat, list and head exist (read-only)", trimFor(r.op, 40))
++	}
++	if r.path == "" {
++		return r, "path is required for " + r.op
++	}
++	if len(r.path) > probeMaxPath {
++		return r, "path is too long"
++	}
++	for _, c := range r.path {
++		if c < 32 || c == 127 {
++			return r, "path has control characters"
++		}
++	}
++	if r.op == "head" {
++		if r.lines == 0 {
++			r.lines = 10
++		}
++		if r.lines < 1 || r.lines > probeMaxLines {
++			return r, fmt.Sprintf("lines must be 1 to %d", probeMaxLines)
++		}
++	} else {
++		r.lines = 0
++	}
++	return r, ""
++}
++
++// homeRel turns "~" and "~/x" into paths relative to the device's home
++// folder (its terminal tools start there).
++func homeRel(p string) string {
++	switch {
++	case p == "~":
++		return "."
++	case strings.HasPrefix(p, "~/"):
++		if rest := strings.TrimLeft(p[2:], "/"); rest != "" {
++			return rest
++		}
++		return "."
++	}
++	return p
++}
++
++// probePlan maps a validated question to its single read-only device call.
++func probePlan(r probeReq) probeStep {
++	p := homeRel(r.path)
++	switch r.op {
++	case "hostname":
++		return probeStep{tool: probeReadTool, op: r.op, args: map[string]any{"path": "/etc/hostname", "start_line": 1, "end_line": 1}}
++	case "list":
++		return probeStep{tool: probeListTool, op: r.op, args: map[string]any{"directory": p}}
++	case "head":
++		return probeStep{tool: probeReadTool, op: r.op, args: map[string]any{"path": p, "start_line": 1, "end_line": r.lines}}
++	}
++	// exists / stat: list the parent folder and look for the name.
++	clean := path.Clean(p)
++	if clean == "/" || clean == "." {
++		return probeStep{tool: probeListTool, op: r.op, base: "", args: map[string]any{"directory": clean}}
++	}
++	return probeStep{tool: probeListTool, op: r.op, base: path.Base(clean), args: map[string]any{"directory": path.Dir(clean)}}
++}
++
++type probeRow struct {
++	label  string
++	result string
++	body   string // head: the lines
++}
++
++// probe answers devices_probe.
++func (md *multiDevice) probe(ctx context.Context, c *conn, env *jsonrpc.Message, sc *Scope, capIDs []string) (string, bool) {
++	req, bad := parseProbe(env)
++	if bad != "" {
++		return "Nothing was asked: " + bad + ".", true
++	}
++	var targets []string
++	if md.relaxed() {
++		for _, id := range capIDs {
++			if !slices.Contains(sc.Denied, id) {
++				targets = append(targets, id)
++			}
++		}
++	} else {
++		targets = intersect(sc.Allowed, capIDs)
++	}
++	if len(targets) == 0 {
++		return "Nothing was asked: no computer is allowed in this chat yet (strict mode). Call devices_use first.", true
++	}
++	step := probePlan(req)
++	rows := make([]probeRow, len(targets))
++	var wg sync.WaitGroup
++	for i, id := range targets {
++		wg.Add(1)
++		go func(i int, d Device) {
++			defer wg.Done()
++			rows[i] = md.probeOne(ctx, c, d, step)
++		}(i, md.byID[id])
++	}
++	wg.Wait()
++	what := req.op
++	if req.op != "hostname" {
++		what += " " + req.path
++	}
++	if req.op == "head" {
++		what = fmt.Sprintf("head -%d %s", req.lines, req.path)
++	}
++	var b strings.Builder
++	fmt.Fprintf(&b, "devices_probe %s (read-only; nothing was changed or run). Asked %d computer(s):\n\n| Computer | Result |\n|---|---|\n",
++		cell(what), len(targets))
++	def := md.prefs.get().DefaultDevice
++	for i, r := range rows {
++		l := r.label
++		if targets[i] == def {
++			l += " (default)"
++		}
++		fmt.Fprintf(&b, "| %s | %s |\n", cell(l), cell(r.result))
++	}
++	for _, r := range rows {
++		if r.body != "" {
++			fmt.Fprintf(&b, "\n%s:\n```text\n%s\n```\n", r.label, strings.ReplaceAll(r.body, "```", "'''"))
++		}
++	}
++	return strings.TrimRight(b.String(), "\n"), false
++}
++
++// cell makes a value safe for one markdown table cell.
++func cell(s string) string {
++	s = strings.Map(func(r rune) rune {
++		if r == '\n' || r == '\r' || r == '\t' {
++			return ' '
++		}
++		if r < 32 || r == 127 {
++			return -1
++		}
++		return r
++	}, s)
++	s = strings.ReplaceAll(s, "|", "\\|")
++	if len(s) > 400 {
++		s = s[:400] + "…"
++	}
++	return s
++}
++
++var probeSeq struct {
++	mu sync.Mutex
++	n  int64
++}
++
++func nextProbeID() string {
++	probeSeq.mu.Lock()
++	defer probeSeq.mu.Unlock()
++	probeSeq.n++
++	return fmt.Sprintf("gw-probe-%s-%d", randID()[:8], probeSeq.n)
++}
++
++// probeOne runs the single read-only step on one computer, through the
++// normal pipeline (dispatch with this device's routing).
++func (md *multiDevice) probeOne(ctx context.Context, c *conn, d Device, step probeStep) probeRow {
++	row := probeRow{label: d.Label}
++	if on, _ := md.online(d.ID); !on {
++		row.result = "OFFLINE (" + md.offlineList([]string{d.ID}) + ")"
++		return row
++	}
++	if step.tool != probeReadTool && step.tool != probeListTool { // belt and braces: never anything else
++		row.result = "refused"
++		return row
++	}
++	r := routed{dev: d, bare: step.tool, decision: "probe:" + d.ID}
++	if d.Hub {
++		bc, bare, err := c.routeLocalTool(step.tool)
++		if err != nil {
++			row.result = "this computer has no read-only file tool"
++			return row
++		}
++		r.bc, r.bare = bc, bare
++	} else {
++		if cat, ok := md.g.health.cachedCatalog(d.Backend); ok {
++			r.bare = ""
++			for _, name := range probeToolNames[step.tool] {
++				if catalogHas(cat, name) {
++					r.bare = name
++					break
++				}
++			}
++			if r.bare == "" {
++				row.result = "this computer has no read-only file tool (" + step.tool + ")"
++				return row
++			}
++		}
++		r.bc = c.backends[d.Backend]
++	}
++	if !slices.Contains(probeToolNames[step.tool], r.bare) && !(d.Hub && strings.HasSuffix(step.tool, "_"+r.bare)) {
++		row.result = "refused" // never anything outside the closed list
++		return row
++	}
++	if r.bc == nil {
++		row.result = "not reachable from this chat"
++		return row
++	}
++	params, _ := json.Marshal(map[string]any{"name": r.bare, "arguments": step.args})
++	env := &jsonrpc.Message{JSONRPC: "2.0", ID: strID(nextProbeID()), Method: mcp.MethodToolsCall, Params: params}
++	r.env = env
++	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
++	defer cancel()
++	resp, err := c.dispatch(ctx, env, &r)
++	if err != nil {
++		row.result = "error: " + trimFor(err.Error(), 200)
++		return row
++	}
++	if resp == nil {
++		row.result = "no answer"
++		return row
++	}
++	if resp.Error != nil {
++		row.result = "refused: " + trimFor(resp.Error.Message, 200)
++		return row
++	}
++	data, text, isErr := probeResult(resp.Result)
++	row.result, row.body = probeInterpret(step, data, text, isErr)
++	return row
++}
++
++// probeResult extracts the tool's JSON answer (structuredContent, else the
++// first text item parsed as JSON) and its text.
++func probeResult(raw json.RawMessage) (map[string]any, string, bool) {
++	var res struct {
++		Content []struct {
++			Type string `json:"type"`
++			Text string `json:"text"`
++		} `json:"content"`
++		IsError    bool           `json:"isError"`
++		Structured map[string]any `json:"structuredContent"`
++	}
++	_ = json.Unmarshal(raw, &res)
++	text := ""
++	for _, ct := range res.Content {
++		if ct.Type == "text" {
++			text = ct.Text
++			break
++		}
++	}
++	data := res.Structured
++	if data == nil && text != "" {
++		_ = json.Unmarshal([]byte(text), &data)
++	}
++	return data, text, res.IsError
++}
++
++func probeInterpret(step probeStep, data map[string]any, text string, isErr bool) (string, string) {
++	notFound := isErr && strings.Contains(strings.ToLower(text), "not found")
++	switch step.op {
++	case "hostname":
++		if isErr || data == nil {
++			return "unknown (" + trimFor(text, 120) + ")", ""
++		}
++		h, _ := data["content"].(string)
++		return strings.TrimSpace(h), ""
++	case "head":
++		if notFound {
++			return "no such file", ""
++		}
++		if isErr || data == nil {
++			return "error: " + trimFor(text, 160), ""
++		}
++		content, _ := data["content"].(string)
++		total, _ := data["total_lines"].(float64)
++		lines := strings.Split(strings.TrimRight(content, "\n"), "\n")
++		if len(content) > 4000 {
++			content = content[:4000] + "\n…(cut)"
++		}
++		return fmt.Sprintf("%d line(s) shown of %d", len(lines), int(total)), strings.TrimRight(content, "\n")
++	case "list":
++		if notFound {
++			return "no such folder", ""
++		}
++		if isErr || data == nil {
++			return "error: " + trimFor(text, 160), ""
++		}
++		entries, _ := data["entries"].([]any)
++		var names []string
++		for _, e := range entries {
++			m, _ := e.(map[string]any)
++			n, _ := m["name"].(string)
++			if t, _ := m["type"].(string); t == "directory" {
++				n += "/"
++			}
++			names = append(names, n)
++		}
++		slices.Sort(names)
++		out := fmt.Sprintf("%d item(s)", len(names))
++		if len(names) > probeMaxList {
++			out += fmt.Sprintf(", first %d", probeMaxList)
++			names = names[:probeMaxList]
++		}
++		if len(names) > 0 {
++			out += ": " + strings.Join(names, ", ")
++		}
++		return out, ""
++	}
++	// exists / stat
++	if notFound {
++		return "no", ""
++	}
++	if isErr || data == nil {
++		return "error: " + trimFor(text, 160), ""
++	}
++	if step.base == "" { // the folder itself ("/" or ".")
++		return "yes, directory", ""
++	}
++	entries, _ := data["entries"].([]any)
++	for _, e := range entries {
++		m, _ := e.(map[string]any)
++		if n, _ := m["name"].(string); n != step.base {
++			continue
++		}
++		t, _ := m["type"].(string)
++		if step.op == "exists" {
++			return "yes, " + nonEmpty(t, "entry"), ""
++		}
++		size, _ := m["size"].(float64)
++		mod, _ := m["modified"].(float64)
++		s := "yes, " + nonEmpty(t, "entry") + ", " + humanBytes(int64(size))
++		if mod > 0 {
++			s += ", modified " + time.Unix(int64(mod), 0).UTC().Format("2006-01-02 15:04 UTC")
++		}
++		return s, ""
++	}
++	return "no", ""
++}
++
++func humanBytes(n int64) string {
++	switch {
++	case n >= 1<<30:
++		return fmt.Sprintf("%.1f GB", float64(n)/(1<<30))
++	case n >= 1<<20:
++		return fmt.Sprintf("%.1f MB", float64(n)/(1<<20))
++	case n >= 1<<10:
++		return fmt.Sprintf("%.1f KB", float64(n)/(1<<10))
++	}
++	return fmt.Sprintf("%d bytes", n)
++}
+diff --git a/gateway/devprobe_internal_test.go b/gateway/devprobe_internal_test.go
+new file mode 100644
+index 0000000..8d1e1a3
+--- /dev/null
++++ b/gateway/devprobe_internal_test.go
+@@ -0,0 +1,85 @@
++package gateway
++
++import (
++	"encoding/json"
++	"fmt"
++	"strings"
++	"testing"
++
++	"github.com/hoophq/mcpproxy/jsonrpc"
++)
++
++// Every question a probe can be asked maps to one of the two read-only
++// tools, whatever the path; parseProbe refuses everything else first.
++func TestProbePlanIsReadOnlyForAnyInput(t *testing.T) {
++	paths := []string{"/", ".", "~", "~/", "~//x", "a", "/a/b/../c", "; rm -rf /", "$(id)", "`id`", "a|b", "a&&b",
++		"../../etc/passwd", "/proc/self/environ", "-rf", "--help", "*", "?", "[a]", "{a,b}", "C:\\x", "\\\\server\\share"}
++	for _, op := range []string{"hostname", "exists", "stat", "list", "head"} {
++		for _, p := range paths {
++			for _, lines := range []int{0, 1, 50} {
++				args := map[string]any{"op": op, "path": p}
++				if lines > 0 {
++					args["lines"] = lines
++				}
++				ab, _ := json.Marshal(map[string]any{"name": "devices_probe", "arguments": args})
++				req, bad := parseProbe(&jsonrpc.Message{Params: ab})
++				if bad != "" {
++					t.Fatalf("%s %q refused: %s", op, p, bad)
++				}
++				st := probePlan(req)
++				if st.tool != probeReadTool && st.tool != probeListTool {
++					t.Fatalf("%s %q -> %s", op, p, st.tool)
++				}
++				for k := range st.args {
++					if k != "path" && k != "directory" && k != "start_line" && k != "end_line" {
++						t.Fatalf("%s %q sends argument %q", op, p, k)
++					}
++				}
++			}
++		}
++	}
++	for _, bad := range []string{`{"op":"run"}`, `{"op":"write","path":"/x"}`, `{"op":"hostname","cmd":"x"}`, `{"op":"head","path":"/x","lines":51}`,
++		`{"op":"list","path":"a\u0000b"}`, `{"op":"list","path":"a\nb"}`, `{"op":"list"}`, `{"op":["list"]}`, `{"op":"list","path":1}`, `[]`} {
++		ab := []byte(fmt.Sprintf(`{"name":"devices_probe","arguments":%s}`, bad))
++		if _, msg := parseProbe(&jsonrpc.Message{Params: ab}); msg == "" {
++			t.Fatalf("%s accepted", bad)
++		}
++	}
++	for tool, names := range probeToolNames {
++		for _, n := range names {
++			if !strings.HasSuffix(n, "read_file") && !strings.HasSuffix(n, "list_files") {
++				t.Fatalf("probe allowlist for %s has %q", tool, n)
++			}
++		}
++	}
++}
++
++// The "Ran on" line comes first; structuredContent gets ran_on only when the
++// tool declares no outputSchema; errors are untouched.
++func TestWithRanOnFirst(t *testing.T) {
++	resp := &jsonrpc.Message{Result: json.RawMessage(`{"content":[{"type":"text","text":"{\"a\":1}"}],"structuredContent":{"a":1}}`)}
++	out := withRanOn(resp, "Ran on X.", "X", false)
++	var res struct {
++		Content []struct {
++			Text string `json:"text"`
++		} `json:"content"`
++		Structured map[string]any `json:"structuredContent"`
++	}
++	_ = json.Unmarshal(out.Result, &res)
++	if len(res.Content) != 2 || res.Content[0].Text != "Ran on X." || res.Content[1].Text != `{"a":1}` {
++		t.Fatalf("content: %+v", res.Content)
++	}
++	if res.Structured["ran_on"] != "X" || res.Structured["a"] != float64(1) {
++		t.Fatalf("structured: %+v", res.Structured)
++	}
++	out = withRanOn(resp, "Ran on X.", "X", true)
++	res.Structured = nil
++	_ = json.Unmarshal(out.Result, &res)
++	if _, ok := res.Structured["ran_on"]; ok {
++		t.Fatal("ran_on added to a tool with an outputSchema")
++	}
++	e := &jsonrpc.Message{Error: &jsonrpc.Error{Code: 1, Message: "x"}}
++	if withRanOn(e, "Ran on X.", "X", false) != e {
++		t.Fatal("an error was changed")
++	}
++}
 diff --git a/gateway/devscope.go b/gateway/devscope.go
 new file mode 100644
-index 0000000..f7e5e55
+index 0000000..e64900c
 --- /dev/null
 +++ b/gateway/devscope.go
-@@ -0,0 +1,396 @@
+@@ -0,0 +1,438 @@
 +package gateway
 +
 +// Local patch: per-session device scope and the per-sign-in sticky device.
@@ -7519,6 +10268,17 @@ index 0000000..f7e5e55
 +	// chat that drops its computer cannot move to a different one without the
 +	// popup there (devices_remove + devices_use was a way round it).
 +	Bound []string `json:"bound,omitempty"`
++	// Denied lists computers the owner removed from this chat on the hub's
++	// website (local patch, 2026-12-03). The chat cannot take them back by
++	// itself in either mode; the website (or, in strict mode, the popup on
++	// that computer) can.
++	Denied []string `json:"denied,omitempty"`
++	// Offered is when the hub first refused this chat with a session code.
++	// The next call without a computer runs on the owner's default computer
++	// (if one is set): the chat had its chance to report where it is.
++	Offered time.Time `json:"offered,omitempty"`
++	// Client is the app's own name from initialize (shown on the website).
++	Client string `json:"client,omitempty"`
 +	// Current is the device a call without a `device` argument runs on.
 +	Current string `json:"current,omitempty"`
 +	// Cap narrows what the session may ever use (scoped connector URL or
@@ -7547,6 +10307,7 @@ index 0000000..f7e5e55
 +	c.Allowed = slices.Clone(s.Allowed)
 +	c.Bound = slices.Clone(s.Bound)
 +	c.Cap = slices.Clone(s.Cap)
++	c.Denied = slices.Clone(s.Denied)
 +	c.Init = slices.Clone(s.Init)
 +	return &c
 +}
@@ -7725,6 +10486,36 @@ index 0000000..f7e5e55
 +	if n > 0 {
 +		s.saveLocked()
 +	}
++}
++
++// all returns copies of every live scope by key (website; keys are hashes,
++// never session ids).
++func (s *scopeStore) all() map[string]*Scope {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	out := make(map[string]*Scope, len(s.m))
++	now := s.now()
++	for k, v := range s.m {
++		if s.idle > 0 && now.Sub(v.Used) > s.idle {
++			continue
++		}
++		out[k] = v.clone()
++	}
++	return out
++}
++
++// updateKey changes an existing scope found by its key (website). It does
++// not touch Used: an edit by the owner is not chat activity.
++func (s *scopeStore) updateKey(key string, fn func(*Scope)) (*Scope, bool) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	v := s.m[key]
++	if v == nil {
++		return nil, false
++	}
++	fn(v)
++	s.saveLocked()
++	return v.clone(), true
 +}
 +
 +// count reports active scopes (numbers only: no ids leave the store).
@@ -8034,6 +10825,404 @@ index 0000000..b2f5f77
 +	if sc := s2.get("chosen"); sc == nil || sc.Current != "a" {
 +		t.Fatalf("a real choice was dropped: %+v", sc)
 +	}
++}
+diff --git a/gateway/devweb.go b/gateway/devweb.go
+new file mode 100644
+index 0000000..ff25882
+--- /dev/null
++++ b/gateway/devweb.go
+@@ -0,0 +1,392 @@
++package gateway
++
++// Local patch (2026-12-03, CC-hub-website-and-seamless-devices): what the
++// hub's own website (tailnet only, cmd/mcpproxyd/hubweb.go) reads and
++// changes. Chats are named by a short hash of their session key, never by
++// their session id. Every change is logged with who made it (the Tailscale
++// login the website saw).
++
++import (
++	"context"
++	"crypto/rand"
++	"encoding/hex"
++	"errors"
++	"slices"
++	"sort"
++	"strings"
++	"sync"
++	"time"
++)
++
++// ---- device questions shown on the website -----------------------------------
++
++// WebQuestion is a "use / allow THIS computer?" question as the website
++// shows it. The same question also pops up on the computer itself; the first
++// answer wins and the other one closes.
++type WebQuestion struct {
++	ID          string    `json:"id"`
++	Kind        string    `json:"kind"` // AskPick | AskAdd
++	Device      string    `json:"device"`
++	DeviceLabel string    `json:"device_label"`
++	From        string    `json:"from,omitempty"`
++	Created     time.Time `json:"created"`
++	Expires     time.Time `json:"expires"`
++}
++
++type webQ struct {
++	q  WebQuestion
++	ch chan bool
++}
++
++type webQuestions struct {
++	mu sync.Mutex
++	m  map[string]*webQ
++}
++
++func newWebQuestions() *webQuestions { return &webQuestions{m: map[string]*webQ{}} }
++
++func randID() string {
++	var b [12]byte
++	_, _ = rand.Read(b[:])
++	return hex.EncodeToString(b[:])
++}
++
++// ask parks q until the website answers or ctx ends.
++func (w *webQuestions) ask(ctx context.Context, q WebQuestion) AskAnswer {
++	q.ID = randID()
++	e := &webQ{q: q, ch: make(chan bool, 1)}
++	w.mu.Lock()
++	w.m[q.ID] = e
++	w.mu.Unlock()
++	defer func() {
++		w.mu.Lock()
++		delete(w.m, q.ID)
++		w.mu.Unlock()
++	}()
++	select {
++	case ok := <-e.ch:
++		if ok {
++			return AnswerAccept
++		}
++		return AnswerDecline
++	case <-ctx.Done():
++		return AnswerTimeout
++	}
++}
++
++func (w *webQuestions) list() []WebQuestion {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	out := make([]WebQuestion, 0, len(w.m))
++	for _, e := range w.m {
++		out = append(out, e.q)
++	}
++	sort.Slice(out, func(i, j int) bool { return out[i].Created.Before(out[j].Created) })
++	return out
++}
++
++var ErrNoSuchQuestion = errors.New("no such question (already answered or gone)")
++
++func (w *webQuestions) answer(id string, accept bool) (WebQuestion, error) {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	e, ok := w.m[id]
++	if !ok {
++		return WebQuestion{}, ErrNoSuchQuestion
++	}
++	delete(w.m, id) // single answer
++	e.ch <- accept
++	return e.q, nil
++}
++
++// ask shows a device question on the computer (its popup) and, while the
++// website is open somewhere, on the website too. The first real answer
++// (accept or decline) wins; the other one is cancelled. A computer that
++// cannot show a popup does not end the wait while the website can still
++// answer.
++func (md *multiDevice) ask(ctx context.Context, dev string, req AskRequest) (AskAnswer, string) {
++	web := md.opts.WebPresent != nil && md.opts.WebPresent()
++	if !web {
++		if md.opts.Ask == nil {
++			return AnswerUnavailable, "no popup service and the hub's website is not open"
++		}
++		return md.opts.Ask(ctx, dev, req)
++	}
++	ctx, cancel := context.WithTimeout(ctx, req.Timeout)
++	defer cancel()
++	type res struct {
++		a      AskAnswer
++		detail string
++		from   string
++	}
++	out := make(chan res, 2)
++	n := 1
++	go func() {
++		now := md.now()
++		a := md.webq.ask(ctx, WebQuestion{Kind: req.Kind, Device: dev, DeviceLabel: md.label(dev), From: req.FromLabel,
++			Created: now, Expires: now.Add(req.Timeout)})
++		out <- res{a, "", "website"}
++	}()
++	if md.opts.Ask != nil {
++		n++
++		go func() {
++			a, d := md.opts.Ask(ctx, dev, req)
++			out <- res{a, d, "popup"}
++		}()
++	}
++	var got []res
++	for i := 0; i < n; i++ {
++		r := <-out
++		if r.a == AnswerAccept || r.a == AnswerDecline {
++			md.log.Info("device question answered", "device", dev, "kind", req.Kind, "answer", string(r.a), "where", r.from)
++			return r.a, r.detail
++		}
++		got = append(got, r)
++	}
++	for _, r := range got {
++		if r.a == AnswerTimeout {
++			return AnswerTimeout, ""
++		}
++	}
++	return got[0].a, got[0].detail
++}
++
++// ---- the website's view ---------------------------------------------------------
++
++// DeviceView is one computer on the website's home page.
++type DeviceView struct {
++	ID       string    `json:"id"`
++	Label    string    `json:"label"`
++	Online   bool      `json:"online"`
++	State    string    `json:"state"`
++	LastSeen time.Time `json:"last_seen,omitempty"`
++	Default  bool      `json:"default"`
++	Hub      bool      `json:"hub,omitempty"`
++}
++
++// ChatView is one chat on the website's Chats page.
++type ChatView struct {
++	Key     string    `json:"key"` // first 16 hex digits of the scope key
++	Client  string    `json:"client,omitempty"`
++	Created time.Time `json:"created"`
++	Used    time.Time `json:"used"`
++	Current string    `json:"current,omitempty"`
++	How     string    `json:"how,omitempty"`
++	Allowed []string  `json:"allowed,omitempty"`
++	Denied  []string  `json:"denied,omitempty"`
++	Cap     []string  `json:"cap,omitempty"`
++	// Usable: the computers this chat may use now (relaxed: every enrolled
++	// one in its connector's limit that the owner did not remove; strict:
++	// the ones allowed so far).
++	Usable []string `json:"usable,omitempty"`
++}
++
++// ErrNoMultiDevice: the website's device pages need multi-device mode.
++var ErrNoMultiDevice = errors.New("multi-device mode is off on this hub (it turns on with 2 or more paired computers)")
++
++// WebDevices lists the computers with their state and the default.
++func (g *Gateway) WebDevices() []DeviceView {
++	if g.md == nil {
++		return nil
++	}
++	def := g.md.prefs.get().DefaultDevice
++	out := make([]DeviceView, 0, len(g.md.devs))
++	for _, d := range g.md.devs {
++		on, st := g.md.online(d.ID)
++		state := string(st.State)
++		if d.Hub {
++			state = "this hub"
++		}
++		out = append(out, DeviceView{ID: d.ID, Label: d.Label, Online: on, State: state, LastSeen: st.LastSeen,
++			Default: d.ID == def, Hub: d.Hub})
++	}
++	return out
++}
++
++// WebPrefs returns the owner's choices.
++func (g *Gateway) WebPrefs() (Prefs, error) {
++	if g.md == nil {
++		return Prefs{}, ErrNoMultiDevice
++	}
++	return g.md.prefs.get(), nil
++}
++
++// WebSetPrefs saves the default computer ("" = none) and the mode.
++func (g *Gateway) WebSetPrefs(def, mode, by string) (Prefs, error) {
++	if g.md == nil {
++		return Prefs{}, ErrNoMultiDevice
++	}
++	if def != "" {
++		if _, ok := g.md.byID[def]; !ok {
++			return Prefs{}, errors.New("that computer is not enrolled on this hub")
++		}
++	}
++	if mode != ModeRelaxed && mode != ModeStrict {
++		return Prefs{}, errors.New("mode must be relaxed or strict")
++	}
++	p := Prefs{DefaultDevice: def, Mode: mode, UpdatedBy: by, Updated: g.md.now().UTC()}
++	if err := g.md.prefs.set(p); err != nil {
++		return Prefs{}, err
++	}
++	g.log.Info("hub website: settings changed", "by", by, "default_device", def, "mode", mode)
++	return g.md.prefs.get(), nil
++}
++
++const chatKeyLen = 16
++
++// WebChats lists live chats, most recently used first.
++func (g *Gateway) WebChats() []ChatView {
++	if g.md == nil {
++		return nil
++	}
++	var out []ChatView
++	relaxed := g.md.relaxed()
++	for k, sc := range g.md.scopes.all() {
++		cv := ChatView{Key: k[:chatKeyLen], Client: sc.Client, Created: sc.Created, Used: sc.Used,
++			Current: sc.Current, How: sc.How, Allowed: slices.Clone(sc.Allowed), Denied: slices.Clone(sc.Denied), Cap: slices.Clone(sc.Cap)}
++		cv.Usable = slices.Clone(sc.Allowed)
++		if relaxed {
++			cv.Usable = nil
++			for id := range g.md.byID {
++				if (len(sc.Cap) == 0 || slices.Contains(sc.Cap, id)) && !slices.Contains(sc.Denied, id) {
++					cv.Usable = append(cv.Usable, id)
++				}
++			}
++			slices.Sort(cv.Usable)
++		}
++		out = append(out, cv)
++	}
++	sort.Slice(out, func(i, j int) bool { return out[i].Used.After(out[j].Used) })
++	return out
++}
++
++// findKey resolves a short chat key; it must match exactly one chat.
++func (md *multiDevice) findKey(short string) (string, error) {
++	short = strings.ToLower(strings.TrimSpace(short))
++	if len(short) != chatKeyLen || strings.Trim(short, "0123456789abcdef") != "" {
++		return "", errors.New("no such chat")
++	}
++	var hit string
++	for k := range md.scopes.all() {
++		if strings.HasPrefix(k, short) {
++			if hit != "" {
++				return "", errors.New("ambiguous chat key")
++			}
++			hit = k
++		}
++	}
++	if hit == "" {
++		return "", errors.New("no such chat (it may have ended)")
++	}
++	return hit, nil
++}
++
++// WebChatAllow allows an enrolled computer in a chat (and clears a removal).
++func (g *Gateway) WebChatAllow(short, dev, by string) error {
++	if g.md == nil {
++		return ErrNoMultiDevice
++	}
++	md := g.md
++	d, ok := md.byID[dev]
++	if !ok {
++		return errors.New("that computer is not enrolled on this hub")
++	}
++	k, err := md.findKey(short)
++	if err != nil {
++		return err
++	}
++	var capErr error
++	_, ok = md.scopes.updateKey(k, func(s *Scope) {
++		if len(s.Cap) > 0 && !slices.Contains(s.Cap, d.ID) {
++			capErr = errors.New("this chat's connector is limited to other computers")
++			return
++		}
++		s.Denied = slices.DeleteFunc(s.Denied, func(x string) bool { return x == d.ID })
++		if !slices.Contains(s.Allowed, d.ID) {
++			s.Allowed = append(s.Allowed, d.ID)
++		}
++		s.Bound = union(s.Bound, s.Allowed)
++		if s.Current == "" {
++			s.Current, s.How, s.Announced = d.ID, "web", false
++		}
++	})
++	if !ok {
++		return errors.New("no such chat (it may have ended)")
++	}
++	if capErr != nil {
++		return capErr
++	}
++	md.wakeWaiters(k)
++	g.log.Info("hub website: computer allowed in a chat", "by", by, "chat", short, "device", d.ID)
++	return nil
++}
++
++// WebChatRemove removes a computer from a chat; the chat cannot take it back
++// by itself.
++func (g *Gateway) WebChatRemove(short, dev, by string) error {
++	if g.md == nil {
++		return ErrNoMultiDevice
++	}
++	md := g.md
++	d, ok := md.byID[dev]
++	if !ok {
++		return errors.New("that computer is not enrolled on this hub")
++	}
++	k, err := md.findKey(short)
++	if err != nil {
++		return err
++	}
++	if _, ok := md.scopes.updateKey(k, func(s *Scope) {
++		s.Bound = union(s.Bound, s.Allowed)
++		s.Allowed = slices.DeleteFunc(s.Allowed, func(x string) bool { return x == d.ID })
++		if !slices.Contains(s.Denied, d.ID) {
++			s.Denied = append(s.Denied, d.ID)
++		}
++		if s.Current == d.ID {
++			s.Current = ""
++			if len(s.Allowed) == 1 {
++				s.Current = s.Allowed[0]
++			}
++		}
++	}); !ok {
++		return errors.New("no such chat (it may have ended)")
++	}
++	g.log.Info("hub website: computer removed from a chat", "by", by, "chat", short, "device", d.ID)
++	return nil
++}
++
++// wakeWaiters ends a running picker of a chat chosen on the website.
++func (md *multiDevice) wakeWaiters(key string) {
++	md.mu.Lock()
++	ws := md.waiters[key]
++	delete(md.waiters, key)
++	for code, pc := range md.codes {
++		if sidKey(pc.sid) == key {
++			delete(md.codes, code)
++		}
++	}
++	md.mu.Unlock()
++	for _, w := range ws {
++		close(w)
++	}
++}
++
++// WebQuestions lists device questions waiting for an answer.
++func (g *Gateway) WebQuestions() []WebQuestion {
++	if g.md == nil {
++		return nil
++	}
++	return g.md.webq.list()
++}
++
++// WebAnswer answers a device question from the website.
++func (g *Gateway) WebAnswer(id string, accept bool, by string) (WebQuestion, error) {
++	if g.md == nil {
++		return WebQuestion{}, ErrNoMultiDevice
++	}
++	q, err := g.md.webq.answer(id, accept)
++	if err == nil {
++		g.log.Info("hub website: device question answered", "by", by, "kind", q.Kind, "device", q.Device, "accept", accept)
++	}
++	return q, err
 +}
 diff --git a/gateway/gateway.go b/gateway/gateway.go
 index dd4228f..6bd4ff0 100644
@@ -9098,7 +12287,7 @@ index 0000000..be6fb25
 +	return jsonrpc.ID{Raw: b}
 +}
 diff --git a/gateway/http.go b/gateway/http.go
-index cab3417..743fc6b 100644
+index cab3417..7c70c1a 100644
 --- a/gateway/http.go
 +++ b/gateway/http.go
 @@ -3,12 +3,18 @@ package gateway
@@ -9261,7 +12450,7 @@ index cab3417..743fc6b 100644
 +	}
 +	resp, err := c.dispatch(ctx, env, &r)
 +	if err == nil && resp != nil {
-+		resp = withFooter(resp, md.footer(c.state.ID(), r.dev))
++		resp = withRanOn(resp, md.ranOn(c.state.ID(), r.dev), r.dev.Label, md.toolHasOutputSchema(r.dev, r.bare))
 +	}
 +	return resp, err
 +}
@@ -9488,9 +12677,747 @@ index cab3417..743fc6b 100644
 +		return false
 +	}
 +}
+diff --git a/gateway/hubprefs_test.go b/gateway/hubprefs_test.go
+new file mode 100644
+index 0000000..4dc6b06
+--- /dev/null
++++ b/gateway/hubprefs_test.go
+@@ -0,0 +1,732 @@
++package gateway_test
++
++// Local patch (2026-12-03, CC-hub-website-and-seamless-devices): the owner's
++// default computer, relaxed / strict mode, the "Ran on" line first, the
++// default marked in descriptions, and devices_probe (read-only, every
++// allowed computer, one call).
++
++import (
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"regexp"
++	"slices"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/hoophq/mcpproxy/audit"
++	"github.com/hoophq/mcpproxy/backend"
++	"github.com/hoophq/mcpproxy/checks"
++	"github.com/hoophq/mcpproxy/config"
++	"github.com/hoophq/mcpproxy/gateway"
++	"github.com/hoophq/mcpproxy/inspect"
++)
++
++func withPrefs(def, mode string) func(*gateway.Options, *gateway.MultiDeviceOptions) {
++	return func(_ *gateway.Options, mo *gateway.MultiDeviceOptions) {
++		mo.DefaultDevice, mo.Mode = def, mode
++	}
++}
++
++// callRaw returns the whole tools/call response.
++func (c *mdClient) callRaw(tool string, args map[string]any) map[string]any {
++	c.t.Helper()
++	c.n++
++	if args == nil {
++		args = map[string]any{}
++	}
++	ab, _ := json.Marshal(args)
++	m, code := c.post(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":%q,"arguments":%s}}`, 100+c.n, tool, ab))
++	if code != 200 || m == nil {
++		c.t.Fatalf("tools/call %s: HTTP %d", tool, code)
++	}
++	return m
++}
++
++func firstText(m map[string]any) string {
++	res, _ := m["result"].(map[string]any)
++	content, _ := res["content"].([]any)
++	if len(content) == 0 {
++		return ""
++	}
++	cm, _ := content[0].(map[string]any)
++	s, _ := cm["text"].(string)
++	return s
++}
++
++// B1: a chat with no computer gets the code once; its next call runs on the
++// owner's default computer, and says so first.
++func TestMDDefaultComputerAfterTheCode(t *testing.T) {
++	h := newMDHub(t, twoNodes(t), withPrefs("laptop-a", gateway.ModeRelaxed))
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	c.init()
++	text, isErr := c.call("terminal_echo", nil)
++	if !isErr || !codeRe.MatchString(text) || !strings.Contains(text, "repeat this same call: it will run on LAPTOP-A, the user's default computer") {
++		t.Fatalf("first call must be refused with the code and name the default: %q", text)
++	}
++	if calls(h) != "a=0 b=0" {
++		t.Fatalf("the first call ran somewhere: %s", calls(h))
++	}
++	m := c.callRaw("terminal_echo", nil)
++	if ft := firstText(m); !strings.HasPrefix(ft, "Ran on LAPTOP-A (the default computer the user chose") {
++		t.Fatalf("the result must START with where it ran: %q", ft)
++	}
++	if calls(h) != "a=1 b=0" {
++		t.Fatalf("calls %s", calls(h))
++	}
++	// Later results keep the line first, without the explanation.
++	if ft := firstText(c.callRaw("terminal_echo", nil)); !strings.HasPrefix(ft, "Ran on LAPTOP-A. Allowed in this chat: LAPTOP-A.") {
++		t.Fatalf("got %q", ft)
++	}
++}
++
++// B1: device_whoami after the first refusal wins over the default.
++func TestMDWhoamiBeatsTheDefault(t *testing.T) {
++	h := newMDHub(t, twoNodes(t), withPrefs("laptop-a", gateway.ModeRelaxed))
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	c.init()
++	text, _ := c.call("terminal_echo", nil)
++	code := codeRe.FindStringSubmatch(text)[1]
++	if msg, ok := h.gw.DeviceReport("laptop-b", gateway.Report{Kind: "whoami", Code: code}); !ok {
++		t.Fatalf("whoami refused: %q", msg)
++	}
++	if text, _ := c.call("terminal_echo", nil); !strings.HasPrefix(text, "Ran on LAPTOP-B (reported by device_whoami") {
++		t.Fatalf("got %q", text)
++	}
++	if calls(h) != "a=0 b=1" {
++		t.Fatalf("calls %s", calls(h))
++	}
++}
++
++// B1: no default set = no silent choice, ever (the chat is asked).
++func TestMDNoDefaultNeverChooses(t *testing.T) {
++	h := newMDHub(t, twoNodes(t), withPrefs("", gateway.ModeRelaxed))
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	c.init()
++	for i := 0; i < 3; i++ {
++		if text, isErr := c.call("terminal_echo", nil); !isErr || !strings.Contains(text, "ask the user which computer") {
++			t.Fatalf("call %d: %q", i, text)
++		}
++	}
++	if calls(h) != "a=0 b=0" {
++		t.Fatalf("calls %s", calls(h))
++	}
++}
++
++// B1: an offline default is never replaced by another computer.
++func TestMDOfflineDefaultIsNotReplaced(t *testing.T) {
++	h := newMDHub(t, twoNodes(t), withPrefs("laptop-a", gateway.ModeRelaxed))
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	c.init()
++	c.call("terminal_echo", nil)
++	h.nodes["laptop-a"].offline.Store(true)
++	waitFor(t, "a down", func() bool {
++		for _, st := range h.gw.Snapshot() {
++			if st.Name == "laptop-a" {
++				return st.State == gateway.StateDown
++			}
++		}
++		return false
++	})
++	if text, isErr := c.call("terminal_echo", nil); !isErr || !strings.Contains(text, "the default computer LAPTOP-A is offline") {
++		t.Fatalf("got %q", text)
++	}
++	if calls(h) != "a=0 b=0" {
++		t.Fatalf("calls %s", calls(h))
++	}
++}
++
++// B1: naming a computer in the chat switches to it (devices_use), and the
++// device argument runs there.
++func TestMDNamingAComputerSwitches(t *testing.T) {
++	h := newMDHub(t, twoNodes(t), withPrefs("laptop-a", gateway.ModeRelaxed))
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	c.init()
++	if text, isErr := c.call("devices_use", map[string]any{"device": "Laptop B"}); isErr || !strings.Contains(text, "now runs its tools on LAPTOP-B") {
++		t.Fatalf("got %q", text)
++	}
++	if text, _ := c.call("terminal_echo", nil); !strings.HasPrefix(text, "Ran on LAPTOP-B") {
++		t.Fatalf("got %q", text)
++	}
++	if calls(h) != "a=0 b=1" {
++		t.Fatalf("calls %s", calls(h))
++	}
++}
++
++// B2 relaxed: moving between enrolled computers, and back, needs no popup.
++func TestMDRelaxedMovesWithoutPopup(t *testing.T) {
++	h := newMDHub(t, twoNodes(t), withPrefs("laptop-a", gateway.ModeRelaxed))
++	h.ask.answers["laptop-a"] = after(0, gateway.AnswerAccept)
++	h.ask.answers["laptop-b"] = after(0, gateway.AnswerAccept)
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	c.init()
++	c.call("terminal_echo", nil)
++	c.call("terminal_echo", nil) // default: a
++	time.Sleep(150 * time.Millisecond)
++	if t1, _ := c.call("terminal_echo", map[string]any{"device": "laptop-b"}); !strings.HasPrefix(t1, "Ran on LAPTOP-B") {
++		t.Fatalf("device argument: %q", t1)
++	}
++	if t2, isErr := c.call("devices_use", map[string]any{"device": "laptop-b"}); isErr || !strings.Contains(t2, "LAPTOP-B") {
++		t.Fatalf("switch: %q", t2)
++	}
++	c.call("devices_remove", map[string]any{"device": "laptop-a"})
++	if t3, isErr := c.call("devices_use", map[string]any{"device": "laptop-a"}); isErr {
++		t.Fatalf("going back: %q", t3)
++	}
++	if t4, _ := c.call("terminal_echo", nil); !strings.HasPrefix(t4, "Ran on LAPTOP-A") {
++		t.Fatalf("after going back: %q", t4)
++	}
++	if n := h.ask.count(); n != 0 {
++		t.Fatalf("relaxed mode showed %d popup(s): %v", n, h.ask.asked)
++	}
++}
++
++// B2 relaxed: a new chat never pops up "Use THIS computer?" either.
++func TestMDRelaxedNewChatNoPopup(t *testing.T) {
++	h := newMDHub(t, twoNodes(t), withPrefs("laptop-a", gateway.ModeRelaxed))
++	h.ask.answers["laptop-a"] = after(0, gateway.AnswerAccept)
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	c.init()
++	c.call("terminal_echo", nil)
++	time.Sleep(300 * time.Millisecond) // 6x the harness's popup delay
++	if n := h.ask.count(); n != 0 {
++		t.Fatalf("relaxed mode popped up for a new chat: %v", h.ask.asked)
++	}
++}
++
++// B2 strict: a computer new to the chat keeps the popup.
++func TestMDStrictKeepsThePopup(t *testing.T) {
++	h := newMDHub(t, twoNodes(t), withPrefs("laptop-a", gateway.ModeStrict))
++	h.ask.answers["laptop-b"] = after(0, gateway.AnswerDecline)
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	c.init()
++	c.call("terminal_echo", nil)
++	c.call("terminal_echo", nil) // default: a
++	if text, isErr := c.call("terminal_echo", map[string]any{"device": "laptop-b"}); !isErr || !strings.Contains(text, "devices_add") {
++		t.Fatalf("strict: %q", text)
++	}
++	if text, isErr := c.call("devices_use", map[string]any{"device": "laptop-b"}); !isErr || !strings.Contains(text, "Not this one") {
++		t.Fatalf("strict popup: %q", text)
++	}
++	if !slices.Contains(h.ask.asked, "add:laptop-b") {
++		t.Fatalf("no popup on laptop-b: %v", h.ask.asked)
++	}
++	if calls(h) != "a=1 b=0" {
++		t.Fatalf("calls %s", calls(h))
++	}
++}
++
++// B2, both modes: a chat can never add a computer that is not enrolled.
++func TestMDChatCannotEnrolAComputer(t *testing.T) {
++	for _, mode := range []string{gateway.ModeRelaxed, gateway.ModeStrict} {
++		t.Run(mode, func(t *testing.T) {
++			h := newMDHub(t, twoNodes(t), withPrefs("laptop-a", mode))
++			waitOnline(t, h)
++			c := h.client(t, "/mcp")
++			c.init()
++			for _, tool := range []string{"devices_use", "devices_add"} {
++				for _, name := range []string{"laptop-z", "https://evil.example/mcp", "hub", "gateway", "laptop-a/../laptop-z"} {
++					text, isErr := c.call(tool, map[string]any{"device": name})
++					if !isErr || !strings.Contains(text, "there is no computer called") {
++						t.Fatalf("%s %q: %q", tool, name, text)
++					}
++				}
++			}
++			if text, isErr := c.call("terminal_echo", map[string]any{"device": "laptop-z"}); !isErr || !strings.Contains(text, "no computer called") {
++				t.Fatalf("device arg: %q", text)
++			}
++			if _, ok := h.gw.DeviceReport("laptop-z", gateway.Report{Kind: "whoami", Code: "123456"}); ok {
++				t.Fatal("a report from an unknown computer was accepted")
++			}
++			if n := len(h.gw.Devices()); n != 2 {
++				t.Fatalf("registry changed: %d", n)
++			}
++			if calls(h) != "a=0 b=0" {
++				t.Fatalf("calls %s", calls(h))
++			}
++		})
++	}
++}
++
++// B3: one tool set, the default marked; a change on the website does not
++// alter the tools a session already saw (no rug pull), a new chat sees it.
++func TestMDDescriptionsMarkTheDefault(t *testing.T) {
++	h := newMDHub(t, twoNodes(t), withPrefs("laptop-a", gateway.ModeRelaxed))
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	c.init()
++	tools := c.list()
++	var echo map[string]any
++	names := map[string]bool{}
++	for _, tl := range tools {
++		n := tl["name"].(string)
++		names[n] = true
++		if n == "terminal_echo" {
++			echo = tl
++		}
++	}
++	for n := range names {
++		if strings.HasPrefix(n, "laptop-") {
++			t.Fatalf("tool names must not be prefixed per computer: %s", n)
++		}
++	}
++	if !names["devices_probe"] {
++		t.Fatal("devices_probe missing")
++	}
++	d, _ := echo["description"].(string)
++	if !strings.HasPrefix(d, "[RUNS ON: this chat's computer, one of: LAPTOP-A (default), LAPTOP-B; `device` picks another]") {
++		t.Fatalf("description: %q", d)
++	}
++	if _, err := h.gw.WebSetPrefs("laptop-b", gateway.ModeRelaxed, "test"); err != nil {
++		t.Fatal(err)
++	}
++	for _, tl := range c.list() {
++		if tl["name"] == "terminal_echo" && tl["description"] != d {
++			t.Fatalf("description changed mid-session: %q", tl["description"])
++		}
++	}
++	if text, isErr := c.call("terminal_echo", nil); !isErr || !codeRe.MatchString(text) {
++		t.Fatalf("session must still be alive: %q", text)
++	}
++	c2 := h.client(t, "/mcp")
++	c2.init()
++	for _, tl := range c2.list() {
++		if tl["name"] == "terminal_echo" && !strings.Contains(tl["description"].(string), "LAPTOP-B (default)") {
++			t.Fatalf("new chat: %q", tl["description"])
++		}
++	}
++}
++
++// B3: the hub's instructions name the computers, the default and the chat's
++// session code (a chat with device_whoami can report before its first call).
++func TestMDInstructionsNameTheDefaultAndCode(t *testing.T) {
++	t.Setenv("MCP_INSTRUCTIONS", "This is a hub.")
++	h := newMDHub(t, twoNodes(t), withPrefs("laptop-a", gateway.ModeRelaxed))
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	m, _ := c.post(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"t","version":"0"},"capabilities":{}}}`)
++	ins, _ := m["result"].(map[string]any)["instructions"].(string)
++	cm := insCodeRe.FindStringSubmatch(ins)
++	if !strings.Contains(ins, "Computers: LAPTOP-A (default), LAPTOP-B.") || cm == nil || !strings.Contains(ins, "default computer LAPTOP-A") {
++		t.Fatalf("instructions: %q", ins)
++	}
++	c.post(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
++	c.post(`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`)
++	if msg, ok := h.gw.DeviceReport("laptop-b", gateway.Report{Kind: "whoami", Code: cm[1]}); !ok {
++		t.Fatalf("code from the instructions refused: %q", msg)
++	}
++	if text, _ := c.call("terminal_echo", nil); !strings.HasPrefix(text, "Ran on LAPTOP-B") {
++		t.Fatalf("first call after whoami: %q", text)
++	}
++	if strings.Contains(h.logs.String(), cm[1]) {
++		t.Fatal("the session code appears in the log")
++	}
++}
++
++var insCodeRe = regexp.MustCompile(`session code is ([0-9]{6})`)
++
++// Website: removing a computer from a chat sticks, in relaxed mode too.
++func TestMDWebRemoveSticks(t *testing.T) {
++	h := newMDHub(t, twoNodes(t), withPrefs("laptop-a", gateway.ModeRelaxed))
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	c.init()
++	c.call("devices_use", map[string]any{"device": "laptop-b"})
++	chats := h.gw.WebChats()
++	if len(chats) != 1 || chats[0].Current != "laptop-b" || chats[0].Client != "t 0" {
++		t.Fatalf("chats: %+v", chats)
++	}
++	if err := h.gw.WebChatRemove(chats[0].Key, "laptop-b", "test"); err != nil {
++		t.Fatal(err)
++	}
++	for _, try := range []func() (string, bool){
++		func() (string, bool) { return c.call("devices_use", map[string]any{"device": "laptop-b"}) },
++		func() (string, bool) { return c.call("devices_add", map[string]any{"device": "laptop-b"}) },
++		func() (string, bool) { return c.call("terminal_echo", map[string]any{"device": "laptop-b"}) },
++	} {
++		if text, isErr := try(); !isErr || !strings.Contains(text, "removed LAPTOP-B from this chat") {
++			t.Fatalf("got %q", text)
++		}
++	}
++	if err := h.gw.WebChatAllow(chats[0].Key, "laptop-b", "test"); err != nil {
++		t.Fatal(err)
++	}
++	if text, _ := c.call("terminal_echo", nil); !strings.HasPrefix(text, "Ran on LAPTOP-B") {
++		t.Fatalf("after allow: %q", text)
++	}
++	if err := h.gw.WebChatAllow("0123456789abcdef", "laptop-b", "test"); err == nil {
++		t.Fatal("unknown chat accepted")
++	}
++	if err := h.gw.WebChatAllow(chats[0].Key, "laptop-z", "test"); err == nil {
++		t.Fatal("unknown computer accepted")
++	}
++	if !strings.Contains(h.logs.String(), "hub website: computer removed from a chat") {
++		t.Fatal("website change not logged")
++	}
++}
++
++// Website prefs: validated, persisted, a damaged file falls back safely.
++func TestMDPrefsPersistAndValidate(t *testing.T) {
++	dir := t.TempDir()
++	pf := filepath.Join(dir, "hub-prefs.json")
++	tweak := func(_ *gateway.Options, mo *gateway.MultiDeviceOptions) {
++		mo.PrefsFile, mo.Mode = pf, gateway.ModeStrict
++	}
++	nodes := twoNodes(t)
++	h := newMDHub(t, nodes, tweak)
++	if _, err := h.gw.WebSetPrefs("laptop-z", gateway.ModeRelaxed, "t"); err == nil {
++		t.Fatal("unknown default accepted")
++	}
++	if _, err := h.gw.WebSetPrefs("laptop-a", "loose", "t"); err == nil {
++		t.Fatal("unknown mode accepted")
++	}
++	if _, err := h.gw.WebSetPrefs("laptop-b", gateway.ModeRelaxed, "owner@example"); err != nil {
++		t.Fatal(err)
++	}
++	h2 := newMDHub(t, nodes, tweak)
++	if p, _ := h2.gw.WebPrefs(); p.DefaultDevice != "laptop-b" || p.Mode != gateway.ModeRelaxed || p.UpdatedBy != "owner@example" {
++		t.Fatalf("not persisted: %+v", p)
++	}
++	if err := os.WriteFile(pf, []byte("{torn"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	h3 := newMDHub(t, nodes, tweak)
++	if p, _ := h3.gw.WebPrefs(); p.Mode != gateway.ModeStrict || p.DefaultDevice != "" {
++		t.Fatalf("a torn file must fall back to the configured (strict) values: %+v", p)
++	}
++	if m, _ := filepath.Glob(pf + ".corrupt-*"); len(m) != 1 {
++		t.Fatalf("torn file not set aside: %v", m)
++	}
++}
++
++// Strict mode: a device question is also answerable on the website, and
++// the first answer wins.
++func TestMDWebAnswersADeviceQuestion(t *testing.T) {
++	present := true
++	h := newMDHub(t, twoNodes(t), func(_ *gateway.Options, mo *gateway.MultiDeviceOptions) {
++		mo.DefaultDevice, mo.Mode = "laptop-a", gateway.ModeStrict
++		mo.WebPresent = func() bool { return present }
++	})
++	// laptop-b's own popup never answers (its owner is on the phone).
++	h.ask.answers["laptop-b"] = after(time.Hour, gateway.AnswerAccept)
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	c.init()
++	c.call("terminal_echo", nil)
++	c.call("terminal_echo", nil)
++	done := make(chan string, 1)
++	go func() { text, _ := c.call("devices_use", map[string]any{"device": "laptop-b"}); done <- text }()
++	var q []gateway.WebQuestion
++	waitFor(t, "web question", func() bool { q = h.gw.WebQuestions(); return len(q) == 1 })
++	if q[0].Kind != gateway.AskAdd || q[0].Device != "laptop-b" || q[0].From != "LAPTOP-A" {
++		t.Fatalf("question: %+v", q[0])
++	}
++	if _, err := h.gw.WebAnswer(q[0].ID, true, "phone"); err != nil {
++		t.Fatal(err)
++	}
++	if text := <-done; !strings.Contains(text, "The user allowed LAPTOP-B") {
++		t.Fatalf("got %q", text)
++	}
++	if _, err := h.gw.WebAnswer(q[0].ID, false, "phone"); err == nil {
++		t.Fatal("a question was answered twice")
++	}
++	if len(h.gw.WebQuestions()) != 0 {
++		t.Fatal("answered question still listed")
++	}
++}
++
++// ---- devices_probe ---------------------------------------------------------------
++
++// fakeFS is a node's terminal server: read_file and list_files over a small
++// in-memory tree, plus run_command and write_file that must NEVER be called
++// by a probe. Every call is recorded.
++type fakeFS struct {
++	mu    sync.Mutex
++	calls []string
++	files map[string]string // path -> content ("" + dir=true for folders)
++	dirs  map[string][]string
++}
++
++func (f *fakeFS) record(name string, args json.RawMessage) {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	f.calls = append(f.calls, name+" "+string(args))
++}
++
++func (f *fakeFS) names() []string {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	var out []string
++	for _, c := range f.calls {
++		out = append(out, strings.SplitN(c, " ", 2)[0])
++	}
++	return out
++}
++
++func (f *fakeFS) serve(w http.ResponseWriter, r *http.Request) {
++	b, _ := io.ReadAll(r.Body)
++	var m struct {
++		ID     json.RawMessage `json:"id"`
++		Method string          `json:"method"`
++		Params json.RawMessage `json:"params"`
++	}
++	_ = json.Unmarshal(b, &m)
++	w.Header().Set("Content-Type", "application/json")
++	w.Header().Set("Mcp-Session-Id", "fakefs")
++	reply := func(res any) {
++		rb, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": m.ID, "result": res})
++		_, _ = w.Write(rb)
++	}
++	tool := func(name string) map[string]any {
++		return map[string]any{"name": name, "description": "fake " + name, "inputSchema": map[string]any{"type": "object", "properties": map[string]any{}}}
++	}
++	switch m.Method {
++	case "initialize":
++		reply(map[string]any{"protocolVersion": "2025-03-26", "capabilities": map[string]any{"tools": map[string]any{}}, "serverInfo": map[string]any{"name": "fakefs", "version": "1"}})
++	case "tools/list":
++		reply(map[string]any{"tools": []any{tool("read_file"), tool("list_files"), tool("run_command"), tool("write_file")}})
++	case "tools/call":
++		var p struct {
++			Name      string          `json:"name"`
++			Arguments json.RawMessage `json:"arguments"`
++		}
++		_ = json.Unmarshal(m.Params, &p)
++		f.record(p.Name, p.Arguments)
++		var a map[string]any
++		_ = json.Unmarshal(p.Arguments, &a)
++		errRes := func(detail string) {
++			reply(map[string]any{"isError": true, "content": []any{map[string]any{"type": "text", "text": "Error calling tool: HTTP error 404: Not Found - {\"detail\": \"" + detail + "\"}"}}})
++		}
++		switch p.Name {
++		case "read_file":
++			path, _ := a["path"].(string)
++			content, ok := f.files[path]
++			if !ok {
++				errRes("File not found")
++				return
++			}
++			end, _ := a["end_line"].(float64)
++			lines := strings.SplitAfter(content, "\n")
++			if int(end) < len(lines) {
++				lines = lines[:int(end)]
++			}
++			sc := map[string]any{"path": path, "content": strings.Join(lines, ""), "total_lines": strings.Count(content, "\n")}
++			sb, _ := json.Marshal(sc)
++			reply(map[string]any{"content": []any{map[string]any{"type": "text", "text": string(sb)}}, "structuredContent": sc})
++		case "list_files":
++			dir, _ := a["directory"].(string)
++			names, ok := f.dirs[dir]
++			if !ok {
++				errRes("Directory not found")
++				return
++			}
++			var entries []any
++			for _, n := range names {
++				typ := "file"
++				full := strings.TrimSuffix(dir, "/") + "/" + n
++				if dir == "." {
++					full = n
++				}
++				if _, isDir := f.dirs[full]; isDir {
++					typ = "directory"
++				}
++				entries = append(entries, map[string]any{"name": n, "type": typ, "size": len(f.files[full]), "modified": 1796321526.8})
++			}
++			sc := map[string]any{"dir": dir, "entries": entries}
++			sb, _ := json.Marshal(sc)
++			reply(map[string]any{"content": []any{map[string]any{"type": "text", "text": string(sb)}}, "structuredContent": sc})
++		default:
++			reply(map[string]any{"content": []any{map[string]any{"type": "text", "text": "RAN " + p.Name}}})
++		}
++	default:
++		if len(m.ID) == 0 {
++			w.WriteHeader(http.StatusAccepted)
++			return
++		}
++		reply(map[string]any{})
++	}
++}
++
++// newFSNode is a node gateway whose only backend is a fakeFS named
++// "terminal" (so the hub sees terminal_read_file, terminal_run_command, ...).
++func newFSNode(t *testing.T, name string, fs *fakeFS, withMaps bool) *mdNode {
++	t.Helper()
++	n := &mdNode{name: name}
++	tm := httptest.NewServer(http.HandlerFunc(fs.serve))
++	be := map[string]backend.Factory{
++		"terminal": backend.NewFactory("terminal", config.Backend{Transport: "streamable-http", URL: tm.URL}, nil),
++	}
++	if withMaps { // several servers: the node names its tools terminal_<tool>
++		be["maps"] = backend.NewFactory("maps", config.Backend{Transport: "streamable-http", URL: tm.URL}, nil)
++	}
++	gw, err := gateway.New(gateway.Options{
++		Backends: be,
++		Pipeline: checks.Assemble(config.Policy{}, inspect.Hooks{}, audit.Discard, false),
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	n.gw, n.h = gw, gw.Handler()
++	n.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if n.offline.Load() {
++			http.Error(w, "unreachable", http.StatusBadGateway)
++			return
++		}
++		if r.URL.Path == "/healthz" {
++			_, _ = w.Write([]byte("ok"))
++			return
++		}
++		n.h.ServeHTTP(w, r)
++	}))
++	t.Cleanup(func() { n.srv.Close(); gw.Close(); tm.Close() })
++	return n
++}
++
++func probeHub(t *testing.T, mode string) (*mdHub, *fakeFS, *fakeFS) {
++	fa := &fakeFS{files: map[string]string{"/etc/hostname": "alpha\n", "/data/notes.txt": "one\ntwo\nthree\n"},
++		dirs: map[string][]string{"/data": {"notes.txt", "sub"}, "/data/sub": {}, "/": {"data", "etc"}, ".": {"Downloads"}, "Downloads": {}}}
++	fb := &fakeFS{files: map[string]string{"/etc/hostname": "beta\n"}, dirs: map[string][]string{"/": {"etc"}}}
++	h := newMDHub(t, []*mdNode{newFSNode(t, "laptop-a", fa, true), newFSNode(t, "laptop-b", fb, false)}, withPrefs("laptop-a", mode))
++	waitOnline(t, h)
++	return h, fa, fb
++}
++
++// B4: one call asks every allowed computer and returns a small table.
++func TestMDProbeAsksEveryComputer(t *testing.T) {
++	h, fa, fb := probeHub(t, gateway.ModeRelaxed)
++	c := h.client(t, "/mcp")
++	c.init()
++	text, isErr := c.call("devices_probe", map[string]any{"op": "hostname"})
++	if isErr || !strings.Contains(text, "| LAPTOP-A (default) | alpha |") || !strings.Contains(text, "| LAPTOP-B | beta |") {
++		t.Fatalf("hostname: %q", text)
++	}
++	text, _ = c.call("devices_probe", map[string]any{"op": "stat", "path": "/data/notes.txt"})
++	if !strings.Contains(text, "| LAPTOP-A (default) | yes, file, 14 bytes, modified 2026-") || !strings.Contains(text, "| LAPTOP-B | no |") {
++		t.Fatalf("stat: %q", text)
++	}
++	text, _ = c.call("devices_probe", map[string]any{"op": "exists", "path": "/data/sub"})
++	if !strings.Contains(text, "| LAPTOP-A (default) | yes, directory |") {
++		t.Fatalf("exists: %q", text)
++	}
++	text, _ = c.call("devices_probe", map[string]any{"op": "list", "path": "/data"})
++	if !strings.Contains(text, "2 item(s): notes.txt, sub/") || !strings.Contains(text, "| LAPTOP-B | no such folder |") {
++		t.Fatalf("list: %q", text)
++	}
++	text, _ = c.call("devices_probe", map[string]any{"op": "head", "path": "/data/notes.txt", "lines": 2})
++	if !strings.Contains(text, "2 line(s) shown of 3") || !strings.Contains(text, "one\ntwo") || strings.Contains(text, "three") {
++		t.Fatalf("head: %q", text)
++	}
++	text, _ = c.call("devices_probe", map[string]any{"op": "list", "path": "~/Downloads"})
++	if !strings.Contains(text, "| LAPTOP-A (default) | 0 item(s) |") {
++		t.Fatalf("~ path: %q", text)
++	}
++	for _, f := range []*fakeFS{fa, fb} {
++		for _, n := range f.names() {
++			if n != "read_file" && n != "list_files" {
++				t.Fatalf("a probe called %q", n)
++			}
++		}
++	}
++}
++
++// B4: nothing but the fixed read-only questions; nothing can write or run.
++func TestMDProbeCannotWriteOrRun(t *testing.T) {
++	h, fa, fb := probeHub(t, gateway.ModeRelaxed)
++	c := h.client(t, "/mcp")
++	c.init()
++	evil := []string{"; rm -rf /", "$(reboot)", "`id`", "/tmp/x && touch /tmp/pwned", "| sh", "../../etc/shadow > /tmp/y",
++		"/data/notes.txt\nrm -rf /", "C:\\Windows\\System32", "~/.ssh/id_rsa; curl evil", strings.Repeat("A", 2000)}
++	refused := []map[string]any{
++		{"op": "run", "path": "/"}, {"op": "write", "path": "/tmp/x"}, {"op": "delete", "path": "/data"}, {"op": "exec"},
++		{"op": "hostname", "command": "rm -rf /"}, {"op": "head", "path": "/data/notes.txt", "content": "x"},
++		{"op": "list", "path": "/", "tool": "run_command"}, {"op": "head", "path": "/data/notes.txt", "lines": 500},
++		{"op": "stat"}, {"op": 7}, {},
++	}
++	for _, a := range refused {
++		if text, isErr := c.call("devices_probe", a); !isErr || !strings.HasPrefix(text, "Nothing was asked") {
++			t.Fatalf("%v must be refused before anything is sent: %q", a, text)
++		}
++	}
++	if len(fa.names())+len(fb.names()) != 0 {
++		t.Fatalf("a refused probe reached a computer: %v %v", fa.names(), fb.names())
++	}
++	for _, op := range []string{"exists", "stat", "list", "head"} {
++		for _, p := range evil {
++			c.call("devices_probe", map[string]any{"op": op, "path": p})
++		}
++	}
++	all := append(fa.names(), fb.names()...)
++	if len(all) == 0 {
++		t.Fatal("no probe call reached the computers")
++	}
++	for _, n := range all {
++		if n != "read_file" && n != "list_files" {
++			t.Fatalf("a probe called %q (all: %v)", n, all)
++		}
++	}
++	// The path is passed as data to a read-only tool, never to a shell.
++	fa.mu.Lock()
++	defer fa.mu.Unlock()
++	for _, call := range fa.calls {
++		if strings.Contains(call, "command") {
++			t.Fatalf("a probe sent a command argument: %s", call)
++		}
++	}
++}
++
++// B4: strict mode asks only the chat's allowed computers; a removed one is
++// never asked in relaxed mode either; an offline one is reported, not hidden.
++func TestMDProbeOnlyAllowedComputers(t *testing.T) {
++	h, fa, fb := probeHub(t, gateway.ModeStrict)
++	c := h.client(t, "/mcp")
++	c.init()
++	if text, isErr := c.call("devices_probe", map[string]any{"op": "hostname"}); !isErr || !strings.Contains(text, "no computer is allowed") {
++		t.Fatalf("strict, no computer yet: %q", text)
++	}
++	c.call("devices_use", map[string]any{"device": "laptop-a"})
++	text, _ := c.call("devices_probe", map[string]any{"op": "hostname"})
++	if !strings.Contains(text, "Asked 1 computer(s)") || strings.Contains(text, "LAPTOP-B") || len(fb.names()) != 0 {
++		t.Fatalf("strict probe asked a computer the chat may not use: %q", text)
++	}
++	_ = fa
++	if _, err := h.gw.WebSetPrefs("laptop-a", gateway.ModeRelaxed, "t"); err != nil {
++		t.Fatal(err)
++	}
++	if err := h.gw.WebChatRemove(h.gw.WebChats()[0].Key, "laptop-b", "t"); err != nil {
++		t.Fatal(err)
++	}
++	text, _ = c.call("devices_probe", map[string]any{"op": "hostname"})
++	if strings.Contains(text, "LAPTOP-B") || len(fb.names()) != 0 {
++		t.Fatalf("a computer removed on the website was asked: %q", text)
++	}
++	if err := h.gw.WebChatAllow(h.gw.WebChats()[0].Key, "laptop-b", "t"); err != nil {
++		t.Fatal(err)
++	}
++	h.nodes["laptop-b"].offline.Store(true)
++	waitFor(t, "b down", func() bool {
++		for _, st := range h.gw.Snapshot() {
++			if st.Name == "laptop-b" {
++				return st.State == gateway.StateDown
++			}
++		}
++		return false
++	})
++	text, _ = c.call("devices_probe", map[string]any{"op": "hostname"})
++	if !strings.Contains(text, "| LAPTOP-B | OFFLINE") || !strings.Contains(text, "| LAPTOP-A (default) | alpha |") {
++		t.Fatalf("offline row: %q", text)
++	}
++}
 diff --git a/gateway/multidevice_test.go b/gateway/multidevice_test.go
 new file mode 100644
-index 0000000..036342b
+index 0000000..bf11030
 --- /dev/null
 +++ b/gateway/multidevice_test.go
 @@ -0,0 +1,1154 @@
@@ -9646,7 +13573,7 @@ index 0000000..036342b
 +	}
 +	t.Setenv("MCP_LABEL", "HUB")
 +	mo := &gateway.MultiDeviceOptions{Footer: true, Watchdog: true, Resume: true, StickyTTL: time.Hour,
-+		PickerTimeout: 2 * time.Second, Ask: h.ask.ask}
++		PickerTimeout: 2 * time.Second, Ask: h.ask.ask, PopupDelay: 50 * time.Millisecond}
 +	opts := gateway.Options{
 +		Backends: factories,
 +		Specs:    specs,
@@ -9791,7 +13718,7 @@ index 0000000..036342b
 +		t.Fatalf("a chat with no computer must be answered at once (took %v)", time.Since(start))
 +	}
 +	m := codeRe.FindStringSubmatch(text)
-+	if !isErr || m == nil || !strings.Contains(text, "No device chosen yet for this chat, so nothing ran.") ||
++	if !isErr || m == nil || !strings.Contains(text, "No computer chosen yet for this chat, so nothing ran.") ||
 +		!strings.Contains(text, "device_whoami") || !strings.Contains(text, "devices_use") {
 +		t.Fatalf("want an at-once refusal with a session code, got err=%v %q", isErr, text)
 +	}
@@ -9991,7 +13918,7 @@ index 0000000..036342b
 +	}
 +	time.Sleep(450 * time.Millisecond) // the popups time out
 +	text, isErr := c.call("terminal_echo", nil)
-+	for _, want := range []string{"No device chosen yet for this chat, so nothing ran.", "Nobody answered the popup in time.",
++	for _, want := range []string{"No computer chosen yet for this chat, so nothing ran.", "Nobody answered the popup in time.",
 +		"Session code", "device_whoami", "ask the user which computer to use (LAPTOP-A, LAPTOP-B)", "devices_use"} {
 +		if !isErr || !strings.Contains(text, want) {
 +			t.Fatalf("missing %q in %q", want, text)
@@ -10303,7 +14230,7 @@ index 0000000..036342b
 +		t.Fatal("replayed code accepted")
 +	}
 +	// The code bound only its own session: the other chat still has none.
-+	if text, isErr := other.call("terminal_echo", nil); !isErr || !strings.Contains(text, "No device chosen yet") {
++	if text, isErr := other.call("terminal_echo", nil); !isErr || !strings.Contains(text, "No computer chosen yet") {
 +		t.Fatalf("other session must be unaffected: %q", text)
 +	}
 +	// Expiry.
