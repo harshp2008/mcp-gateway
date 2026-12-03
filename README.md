@@ -83,22 +83,33 @@ When **two or more devices are paired to a hub**, multi-device mode turns on by 
 - **Each chat has its computer.** A chat runs its tools on the computer chosen for it. If the AI names a computer the chat may not use, nothing runs and it is told so. It never falls back to another computer by itself.
 - **How a chat gets its computer.** Never by a guess: not "the computer this sign-in used last", not the activity hint.
   1. The connector is for one computer (`/mcp/d/<computer>`, see below), or sends an `X-Device` header (or only one computer exists).
-  2. Otherwise every tool call is refused at once until the chat has a computer: *"No device chosen yet for this chat, so nothing ran. Session code 123456: if you have a tool named device_whoami ..., call it now with code 123456, then repeat this same call. ... Otherwise ask the user which computer to use (Laptop 1, Laptop 2), then call devices_use with their answer."* The answer may add *"this sign-in last used Laptop 2 (a suggestion only)"*; the hub never acts on that.
-  3. With `device_whoami` (Claude Desktop, Claude Code) the AI calls it and repeats the call: no question. Without it you answer in the chat ("Laptop 2"). This works in every app, phone and Gemini included.
-  4. Meanwhile a popup on every online computer asks *"A new chat wants to use a device. Use THIS computer?"* (`"first_call": "code"` turns these off). A click there also chooses; the AI's next try runs there. It closes by itself once the chat has a computer.
-- **Switching computers needs the popup on the new one**, also after `devices_remove`. Only a chat left with no computer (after `devices_remove`) may go back to one it had without a popup.
-- **Every result ends with where it ran**: `Ran on Laptop 2. Allowed in this chat: Laptop 2.` (`"footer": false` turns it off.) Every approval popup names the computer too ("LAPTOP-2 wants to run: ...").
+  2. With `device_whoami` (Claude Desktop, Claude Code): the hub puts a session code in the chat's instructions; the AI calls `device_whoami` with it before its first tool call. No question.
+  3. Otherwise the first tool call is answered at once, nothing run: *"No computer chosen yet for this chat ... Session code 123456 ... If you do NOT have device_whoami, simply repeat this same call: it will run on Main laptop, the user's default computer."* The repeat runs on the **default computer** you chose (website Settings, or `mcp-gateway devices default "Main laptop"`). The default is a setting, never "the computer used last". With no default set, the AI asks you which computer.
+  4. Strict mode only: if the chat has not reported its computer after 20 s, a popup on every online computer asks *"Use THIS computer?"* (`"popup_delay_seconds"`, `"first_call": "code"` turns them off).
+- **Naming a computer switches to it.** "Run it on the old laptop" → the AI passes `device` or calls `devices_use`. **Relaxed mode** (the default): no popup, also when going back. **Strict mode**: a popup on the new computer first. In both modes a chat can only use computers you enrolled (`mcp-gateway pair` or the website's Add device); nothing a chat says can enrol one.
+- **Every result starts with where it ran**: `Ran on Laptop 2 ...`. (`"footer": false` turns it off.) Every approval popup names the computer too ("LAPTOP-2 wants to run: ...").
+- **Ask every computer at once (read-only)**: `devices_probe` (does a path exist, size/date, list a folder, first lines of a file, hostname) returns one small table. It can only read: it uses `read_file` / `list_files` and refuses anything else.
 - **More than one computer in a chat**: ask the AI ("also use Laptop 1"). It calls `devices_add`, and a popup on Laptop 1 asks you first. `devices_list` shows everything; `devices_use` switches.
-- **Names**: `mcp-gateway devices rename laptop-1 "Laptop 1"` (on the hub). `mcp-gateway devices list` shows them and the footer they produce.
+- **Names**: `mcp-gateway devices rename laptop-1 "Laptop 1"` (on the hub). `mcp-gateway devices list` shows them, the default computer, the mode and the website address.
+
+**The hub's website (phone-friendly, Tailscale only).** Open `https://<hub>.<your-tailnet>.ts.net:8766/hub/` on any device signed in to your tailnet (phone included; `mcp-gateway devices list` on the hub prints the address). Pages:
+- **Home**: every computer, online or offline, last seen, which is the default.
+- **Add device**: a one-time code (10 minutes, works once) with copy-paste commands for a fresh Linux computer and for one that already has mcp-gateway, and a QR. The hub restarts by itself after the computer joins and it shows on Home.
+- **Connect apps**: the connector URL and short steps for Claude.ai, Claude Desktop/Code and Gemini.
+- **Approvals**: big Approve / Deny buttons for new apps, tool calls and device questions. The popup on your PC keeps working; the first answer wins.
+- **Chats**: each chat with the computers it may use; Remove / Add per chat.
+- **Settings**: the default computer and Relaxed / Strict.
+
+It is never public: it is served only on the tailnet port (not on Funnel), it answers only requests that carry your Tailscale identity, and every button checks it came from the site itself. `"web": false` in the hub's settings.json turns it off; `"web_allowed_logins": ["you@example.com"]` limits it to your login.
 
 **What is automatic where:**
 
 | App | How the computer is known |
 |---|---|
 | Claude Code on a computer | It runs there: add the `device_whoami` tool (below) or a connector for that computer. |
-| Claude Desktop | With the local `device_whoami` tool: one extra tool call per new chat, no question. Without it: the popup. |
-| Claude.ai / Gemini in a browser | You tell the AI, or click the popup. Optional: the narrow proxy (below). |
-| Phone apps | No local signal at all: tell the AI in the chat (or use a connector per computer). |
+| Claude Desktop | With the local `device_whoami` tool: one extra tool call per new chat, no question. Without it: the default computer. |
+| Claude.ai / Gemini in a browser | The default computer; name another in the chat to switch. Optional: the narrow proxy (below). |
+| Phone apps | The default computer (every result says "Ran on ..."); name another in the chat to switch. |
 
 **One connector per computer (optional).** `mcp-gateway connect devices` prints `https://<hub>/mcp/d/<computer>` for each computer and `https://<hub>/mcp/all` for "all computers". Add the hub several times in an app, one per URL: a chat in the "Laptop 1" connector can only use Laptop 1, with no popup. A static header `X-Device: Laptop 1` does the same where an app lets you set headers. Both can only narrow, never widen. *Which apps accept this is not verified yet*: `mcp-gateway debug trace on` shows what each app sends (see [docs/MORNING-CHECKLIST.md](docs/MORNING-CHECKLIST.md)).
 
@@ -197,7 +208,8 @@ Stops and removes the services, turns off only this gateway's Funnel paths, remo
 - `tests/live_pairing.py`: hub and node side by side (ports 18765/18766).
 - `tests/live_install.py`: installer fresh install, upgrade in place (keeps trust/OAuth/signing key), forced failures roll back.
 - `tests/live_cimd.py`: CIMD and DCR end to end with a local HTTPS stand-in for claude.ai (port 18775).
-- `tests/live_multidevice.py`: a real hub and two real devices side by side (ports 18785-18787), paired with `pair`/`join`: one tool name per tool, scoped URLs, the picker popups, device_whoami, a hub restart, a device dying mid-call, doctor, trace.
+- `tests/live_multidevice.py`: a real hub and two real devices side by side (ports 18785-18787), paired with `pair`/`join`, in strict mode: one tool name per tool, scoped URLs, the picker popups, device_whoami, a hub restart, a device dying mid-call, doctor, trace.
+- `tests/live_hubweb.py`: a headless hub and three devices (ports 18795-18798): default computer, relaxed and strict mode, devices_probe (read-only, checked against a recording file server), the website through a stand-in for `tailscale serve` (refusals, forged posts, approvals, chats, settings, a computer joining with a website code). `--serve` keeps it running for a browser on port 18799.
 - `tests/unit_multidevice.py`, `tests/unit_proxy.py`, `tests/unit_windows.py`: activity hint scoring and its privacy schema, popup texts, CLI; the proxy against local fake HTTPS servers; the Windows installer text and generated scripts.
 - `tests/unit_remote_approver.py`: the approver's remote mode against a fake hub (trust recorded on the hub, never locally; refusal = approved once), the 32-bit ARM / prebuilt installer path, hub-only tailnet paths.
 - `tests/qr_selftest.py`: the built-in QR encoder (needs OpenCV).

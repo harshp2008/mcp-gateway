@@ -18,7 +18,7 @@ Claude Desktop / Code ─────────────┼──► mcppro
 - `gateway/approver.py`: the popups. "Approve & trust" writes the request's subject to `trusted.json`.
 - State in `~/.mcp-gateway`: `settings.json` (+`.bak`), `gateway.env` (+`.bak`, secrets, mode 600), `config.yaml` (generated), `trusted.json`, `oauth-clients.json`, `oauth-refresh.json` (hashes only), `oauth-signing-key.pem`, `backend-status.json`, `catalogs/`, `sessions/`, `pairing/`.
 
-## The patch (`patches/mcpproxy.patch`, 53 files)
+## The patch (`patches/mcpproxy.patch`, 73 files)
 
 | Area | Files | What the patch adds |
 |---|---|---|
@@ -29,6 +29,8 @@ Claude Desktop / Code ─────────────┼──► mcppro
 | Checks | `checks/{sessiongate,cmdguard,label,approval,checks}.go` | Session gate (popup per new session unless trusted; never trusts a bare CIMD id). dcg on terminal tools. `[RUNS ON: <machine>]` label. |
 | Roles | `cmd/mcpproxyd/pairing.go`, `backend/remote.go`, `gateway/http.go`, `auth/inbound/*.go` | Hub pairing endpoints. Device backends with health URL and cached catalogs. Remote sessions closed with DELETE. |
 | Remote approver | `cmd/mcpproxyd/remotetrust.go` | `POST /approvals/{id}/trust`: an approver on another computer (a headless hub approved from the owner's PC) records "Approve & trust" for the subject of ONE pending OAuth-consent or session question, with the local approver's rules (approvals token; session questions only for `client:` subjects; never a bare CIMD id; torn trust file set aside, fail closed). |
+| Hub website | `cmd/mcpproxyd/hubweb.go`, `cmd/mcpproxyd/hubweb/*`, `cmd/mcpproxyd/qr.go`, `gateway/devweb.go`, `gateway/devprefs.go` | `/hub` on the tailnet-only port: home, add a device (one-time codes + QR), connect apps, approvals, chats, settings. Answers only requests from `tailscale serve` with a `Tailscale-User-Login`, no Funnel marker, on its own host; POSTs need the same Origin (or `Sec-Fetch-Site: same-origin`) and a login-bound form token. Owner's default computer and mode in `hub-prefs.json`. |
+| Probe | `gateway/devprobe.go` | `devices_probe`: one fixed read-only question (hostname / exists / stat / list / head) to every allowed computer, only through `read_file` / `list_files`. |
 | Misc | `cmd/mcpproxyd/icon.go`, `mcp/mcp.go`, `cmd/mcpproxyd/main.go` | Icon. Wiring. |
 
 ### Regenerating the patch
@@ -103,7 +105,8 @@ Off unless 2+ devices are paired to a hub (`multidevice.enabled` overrides). Off
 | Reports | `POST /device/report` | Device identified by constant-time match of its bearer token against the hub's stored device tokens (the token it handed over at join), or the hub's local token for the hub itself. Body has a fixed schema (`DisallowUnknownFields`): kind, code, score, signals, os, device. |
 | Watchdog | `gateway/devwatch.py` (run by `approver.py`) | Linux: `ss` sockets of browser/Claude Desktop processes to the AI hosts (TCP byte deltas, connected UDP for QUIC), GNOME Mutter idle time (logind fallback), gateway host seen. Score 0..1. Windows/macOS: `UnsupportedWatch` (reports nothing). |
 | Proxy (optional) | `gateway/devwatch_proxy.py` | See its header and README. Off by default. |
-| Footer / names in popups | `md.footer`, `HeldCall.Device`, `approver.py` | Every device result ends with "Ran on …"; every approval item carries the computer's name, which the approver puts in the title and the text. |
+| "Ran on" / names in popups | `md.ranOn` + `withRanOn`, `HeldCall.Device`, `approver.py` | Every device result STARTS with "Ran on …" (and `structuredContent.ran_on` when the tool has no output schema); every approval item carries the computer's name, which the approver puts in the title and the text. |
+| Default and mode | `md.choose`, `md.route`, `gateway/devprefs.go` | A chat with no computer gets one instant answer with its session code (also in the initialize instructions); its next call runs on the owner's default computer (a setting, never "last used"). Relaxed: moving between enrolled computers needs no popup; strict: a popup, shown only after `popup_delay` (20 s) so device_whoami can answer first. Website removals (`Denied`) hold in both modes. |
 | Trace | `gateway/trace.go`, `mcp-gateway debug trace` | Flag file with an expiry (24 h); one JSON line per request; hashed ids, header names, allowlisted values (User-Agent, X-Device). |
 | Windows node | `install.ps1`, `WindowsTasks`, `WindowsPopup`, `win-setup` | Written, not tested on Windows. Same binary (cross-compiles), Scheduled Tasks at logon. |
 

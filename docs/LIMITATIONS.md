@@ -82,7 +82,7 @@ Future fix: probe `/healthz` with a short timeout before each device call, or lo
 
 **L18. A headless hub's approvals depend on the PC that answers them.**
 Why: the hub has no screen, so its OAuth-consent and session questions are answered by the remote approver on the owner's PC (`mcp-gateway approver remote add`). With that PC off or logged out, new sign-ins and new sessions of untrusted clients are refused at once (fail closed); already-trusted clients still reach online devices.
-Workaround: add the remote approver on a second computer too; the first answer wins.
+Workaround: add the remote approver on a second computer too; the first answer wins. Since 2026-12-04 the hub's website (Approvals page, e.g. on your phone over Tailscale) also answers, and while it is open the hub waits for it instead of refusing.
 
 **L16. Session resume re-runs the client's initialize after a hub restart.**
 Why: needed so a chat keeps its computer. For an untrusted caller the session popup appears again (same as a new session).
@@ -96,3 +96,15 @@ Why: since 2026-12-03 nothing is guessed from the sign-in's last computer, so a 
 Workaround: none needed where device_whoami is wired. `mcp-gateway debug trace on` shows whether an app keeps one id per chat.
 Future fix: if an app turns out to rotate ids per turn, key scopes by something per chat.
 
+**L21. The hub website trusts what `tailscale serve` says about the visitor.**
+Why: it answers only requests that `tailscale serve` forwards from 127.0.0.1 with a `Tailscale-User-Login` and without the Funnel marker. Any process on the hub itself that can reach 127.0.0.1:8765 could add that header.
+Workaround: the hub runs nothing else for other people; set `"web_allowed_logins"` to your login if several people share the tailnet.
+Future fix: check the identity with the local tailscaled API (`whois` on the peer address) in `cmd/mcpproxyd/hubweb.go`.
+
+**L22. Relaxed mode lets a chat move between your computers with no popup.**
+Why: that is what relaxed means (you chose it for seamless use). Only computers enrolled with `pair` or the website exist for a chat; one removed from a chat on the website stays out.
+Workaround: Settings → Strict on the website (or `mcp-gateway devices mode strict`) brings the popup back.
+
+**L23. Not measured: how long Claude Desktop takes to start a chat.**
+Why: no tool here can drive Claude Desktop. The hub's own part is about 0.01-0.1 s per call (measured on the box).
+Workaround: time a new chat by hand (the to-do in docs/experiments/2026-12-04-hub-website-and-seamless-devices.md).
