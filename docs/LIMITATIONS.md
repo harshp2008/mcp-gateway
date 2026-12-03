@@ -87,3 +87,9 @@ Workaround: add the remote approver on a second computer too; the first answer w
 **L16. Session resume re-runs the client's initialize after a hub restart.**
 Why: needed so a chat keeps its computer. For an untrusted caller the session popup appears again (same as a new session).
 Workaround: none needed; `"resume": false` turns it off (then the client re-initializes as before).
+
+**L19. `devices_remove` then `devices_use` moves a chat to another computer without a popup.**
+Why: removing the only computer leaves the chat with none, and the first computer of a chat is bound without a popup (the user is assumed to have named it). So a chat bound to A can end up on B with no click. Direct use of B (a `device` argument, `devices_use`, `devices_add`) is still refused or asks. Confirmed by a probe test on 2026-12-03.
+Workaround: the footer on every result says which computer ran it.
+Future fix: remember that a chat has had a computer, and ask on the new one even after all were removed (needs a new hub build).
+

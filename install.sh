@@ -321,11 +321,6 @@ FIX="mcp-gateway logs   (then: systemctl --user restart mcp-gateway)"; run_step 
 BACKUP_KEPT="$BACKUP"; BACKUP=""   # past this point nothing is rolled back
 
 # ------------------------------------------------------------------ optional, interactive parts
-if [ "$DESKTOP" = 1 ] && [ "$SERVICES" = 1 ] && [ "$ROLE" != hub ]; then
-  say ""; say "Claude Desktop:"
-  if [ "$YES" = 1 ]; then "$CLI" desktop --yes || say "(skipped; later: mcp-gateway desktop)"
-  else "$CLI" desktop || say "(skipped; later: mcp-gateway desktop)"; fi
-fi
 PUBLIC=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("public_url",""))' "$HOME_DIR/settings.json")
 if [ "$FUNNEL" = 1 ] && [ "$SERVICES" = 1 ] && [ -z "$PUBLIC" ] && [ "$ROLE" != node ]; then
   say ""
@@ -356,7 +351,15 @@ fi
 JOIN_OK=1
 if [ "$ROLE" = node ] && [ -n "$HUB" ]; then
   say ""; say "Joining the hub:"
-  "$CLI" join "$HUB" "$CODE" || JOIN_OK=0
+  MCPGW_NO_WHOAMI=1 "$CLI" join "$HUB" "$CODE" || JOIN_OK=0     # the Desktop step below wires device_whoami
+fi
+# After role/join, so the Desktop step knows what this computer is. A hub only gets device_whoami (and only
+# when it has a screen); every other computer also gets the gateway entry.
+if [ "$DESKTOP" = 1 ] && [ "$SERVICES" = 1 ]; then
+  WHO=""; [ "$ROLE" = hub ] && WHO="--whoami-only"
+  say ""; say "Claude apps:"
+  if [ "$YES" = 1 ]; then "$CLI" desktop --yes $WHO || say "(skipped; later: mcp-gateway desktop $WHO)"
+  else "$CLI" desktop $WHO || say "(skipped; later: mcp-gateway desktop $WHO)"; fi
 fi
 
 # ------------------------------------------------------------------ final summary (always last)
