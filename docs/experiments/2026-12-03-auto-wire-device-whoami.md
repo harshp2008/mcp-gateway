@@ -39,19 +39,20 @@
 - The `install.sh` Claude apps step was not run with a real terminal (the sandbox install test skips it).
 
 ## Done / to-do / bugs
+Continued in 2026-12-03-hub-no-silent-device-guess.md.
 ### Done
 - [x] Auto-wiring, `--whoami-only`, uninstall cleanup, tests, README.
 - [x] main-laptop: CLI upgraded, Claude Code wired.
 ### To do
 - [ ] main-laptop: `mcp-gateway desktop --whoami-only` from a terminal outside Claude Desktop.
-- [ ] old-laptop: pull the branch, install, same command.
-- [ ] A new chat on each laptop: device_whoami then `hostname`; then try the other computer and expect a refusal or a popup.
-- [ ] Decide on fixing L19.
+- [x] old-laptop: device-whoami is already in its Claude Desktop config and Claude Code (seen 2026-12-03 23:25 IST).
+- [ ] A new chat on each laptop: device_whoami then `hostname`; then try the other computer and expect a refusal or a popup. Hub side and Claude Code on the main laptop done 2026-12-03 (see 2026-12-03-hub-no-silent-device-guess.md); Claude Desktop chats still by hand.
+- [x] L19 fixed in fe0afaf.
 ### Bugs
-1. Open, existing (L19): `devices_remove` then `devices_use` moves a chat to another computer with no popup. Probe: direct `devices_use` of B was declined by the popup; after removing A, the same call bound B.
+1. Fixed in fe0afaf (L19): `devices_remove` then `devices_use` moves a chat to another computer with no popup. Probe: direct `devices_use` of B was declined by the popup; after removing A, the same call bound B.
 2. Found while writing this, fixed in 1049c30: `desktop` would have imported a hand-pasted device-whoami entry into the gateway as a backend.
 3. Fixed in 1049c30: `install.sh` ran the Desktop step before `join`, so a new device was not yet a device at that point.
 4. Open: plain `mcp-gateway desktop` (and so a plain `install.sh`) still imports other local servers (solidcraft on main-laptop) into the gateway, as before.
-5. Open, existing: `mcp-gateway pair --help` creates a real code (see the pairing record).
+5. Fixed in fe0afaf: `mcp-gateway pair --help` created a real code.
 - Snag: the dcg guard blocked one ssh command that built the CLI path on the box; ssh was dropped and `gateway_status` used.
 - Not covered: Windows (install.ps1 does not add the entry).
