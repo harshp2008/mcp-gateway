@@ -7,6 +7,13 @@ Connect apps
 Health
   mcp-gateway doctor [--no-probe] [--json]   read-only check of everything, with the fix for each problem
   mcp-gateway status | restart | logs | render
+Versions and updates (docs/UPDATES.md)
+  mcp-gateway version              this computer's version, protocol and system
+  mcp-gateway update [status]      versions here (and on the hub's computers), last check, what happens next
+  mcp-gateway update now [--force] check the release source and update now (--force: retry a version that failed here)
+  mcp-gateway update pin VERSION | unpin   (hub) hold every computer on VERSION (the way back to an older release)
+  mcp-gateway update rollback      back to the previous version on THIS computer now
+  mcp-gateway update log           the updater's log
 Backends (MCP servers behind the gateway)
   mcp-gateway backend list | add NAME [--optional] [--hint TEXT] [--precheck CMD] [-- command args] | remove NAME
 Hub and devices
@@ -231,6 +238,11 @@ def render(quiet=False):
             "which devices are online.")
     else:
         env.pop("MCP_INSTRUCTIONS", None)
+    pin = update_pin(s)
+    if pin:
+        env["MCPGW_UPDATE_PIN"] = pin
+    else:
+        env.pop("MCPGW_UPDATE_PIN", None)
     for c in s["clients"]:
         env.setdefault("CLIENT_TOKEN_" + c.upper().replace("-", "_"), secrets.token_urlsafe(32))
     q = json.dumps
@@ -1171,7 +1183,8 @@ def cmd_uninstall(args):
     s = load()
     n = machine_name(s); key = f"mcp-{n}"
     unit_dir = os.path.expanduser("~/.config/systemd/user")
-    units = [f"{unit_dir}/mcp-gateway.service", f"{unit_dir}/mcp-gateway-approver.service"]
+    units = [f"{unit_dir}/mcp-gateway.service", f"{unit_dir}/mcp-gateway-approver.service",
+             f"{unit_dir}/mcp-gateway-updater.service"]
     try:
         mine = HOME in open(units[0]).read()      # the installed service belongs to THIS home
     except FileNotFoundError:
@@ -1179,7 +1192,7 @@ def cmd_uninstall(args):
     link = os.path.expanduser("~/.local/bin/mcp-gateway")
     safe_home = (os.path.isfile(SETTINGS) or os.path.isfile(ENVF)) and os.path.realpath(HOME) not in ("/", os.path.expanduser("~"))
     plan = []
-    if mine: plan.append("stop + disable the mcp-gateway and approval-popup services, delete their unit files")
+    if mine: plan.append("stop + disable the mcp-gateway, approval-popup and updater services, delete their unit files")
     if mine and s.get("public_url") and shutil.which("tailscale"):
         plan.append("turn OFF only this gateway's Tailscale Funnel/serve paths (ports 443/10000/8766; other Tailscale settings untouched)")
     desk = False
@@ -1264,7 +1277,7 @@ def cmd_uninstall(args):
             print(f"Claude Code: removed {WHOAMI_NAME}")
     # 3) services
     if mine:
-        for u in ("mcp-gateway-approver", "mcp-gateway"):
+        for u in ("mcp-gateway-updater", "mcp-gateway-approver", "mcp-gateway"):
             sctl("disable", "--now", u + ".service")
         for f in units:
             try: os.remove(f)
@@ -1283,11 +1296,149 @@ def cmd_uninstall(args):
 def cmd_status(_):
     s = load()
     print(f"name: mcp-{machine_name(s)}   url: {s.get('public_url') or '(local only)'}")
-    for u in ("mcp-gateway", "mcp-gateway-approver"):
+    for line in version_lines(s):
+        print(line)
+    for u in ("mcp-gateway", "mcp-gateway-approver", "mcp-gateway-updater"):
         print(f"{u}: {sctl('is-active', u + '.service').stdout.strip()}")
     print("backends:", ", ".join(s["backends"]) or "(none)")
     print("clients:", ", ".join(s["clients"]) or "(none - OAuth/mcp-remote only)")
     cmd_trust(["list"])
+
+
+# ---------------------------------------------------------------- versions and updates
+SEMVER_RE = re.compile(r"^v?[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(-[0-9A-Za-z.-]{1,40})?(\+[0-9A-Za-z.-]{1,40})?$")
+
+
+def update_pin(s):
+    u = s.get("update") if isinstance(s.get("update"), dict) else {}
+    p = str(u.get("pin") or "").strip()
+    return p.lstrip("v") if SEMVER_RE.match(p) else ""
+
+
+def installed_version():
+    try:
+        return open(os.path.join(HOME, "VERSION")).read().strip()
+    except OSError:
+        return ""
+
+
+def version_lines(s):
+    """The `status` lines about versions: this computer, and every mismatch the gateway or updater knows of."""
+    out = []
+    own = installed_version()
+    code, body = http_get(f"http://127.0.0.1:{PORT}/version", timeout=2)
+    info = {}
+    if code == 200:
+        try:
+            info = json.loads(body)
+        except ValueError:
+            info = {}
+    run = info.get("version")
+    line = f"version: {own or 'unknown (installed before versioning)'}"
+    if info:
+        line += f"   protocol {info.get('protocol')}"
+        if run and run != own:
+            line += f"   (the running gateway reports {run}: restart pending or update in progress)"
+    pin = info.get("pin") or update_pin(s)
+    if pin:
+        line += f"   pinned to {pin}"
+    out.append(line)
+    mism = []
+    for d in info.get("devices") or []:
+        dv = d.get("version") or ""
+        if d.get("update_needed"):
+            mism.append(f"{d.get('label') or d.get('name')} needs an update (runs {dv or 'a version from before versioning'}, "
+                        f"protocol {d.get('protocol')})")
+        elif dv != (run or own):
+            mism.append(f"{d.get('label') or d.get('name')} runs {dv or 'unknown (before versioning, or not seen yet)'}")
+    try:
+        st = json.load(open(os.path.join(HOME, "update-state.json")))
+    except (OSError, ValueError):
+        st = {}
+    hub = st.get("hub") or {}
+    if has_role(s, "node") and hub.get("version") and hub["version"] != own:
+        mism.append(f"the hub runs {hub['version']}")
+    if hub.get("update_needed"):
+        mism.append("the hub refuses this computer: " + (hub.get("message") or "update needed"))
+    if mism:
+        out.append(f"version mismatch (this computer: {run or own or '?'}): " + "; ".join(mism) +
+                   ". Each computer updates by itself at its next check (hub first); now: mcp-gateway update now")
+    lc = st.get("last_check") or {}
+    if lc:
+        out.append(f"last update check: {lc.get('time')} ({lc.get('trigger')}): {lc.get('result')} - {lc.get('reason', '')}")
+    return out
+
+
+def cmd_version(_a):
+    """This computer's version, wire protocol and system."""
+    print(f"mcp-gateway {installed_version() or 'unknown (installed before versioning)'}")
+    try:
+        out = subprocess.run([os.path.join(HOME, "bin", "mcpproxyd" + EXE), "-version"], capture_output=True,
+                             text=True, timeout=15).stdout.strip()
+        print(out or "mcpproxyd: no answer")
+    except OSError:
+        print("mcpproxyd: not installed")
+    try:
+        print("system:", load_module("platform_adapter").describe())
+    except SystemExit:
+        pass
+
+
+def cmd_update(a):
+    """Versions and automatic updates: status | now [--force] | pin VERSION | unpin | rollback | log"""
+    sub = a[0] if a else "status"
+    up = load_module("updater")
+    if sub == "status":
+        s = load()
+        for line in version_lines(s):
+            print(line)
+        d = up.status()
+        print(f"system: {d['platform']}   files: {d['layout']}   release source: {d['source']}")
+        lr = d.get("last_result") or {}
+        if lr:
+            print(f"last update: {lr.get('time')}: {lr.get('result')} {lr.get('version', '')} {lr.get('reason', '') or ''}".rstrip())
+        for v, why in (d.get("bad") or {}).items():
+            print(f"skipped here: {v} ({why})")
+        if d.get("pending"):
+            print(f"update in progress: to {d['pending'].get('target')} since {d['pending'].get('started')}")
+        print(f"updater service: {sctl('is-active', 'mcp-gateway-updater.service').stdout.strip() or 'unknown'}"
+              "   (checks at start, 1 min later, when the network comes back, every ~6 h, and when a peer differs)")
+    elif sub == "now":
+        res = up.check("manual", force="--force" in a)
+        print({"updated": "Updated.", "rolled-back": "The new version was not healthy: rolled back (see: mcp-gateway update log).",
+               "none": "Nothing to do.", "defer": "Waiting for the hub to update first.",
+               "failed": "The check failed (see: mcp-gateway update log)."}.get(res, res))
+        s = load()
+        lc = (up.load_state().get("last_check") or {})
+        if lc.get("reason"):
+            print("  " + lc["reason"])
+        sys.exit(0 if res in ("updated", "none", "defer") else 1)
+    elif sub in ("pin", "unpin"):
+        s = load()
+        if sub == "pin":
+            if len(a) < 2 or not SEMVER_RE.match(a[1]):
+                die("update pin VERSION   (like 0.1.0)")
+            s.setdefault("update", {})["pin"] = a[1].lstrip("v")
+        else:
+            (s.get("update") or {}).pop("pin", None)
+        save(s)
+        render()
+        restart(quiet=True)
+        pin = update_pin(s)
+        print(f"pinned to {pin}" if pin else "unpinned: every computer follows the latest release")
+        if has_role(s, "hub"):
+            print("The computers of this hub follow within about 5 minutes (they read the pin from the hub).")
+        res = up.check("manual")
+        print(f"this computer: {res}")
+    elif sub == "rollback":
+        sys.exit(up.manual_rollback())
+    elif sub == "log":
+        try:
+            print("".join(open(os.path.join(HOME, "logs", "updater.log")).readlines()[-60:]), end="")
+        except OSError:
+            print("no updater log yet")
+    else:
+        die("update status | now [--force] | pin VERSION | unpin | rollback | log")
 
 
 # ---------------------------------------------------------------- QR (offline, no dependencies)
@@ -1690,6 +1841,17 @@ def cmd_join(a):
         if not trusted_before:
             trust = load_trust(); trust.pop(f"client:{client}", None); save_trust(trust)
         render(); restart(quiet=True)
+        if rc == 426:
+            # The hub cannot serve this computer's version: check for an update at once (from the release source,
+            # never from the hub), then the same join command works.
+            print(res.get("error") or "update needed")
+            print("Checking for an update now ...")
+            try:
+                r = load_module("updater").check("update-needed")
+            except SystemExit:
+                r = "failed"
+            die("this computer " + ("was updated; run the same join command again (get a new code if this one expired)."
+                                    if r == "updated" else f"could not update ({r}); see: mcp-gateway update log"))
         die(res.get("error") or f"the hub answered HTTP {rc}")
     print("ok")
     print(f"\nSUCCESS: this computer is now device '{name}' ({label}) of the hub '{hub_name}'.")
@@ -2655,7 +2817,8 @@ def main():
         # Help never runs the command (`pair --help` used to create a real pairing code).
         fn = {"pair": cmd_pair, "join": cmd_join, "devices": cmd_devices, "role": cmd_role, "desktop": cmd_desktop,
               "connect": cmd_connect, "doctor": cmd_doctor, "debug": cmd_debug, "devwatch": cmd_devwatch,
-              "approver": cmd_approver, "uninstall": cmd_uninstall, "whoami-config": cmd_whoami_config}.get(c)
+              "approver": cmd_approver, "uninstall": cmd_uninstall, "whoami-config": cmd_whoami_config,
+              "update": cmd_update, "version": cmd_version}.get(c)
         doc = (fn.__doc__ or "").strip() if fn else ""
         print(f"mcp-gateway {c}: {doc}" if doc else f"mcp-gateway {c}: no help for this command; see: mcp-gateway help")
         return
@@ -2663,7 +2826,8 @@ def main():
              "connect": cmd_connect, "info": cmd_connect, "status": cmd_status, "extension": lambda r: make_ext(r), "desktop": cmd_desktop, "funnel": cmd_funnel, "uninstall": cmd_uninstall, "remove": cmd_uninstall,
              "doctor": cmd_doctor, "pair": cmd_pair, "join": cmd_join, "devices": cmd_devices, "role": cmd_role,
              "debug": cmd_debug, "whoami-server": cmd_whoami_server, "whoami-config": cmd_whoami_config,
-             "devwatch": cmd_devwatch, "win-setup": cmd_win_setup, "approver": cmd_approver}
+             "devwatch": cmd_devwatch, "win-setup": cmd_win_setup, "approver": cmd_approver,
+             "version": cmd_version, "update": cmd_update}
     if c in table:
         table[c](rest)
     elif c == "render":

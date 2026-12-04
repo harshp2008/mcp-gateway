@@ -10,3 +10,6 @@ __pycache__/
 # devwatch proxy (local CA keys, never commit): ~/.mcp-gateway/devwatch/
 devwatch/
 *.key
+bin/mcpproxyd
+dist/
+update-state.json

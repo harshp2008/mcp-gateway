@@ -1,0 +1,18 @@
+[Unit]
+Description=MCP gateway updater (keeps this computer on the system's release; docs/UPDATES.md)
+After=mcp-gateway.service
+# Never give up: an updater that stopped would leave this computer behind for good.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=@HOME@
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=MCPGW_HOME=@HOME@
+ExecStart=/usr/bin/python3 -I @HOME@/updater.py run
+Restart=always
+RestartSec=30
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
