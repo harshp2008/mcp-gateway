@@ -3,6 +3,28 @@
 Each entry: what it is, why, what to do meanwhile, and where a fix would go. "Unverified" means it was built and
 tested against local stand-ins only, not against the real app or a real second machine.
 
+## Versions and updates (2026-12-04)
+
+**L24. Updates are verified by HTTPS + SHA-256 only, not by a signature.**
+Why: `SHA256SUMS` comes from the same GitHub Release, so it catches broken or swapped downloads but not someone who can publish releases on the repository.
+Workaround: protect the GitHub account and tags; the release workflow records build provenance, checkable by hand with `gh attestation verify`.
+Future fix: a minisign/Ed25519 key pinned at install, or attestation checks on every device (docs/UPDATES.md, trust model).
+
+**L25. Only Linux amd64 and armv7 have release files.**
+Why: Windows, macOS and Android are "experimental, not run yet" (the updater has stubs there that say "not implemented"); arm64 builds but is not released.
+Workaround: on an arm64 Linux computer the updater logs "release X has no file for this computer" and keeps the installed version; install by hand.
+
+**L26. Updates on a device wait for its hub for at most 24 h, then go ahead.**
+Why: a hub that cannot update must not hold its devices back forever. If the new release changed the wire protocol, such a device is refused by the old hub ("update the hub first") until the hub updates.
+Workaround: `mcp-gateway update now` on the hub; or pin the old version on the hub.
+
+**L27. A busy computer updates anyway after 15 minutes.**
+Why: "wait until no command runs" has a maximum, or a computer that is always busy would never update. Calls running at that moment fail and say so.
+Workaround: `"update": {"auto": false}` in settings.json, then `mcp-gateway update now` when it suits you.
+
+**L28. Not verified yet with a real GitHub Release and the real computers.**
+Why: no tag or release exists yet (on purpose); everything ran against a local fake release server, in sandboxes. The first real rollout is by hand (docs/UPDATES.md, "First rollout").
+
 ## Multi-device (several computers behind one hub)
 
 **L1. Device scoping is a seatbelt, not a security boundary.**

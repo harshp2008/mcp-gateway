@@ -3618,10 +3618,10 @@ index 0000000..1e0b686
 +}
 diff --git a/cmd/mcpproxyd/hubweb.go b/cmd/mcpproxyd/hubweb.go
 new file mode 100644
-index 0000000..c26370c
+index 0000000..198a708
 --- /dev/null
 +++ b/cmd/mcpproxyd/hubweb.go
-@@ -0,0 +1,570 @@
+@@ -0,0 +1,577 @@
 +package main
 +
 +// Local patch (2026-12-03, CC-hub-website-and-seamless-devices): the hub's own
@@ -4008,11 +4008,18 @@ index 0000000..c26370c
 +		for _, st := range w.gw.Snapshot() {
 +			if st.Kind == "device" {
 +				devs = append(devs, gateway.DeviceView{ID: st.Name, Label: st.Label, Online: st.State != gateway.StateDown,
-+					State: string(st.State), LastSeen: st.LastSeen})
++					State: string(st.State), LastSeen: st.LastSeen, Version: st.Version, UpdateNeeded: st.UpdateNeeded})
 +			}
 +		}
 +	}
-+	w.render(rw, r, 200, "home", login, map[string]any{"Devices": devs, "Prefs": prefs, "MultiDevice": w.gw.MultiDeviceOn()})
++	mismatch := 0
++	for _, d := range devs {
++		if d.UpdateNeeded || d.Version != gateway.Version {
++			mismatch++
++		}
++	}
++	w.render(rw, r, 200, "home", login, map[string]any{"Devices": devs, "Prefs": prefs, "MultiDevice": w.gw.MultiDeviceOn(),
++		"HubVersion": gateway.Version, "Protocol": gateway.ProtocolNum(), "Pin": updatePin(), "Mismatch": mismatch})
 +}
 +
 +// ---- add a device ------------------------------------------------------------------
@@ -4194,10 +4201,10 @@ index 0000000..c26370c
 +}
 diff --git a/cmd/mcpproxyd/hubweb/add.html b/cmd/mcpproxyd/hubweb/add.html
 new file mode 100644
-index 0000000..673f2e6
+index 0000000..7be7808
 --- /dev/null
 +++ b/cmd/mcpproxyd/hubweb/add.html
-@@ -0,0 +1,8 @@
+@@ -0,0 +1,9 @@
 +{{define "title"}}Add a device{{end}}
 +{{define "content"}}
 +<h1>Add a computer</h1>
@@ -4205,6 +4212,7 @@ index 0000000..673f2e6
 +<form method="post" action="/hub/add"><input type="hidden" name="csrf" value="{{.CSRF}}">
 +<button class="big primary" type="submit">Make a one-time code</button></form>
 +<p class="muted">Linux computers (Ubuntu, Debian, Fedora...). The new computer must use the same Tailscale account as this hub.</p>
++{{template "systems"}}
 +{{end}}
 diff --git a/cmd/mcpproxyd/hubweb/approvals.html b/cmd/mcpproxyd/hubweb/approvals.html
 new file mode 100644
@@ -4241,10 +4249,10 @@ index 0000000..be03952
 +{{end}}
 diff --git a/cmd/mcpproxyd/hubweb/base.html b/cmd/mcpproxyd/hubweb/base.html
 new file mode 100644
-index 0000000..d589cbf
+index 0000000..d92cf04
 --- /dev/null
 +++ b/cmd/mcpproxyd/hubweb/base.html
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,31 @@
 +{{define "base"}}<!doctype html>
 +<html lang="en"><head><meta charset="utf-8">
 +<meta name="viewport" content="width=device-width,initial-scale=1">
@@ -4268,6 +4276,14 @@ index 0000000..d589cbf
 +</main>
 +<footer>Private page: only devices on your tailnet can open it.</footer>
 +</body></html>{{end}}
++{{define "systems"}}<h2>Supported systems</h2>
++<table class="sys"><thead><tr><th>System</th><th>Status</th></tr></thead><tbody>
++<tr><td>Linux (x86-64, 32-bit ARM)</td><td><b>supported</b></td></tr>
++<tr><td>Windows</td><td>experimental, not run yet</td></tr>
++<tr><td>macOS</td><td>experimental, not run yet</td></tr>
++<tr><td>Android</td><td>experimental, not run yet</td></tr>
++</tbody></table>
++<p class="muted small">"Not run yet": parts of the code exist, but none of it has run on that system.</p>{{end}}
 diff --git a/cmd/mcpproxyd/hubweb/chats.html b/cmd/mcpproxyd/hubweb/chats.html
 new file mode 100644
 index 0000000..8e8762b
@@ -4327,10 +4343,10 @@ index 0000000..1596c9c
 +{{end}}
 diff --git a/cmd/mcpproxyd/hubweb/connect.html b/cmd/mcpproxyd/hubweb/connect.html
 new file mode 100644
-index 0000000..17d86a9
+index 0000000..3ed1ec6
 --- /dev/null
 +++ b/cmd/mcpproxyd/hubweb/connect.html
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,21 @@
 +{{define "title"}}Connect apps{{end}}
 +{{define "content"}}
 +<h1>Connect your apps</h1>
@@ -4350,6 +4366,7 @@ index 0000000..17d86a9
 +<div class="copy"><pre id="gm">"mcpServers": { "{{.Hub}}": { "httpUrl": "{{.D.URL}}" } }</pre><button type="button" data-copy="gm">Copy</button></div>
 +<p class="muted">Which computer a chat uses: a chat on a computer with Claude Desktop reports it by itself (device_whoami); phone and web chats use your <a href="/hub/settings">default computer</a>. Say "use the old laptop" in a chat to switch.</p>
 +{{else}}<p class="card">This hub has no public connector URL yet. On the hub run <code>mcp-gateway funnel</code>.</p>{{end}}
++{{template "systems"}}
 +{{end}}
 diff --git a/cmd/mcpproxyd/hubweb/error.html b/cmd/mcpproxyd/hubweb/error.html
 new file mode 100644
@@ -4361,10 +4378,10 @@ index 0000000..2a5b548
 +{{define "content"}}<p class="card alert">{{.D.Msg}}</p><p><a href="/hub/">Home</a></p>{{end}}
 diff --git a/cmd/mcpproxyd/hubweb/home.html b/cmd/mcpproxyd/hubweb/home.html
 new file mode 100644
-index 0000000..51f50fd
+index 0000000..ad11243
 --- /dev/null
 +++ b/cmd/mcpproxyd/hubweb/home.html
-@@ -0,0 +1,19 @@
+@@ -0,0 +1,22 @@
 +{{define "title"}}Home{{end}}
 +{{define "content"}}
 +<h1>Your computers</h1>
@@ -4375,10 +4392,13 @@ index 0000000..51f50fd
 +<li class="card dev">
 +  <span class="dot {{if .Online}}on{{else}}off{{end}}" aria-hidden="true"></span>
 +  <div class="grow"><b>{{.Label}}</b>{{if .Default}} <span class="tag">default</span>{{end}}{{if .Hub}} <span class="tag">this hub</span>{{end}}
-+  <div class="muted">{{if .Online}}online{{else}}OFFLINE{{end}} · last seen {{if .LastSeen.IsZero}}not yet{{else}}<time datetime="{{clock .LastSeen}}">{{utc .LastSeen}}</time> ({{ago .LastSeen}}){{end}}</div></div>
++  <div class="muted">{{if .Online}}online{{else}}OFFLINE{{end}} · last seen {{if .LastSeen.IsZero}}not yet{{else}}<time datetime="{{clock .LastSeen}}">{{utc .LastSeen}}</time> ({{ago .LastSeen}}){{end}}</div>
++  <div class="muted ver">version {{if .Version}}{{.Version}}{{else}}unknown (from before versioning){{end}}{{if .UpdateNeeded}} <span class="tag warn">update needed</span>{{else if ne .Version $.D.HubVersion}} <span class="tag warn">differs from the hub</span>{{end}}</div></div>
 +</li>
 +{{end}}
 +</ul>
++<p class="muted">This hub runs version <b>{{.D.HubVersion}}</b> (protocol {{.D.Protocol}}).{{if .D.Pin}} Pinned to <b>{{.D.Pin}}</b>: every computer goes to that version.{{end}}
++{{if .D.Mismatch}}<b class="warnt">{{.D.Mismatch}} computer(s) run another version.</b> They update by themselves at their next check (hub first, then the others).{{else}}All computers run the same version.{{end}}</p>
 +{{if .D.MultiDevice}}
 +<p class="muted">Default computer for chats that do not say where they are (phone, web): <b>{{if .D.Prefs.DefaultDevice}}{{range .D.Devices}}{{if .Default}}{{.Label}}{{end}}{{end}}{{else}}none{{end}}</b>.
 +Mode: <b>{{.D.Prefs.Mode}}</b>. <a href="/hub/settings">Change</a></p>
@@ -4457,10 +4477,10 @@ index 0000000..b6bced9
 +})();
 diff --git a/cmd/mcpproxyd/hubweb/static/style.css b/cmd/mcpproxyd/hubweb/static/style.css
 new file mode 100644
-index 0000000..960fc9f
+index 0000000..e5414c4
 --- /dev/null
 +++ b/cmd/mcpproxyd/hubweb/static/style.css
-@@ -0,0 +1,33 @@
+@@ -0,0 +1,34 @@
 +:root{--bg:#f6f7f9;--fg:#15171a;--muted:#5d6470;--card:#fff;--line:#dde1e6;--acc:#1f6feb;--ok:#1a7f37;--bad:#cf222e;--warn:#9a6700}
 +@media (prefers-color-scheme:dark){:root{--bg:#0e1116;--fg:#e6e9ee;--muted:#9aa4b2;--card:#161b22;--line:#2d333b;--acc:#4493f8;--ok:#3fb950;--bad:#f85149;--warn:#d29922}}
 +*{box-sizing:border-box}
@@ -4494,6 +4514,7 @@ index 0000000..960fc9f
 +.args{max-height:14rem;overflow:auto}
 +footer{color:var(--muted);font-size:.8rem;text-align:center;padding:1.5rem 1rem}
 +a{color:var(--acc)}
++.sys{border-collapse:collapse;width:100%}.sys th,.sys td{border-bottom:1px solid var(--line);text-align:left;padding:.4rem .3rem}.warnt{color:var(--warn)}
 diff --git a/cmd/mcpproxyd/hubweb_test.go b/cmd/mcpproxyd/hubweb_test.go
 new file mode 100644
 index 0000000..1348f85
@@ -4967,7 +4988,7 @@ index 0000000..5e828b8
 +	mux.HandleFunc("/favicon.ico", h)
 +}
 diff --git a/cmd/mcpproxyd/main.go b/cmd/mcpproxyd/main.go
-index 75f897e..fcc5839 100644
+index 75f897e..61af813 100644
 --- a/cmd/mcpproxyd/main.go
 +++ b/cmd/mcpproxyd/main.go
 @@ -9,6 +9,7 @@ package main
@@ -4987,7 +5008,7 @@ index 75f897e..fcc5839 100644
  	"syscall"
  	"time"
  
-@@ -29,6 +32,7 @@ import (
+@@ -29,23 +32,52 @@ import (
  	"github.com/hoophq/mcpproxy/config"
  	"github.com/hoophq/mcpproxy/gateway"
  	"github.com/hoophq/mcpproxy/inspect"
@@ -4995,7 +5016,17 @@ index 75f897e..fcc5839 100644
  	"github.com/hoophq/mcpproxy/optimizer"
  	"github.com/hoophq/mcpproxy/telemetry"
  	"github.com/hoophq/mcpproxy/wal"
-@@ -42,12 +46,39 @@ func main() {
+ )
+ 
+-// version is the released build's tag, set by the release build with
+-// -ldflags "-X main.version=vX.Y.Z". A build from source reports "dev".
+-var version = "dev"
++// The version lives in gateway.Version (local patch, versioning): the
++// release build and install.sh set it from the repository's VERSION file with
++// -ldflags "-X github.com/hoophq/mcpproxy/gateway.Version=X.Y.Z". A plain
++// `go build` reports "dev".
+ 
+ func main() {
  	cfgPath := flag.String("config", "config.yaml", "path to YAML config")
  	debug := flag.Bool("debug", false, "debug logging")
  	showVersion := flag.Bool("version", false, "print version and exit")
@@ -5005,9 +5036,10 @@ index 75f897e..fcc5839 100644
  	flag.Parse()
  
  	if *showVersion {
- 		fmt.Println("mcpproxyd", version)
- 		return
- 	}
+-		fmt.Println("mcpproxyd", version)
++		fmt.Println("mcpproxyd", gateway.VersionString())
++		return
++	}
 +	if *envFile != "" {
 +		if err := loadEnvFile(*envFile); err != nil {
 +			fmt.Fprintln(os.Stderr, "mcpproxyd: env file:", err)
@@ -5030,12 +5062,10 @@ index 75f897e..fcc5839 100644
 +			os.Exit(2)
 +		}
 +		_ = json.NewEncoder(os.Stdout).Encode(res)
-+		return
-+	}
+ 		return
+ 	}
  
- 	lvl := slog.LevelInfo
- 	if *debug {
-@@ -74,11 +105,20 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -74,11 +106,20 @@ func run(cfgPath string, log *slog.Logger) error {
  	// ---- audit sinks --------------------------------------------------
  	sinks := audit.MultiSink{newLogSink(log)}
  	if cfg.WALDir != "" {
@@ -5058,7 +5088,7 @@ index 75f897e..fcc5839 100644
  	}
  	var sink audit.Sink = sinks
  
-@@ -132,8 +172,14 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -132,8 +173,14 @@ func run(cfgPath string, log *slog.Logger) error {
  
  	// ---- approvals -------------------------------------------------------
  	heldStore := approval.New(cfg.Approvals.Timeout, sink)
@@ -5073,7 +5103,7 @@ index 75f897e..fcc5839 100644
  	hooks := inspect.Hooks{} // standalone: guardrails/redaction via future plugins
  	pipeline := checks.Assemble(cfg.Policy, hooks, sink, true)
  	if cfg.Optimizer != nil && cfg.Optimizer.TopK > 0 {
-@@ -141,25 +187,99 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -141,26 +188,107 @@ func run(cfgPath string, log *slog.Logger) error {
  	}
  
  	// ---- gateway ----------------------------------------------------------
@@ -5173,10 +5203,18 @@ index 75f897e..fcc5839 100644
 +			log.Info("hub website on", "origin", cfg.Web.Origin, "path", "/hub/")
 +		}
 +	}
++	// Local patch (versioning): /version (this computer only) for the updater
++	// and `mcp-gateway status`; /device/version (hub) for devices.
++	mux.HandleFunc("GET /version", handleVersion(cfg, gw))
++	if cfg.Pairing != nil {
++		mux.HandleFunc("POST /device/version", handleDeviceVersion(cfg, gw, log))
++	}
  	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
++		gateway.SetVersionHeaders(w.Header()) // every connect tells the hub this computer's version
  		w.WriteHeader(http.StatusOK)
  		_, _ = w.Write([]byte("ok"))
-@@ -173,6 +293,24 @@ func run(cfgPath string, log *slog.Logger) error {
+ 	})
+@@ -173,6 +301,24 @@ func run(cfgPath string, log *slog.Logger) error {
  		mux.Handle("/token", authSrv.Routes())
  		mux.Handle("/register", authSrv.Routes())
  		mux.Handle("/callback", authSrv.Routes())
@@ -5201,7 +5239,7 @@ index 75f897e..fcc5839 100644
  	} else if cfg.Inbound.Mode == "oidc" {
  		// Serve RFC 9728 protected-resource metadata pointing at the
  		// external issuer, so MCP clients can discover where to
-@@ -188,7 +326,7 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -188,7 +334,7 @@ func run(cfgPath string, log *slog.Logger) error {
  	}
  	errCh := make(chan error, 1)
  	go func() { errCh <- srv.ListenAndServe() }()
@@ -5210,7 +5248,7 @@ index 75f897e..fcc5839 100644
  
  	select {
  	case <-ctx.Done():
-@@ -209,11 +347,25 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -209,11 +355,25 @@ func run(cfgPath string, log *slog.Logger) error {
  // own tokens; otherwise the configured inbound mode decides.
  func buildResolver(cfg *config.Config, authSrv *authserver.Server) (gateway.IdentityResolver, error) {
  	if authSrv != nil {
@@ -5236,7 +5274,7 @@ index 75f897e..fcc5839 100644
  			return authSrv.ValidateToken(r.Context(), tok)
  		}, nil
  	}
-@@ -252,7 +404,22 @@ func buildOutboundDeps(cfg *config.Config, authSrv *authserver.Server, log *slog
+@@ -252,7 +412,22 @@ func buildOutboundDeps(cfg *config.Config, authSrv *authserver.Server, log *slog
  	}
  	store, err := outbound.NewFileStore(stateDir+"/tokens.enc", stateDir+"/tokens.key")
  	if err != nil {
@@ -5260,7 +5298,7 @@ index 75f897e..fcc5839 100644
  	}
  	deps := outbound.Deps{
  		Store:      store,
-@@ -300,3 +467,11 @@ func (s *logSink) Emit(_ context.Context, ev audit.Event) {
+@@ -300,3 +475,11 @@ func (s *logSink) Emit(_ context.Context, ev audit.Event) {
  	}
  	s.log.Info(string(ev.Type), attrs...)
  }
@@ -5274,10 +5312,10 @@ index 75f897e..fcc5839 100644
 +}
 diff --git a/cmd/mcpproxyd/pairing.go b/cmd/mcpproxyd/pairing.go
 new file mode 100644
-index 0000000..cc99175
+index 0000000..12e0e1f
 --- /dev/null
 +++ b/cmd/mcpproxyd/pairing.go
-@@ -0,0 +1,410 @@
+@@ -0,0 +1,428 @@
 +package main
 +
 +// Local patch: hub side of device pairing.
@@ -5302,6 +5340,7 @@ index 0000000..cc99175
 +	"crypto/sha256"
 +	"encoding/hex"
 +	"encoding/json"
++	"errors"
 +	"fmt"
 +	"html"
 +	"io"
@@ -5318,6 +5357,7 @@ index 0000000..cc99175
 +	"time"
 +
 +	"github.com/hoophq/mcpproxy/config"
++	"github.com/hoophq/mcpproxy/gateway"
 +	"github.com/hoophq/mcpproxy/internal/atomicfile"
 +)
 +
@@ -5594,6 +5634,11 @@ index 0000000..cc99175
 +	}
 +	// Hub -> device direction: the device must answer, and accept the token.
 +	if err := p.probeDevice(r.Context(), req); err != nil {
++		var un updateNeededError
++		if errors.As(err, &un) {
++			p.fail(w, http.StatusUpgradeRequired, string(un)) // reachable, but a protocol this hub cannot serve
++			return
++		}
 +		p.fail(w, http.StatusBadGateway, "the hub cannot reach the device: "+err.Error()+
 +			". Check that both are on the same tailnet (`tailscale status` on each) and that the device's gateway runs (`mcp-gateway doctor` on the device)")
 +		return
@@ -5643,6 +5688,12 @@ index 0000000..cc99175
 +	return fmt.Errorf("must be https")
 +}
 +
++// updateNeededError: the device answered, but speaks a wire protocol this
++// hub cannot serve (local patch, versioning).
++type updateNeededError string
++
++func (e updateNeededError) Error() string { return string(e) }
++
 +func (p *pairing) probeDevice(ctx context.Context, req registerReq) error {
 +	ctx, cancel := context.WithTimeout(ctx, pairProbeLimit)
 +	defer cancel()
@@ -5654,6 +5705,11 @@ index 0000000..cc99175
 +	resp.Body.Close()
 +	if resp.StatusCode != http.StatusOK {
 +		return fmt.Errorf("health check %s answered HTTP %d", req.HealthURL, resp.StatusCode)
++	}
++	// Local patch (versioning): a device this hub cannot serve is refused
++	// before the code is spent, with what to do about it.
++	if ver, proto := gateway.PeerVersion(resp.Header); !gateway.ProtocolCompatible(proto) {
++		return updateNeededError(gateway.UpdateNeededMessage(req.Name, ver, proto))
 +	}
 +	body := []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"mcp-hub-pairing","version":"1"}}}`)
 +	ireq, _ := http.NewRequestWithContext(ctx, http.MethodPost, req.URL, bytes.NewReader(body))
@@ -6622,6 +6678,323 @@ index 0000000..9e3056e
 +	id := hold(t, store, gateway.HeldCall{Session: "oauth", User: "oauth:a", Tool: "oauth-consent", Rule: "oauth-consent"})
 +	if c := postTrust(t, srv.URL, "appr", id); c != http.StatusConflict {
 +		t.Fatalf("got %d", c)
++	}
++}
+diff --git a/cmd/mcpproxyd/version.go b/cmd/mcpproxyd/version.go
+new file mode 100644
+index 0000000..42bee1c
+--- /dev/null
++++ b/cmd/mcpproxyd/version.go
+@@ -0,0 +1,125 @@
++package main
++
++// Local patch (2026-12-04): versions on the wire.
++//
++//   GET  /version         this gateway's version, protocol, tool calls in
++//                         flight and (hub) every device's last known version.
++//                         For the updater and `mcp-gateway status` on this
++//                         computer: the path is not in the tailnet or Funnel
++//                         serve lists, so only 127.0.0.1 reaches it. It holds
++//                         no secret.
++//   POST /device/version  (hub) a device tells the hub its version and
++//                         protocol, with the same credential as
++//                         /device/report. The answer carries the hub's own
++//                         version, protocol and pinned version (the target
++//                         the owner chose, `mcp-gateway update pin`).
++//                         A protocol the hub cannot serve is answered 426
++//                         with a plain "update needed" message; the device's
++//                         updater then checks for an update at once. A device
++//                         never installs anything it gets from the hub: the
++//                         pin only names a release, which the device fetches
++//                         and verifies from the release source itself.
++
++import (
++	"encoding/json"
++	"io"
++	"log/slog"
++	"net/http"
++	"os"
++	"regexp"
++	"strings"
++
++	"github.com/hoophq/mcpproxy/config"
++	"github.com/hoophq/mcpproxy/gateway"
++)
++
++// versionRe accepts a plain semver (no leading v).
++var versionRe = regexp.MustCompile(`^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(-[0-9A-Za-z.-]{1,40})?(\+[0-9A-Za-z.-]{1,40})?$`)
++
++type deviceVersionView struct {
++	Name         string `json:"name"`
++	Label        string `json:"label,omitempty"`
++	State        string `json:"state"`
++	Version      string `json:"version,omitempty"`
++	Protocol     int    `json:"protocol,omitempty"`
++	UpdateNeeded bool   `json:"update_needed,omitempty"`
++}
++
++// updatePin is the version the owner pinned on this hub ("" = latest).
++func updatePin() string {
++	p := strings.TrimPrefix(strings.TrimSpace(os.Getenv("MCPGW_UPDATE_PIN")), "v")
++	if !versionRe.MatchString(p) {
++		return ""
++	}
++	return p
++}
++
++func handleVersion(cfg *config.Config, gw *gateway.Gateway) http.HandlerFunc {
++	return func(w http.ResponseWriter, _ *http.Request) {
++		devs := []deviceVersionView{}
++		for _, st := range gw.Snapshot() {
++			if st.Kind != "device" {
++				continue
++			}
++			devs = append(devs, deviceVersionView{Name: st.Name, Label: st.Label, State: st.State,
++				Version: st.Version, Protocol: st.Protocol, UpdateNeeded: st.UpdateNeeded})
++		}
++		gateway.SetVersionHeaders(w.Header())
++		w.Header().Set("Content-Type", "application/json")
++		w.Header().Set("Cache-Control", "no-store")
++		_ = json.NewEncoder(w).Encode(map[string]any{
++			"version": gateway.Version, "protocol": gateway.ProtocolNum(), "min_protocol": gateway.MinProtocolNum(),
++			"busy": gw.Busy(), "role": cfg.Role, "pin": updatePin(), "devices": devs,
++		})
++	}
++}
++
++type deviceVersionBody struct {
++	Device   string `json:"device,omitempty"`
++	Version  string `json:"version"`
++	Protocol int    `json:"protocol"`
++}
++
++func handleDeviceVersion(cfg *config.Config, gw *gateway.Gateway, log *slog.Logger) http.HandlerFunc {
++	return func(w http.ResponseWriter, r *http.Request) {
++		dev := reportingDevice(cfg, gw, r.Header.Get("Authorization"))
++		if dev == "" {
++			http.Error(w, "unknown device credential", http.StatusUnauthorized)
++			return
++		}
++		var body deviceVersionBody
++		dec := json.NewDecoder(io.LimitReader(r.Body, 1024))
++		dec.DisallowUnknownFields()
++		if err := dec.Decode(&body); err != nil || (body.Version != "" && !versionRe.MatchString(body.Version)) ||
++			body.Protocol < 0 || body.Protocol > 1000 {
++			http.Error(w, "bad report (only device, version, protocol are accepted)", http.StatusBadRequest)
++			return
++		}
++		if body.Device != "" && body.Device != dev {
++			http.Error(w, "this credential belongs to another device", http.StatusForbidden)
++			return
++		}
++		proto := body.Protocol
++		if proto == 0 {
++			proto = gateway.LegacyProtocol
++		}
++		label := dev
++		if b, ok := cfg.Backends[dev]; ok && b.Label != "" {
++			label = b.Label
++		}
++		ok := gw.DeviceVersionReport(dev, body.Version, proto)
++		out := map[string]any{"ok": ok, "device": dev, "hub_version": gateway.Version,
++			"hub_protocol": gateway.ProtocolNum(), "min_protocol": gateway.MinProtocolNum(), "pin": updatePin()}
++		status := http.StatusOK
++		if !ok {
++			out["update_needed"] = true
++			out["message"] = gateway.UpdateNeededMessage(label, body.Version, proto)
++			status = http.StatusUpgradeRequired
++			log.Warn("device refused: protocol", "device", dev, "version", body.Version, "protocol", proto)
++		}
++		gateway.SetVersionHeaders(w.Header())
++		w.Header().Set("Content-Type", "application/json")
++		w.WriteHeader(status)
++		_ = json.NewEncoder(w).Encode(out)
++	}
++}
+diff --git a/cmd/mcpproxyd/version_test.go b/cmd/mcpproxyd/version_test.go
+new file mode 100644
+index 0000000..de0133a
+--- /dev/null
++++ b/cmd/mcpproxyd/version_test.go
+@@ -0,0 +1,180 @@
++package main
++
++// Local patch (versioning): /version, /device/version, the pairing refusal
++// of a device the hub cannot serve, and the website's version column.
++
++import (
++	"encoding/json"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/hoophq/mcpproxy/backend"
++	"github.com/hoophq/mcpproxy/config"
++	"github.com/hoophq/mcpproxy/gateway"
++)
++
++func withProtocol(t *testing.T, version, proto, min string) {
++	t.Helper()
++	ov, op, om := gateway.Version, gateway.Protocol, gateway.MinProtocol
++	gateway.Version, gateway.Protocol, gateway.MinProtocol = version, proto, min
++	t.Cleanup(func() { gateway.Version, gateway.Protocol, gateway.MinProtocol = ov, op, om })
++}
++
++func versionHub(t *testing.T) (*gateway.Gateway, *httptest.Server) {
++	t.Helper()
++	cfg := &config.Config{
++		Role:    "hub",
++		Inbound: config.Inbound{Mode: "static", Token: "local-admin-token-0123456789"},
++		Backends: map[string]config.Backend{
++			"laptop-a": {Transport: "streamable-http", Kind: config.BackendKindDevice, URL: "http://127.0.0.1:1/mcp", Label: "LAPTOP A",
++				Headers: map[string]string{"Authorization": "Bearer device-a-token-0123456789"}},
++		},
++	}
++	gw, err := gateway.New(gateway.Options{
++		Backends: map[string]backend.Factory{"laptop-a": backend.NewFactory("laptop-a", cfg.Backends["laptop-a"], nil)},
++		Specs:    gatewaySpecs(cfg),
++		Logger:   quietLogger(),
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(gw.Close)
++	mux := http.NewServeMux()
++	mux.HandleFunc("GET /version", handleVersion(cfg, gw))
++	mux.HandleFunc("POST /device/version", handleDeviceVersion(cfg, gw, quietLogger()))
++	srv := httptest.NewServer(mux)
++	t.Cleanup(srv.Close)
++	return gw, srv
++}
++
++func postJSON(t *testing.T, url, auth, body string) (int, map[string]any, http.Header) {
++	t.Helper()
++	req, _ := http.NewRequest(http.MethodPost, url, strings.NewReader(body))
++	if auth != "" {
++		req.Header.Set("Authorization", auth)
++	}
++	resp, err := http.DefaultClient.Do(req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer resp.Body.Close()
++	var m map[string]any
++	b, _ := io.ReadAll(resp.Body)
++	_ = json.Unmarshal(b, &m)
++	return resp.StatusCode, m, resp.Header
++}
++
++func TestDeviceVersionHandshake(t *testing.T) {
++	withProtocol(t, "0.2.0", "2", "2")
++	t.Setenv("MCPGW_UPDATE_PIN", "v0.1.9")
++	gw, srv := versionHub(t)
++	const tok = "Bearer device-a-token-0123456789"
++	if code, _, _ := postJSON(t, srv.URL+"/device/version", "Bearer nope-0123456789abcdef", `{"version":"0.2.0","protocol":2}`); code != 401 {
++		t.Fatalf("wrong credential: %d", code)
++	}
++	if code, _, _ := postJSON(t, srv.URL+"/device/version", tok, `{"version":"0.2.0","protocol":2,"url":"x"}`); code != 400 {
++		t.Fatalf("extra field accepted: %d", code)
++	}
++	if code, _, _ := postJSON(t, srv.URL+"/device/version", tok, `{"version":"not a version","protocol":2}`); code != 400 {
++		t.Fatalf("bad version accepted: %d", code)
++	}
++	if code, _, _ := postJSON(t, srv.URL+"/device/version", tok, `{"device":"other","version":"0.2.0","protocol":2}`); code != 403 {
++		t.Fatalf("other device accepted: %d", code)
++	}
++	code, m, h := postJSON(t, srv.URL+"/device/version", tok, `{"version":"0.2.0","protocol":2}`)
++	if code != 200 || m["ok"] != true || m["hub_version"] != "0.2.0" || m["pin"] != "0.1.9" || h.Get(gateway.HeaderVersion) != "0.2.0" {
++		t.Fatalf("compatible: %d %v", code, m)
++	}
++	// An old device is refused with a plain message; it is then down with "update needed".
++	code, m, _ = postJSON(t, srv.URL+"/device/version", tok, `{"version":"0.1.0","protocol":1}`)
++	if code != http.StatusUpgradeRequired || m["update_needed"] != true ||
++		!strings.Contains(m["message"].(string), "update needed: LAPTOP A runs 0.1.0 (protocol 1)") {
++		t.Fatalf("incompatible: %d %v", code, m)
++	}
++	waitUntil(t, func() bool {
++		for _, st := range gw.Snapshot() {
++			if st.Name == "laptop-a" && st.UpdateNeeded && st.State == gateway.StateDown {
++				return true
++			}
++		}
++		return false
++	})
++	// A device that reports no protocol is from before versioning: protocol 1.
++	if code, _, _ := postJSON(t, srv.URL+"/device/version", tok, `{"version":""}`); code != http.StatusUpgradeRequired {
++		t.Fatalf("legacy device on a protocol-2 hub: %d", code)
++	}
++	// /version tells the updater about this gateway and its devices.
++	resp, err := http.Get(srv.URL + "/version")
++	if err != nil {
++		t.Fatal(err)
++	}
++	var v struct {
++		Version, Role, Pin string
++		Protocol, Busy     int
++		Devices            []deviceVersionView
++	}
++	_ = json.NewDecoder(resp.Body).Decode(&v)
++	resp.Body.Close()
++	if v.Version != "0.2.0" || v.Protocol != 2 || v.Role != "hub" || v.Pin != "0.1.9" || v.Busy != 0 ||
++		len(v.Devices) != 1 || !v.Devices[0].UpdateNeeded || v.Devices[0].Version != "" {
++		t.Fatalf("/version: %+v", v)
++	}
++}
++
++func waitUntil(t *testing.T, cond func() bool) {
++	t.Helper()
++	for i := 0; i < 200; i++ {
++		if cond() {
++			return
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++	t.Fatal("condition not met")
++}
++
++func TestPinMustBeAVersion(t *testing.T) {
++	for in, want := range map[string]string{"": "", "0.1.0": "0.1.0", "v1.2.3": "1.2.3", "latest; rm": "", "1.2": ""} {
++		t.Setenv("MCPGW_UPDATE_PIN", in)
++		if got := updatePin(); got != want {
++			t.Errorf("pin %q -> %q, want %q", in, got, want)
++		}
++	}
++}
++
++func TestPairingRefusesIncompatibleDeviceWithoutSpendingCode(t *testing.T) {
++	withProtocol(t, "0.2.0", "2", "2")
++	e := newPairEnv(t, nil)
++	e.issue("ABCDEFGH", 10*time.Minute)
++	code, m := e.register("ABCDEFGH", "old-laptop", nil) // fakeDevice sends no version headers: protocol 1
++	if code != http.StatusUpgradeRequired || !strings.Contains(m["error"].(string), "update needed: old-laptop") ||
++		strings.Contains(m["error"].(string), "same tailnet") {
++		t.Fatalf("incompatible device: %d %v", code, m)
++	}
++	gateway.MinProtocol = "1" // the hub now serves protocol 1 too
++	if code, m := e.register("ABCDEFGH", "old-laptop", nil); code != 200 {
++		t.Fatalf("code was spent by the refused attempt: %d %v", code, m)
++	}
++}
++
++func TestHubWebShowsVersionsAndSystems(t *testing.T) {
++	withProtocol(t, "0.2.0", "1", "1")
++	wt := newWebT(t)
++	rec := wt.req(http.MethodGet, "/hub/", nil, nil)
++	body := rec.Body.String()
++	if rec.Code != 200 || !strings.Contains(body, "This hub runs version <b>0.2.0</b> (protocol 1)") ||
++		!strings.Contains(body, "All computers run the same version.") {
++		t.Fatalf("home: %d\n%s", rec.Code, body)
++	}
++	for _, p := range []string{"/hub/add", "/hub/connect"} {
++		rec := wt.req(http.MethodGet, p, nil, nil)
++		b := rec.Body.String()
++		if !strings.Contains(b, "Supported systems") || !strings.Contains(b, "<b>supported</b>") ||
++			strings.Count(b, "experimental, not run yet") != 3 {
++			t.Fatalf("%s: no honest systems table:\n%s", p, b)
++		}
 +	}
 +}
 diff --git a/config/config.go b/config/config.go
@@ -7665,10 +8038,10 @@ index 3287427..8866914 100644
  		return nil, err
 diff --git a/gateway/device_test.go b/gateway/device_test.go
 new file mode 100644
-index 0000000..2c86090
+index 0000000..415b150
 --- /dev/null
 +++ b/gateway/device_test.go
-@@ -0,0 +1,258 @@
+@@ -0,0 +1,264 @@
 +package gateway_test
 +
 +// Local patch: hub mode. A hub fronts devices (other gateways, "nodes") as
@@ -7699,6 +8072,7 @@ index 0000000..2c86090
 +	t       *testing.T
 +	mu      sync.Mutex
 +	offline bool
++	hdr     map[string]string // extra /healthz headers (versioning tests)
 +	gw      *gateway.Gateway
 +	h       http.Handler
 +	srv     *httptest.Server
@@ -7712,13 +8086,16 @@ index 0000000..2c86090
 +	n.restart()
 +	n.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 +		n.mu.Lock()
-+		off, h := n.offline, n.h
++		off, h, hdr := n.offline, n.h, n.hdr
 +		n.mu.Unlock()
 +		if off {
 +			http.Error(w, "unreachable", http.StatusBadGateway)
 +			return
 +		}
 +		if r.URL.Path == "/healthz" {
++			for k, v := range hdr {
++				w.Header().Set(k, v)
++			}
 +			_, _ = w.Write([]byte("ok"))
 +			return
 +		}
@@ -7759,6 +8136,8 @@ index 0000000..2c86090
 +}
 +
 +func (n *fakeNode) setOffline(v bool) { n.mu.Lock(); n.offline = v; n.mu.Unlock() }
++
++func (n *fakeNode) setHealthHeaders(h map[string]string) { n.mu.Lock(); n.hdr = h; n.mu.Unlock() }
 +
 +func newHub(t *testing.T, nodeURL, catalogDir string) (*gateway.Gateway, *httptest.Server, *events) {
 +	t.Helper()
@@ -7929,10 +8308,10 @@ index 0000000..2c86090
 +}
 diff --git a/gateway/devices.go b/gateway/devices.go
 new file mode 100644
-index 0000000..96e49df
+index 0000000..c6c828c
 --- /dev/null
 +++ b/gateway/devices.go
-@@ -0,0 +1,1638 @@
+@@ -0,0 +1,1642 @@
 +package gateway
 +
 +// Local patch: several computers behind one hub ("multi-device").
@@ -8652,6 +9031,10 @@ index 0000000..96e49df
 +	var out []string
 +	for _, id := range ids {
 +		_, st := md.online(id)
++		if st.UpdateNeeded {
++			out = append(out, md.label(id)+": "+st.Reason)
++			continue
++		}
 +		seen := "never seen since the hub started"
 +		if !st.LastSeen.IsZero() {
 +			seen = "last seen " + clock(st.LastSeen)
@@ -10828,10 +11211,10 @@ index 0000000..b2f5f77
 +}
 diff --git a/gateway/devweb.go b/gateway/devweb.go
 new file mode 100644
-index 0000000..ff25882
+index 0000000..a23a743
 --- /dev/null
 +++ b/gateway/devweb.go
-@@ -0,0 +1,392 @@
+@@ -0,0 +1,401 @@
 +package gateway
 +
 +// Local patch (2026-12-03, CC-hub-website-and-seamless-devices): what the
@@ -10996,6 +11379,11 @@ index 0000000..ff25882
 +	LastSeen time.Time `json:"last_seen,omitempty"`
 +	Default  bool      `json:"default"`
 +	Hub      bool      `json:"hub,omitempty"`
++	// Local patch (versioning): the computer's version as its last health
++	// answer said ("" = from before versioning) and whether the hub refuses
++	// it for its protocol.
++	Version      string `json:"version,omitempty"`
++	UpdateNeeded bool   `json:"update_needed,omitempty"`
 +}
 +
 +// ChatView is one chat on the website's Chats page.
@@ -11031,8 +11419,12 @@ index 0000000..ff25882
 +		if d.Hub {
 +			state = "this hub"
 +		}
++		ver := st.Version
++		if d.Hub {
++			ver = Version
++		}
 +		out = append(out, DeviceView{ID: d.ID, Label: d.Label, Online: on, State: state, LastSeen: st.LastSeen,
-+			Default: d.ID == def, Hub: d.Hub})
++			Default: d.ID == def, Hub: d.Hub, Version: ver, UpdateNeeded: st.UpdateNeeded})
 +	}
 +	return out
 +}
@@ -11225,10 +11617,15 @@ index 0000000..ff25882
 +	return q, err
 +}
 diff --git a/gateway/gateway.go b/gateway/gateway.go
-index dd4228f..6bd4ff0 100644
+index dd4228f..9bdc07e 100644
 --- a/gateway/gateway.go
 +++ b/gateway/gateway.go
-@@ -15,6 +15,7 @@ import (
+@@ -11,10 +11,12 @@ import (
+ 	"log/slog"
+ 	"net/http"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
  
  	"github.com/hoophq/mcpproxy/audit"
  	"github.com/hoophq/mcpproxy/backend"
@@ -11236,7 +11633,7 @@ index dd4228f..6bd4ff0 100644
  	"github.com/hoophq/mcpproxy/inspect"
  	"github.com/hoophq/mcpproxy/session"
  )
-@@ -45,6 +46,35 @@ type Options struct {
+@@ -45,6 +47,35 @@ type Options struct {
  	// Observer receives per-message timing/decision telemetry. Optional.
  	Observer Observer
  	Logger   *slog.Logger
@@ -11272,7 +11669,7 @@ index dd4228f..6bd4ff0 100644
  }
  
  // Observer is the telemetry seam: one call per gateway-processed message.
-@@ -67,6 +97,9 @@ type HeldCall struct {
+@@ -67,6 +98,9 @@ type HeldCall struct {
  	Tool    string
  	Args    []byte
  	Rule    string
@@ -11282,7 +11679,7 @@ index dd4228f..6bd4ff0 100644
  }
  
  // Gateway is the shared front for all sessions.
-@@ -77,11 +110,18 @@ type Gateway struct {
+@@ -77,11 +111,20 @@ type Gateway struct {
  	mu     sync.Mutex
  	sess   map[string]*conn
  	closed bool
@@ -11293,6 +11690,8 @@ index dd4228f..6bd4ff0 100644
 +	md       *multiDevice // nil = multi-device off
 +	tr       *tracer
 +	resumeMu sync.Mutex // one session resume at a time
++
++	busy atomic.Int64 // tools/call requests in flight (local patch, versioning: the updater waits for 0)
  }
  
  // New builds a Gateway.
@@ -11302,7 +11701,7 @@ index dd4228f..6bd4ff0 100644
  		return nil, fmt.Errorf("gateway requires at least one backend")
  	}
  	if opts.Sink == nil {
-@@ -96,18 +136,91 @@ func New(opts Options) (*Gateway, error) {
+@@ -96,18 +139,91 @@ func New(opts Options) (*Gateway, error) {
  	if opts.RequestTimeout == 0 {
  		opts.RequestTimeout = 5 * time.Minute
  	}
@@ -11396,7 +11795,7 @@ index dd4228f..6bd4ff0 100644
  
  func newSessionID() string {
  	b := make([]byte, 16)
-@@ -127,7 +240,17 @@ func (g *Gateway) putSession(c *conn) {
+@@ -127,7 +243,17 @@ func (g *Gateway) putSession(c *conn) {
  	g.sess[c.state.ID()] = c
  }
  
@@ -11414,7 +11813,7 @@ index dd4228f..6bd4ff0 100644
  	g.mu.Lock()
  	c := g.sess[id]
  	delete(g.sess, id)
-@@ -145,6 +268,7 @@ func (g *Gateway) Close() {
+@@ -145,6 +271,7 @@ func (g *Gateway) Close() {
  		return
  	}
  	g.closed = true
@@ -11422,7 +11821,7 @@ index dd4228f..6bd4ff0 100644
  	conns := make([]*conn, 0, len(g.sess))
  	for _, c := range g.sess {
  		conns = append(conns, c)
-@@ -177,12 +301,23 @@ func (g *Gateway) reaper() {
+@@ -177,12 +304,23 @@ func (g *Gateway) reaper() {
  			g.log.Info("reaping idle session", "sid", c.state.ID())
  			c.shutdown()
  		}
@@ -11448,7 +11847,7 @@ index dd4228f..6bd4ff0 100644
  	c := &conn{
  		g:        g,
  		state:    st,
-@@ -192,24 +327,13 @@ func (g *Gateway) startSession(ctx context.Context, identity inspect.Identity) (
+@@ -192,24 +330,13 @@ func (g *Gateway) startSession(ctx context.Context, identity inspect.Identity) (
  	}
  	c.touch()
  	c.setCaller(ctx)
@@ -11481,10 +11880,10 @@ index dd4228f..6bd4ff0 100644
  	g.sink.Emit(ctx, audit.Event{
 diff --git a/gateway/health.go b/gateway/health.go
 new file mode 100644
-index 0000000..be6fb25
+index 0000000..a5d5196
 --- /dev/null
 +++ b/gateway/health.go
-@@ -0,0 +1,801 @@
+@@ -0,0 +1,838 @@
 +package gateway
 +
 +// Local patch: per-backend health. One backend in any state (failing to
@@ -11550,6 +11949,11 @@ index 0000000..be6fb25
 +	NextRetry time.Time `json:"next_retry,omitempty"`
 +	Retries   int       `json:"retries,omitempty"`
 +	Hint      string    `json:"hint,omitempty"`
++	// Devices (local patch, versioning): what the device's /healthz said on
++	// the last probe. Version "" = a gateway from before versioning.
++	Version      string `json:"version,omitempty"`
++	Protocol     int    `json:"protocol,omitempty"`
++	UpdateNeeded bool   `json:"update_needed,omitempty"`
 +}
 +
 +// HealthHook is told about every up/down transition, with a snapshot of all
@@ -11594,6 +11998,18 @@ index 0000000..be6fb25
 +
 +func (h *health) close() { h.stopOnce.Do(func() { close(h.stop) }) }
 +
++// setVersion records what a device's health answer said about its version.
++func (h *health) setVersion(name, version string, protocol int, updateNeeded bool) {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	if st, ok := h.m[name]; ok {
++		if version != st.Version || protocol != st.Protocol {
++			h.g.log.Info("device version", "device", name, "version", version, "protocol", protocol, "update_needed", updateNeeded)
++		}
++		st.Version, st.Protocol, st.UpdateNeeded = version, protocol, updateNeeded
++	}
++}
++
 +func (h *health) state(name string) BackendStatus {
 +	h.mu.Lock()
 +	defer h.mu.Unlock()
@@ -11634,6 +12050,9 @@ index 0000000..be6fb25
 +	}
 +	changed := st.State != StateDown
 +	st.Reason = reason
++	if !strings.HasPrefix(reason, "update needed:") {
++		st.UpdateNeeded = false // unreachable now: say "offline", not "update needed"
++	}
 +	if len(stderr) > 0 {
 +		st.Stderr = append([]string(nil), stderr...)
 +	}
@@ -11760,6 +12179,9 @@ index 0000000..be6fb25
 +		h.mu.Lock()
 +		if st := h.m[name]; st != nil && st.State == StateDown {
 +			st.Reason = reason
++			if !strings.HasPrefix(reason, "update needed:") {
++				st.UpdateNeeded = false // unreachable now: "offline", not "update needed"
++			}
 +			if len(tail) > 0 {
 +				st.Stderr = tail
 +			}
@@ -11928,6 +12350,16 @@ index 0000000..be6fb25
 +		if resp.StatusCode != http.StatusOK {
 +			err := fmt.Errorf("device health check answered HTTP %d", resp.StatusCode)
 +			return err.Error(), nil, err
++		}
++		// Local patch (versioning): every probe is a connect; the device's
++		// answer carries its version. A protocol this hub cannot serve keeps
++		// the device down with an "update needed" reason until it updates.
++		ver, proto := PeerVersion(resp.Header)
++		ok := ProtocolCompatible(proto)
++		g.health.setVersion(name, ver, proto, !ok)
++		if !ok {
++			msg := UpdateNeededMessage(deviceLabel(g.health.state(name)), ver, proto)
++			return msg, nil, errors.New(msg)
 +		}
 +		return "", nil, nil
 +	}
@@ -12125,6 +12557,10 @@ index 0000000..be6fb25
 +		if !st.LastSeen.IsZero() {
 +			seen = "last seen " + clock(st.LastSeen) + ", " + ago(st.LastSeen)
 +		}
++		if st.UpdateNeeded {
++			// Local patch (versioning): reachable, but refused by protocol.
++			return "Nothing ran on " + deviceLabel(st) + ": " + st.Reason + " Its tools come back by themselves once it runs a compatible version."
++		}
 +		msg := fmt.Sprintf("Device %s is offline (%s). Start it, or check Tailscale on it (`tailscale status`).", deviceLabel(st), seen)
 +		if st.Reason != "" {
 +			msg += " Error: " + st.Reason + "."
@@ -12287,7 +12723,7 @@ index 0000000..be6fb25
 +	return jsonrpc.ID{Raw: b}
 +}
 diff --git a/gateway/http.go b/gateway/http.go
-index cab3417..7c70c1a 100644
+index cab3417..d2bcc17 100644
 --- a/gateway/http.go
 +++ b/gateway/http.go
 @@ -3,12 +3,18 @@ package gateway
@@ -12420,7 +12856,7 @@ index cab3417..7c70c1a 100644
  		} else {
  			g.dropSession(c.state.ID())
  		}
-@@ -173,13 +244,82 @@ func (g *Gateway) handlePost(w http.ResponseWriter, r *http.Request, identity in
+@@ -173,13 +244,86 @@ func (g *Gateway) handlePost(w http.ResponseWriter, r *http.Request, identity in
  }
  
  // handleC2S routes one client message through the pipeline and to backends.
@@ -12428,6 +12864,10 @@ index cab3417..7c70c1a 100644
 +// gets its device (route), and its result gets the "Ran on ..." footer.
  func (c *conn) handleC2S(ctx context.Context, env *jsonrpc.Message) (*jsonrpc.Message, error) {
 +	md := c.g.md
++	if env.Method == mcp.MethodToolsCall {
++		c.g.busy.Add(1)
++		defer c.g.busy.Add(-1)
++	}
 +	if md == nil || env.Method != mcp.MethodToolsCall {
 +		return c.dispatch(ctx, env, nil)
 +	}
@@ -12503,7 +12943,7 @@ index cab3417..7c70c1a 100644
  		call, err := mcp.ParseToolCall(env.Params)
  		if err != nil {
  			reason := "invalid tools/call params: " + err.Error()
-@@ -191,6 +331,16 @@ func (c *conn) handleC2S(ctx context.Context, env *jsonrpc.Message) (*jsonrpc.Me
+@@ -191,6 +335,16 @@ func (c *conn) handleC2S(ctx context.Context, env *jsonrpc.Message) (*jsonrpc.Me
  			return jsonrpc.NewError(env.ID, jsonrpc.CodeInvalidParams, reason), nil
  		}
  		full := call.Name
@@ -12520,7 +12960,7 @@ index cab3417..7c70c1a 100644
  		var bare string
  		bc, bare, err = c.routeTool(full)
  		if err != nil {
-@@ -210,12 +360,20 @@ func (c *conn) handleC2S(ctx context.Context, env *jsonrpc.Message) (*jsonrpc.Me
+@@ -210,12 +364,20 @@ func (c *conn) handleC2S(ctx context.Context, env *jsonrpc.Message) (*jsonrpc.Me
  	m := &inspect.Msg{Dir: inspect.C2S, Env: bareEnv}
  	if bc != nil {
  		m.Backend = bc.name
@@ -12541,7 +12981,7 @@ index cab3417..7c70c1a 100644
  			return dec.Reply, nil
  		}
  		return nil, nil
-@@ -226,7 +384,13 @@ func (c *conn) handleC2S(ctx context.Context, env *jsonrpc.Message) (*jsonrpc.Me
+@@ -226,7 +388,13 @@ func (c *conn) handleC2S(ctx context.Context, env *jsonrpc.Message) (*jsonrpc.Me
  		}
  		return nil, nil
  	case inspect.Hold:
@@ -12556,7 +12996,7 @@ index cab3417..7c70c1a 100644
  		if resp != nil || err != nil {
  			return resp, err
  		}
-@@ -247,14 +411,74 @@ func (c *conn) handleC2S(ctx context.Context, env *jsonrpc.Message) (*jsonrpc.Me
+@@ -247,14 +415,81 @@ func (c *conn) handleC2S(ctx context.Context, env *jsonrpc.Message) (*jsonrpc.Me
  		if bareEnv.IsNotification() {
  			return nil, c.notifyAll(ctx, bareEnv)
  		}
@@ -12580,6 +13020,13 @@ index cab3417..7c70c1a 100644
 +			if bc == nil {
 +				return jsonrpc.NewError(env.ID, jsonrpc.CodeInternalError,
 +					"no backend is available right now; call the gateway_status tool for details"), nil
++			}
++		}
++		// Local patch (versioning): a device whose protocol this hub cannot
++		// serve gets nothing, even on a session opened before it was refused.
++		if bareEnv.Method == mcp.MethodToolsCall {
++			if st := c.g.health.state(bc.name); st.UpdateNeeded {
++				return toolErrorResult(env.ID, c.g.downMessage(st)), nil
 +			}
 +		}
 +		if bc.isDown() || bc.current() == nil {
@@ -12631,7 +13078,7 @@ index cab3417..7c70c1a 100644
  			return nil, err
  		}
  		if bareEnv.Method == mcp.MethodToolsCall {
-@@ -297,6 +521,7 @@ func (c *conn) holdForApproval(ctx context.Context, m *inspect.Msg, dec inspect.
+@@ -297,6 +532,7 @@ func (c *conn) holdForApproval(ctx context.Context, m *inspect.Msg, dec inspect.
  	id, resolved, err := held.Hold(ctx, HeldCall{
  		Session: c.state.ID(), User: c.state.Identity().Subject,
  		Backend: m.Backend, Tool: tool, Args: m.Env.Params, Rule: dec.Rule,
@@ -12639,7 +13086,7 @@ index cab3417..7c70c1a 100644
  	})
  	if err != nil {
  		return nil, err
-@@ -416,3 +641,37 @@ func writeJSON(w http.ResponseWriter, status int, msg *jsonrpc.Message) {
+@@ -416,3 +652,37 @@ func writeJSON(w http.ResponseWriter, status int, msg *jsonrpc.Message) {
  	w.WriteHeader(status)
  	_, _ = w.Write(b)
  }
@@ -15065,6 +15512,24 @@ index 0000000..f6072c9
 +		t.Fatalf("got %v", tools)
 +	}
 +}
+diff --git a/gateway/s2c_drop_test.go b/gateway/s2c_drop_test.go
+index 48fca38..0483bd5 100644
+--- a/gateway/s2c_drop_test.go
++++ b/gateway/s2c_drop_test.go
+@@ -347,6 +347,13 @@ func TestConcurrentPumpsKeepDropOldestOrder(t *testing.T) {
+ 		}(name, be)
+ 	}
+ 	wg.Wait()
++	// Local patch (test only): the sends only fill the backends' buffered
++	// channels. Wait until both pumps have taken everything (5 s at most), or
++	// late messages reach the stream live, on top of the queued 64.
++	for name, be := range bes {
++		waitFor(t, name+" queue drained by its pump", func() bool { return len(be.recv) == 0 })
++	}
++	// Each pump may still be queueing the last message it took.
+ 	time.Sleep(300 * time.Millisecond)
+ 	ev, err := readSSE(front.URL, c.sid, 500*time.Millisecond)
+ 	if err != nil {
 diff --git a/gateway/trace.go b/gateway/trace.go
 new file mode 100644
 index 0000000..2e3b9f5
@@ -15274,6 +15739,318 @@ index 0000000..2e3b9f5
 +
 +// TraceOn reports whether the debug trace is currently writing.
 +func (g *Gateway) TraceOn() bool { return g.tr.enabled() }
+diff --git a/gateway/version.go b/gateway/version.go
+new file mode 100644
+index 0000000..f7095ff
+--- /dev/null
++++ b/gateway/version.go
+@@ -0,0 +1,128 @@
++package gateway
++
++// Local patch (2026-12-04): one version number for the whole system and a
++// separate number for the hub <-> device wire protocol.
++//
++// Version is the system's semver (the repository's VERSION file), set at
++// build time:
++//
++//	go build -ldflags "-X github.com/hoophq/mcpproxy/gateway.Version=0.1.0" ./cmd/mcpproxyd
++//
++// Protocol is the hub <-> device wire protocol. It changes only when a hub
++// and a device of different releases could no longer understand each other;
++// MinProtocol is the oldest device protocol this build still serves. Both
++// are strings so -ldflags -X can set them (tests build incompatible pairs).
++// A device that reports no protocol (a gateway from before versioning)
++// speaks protocol 1: the protocol of every release so far.
++
++import (
++	"fmt"
++	"net/http"
++	"strconv"
++	"strings"
++)
++
++var (
++	Version     = "dev"
++	Protocol    = "1"
++	MinProtocol = "1"
++)
++
++// Headers a gateway puts on its /healthz answer, so the hub's liveness probe
++// (and the pairing test-back) learns each device's version on every connect.
++const (
++	HeaderVersion  = "X-Mcpgw-Version"
++	HeaderProtocol = "X-Mcpgw-Protocol"
++	// LegacyProtocol is what a device without the header speaks.
++	LegacyProtocol = 1
++)
++
++func atoiOr(s string, def int) int {
++	n, err := strconv.Atoi(strings.TrimSpace(s))
++	if err != nil || n <= 0 {
++		return def
++	}
++	return n
++}
++
++// ProtocolNum is this build's wire protocol.
++func ProtocolNum() int { return atoiOr(Protocol, 1) }
++
++// MinProtocolNum is the oldest device protocol this build accepts.
++func MinProtocolNum() int {
++	m := atoiOr(MinProtocol, 1)
++	if m > ProtocolNum() {
++		m = ProtocolNum()
++	}
++	return m
++}
++
++// SetVersionHeaders marks a response with this build's version and protocol.
++func SetVersionHeaders(h http.Header) {
++	h.Set(HeaderVersion, Version)
++	h.Set(HeaderProtocol, strconv.Itoa(ProtocolNum()))
++}
++
++// PeerVersion reads a peer's version headers. A peer without them is a
++// gateway from before versioning: version "" and LegacyProtocol.
++func PeerVersion(h http.Header) (version string, protocol int) {
++	version = strings.TrimSpace(h.Get(HeaderVersion))
++	if len(version) > 64 {
++		version = version[:64]
++	}
++	protocol = atoiOr(h.Get(HeaderProtocol), LegacyProtocol)
++	return version, protocol
++}
++
++// ProtocolCompatible says whether this build (as a hub) serves a device that
++// speaks protocol p.
++func ProtocolCompatible(p int) bool { return p >= MinProtocolNum() && p <= ProtocolNum() }
++
++// UpdateNeededMessage is the plain sentence for a device whose protocol this
++// hub cannot serve. It says which side is behind and what happens next.
++func UpdateNeededMessage(label, devVersion string, devProtocol int) string {
++	shown := devVersion
++	if shown == "" {
++		shown = "a version from before versioning"
++	}
++	if devProtocol < MinProtocolNum() {
++		return fmt.Sprintf("update needed: %s runs %s (protocol %d) and this hub (version %s) needs protocol %d or newer. "+
++			"It updates itself at its next check (at once when it next reaches the hub); to do it now, run "+
++			"`mcp-gateway update now` on %s.", label, shown, devProtocol, Version, MinProtocolNum(), label)
++	}
++	return fmt.Sprintf("update needed: %s runs %s (protocol %d), newer than this hub (version %s, protocol %d). "+
++		"Update the hub first: on the hub run `mcp-gateway update now`.", label, shown, devProtocol, Version, ProtocolNum())
++}
++
++// VersionString is what -version prints.
++func VersionString() string {
++	return fmt.Sprintf("%s protocol %d (serves devices %d..%d)", Version, ProtocolNum(), MinProtocolNum(), ProtocolNum())
++}
++
++// Busy is the number of tool calls in flight (the updater waits for 0).
++func (g *Gateway) Busy() int64 { return g.busy.Load() }
++
++// DeviceVersionReport records the version a device reported itself
++// (POST /device/version). If the device was refused for its protocol and now
++// speaks one this hub serves, it is probed at once instead of at the next
++// retry, so it comes back right after its update.
++func (g *Gateway) DeviceVersionReport(name, version string, protocol int) (compatible bool) {
++	compatible = ProtocolCompatible(protocol)
++	st := g.health.state(name)
++	g.health.setVersion(name, version, protocol, !compatible)
++	if !compatible {
++		st.Version, st.Protocol = version, protocol
++		g.health.markDown(name, UpdateNeededMessage(deviceLabel(st), version, protocol), nil)
++		g.health.setVersion(name, version, protocol, true) // markDown keeps the flag only for this reason; set it again anyway
++	}
++	if compatible && st.UpdateNeeded {
++		go func() {
++			if reason, tail, err := g.probe(name); err != nil {
++				g.health.markDown(name, reason, tail)
++			} else {
++				g.health.markUp(name)
++			}
++		}()
++	}
++	return compatible
++}
+diff --git a/gateway/version_internal_test.go b/gateway/version_internal_test.go
+new file mode 100644
+index 0000000..3958b28
+--- /dev/null
++++ b/gateway/version_internal_test.go
+@@ -0,0 +1,20 @@
++package gateway
++
++import "testing"
++
++// Local patch (versioning): a device kept down with "update needed" that then
++// fails for another reason (unreachable, crashed session) is reported as
++// that, at once: markDown itself clears the flag, not only the retry loop.
++func TestMarkDownClearsUpdateNeededForOtherReasons(t *testing.T) {
++	h := &health{m: map[string]*BackendStatus{}, probing: map[string]bool{"dev": true}}
++	h.m["dev"] = &BackendStatus{Name: "dev", State: StateDown, UpdateNeeded: true, Reason: "update needed: DEV runs 0.1.0"}
++
++	h.markDown("dev", "update needed: DEV runs 0.1.0 (protocol 1)", nil)
++	if !h.m["dev"].UpdateNeeded {
++		t.Fatal("a new 'update needed' reason must keep the flag")
++	}
++	h.markDown("dev", "cannot reach the device: connection refused", nil)
++	if st := h.m["dev"]; st.UpdateNeeded || st.Reason != "cannot reach the device: connection refused" {
++		t.Fatalf("another failure must clear the flag and say why: %+v", *st)
++	}
++}
+diff --git a/gateway/version_test.go b/gateway/version_test.go
+new file mode 100644
+index 0000000..af25fe5
+--- /dev/null
++++ b/gateway/version_test.go
+@@ -0,0 +1,146 @@
++package gateway_test
++
++// Local patch (versioning): a hub learns each device's version from its
++// health answer, refuses a device whose wire protocol it cannot serve with an
++// "update needed" sentence, and takes it back as soon as it is compatible.
++
++import (
++	"net/http"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/hoophq/mcpproxy/gateway"
++)
++
++func setProtocol(t *testing.T, proto, min string) {
++	t.Helper()
++	op, om, ov := gateway.Protocol, gateway.MinProtocol, gateway.Version
++	gateway.Protocol, gateway.MinProtocol, gateway.Version = proto, min, "0.2.0"
++	t.Cleanup(func() { gateway.Protocol, gateway.MinProtocol, gateway.Version = op, om, ov })
++}
++
++func TestProtocolCompatibility(t *testing.T) {
++	setProtocol(t, "3", "2")
++	for p, want := range map[int]bool{1: false, 2: true, 3: true, 4: false} {
++		if got := gateway.ProtocolCompatible(p); got != want {
++			t.Errorf("protocol %d: compatible=%v, want %v", p, got, want)
++		}
++	}
++	if m := gateway.UpdateNeededMessage("OLD-LAPTOP", "0.1.0", 1); !strings.Contains(m, "update needed: OLD-LAPTOP runs 0.1.0 (protocol 1)") ||
++		!strings.Contains(m, "mcp-gateway update now") {
++		t.Fatalf("older device message: %q", m)
++	}
++	if m := gateway.UpdateNeededMessage("NEW", "0.9.0", 4); !strings.Contains(m, "Update the hub first") {
++		t.Fatalf("newer device message: %q", m)
++	}
++	// A device without headers is a gateway from before versioning: protocol 1.
++	v, p := gateway.PeerVersion(http.Header{})
++	if v != "" || p != gateway.LegacyProtocol {
++		t.Fatalf("legacy peer = %q %d", v, p)
++	}
++	h := http.Header{}
++	gateway.SetVersionHeaders(h)
++	if v, p := gateway.PeerVersion(h); v != "0.2.0" || p != 3 {
++		t.Fatalf("round trip = %q %d", v, p)
++	}
++	// MinProtocol above Protocol is clamped (a build can always serve itself).
++	gateway.MinProtocol = "9"
++	if !gateway.ProtocolCompatible(3) {
++		t.Fatal("a build must serve its own protocol")
++	}
++}
++
++func deviceState(hub *gateway.Gateway, name string) gateway.BackendStatus {
++	for _, st := range hub.Snapshot() {
++		if st.Name == name {
++			return st
++		}
++	}
++	return gateway.BackendStatus{}
++}
++
++// waitRefused waits until the hub has BOTH flagged the device and marked it
++// down. probe() sets UpdateNeeded before its caller runs markDown, so the flag
++// alone can be seen while the state is still "up".
++func waitRefused(t *testing.T, hub *gateway.Gateway, name string) gateway.BackendStatus {
++	t.Helper()
++	deadline := time.Now().Add(5 * time.Second)
++	for {
++		st := deviceState(hub, name)
++		if st.UpdateNeeded && st.State == gateway.StateDown {
++			return st
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("timed out after 5s waiting for %s to be refused (want update_needed=true and state down); last state: %+v", name, st)
++		}
++		time.Sleep(25 * time.Millisecond)
++	}
++}
++
++func TestHubRecordsDeviceVersionAndLegacyIsCompatible(t *testing.T) {
++	setProtocol(t, "1", "1")
++	node := newFakeNode(t)
++	hub, front, ev := newHub(t, node.srv.URL, t.TempDir())
++	c := &tclient{t: t, url: front.URL}
++	c.initialize()
++	waitFor(t, "device up", func() bool { return ev.has("main-laptop:up") })
++	waitFor(t, "legacy device probed", func() bool { return deviceState(hub, "main-laptop").Protocol == 1 })
++	if st := deviceState(hub, "main-laptop"); st.Version != "" || st.UpdateNeeded || st.State != gateway.StateUp {
++		t.Fatalf("legacy device: %+v", st)
++	}
++	node.setHealthHeaders(map[string]string{gateway.HeaderVersion: "0.1.5", gateway.HeaderProtocol: "1"})
++	waitFor(t, "version recorded", func() bool { return deviceState(hub, "main-laptop").Version == "0.1.5" })
++	if _, isErr := resultText(callTool(c, 5, "main-laptop_terminal_echo")); isErr {
++		t.Fatal("a compatible device must work")
++	}
++}
++
++func TestHubRefusesIncompatibleDeviceThenTakesItBack(t *testing.T) {
++	setProtocol(t, "2", "2")
++	node := newFakeNode(t)
++	node.setHealthHeaders(map[string]string{gateway.HeaderVersion: "0.1.0", gateway.HeaderProtocol: "1"})
++	hub, front, ev := newHub(t, node.srv.URL, t.TempDir())
++	c := &tclient{t: t, url: front.URL}
++	c.initialize()
++	st := waitRefused(t, hub, "main-laptop")
++	if st.State != gateway.StateDown || !strings.HasPrefix(st.Reason, "update needed:") || st.Version != "0.1.0" {
++		t.Fatalf("state: %+v", st)
++	}
++	txt, isErr := resultText(callTool(c, 5, "main-laptop_terminal_echo"))
++	if !isErr || !strings.Contains(txt, "update needed: MAIN-LAPTOP runs 0.1.0 (protocol 1)") || strings.Contains(txt, "offline") {
++		t.Fatalf("call to an incompatible device: %v %q", isErr, txt)
++	}
++	// The device reports its new version itself (its updater, right after updating).
++	if hub.DeviceVersionReport("main-laptop", "0.1.0", 1) {
++		t.Fatal("protocol 1 must stay refused")
++	}
++	node.setHealthHeaders(map[string]string{gateway.HeaderVersion: "0.2.0", gateway.HeaderProtocol: "2"})
++	if !hub.DeviceVersionReport("main-laptop", "0.2.0", 2) {
++		t.Fatal("protocol 2 must be accepted")
++	}
++	waitFor(t, "device back", func() bool {
++		st := deviceState(hub, "main-laptop")
++		return st.State == gateway.StateUp && !st.UpdateNeeded
++	})
++	waitFor(t, "call works again", func() bool {
++		_, isErr := resultText(callTool(c, 7, "main-laptop_terminal_echo"))
++		return !isErr
++	})
++	_ = ev
++}
++
++// An unreachable device that was refused before says "offline", not "update
++// needed": the flag must not outlive the reason.
++func TestOfflineClearsUpdateNeeded(t *testing.T) {
++	setProtocol(t, "2", "2")
++	node := newFakeNode(t)
++	node.setHealthHeaders(map[string]string{gateway.HeaderProtocol: "1"})
++	hub, _, _ := newHub(t, node.srv.URL, t.TempDir())
++	waitRefused(t, hub, "main-laptop")
++	node.setOffline(true)
++	waitFor(t, "offline wins", func() bool {
++		st := deviceState(hub, "main-laptop")
++		return !st.UpdateNeeded && st.State == gateway.StateDown
++	})
++}
 diff --git a/internal/atomicfile/atomicfile.go b/internal/atomicfile/atomicfile.go
 new file mode 100644
 index 0000000..7050b1c

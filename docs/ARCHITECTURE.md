@@ -13,12 +13,12 @@ Claude Desktop / Code ─────────────┼──► mcppro
                       approver.py (user service) polls /approvals/ and shows zenity popups
 ```
 
-- `install.sh`: builds `mcpproxyd` from upstream at `UPSTREAM_COMMIT` + `patches/mcpproxy.patch` into `~/.mcp-gateway/bin`. Installs the CLI, the approver and two systemd user units (`templates/`). Before changing anything it backs up all state, and it restores that backup if any step fails.
+- `install.sh`: builds `mcpproxyd` from upstream at `UPSTREAM_COMMIT` + `patches/mcpproxy.patch` into `~/.mcp-gateway/bin`, version-stamped from `VERSION` (a release archive ships it prebuilt). Installs the updater (`gateway/updater.py`, `gateway/platform_adapter.py`, `templates/mcp-gateway-updater.service`). Installs the CLI, the approver and two systemd user units (`templates/`). Before changing anything it backs up all state, and it restores that backup if any step fails.
 - `bin/mcp-gateway` (Python, no dependencies): owns `settings.json`. `render` turns it into `config.yaml` + `gateway.env`. Every screen (`connect`, `funnel`, `pair`, `join`, `doctor`) lives here, as does the QR encoder.
 - `gateway/approver.py`: the popups. "Approve & trust" writes the request's subject to `trusted.json`.
 - State in `~/.mcp-gateway`: `settings.json` (+`.bak`), `gateway.env` (+`.bak`, secrets, mode 600), `config.yaml` (generated), `trusted.json`, `oauth-clients.json`, `oauth-refresh.json` (hashes only), `oauth-signing-key.pem`, `backend-status.json`, `catalogs/`, `sessions/`, `pairing/`.
 
-## The patch (`patches/mcpproxy.patch`, 73 files)
+## The patch (`patches/mcpproxy.patch`, 78 files)
 
 | Area | Files | What the patch adds |
 |---|---|---|
@@ -31,6 +31,7 @@ Claude Desktop / Code ─────────────┼──► mcppro
 | Remote approver | `cmd/mcpproxyd/remotetrust.go` | `POST /approvals/{id}/trust`: an approver on another computer (a headless hub approved from the owner's PC) records "Approve & trust" for the subject of ONE pending OAuth-consent or session question, with the local approver's rules (approvals token; session questions only for `client:` subjects; never a bare CIMD id; torn trust file set aside, fail closed). |
 | Hub website | `cmd/mcpproxyd/hubweb.go`, `cmd/mcpproxyd/hubweb/*`, `cmd/mcpproxyd/qr.go`, `gateway/devweb.go`, `gateway/devprefs.go` | `/hub` on the tailnet-only port: home, add a device (one-time codes + QR), connect apps, approvals, chats, settings. Answers only requests from `tailscale serve` with a `Tailscale-User-Login`, no Funnel marker, on its own host; POSTs need the same Origin (or `Sec-Fetch-Site: same-origin`) and a login-bound form token. Owner's default computer and mode in `hub-prefs.json`. |
 | Probe | `gateway/devprobe.go` | `devices_probe`: one fixed read-only question (hostname / exists / stat / list / head) to every allowed computer, only through `read_file` / `list_files`. |
+| Versions | `gateway/version.go`, `cmd/mcpproxyd/version.go`, `gateway/health.go`, `cmd/mcpproxyd/pairing.go` | `gateway.Version` / `Protocol` / `MinProtocol` (set with `-ldflags -X`). `/healthz` carries `X-Mcpgw-Version` / `X-Mcpgw-Protocol`; the hub's device probe records them and keeps a device it cannot serve down with "update needed" (calls get that sentence; pairing answers 426). `GET /version` (loopback: version, protocol, tool calls in flight, devices' versions, pin), `POST /device/version` (hub: a device reports, gets the hub's version and pin, or 426). Website Home shows versions. |
 | Misc | `cmd/mcpproxyd/icon.go`, `mcp/mcp.go`, `cmd/mcpproxyd/main.go` | Icon. Wiring. |
 
 ### Regenerating the patch
@@ -51,6 +52,21 @@ git checkout 5566d29d02165158a57164ff8c3c23dd895355cc
 git apply --check ../patches/mcpproxy.patch && git apply ../patches/mcpproxy.patch
 go build ./cmd/mcpproxyd && go test -race ./...
 ```
+
+## Versions and updates
+
+```
+ GitHub Release vX.Y.Z (archives + SHA256SUMS)  <- source of truth, HTTPS, SHA-256
+        ^ check / download (each computer itself)
+ updater.py run (user service mcp-gateway-updater, one per computer)
+   |- platform_adapter.py   Linux: systemd, /proc/net/route, symlink swap, exec;  Windows/macOS/Android: stubs
+   |- GET 127.0.0.1:8765/version      own gateway: version, tool calls in flight (idle wait), devices (hub)
+   `- POST <hub>:8766/device/version  device -> hub: my version; answer: hub version, pin, or 426 update needed
+ ~/.mcp-gateway/current -> versions/<v>-<time>/   bin/*, *.py, VERSION are links through `current`
+```
+
+- `VERSION` is the only place the version is written; `install.sh` / `scripts/release.sh` stamp it in.
+- The rule, triggers, safety steps and trust model: [UPDATES.md](UPDATES.md).
 
 ## Roles and pairing
 

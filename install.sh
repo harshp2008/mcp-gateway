@@ -18,6 +18,12 @@ HOME_DIR="${MCPGW_HOME:-$DEFAULT_HOME}"
 UPSTREAM="${MCPGW_UPSTREAM:-https://github.com/hoophq/mcpproxy}"   # MCPGW_UPSTREAM: local clone (offline)
 UPSTREAM_COMMIT=5566d29d02165158a57164ff8c3c23dd895355cc
 DCG_VERSION=v0.17.0
+# One version for the whole system: the VERSION file (releases are tags vX.Y.Z; docs/UPDATES.md).
+VERSION=$(tr -d ' \n\r' < "$REPO_DIR/VERSION" 2>/dev/null || true)
+[ -n "$VERSION" ] || VERSION=0.0.0-dev
+GO_LDFLAGS="-X github.com/hoophq/mcpproxy/gateway.Version=$VERSION"
+# A release archive ships its gateway prebuilt (bin/mcpproxyd next to this script): nothing to build.
+if [ -z "${MCPGW_PROXYD:-}" ] && [ -x "$REPO_DIR/bin/mcpproxyd" ]; then MCPGW_PROXYD="$REPO_DIR/bin/mcpproxyd"; fi
 NAME=""; URL=""; ROLE=""; HUB=""; CODE=""; BACKENDS=1; YES=0; DESKTOP=1; FUNNEL=1; OPENTERM=1
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -187,7 +193,8 @@ build_gateway() {
   local SRC="$HOME_DIR/src"
   if [ -n "${MCPGW_PROXYD:-}" ]; then
     # Built elsewhere from the same patch, e.g. on a laptop for a small ARM hub:
-    #   GOOS=linux GOARCH=arm GOARM=7 CGO_ENABLED=0 go build -o mcpproxyd ./cmd/mcpproxyd
+    #   GOOS=linux GOARCH=arm GOARM=7 CGO_ENABLED=0 go build -ldflags "-X github.com/hoophq/mcpproxy/gateway.Version=$(cat VERSION)" -o mcpproxyd ./cmd/mcpproxyd
+    # (or a release archive: scripts/release.sh)
     install -m 755 "$MCPGW_PROXYD" "$HOME_DIR/bin/mcpproxyd.new" || return 1
     "$HOME_DIR/bin/mcpproxyd.new" -version || return 1
     mv -f "$HOME_DIR/bin/mcpproxyd.new" "$HOME_DIR/bin/mcpproxyd"
@@ -198,7 +205,7 @@ build_gateway() {
   git -C "$SRC" checkout -q -f "$UPSTREAM_COMMIT" || return 1
   git -C "$SRC" clean -fdq
   git -C "$SRC" apply --whitespace=nowarn "$REPO_DIR/patches/mcpproxy.patch" || return 1
-  ( cd "$SRC" && "$GO" build -o "$HOME_DIR/bin/mcpproxyd.new" ./cmd/mcpproxyd ) || return 1
+  ( cd "$SRC" && "$GO" build -ldflags "$GO_LDFLAGS" -o "$HOME_DIR/bin/mcpproxyd.new" ./cmd/mcpproxyd ) || return 1
   "$HOME_DIR/bin/mcpproxyd.new" -version || return 1
   mv -f "$HOME_DIR/bin/mcpproxyd.new" "$HOME_DIR/bin/mcpproxyd"
 }
@@ -227,6 +234,12 @@ install_files() {
   install -m 644 "$REPO_DIR/gateway/approver.py" "$HOME_DIR/approver.py"
   install -m 644 "$REPO_DIR/gateway/devwatch.py" "$HOME_DIR/devwatch.py"
   if [ -f "$REPO_DIR/gateway/devwatch_proxy.py" ]; then install -m 644 "$REPO_DIR/gateway/devwatch_proxy.py" "$HOME_DIR/devwatch_proxy.py"; fi
+  # Versioning: the version of every file installed here, and the updater (it keeps them on the system's release).
+  # `install` replaces a link of the updater's versions/ layout with a plain file; the updater links them again
+  # at its next update.
+  install -m 644 "$REPO_DIR/gateway/updater.py" "$HOME_DIR/updater.py"
+  install -m 644 "$REPO_DIR/gateway/platform_adapter.py" "$HOME_DIR/platform_adapter.py"
+  printf '%s\n' "$VERSION" > "$HOME_DIR/VERSION.new" && chmod 644 "$HOME_DIR/VERSION.new" && mv -f "$HOME_DIR/VERSION.new" "$HOME_DIR/VERSION"
   mkdir -p "$HOME_DIR/app/tests" "$HOME_DIR/app/extension"
   cp -r "$REPO_DIR/tests/." "$HOME_DIR/app/tests/"
   cp -r "$REPO_DIR/extension/." "$HOME_DIR/app/extension/"
@@ -235,6 +248,7 @@ install_files() {
     mkdir -p "$HOME/.config/systemd/user"
     sed "s|@HOME@|$HOME_DIR|g" "$REPO_DIR/templates/mcp-gateway.service" > "$HOME/.config/systemd/user/mcp-gateway.service"
     sed "s|@HOME@|$HOME_DIR|g" "$REPO_DIR/templates/mcp-gateway-approver.service" > "$HOME/.config/systemd/user/mcp-gateway-approver.service"
+    sed "s|@HOME@|$HOME_DIR|g" "$REPO_DIR/templates/mcp-gateway-updater.service" > "$HOME/.config/systemd/user/mcp-gateway-updater.service"
     loginctl enable-linger "$USER" 2>/dev/null || echo "could not enable linger (gateway starts only after login): loginctl enable-linger $USER"
   else
     echo "test home ($HOME_DIR): services and ~/.local/bin link left alone"
@@ -304,11 +318,16 @@ start_services() {
     systemctl --user enable mcp-gateway-approver.service 2>/dev/null || true
     systemctl --user restart mcp-gateway-approver.service 2>/dev/null || echo "(the approval popups start with your desktop session)"
   fi
+  # The updater keeps this computer on the system's release (MCPGW_NO_UPDATER=1: leave it off).
+  if [ -z "${MCPGW_NO_UPDATER:-}" ]; then
+    systemctl --user enable mcp-gateway-updater.service 2>/dev/null || true
+    systemctl --user restart mcp-gateway-updater.service 2>/dev/null || echo "(the updater service did not start; later: systemctl --user restart mcp-gateway-updater)"
+  fi
   for _ in $(seq 1 60); do curl -fsS -m 1 http://127.0.0.1:8765/healthz >/dev/null 2>&1 && return 0; sleep 0.5; done
   echo "gateway did not answer on 127.0.0.1:8765 within 30 s"; return 1
 }
 
-say "mcp-gateway installer   (log: $LOG)"
+say "mcp-gateway installer, version $VERSION   (log: $LOG)"
 # run_step runs each function in this shell, so the variables they set (GO, BACKUP, ...) persist.
 FIX="install the missing tools (e.g. sudo apt install git python3 curl tar)"; run_step "Checking required tools" check_tools
 FIX="check free disk space in $HOME_DIR"; run_step "Backing up the current install (trust, OAuth clients, keys)" backup_state
