@@ -1,7 +1,7 @@
 # Versioning and automatic updates (CC-gateway-versioning)
 
 ## Metadata
-- Date: 2026-12-04 about 23:53 IST to 2026-12-05 about 01:05 IST.
+- Date: 2026-12-04 about 23:53 IST to 2026-12-05 about 01:10 IST (with a pause at a usage limit).
 - Model / effort: Claude Opus 5.5, high.
 - Workspace: `<home>/mcp-gateway-repo`. Branch `feat/versioning`, made from `main` at `c6af4cd`; committed locally, **not pushed**.
 - Code commits: `522f990` (gateway: version and wire protocol on the wire), `bec62c4` (updater, platform adapter, release tooling), `635db98` (docs, live test, one more Go test). This record: the commit after them.
@@ -25,7 +25,7 @@
 - Go, fresh clone of upstream `5566d29` + the final patch (78 files): applies, `go vet ./...` ok, `go test ./...` 16/16 packages ok; `gateway` + `cmd/mcpproxyd`: 160 tests passed, 0 failed; `-race` on both ok.
 - Python unit: **versioning 22/22 (new)**, multidevice 27/27, proxy 11/11, remote_approver 7/7, windows 14/14, whoami_wiring 6/6.
 - Live: **versioning 54/54 (new)** (3 runs to get there, fixes in the test only, see bugs; then 54/54 twice more, as the mutation control).
-- **Not run this time** (usage limit reached): live hubweb, multidevice, pairing, cimd, install, resilience, migration. The Go and Python suites they rely on pass; run them before merging.
+- Older live suites, on a fresh build of upstream + the final patch (version 0.1.0): hubweb 62/62, multidevice 42/42, pairing 27/27, cimd 36/36, migration 16/16, resilience 28/28 (the known "call to dead backend" flake did not show this time), install 18/18.
 - Guards proven (each broken in a copy, the test failed, restored): unit: checksum compare, rollback on bad health, no downgrade, pin, hub first, https only, archive paths, compile check, honest stubs, interrupted-update resume, idle wait (11/11 caught). Go: protocol compatibility, call dispatch guard, pairing refusal, 426 answer, version headers, flag clearing in the retry loop and in markDown (7/7 caught; markDown was not caught at first, so `version_internal_test.go` was added). Live: network down->up trigger, peer trigger, retry backoff, "update needed" trigger (4/4 caught; the unchanged control passed 54/54).
 
 ## Bugs and snags
@@ -50,5 +50,5 @@
 - [ ] Later: signature/attestation check on the devices (L24); Windows/macOS/Android adapters and builds; arm64 release file.
 - [ ] Still open from before: the phone checklist; time a new Claude Desktop chat on the old laptop; delete `/tmp/w11c-sandbox.eTsyKG` and `/tmp/w11c-sandbox.rI9txV` on the box; `claude auth login` on the old laptop.
 ### Bugs
-- Open: the seven older live suites were not rerun this time; an offline device shows version "unknown" after a hub restart (3 above); L24-L28.
+- Open: an offline device shows version "unknown" after a hub restart (3 above); L24-L28.
 - Open from before: merged `terminal_*` descriptions carry the main laptop's text; L20; `TestConcurrentPumpsKeepDropOldestOrder` flake; `live_resilience.py` "call to dead backend" flake; plain `mcp-gateway desktop` still imports other local servers; the Funnel check of `/hub` was made from inside the tailnet only.
