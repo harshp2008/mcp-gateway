@@ -15512,6 +15512,24 @@ index 0000000..f6072c9
 +		t.Fatalf("got %v", tools)
 +	}
 +}
+diff --git a/gateway/s2c_drop_test.go b/gateway/s2c_drop_test.go
+index 48fca38..0483bd5 100644
+--- a/gateway/s2c_drop_test.go
++++ b/gateway/s2c_drop_test.go
+@@ -347,6 +347,13 @@ func TestConcurrentPumpsKeepDropOldestOrder(t *testing.T) {
+ 		}(name, be)
+ 	}
+ 	wg.Wait()
++	// Local patch (test only): the sends only fill the backends' buffered
++	// channels. Wait until both pumps have taken everything (5 s at most), or
++	// late messages reach the stream live, on top of the queued 64.
++	for name, be := range bes {
++		waitFor(t, name+" queue drained by its pump", func() bool { return len(be.recv) == 0 })
++	}
++	// Each pump may still be queueing the last message it took.
+ 	time.Sleep(300 * time.Millisecond)
+ 	ev, err := readSSE(front.URL, c.sid, 500*time.Millisecond)
+ 	if err != nil {
 diff --git a/gateway/trace.go b/gateway/trace.go
 new file mode 100644
 index 0000000..2e3b9f5
