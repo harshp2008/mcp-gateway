@@ -15883,10 +15883,10 @@ index 0000000..3958b28
 +}
 diff --git a/gateway/version_test.go b/gateway/version_test.go
 new file mode 100644
-index 0000000..c4a2576
+index 0000000..af25fe5
 --- /dev/null
 +++ b/gateway/version_test.go
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,146 @@
 +package gateway_test
 +
 +// Local patch (versioning): a hub learns each device's version from its
@@ -15897,6 +15897,7 @@ index 0000000..c4a2576
 +	"net/http"
 +	"strings"
 +	"testing"
++	"time"
 +
 +	"github.com/hoophq/mcpproxy/gateway"
 +)
@@ -15948,6 +15949,24 @@ index 0000000..c4a2576
 +	return gateway.BackendStatus{}
 +}
 +
++// waitRefused waits until the hub has BOTH flagged the device and marked it
++// down. probe() sets UpdateNeeded before its caller runs markDown, so the flag
++// alone can be seen while the state is still "up".
++func waitRefused(t *testing.T, hub *gateway.Gateway, name string) gateway.BackendStatus {
++	t.Helper()
++	deadline := time.Now().Add(5 * time.Second)
++	for {
++		st := deviceState(hub, name)
++		if st.UpdateNeeded && st.State == gateway.StateDown {
++			return st
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("timed out after 5s waiting for %s to be refused (want update_needed=true and state down); last state: %+v", name, st)
++		}
++		time.Sleep(25 * time.Millisecond)
++	}
++}
++
 +func TestHubRecordsDeviceVersionAndLegacyIsCompatible(t *testing.T) {
 +	setProtocol(t, "1", "1")
 +	node := newFakeNode(t)
@@ -15973,8 +15992,7 @@ index 0000000..c4a2576
 +	hub, front, ev := newHub(t, node.srv.URL, t.TempDir())
 +	c := &tclient{t: t, url: front.URL}
 +	c.initialize()
-+	waitFor(t, "device refused", func() bool { return deviceState(hub, "main-laptop").UpdateNeeded })
-+	st := deviceState(hub, "main-laptop")
++	st := waitRefused(t, hub, "main-laptop")
 +	if st.State != gateway.StateDown || !strings.HasPrefix(st.Reason, "update needed:") || st.Version != "0.1.0" {
 +		t.Fatalf("state: %+v", st)
 +	}
@@ -16008,7 +16026,7 @@ index 0000000..c4a2576
 +	node := newFakeNode(t)
 +	node.setHealthHeaders(map[string]string{gateway.HeaderProtocol: "1"})
 +	hub, _, _ := newHub(t, node.srv.URL, t.TempDir())
-+	waitFor(t, "device refused", func() bool { return deviceState(hub, "main-laptop").UpdateNeeded })
++	waitRefused(t, hub, "main-laptop")
 +	node.setOffline(true)
 +	waitFor(t, "offline wins", func() bool {
 +		st := deviceState(hub, "main-laptop")
