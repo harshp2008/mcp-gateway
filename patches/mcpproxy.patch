@@ -15855,6 +15855,32 @@ index 0000000..f7095ff
 +	}
 +	return compatible
 +}
+diff --git a/gateway/version_internal_test.go b/gateway/version_internal_test.go
+new file mode 100644
+index 0000000..3958b28
+--- /dev/null
++++ b/gateway/version_internal_test.go
+@@ -0,0 +1,20 @@
++package gateway
++
++import "testing"
++
++// Local patch (versioning): a device kept down with "update needed" that then
++// fails for another reason (unreachable, crashed session) is reported as
++// that, at once: markDown itself clears the flag, not only the retry loop.
++func TestMarkDownClearsUpdateNeededForOtherReasons(t *testing.T) {
++	h := &health{m: map[string]*BackendStatus{}, probing: map[string]bool{"dev": true}}
++	h.m["dev"] = &BackendStatus{Name: "dev", State: StateDown, UpdateNeeded: true, Reason: "update needed: DEV runs 0.1.0"}
++
++	h.markDown("dev", "update needed: DEV runs 0.1.0 (protocol 1)", nil)
++	if !h.m["dev"].UpdateNeeded {
++		t.Fatal("a new 'update needed' reason must keep the flag")
++	}
++	h.markDown("dev", "cannot reach the device: connection refused", nil)
++	if st := h.m["dev"]; st.UpdateNeeded || st.Reason != "cannot reach the device: connection refused" {
++		t.Fatalf("another failure must clear the flag and say why: %+v", *st)
++	}
++}
 diff --git a/gateway/version_test.go b/gateway/version_test.go
 new file mode 100644
 index 0000000..c4a2576

@@ -32,6 +32,37 @@ Check everything at any time: `mcp-gateway doctor`.
 3. As root, once: `tailscale funnel` / `tailscale serve` for the paths `mcp-gateway funnel` would set (or `tailscale set --operator=<user>` and let the CLI do it).
 4. Approvals from your PC: `ssh <box> mcp-gateway approver export --remote | mcp-gateway approver remote add` on the PC. Popups for the hub then appear on the PC; with the PC off, the hub refuses everything that needs a click.
 
+## Supported systems
+
+| System | Status |
+|---|---|
+| Linux (x86-64; 32-bit ARM such as the TV-box hub) | supported |
+| Windows | experimental, not run yet |
+| macOS | experimental, not run yet |
+| Android | experimental, not run yet |
+
+"Not run yet" means exactly that: no code of this project has run on those systems. (A Windows device installer,
+`install.ps1`, is written but has never run on Windows; the updater has only "not implemented" stubs for Windows,
+macOS and Android.)
+
+## Versions and automatic updates
+
+The whole system has **one version** (the `VERSION` file; releases are git tags `vX.Y.Z` with a GitHub Release
+holding one archive per platform and `SHA256SUMS`). Every computer runs an updater service that keeps it on the
+latest release, or on the version the hub **pins**: hub first, devices follow, nobody logs in anywhere.
+
+- It checks at boot, a minute later, when the network comes back, every ~6 hours, and when another computer reports a
+  different version (that only *triggers* a check: files always come from the GitHub Release, never from a peer).
+- It downloads over HTTPS, verifies SHA-256, waits until no tool call runs, switches versions atomically (the old one
+  is kept), restarts through systemd, checks health, and **rolls back by itself** if the new version is not healthy.
+- It never downgrades by itself. To go back for every computer: `mcp-gateway update pin 0.1.0` on the hub
+  (`update unpin` to follow the latest again).
+- A device whose wire protocol the hub cannot serve is refused with "update needed ..." and updates itself at once.
+- `mcp-gateway version`, `mcp-gateway update` (status), `mcp-gateway status` (a `version mismatch` line), and the
+  website's Home page (each computer's version) show where everything stands.
+
+How releases are made, what happens offline, and the trust model: [docs/UPDATES.md](docs/UPDATES.md).
+
 ## Roles, with examples
 
 | Role | What it is | Example |
@@ -93,7 +124,7 @@ When **two or more devices are paired to a hub**, multi-device mode turns on by 
 - **Names**: `mcp-gateway devices rename laptop-1 "Laptop 1"` (on the hub). `mcp-gateway devices list` shows them, the default computer, the mode and the website address.
 
 **The hub's website (phone-friendly, Tailscale only).** Open `https://<hub>.<your-tailnet>.ts.net:8766/hub/` on any device signed in to your tailnet (phone included; `mcp-gateway devices list` on the hub prints the address). Pages:
-- **Home**: every computer, online or offline, last seen, which is the default.
+- **Home**: every computer, online or offline, last seen, which is the default, and its version (computers on another version than the hub are flagged).
 - **Add device**: a one-time code (10 minutes, works once) with copy-paste commands for a fresh Linux computer and for one that already has mcp-gateway, and a QR. The hub restarts by itself after the computer joins and it shows on Home.
 - **Connect apps**: the connector URL and short steps for Claude.ai, Claude Desktop/Code and Gemini.
 - **Approvals**: big Approve / Deny buttons for new apps, tool calls and device questions. The popup on your PC keeps working; the first answer wins.
@@ -164,6 +195,7 @@ Common cases:
 | `mcp-gateway client add\|token\|remove NAME` | static tokens (Claude Code, scripts) |
 | `mcp-gateway trust list\|revoke SUBJECT\|add SUBJECT [DAYS]\|reset` | who skips the popup |
 | `mcp-gateway status\|restart\|logs\|render` | operations |
+| `mcp-gateway version` / `update [status]\|now [--force]\|pin VERSION\|unpin\|rollback\|log` | versions and automatic updates ([docs/UPDATES.md](docs/UPDATES.md)) |
 | `mcp-gateway desktop`, `extension`, `name`, `url`, `uninstall [--dry-run]` | see `mcp-gateway help` |
 
 Settings that have no command live in `~/.mcp-gateway/settings.json` (applied at the next `mcp-gateway restart`): `"oauth_client_mode": "dcr"` turns CIMD off; `"cimd_hosts": ["example.com"]` allows more identity-document hosts (default: claude.ai only); `"dcr_prune_days": 0` stops removing registered clients unused for 30 days.
@@ -212,6 +244,8 @@ Stops and removes the services, turns off only this gateway's Funnel paths, remo
 - `tests/live_hubweb.py`: a headless hub and three devices (ports 18795-18798): default computer, relaxed and strict mode, devices_probe (read-only, checked against a recording file server), the website through a stand-in for `tailscale serve` (refusals, forged posts, approvals, chats, settings, a computer joining with a website code). `--serve` keeps it running for a browser on port 18799.
 - `tests/unit_multidevice.py`, `tests/unit_proxy.py`, `tests/unit_windows.py`: activity hint scoring and its privacy schema, popup texts, CLI; the proxy against local fake HTTPS servers; the Windows installer text and generated scripts.
 - `tests/unit_remote_approver.py`: the approver's remote mode against a fake hub (trust recorded on the hub, never locally; refusal = approved once), the 32-bit ARM / prebuilt installer path, hub-only tailnet paths.
+- `tests/unit_versioning.py`: the update rule (no downgrade, pin, hub first), HTTPS-only, SHA256SUMS, archive checks, switch and automatic roll back, the per-OS adapter and its honest stubs.
+- `tests/live_versioning.py`: a real hub and two real devices with their real updaters (ports 18821-18823) against a local fake "GitHub Releases" server (port 18820), release files built by `scripts/release.sh`: boot while offline, outage and recovery, peer-triggered checks, bad checksum, roll back, pin, protocol refusal.
 - `tests/qr_selftest.py`: the built-in QR encoder (needs OpenCV).
 - `tests/oauth-test.py`: OAuth + consent against an already running *test* gateway (`MCPGW_TEST_URL`, `MCPGW_HOME`); it changes trust entries, so never point it at the live one.
 
