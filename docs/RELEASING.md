@@ -1,0 +1,282 @@
+# Releasing, rolling back, and the first manual install
+
+How the updater works: [UPDATES.md](UPDATES.md). **Only Linux has been run.** Windows, macOS and Android are
+**experimental, not run yet**: no release files are built for them and their updater only says "not implemented".
+
+## Cut a release
+
+Every installed computer updates itself within about 6 hours of a release, so run the gate first.
+
+1. On a branch: change `VERSION` (for example `0.1.1`), open a PR, run the gate on it.
+2. The gate (the release workflow runs **no Go tests**, so this is by hand):
+
+```bash
+REPO=$HOME/mcp-gateway-repo; D=$(mktemp -d /tmp/w11c-sandbox.XXXXXX); git clone -q https://github.com/hoophq/mcpproxy "$D/src" && cd "$D/src" && git checkout -q "$(sed -n 's/^UPSTREAM_COMMIT=//p' "$REPO/install.sh")" && git apply --whitespace=nowarn "$REPO/patches/mcpproxy.patch" && go build ./... && go vet ./... && for i in 1 2 3 4 5; do go test -race -count=1 ./... || { echo "GATE FAILED on run $i"; break; }; done
+```
+
+```bash
+cd ~/mcp-gateway-repo && for t in tests/unit_*.py; do python3 -I "$t" || echo "FAILED: $t"; done
+```
+
+3. Merge with a merge commit, then tag the merged `main` commit and push the tag:
+
+```bash
+cd ~/mcp-gateway-repo && git checkout main && git pull --ff-only && git tag "v$(tr -d ' \n' < VERSION)" && git push origin "v$(tr -d ' \n' < VERSION)"
+```
+
+4. `.github/workflows/release.yml` builds and **publishes the GitHub Release itself** (two archives + `SHA256SUMS`).
+   Do not also run `gh release create`. Watch it and check the files:
+
+```bash
+gh run list -R harshp2008/mcp-gateway --workflow release.yml --limit 1
+```
+
+```bash
+gh release view -R harshp2008/mcp-gateway --json tagName,isDraft,isPrerelease,assets --jq '{tagName,isDraft,isPrerelease,assets:[.assets[].name]}'
+```
+
+Do not mark it pre-release or draft: computers follow `releases/latest`.
+
+## Roll back
+
+**The whole system, to an earlier release (hub pin).** On the box (see `mg` below). The hub goes back at once, the
+laptops within about 5 minutes. Only releases that exist can be pinned, so there is nothing to pin to until there is a
+second release. 0.1.0 is the oldest.
+
+```bash
+mg /var/lib/mcpgw/.mcp-gateway/bin/mcp-gateway update pin 0.1.0
+```
+
+```bash
+mg /var/lib/mcpgw/.mcp-gateway/bin/mcp-gateway update unpin
+```
+
+**One computer, to the version it had before the last update:** `mcp-gateway update rollback`. That version is then
+skipped there; `mcp-gateway update now --force` tries it again.
+
+**Withdraw a bad release** (computers that already installed it keep it; pin them back first). Replace `X.Y.Z`:
+
+```bash
+gh release delete vX.Y.Z -R harshp2008/mcp-gateway --yes
+```
+
+```bash
+git push origin :refs/tags/vX.Y.Z && git tag -d vX.Y.Z
+```
+
+**Before 0.1.0** there is no release to pin: use the backup rollback in each install section.
+
+---
+
+# First install of 0.1.0, by hand
+
+Order: **(a) the box, (b) OLD-LAPTOP, (c) Main laptop last** (you talk to the gateway through it). Finish and verify
+one before starting the next. Never add `--yes` to `install.sh` (it closes Claude Desktop without asking).
+
+What was rehearsed in a sandbox: this install over a pre-versioning hub and device, the backup rollback, the first
+update check. What was not: anything with systemd, Tailscale or the box itself, and **the armv7 binary has never been
+executed** (step a2 does that before anything is touched).
+
+## (a) The box, rk3188-box
+
+### a1. Log in and look
+
+From the Main laptop (the name `rk3188-box` itself has no known host key, its address does):
+
+```bash
+ssh root@"$(tailscale ip -4 rk3188-box)"
+```
+
+Everything below runs on the box as root. Define this first, and again if you reconnect:
+
+```bash
+mg() { runuser -u mcpgw -- env HOME=/var/lib/mcpgw USER=mcpgw XDG_RUNTIME_DIR=/run/user/$(id -u mcpgw) "$@"; }
+```
+
+```bash
+uname -m; getent passwd mcpgw | cut -d: -f6; ls /var/lib/mcpgw/.config/systemd/user/; df -h /var/lib/mcpgw /tmp
+```
+
+Expect `armv7l`, `/var/lib/mcpgw`, `mcp-gateway.service` in the list, and a few hundred MB free. **Stop if not.**
+
+### a2. Download, verify, try the new files (nothing is changed yet)
+
+```bash
+mg mkdir -p /var/lib/mcpgw/release-0.1.0 && cd /var/lib/mcpgw/release-0.1.0
+```
+
+```bash
+mg curl -fLO https://github.com/harshp2008/mcp-gateway/releases/download/v0.1.0/mcp-gateway-0.1.0-linux-armv7.tar.gz
+```
+
+```bash
+echo "336563586b13bfa81f56aa59ccf73b59c3d05c5ef8d40407663f3449cab4156c  mcp-gateway-0.1.0-linux-armv7.tar.gz" | sha256sum -c -
+```
+
+```bash
+mg tar -xzf mcp-gateway-0.1.0-linux-armv7.tar.gz
+```
+
+```bash
+mg ./mcp-gateway-0.1.0-linux-armv7/bin/mcpproxyd -version
+```
+
+```bash
+mg python3 -I ./mcp-gateway-0.1.0-linux-armv7/gateway/updater.py selftest
+```
+
+```bash
+mg python3 -I -c 'import glob; d="mcp-gateway-0.1.0-linux-armv7/"; [compile(open(f).read(), f, "exec") for f in glob.glob(d+"gateway/*.py")+[d+"bin/mcp-gateway"]]; print("compile OK")'
+```
+
+Expect `OK`, `mcpproxyd 0.1.0 protocol 1 (serves devices 1..1)`, `selftest ok 0.1.0`, `compile OK`. **Stop if not.**
+
+### a3. Backup (current binary, CLI, settings.json, secrets, user unit files)
+
+```bash
+(umask 077; cd /var/lib/mcpgw && tar -czpf /root/mcpgw-backup-pre-0.1.0.tar.gz --exclude=.mcp-gateway/go --exclude=.mcp-gateway/src --exclude=.mcp-gateway/sessions --exclude=.mcp-gateway/logs --exclude=.mcp-gateway/backups --exclude=.mcp-gateway/debug .mcp-gateway .config/systemd/user)
+```
+
+```bash
+tar -tzf /root/mcpgw-backup-pre-0.1.0.tar.gz | grep -E '^\.mcp-gateway/(bin/mcpproxyd|bin/mcp-gateway|settings\.json|gateway\.env)$'
+```
+
+That must list **4 lines**. Then note what is served now:
+
+```bash
+tailscale serve status > /root/serve-before.txt; cat /root/serve-before.txt
+```
+
+### a4. Install
+
+```bash
+cd /var/lib/mcpgw/release-0.1.0/mcp-gateway-0.1.0-linux-armv7 && mg ./install.sh --no-backends --no-desktop --no-funnel
+```
+
+`--no-backends` is required here (there is no command guard for armv7); your backends stay as they are. The first line
+must say `Upgrading the existing install in place (role: hub)`. A "Not done yet (needs Tailscale logged in)" line near
+the end only means the installer could not re-apply `tailscale serve`; a3's list shows what is there.
+
+### a5. Is it back? (60 seconds)
+
+```bash
+for i in $(seq 60); do curl -fsS -m1 http://127.0.0.1:8765/healthz >/dev/null 2>&1 && break; sleep 1; done; curl -fsS -m3 http://127.0.0.1:8765/version; echo
+```
+
+You must see `"version":"0.1.0"`. **If you see an error or nothing, roll back now** (this whole block):
+
+```bash
+mg() { runuser -u mcpgw -- env HOME=/var/lib/mcpgw USER=mcpgw XDG_RUNTIME_DIR=/run/user/$(id -u mcpgw) "$@"; }
+mg systemctl --user disable --now mcp-gateway-updater.service
+mg systemctl --user stop mcp-gateway.service
+mg rm -f /var/lib/mcpgw/.mcp-gateway/VERSION /var/lib/mcpgw/.mcp-gateway/updater.py /var/lib/mcpgw/.mcp-gateway/platform_adapter.py /var/lib/mcpgw/.config/systemd/user/mcp-gateway-updater.service
+tar -C /var/lib/mcpgw -xzpf /root/mcpgw-backup-pre-0.1.0.tar.gz
+mg systemctl --user daemon-reload
+mg systemctl --user start mcp-gateway.service
+sleep 10; curl -fsS -m5 http://127.0.0.1:8765/healthz && echo " <- the old gateway is back"
+```
+
+If it does not come back either: `mg journalctl --user -u mcp-gateway -n 50 --no-pager`, and stop here.
+
+### a6. Verify
+
+```bash
+mg /var/lib/mcpgw/.mcp-gateway/bin/mcp-gateway status
+```
+
+Expect `version: 0.1.0   protocol 1`, `mcp-gateway: active`, `mcp-gateway-updater: active`, and
+`last update check: ...: none - up to date (0.1.0)`. `mcp-gateway-approver: inactive` is normal on the box.
+A `version mismatch` line naming the two laptops is expected until they are installed. If there is no update check
+line yet, wait a minute and run it again.
+
+```bash
+tailscale serve status | diff /root/serve-before.txt - && echo "serve unchanged"
+```
+
+Website, from a phone or laptop on the tailnet. This prints the address:
+
+```bash
+python3 -I -c 'import json; print(json.load(open("/var/lib/mcpgw/.mcp-gateway/settings.json"))["tailnet_url"] + "/hub/")'
+```
+
+Home must show the hub at 0.1.0 and both laptops online (flagged as differing for now).
+
+### a7. Remove `repo_branch` (only after a6 shows the update check succeeded)
+
+It makes the Add-a-device page clone an old branch. The gateway reads it at start, so a restart is needed (the second
+command renders and restarts).
+
+```bash
+mg cp -p /var/lib/mcpgw/.mcp-gateway/settings.json /var/lib/mcpgw/.mcp-gateway/settings.json.pre-repo-branch && mg python3 -I -c 'import json,sys; p=sys.argv[1]; s=json.load(open(p)); s.pop("repo_branch", None); open(p,"w").write(json.dumps(s, indent=2)+"\n")' /var/lib/mcpgw/.mcp-gateway/settings.json
+```
+
+```bash
+mg /var/lib/mcpgw/.mcp-gateway/bin/mcp-gateway restart
+```
+
+```bash
+grep -c repo_branch /var/lib/mcpgw/.mcp-gateway/config.yaml
+```
+
+It must print `0`.
+
+## (b) OLD-LAPTOP
+
+In a terminal **on OLD-LAPTOP**, as your normal user (no sudo).
+
+```bash
+mkdir -p ~/mcp-gateway-0.1.0 && cd ~/mcp-gateway-0.1.0 && curl -fLO https://github.com/harshp2008/mcp-gateway/releases/download/v0.1.0/mcp-gateway-0.1.0-linux-amd64.tar.gz
+```
+
+```bash
+cd ~/mcp-gateway-0.1.0 && echo "a0936f4520084c69551cead8b7ec8326285502a4a3633399adbd5ee8f8725202  mcp-gateway-0.1.0-linux-amd64.tar.gz" | sha256sum -c - && tar -xzf mcp-gateway-0.1.0-linux-amd64.tar.gz && ./mcp-gateway-0.1.0-linux-amd64/bin/mcpproxyd -version
+```
+
+Backup:
+
+```bash
+(umask 077; cd ~ && tar -czpf ~/mcpgw-backup-pre-0.1.0.tar.gz --exclude=.mcp-gateway/go --exclude=.mcp-gateway/src --exclude=.mcp-gateway/sessions --exclude=.mcp-gateway/logs --exclude=.mcp-gateway/backups --exclude=.mcp-gateway/debug .mcp-gateway .config/systemd/user); tar -tzf ~/mcpgw-backup-pre-0.1.0.tar.gz | grep -E '^\.mcp-gateway/(bin/mcpproxyd|settings\.json)$'
+```
+
+Two lines must be listed. Install:
+
+```bash
+cd ~/mcp-gateway-0.1.0/mcp-gateway-0.1.0-linux-amd64 && ./install.sh --no-backends --no-desktop --no-funnel
+```
+
+The first line must say `Upgrading the existing install in place (role: node)`; your backends stay. Check:
+
+```bash
+for i in $(seq 60); do curl -fsS -m1 http://127.0.0.1:8765/healthz >/dev/null 2>&1 && break; sleep 1; done; curl -fsS -m3 http://127.0.0.1:8765/version; echo; ~/.local/bin/mcp-gateway status
+```
+
+Expect `"version":"0.1.0"`, `mcp-gateway-updater: active`, `up to date (0.1.0)`. The box website shows OLD-LAPTOP at
+0.1.0. **If it does not come back within 60 seconds**, roll back (whole block):
+
+```bash
+systemctl --user disable --now mcp-gateway-updater.service
+systemctl --user stop mcp-gateway.service
+rm -f ~/.mcp-gateway/VERSION ~/.mcp-gateway/updater.py ~/.mcp-gateway/platform_adapter.py ~/.config/systemd/user/mcp-gateway-updater.service
+tar -C ~ -xzpf ~/mcpgw-backup-pre-0.1.0.tar.gz
+systemctl --user daemon-reload
+systemctl --user start mcp-gateway.service
+systemctl --user restart mcp-gateway-approver.service
+sleep 10; curl -fsS -m5 http://127.0.0.1:8765/healthz && echo " <- the old gateway is back"
+```
+
+## (c) Main laptop (last)
+
+Run these in a **plain terminal window**, not from a Claude chat: the restart cuts the connection for a few seconds.
+Do exactly the commands of (b), then also restart the popup service for the hub (the installer does not):
+
+```bash
+systemctl --user restart mcp-gateway-approver-rk3188-box.service && systemctl --user is-active mcp-gateway-approver-rk3188-box.service
+```
+
+If you roll back here, run that line again afterwards. Restart Claude Desktop if its tools do not come back by
+themselves. Last check: the box website says all computers run the same version.
+
+## After all three
+
+From now on a release reaches every computer by itself, hub first. To prove it once, release 0.1.1 and watch
+`mcp-gateway status` on the box and the website Home.

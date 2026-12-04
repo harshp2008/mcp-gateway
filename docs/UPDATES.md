@@ -171,6 +171,7 @@ upstream source, or `--src` with a patched checkout). It never tags, pushes or p
 A computer installed before this change has no updater. Install once by hand (`git pull && ./install.sh` in the
 clone, or `./install.sh` from an unpacked release archive, which ships the gateway prebuilt). From then on it
 updates itself. Hub first: update the hub, then the laptops.
+Copy-paste steps with backup and rollback for the first release: [RELEASING.md](RELEASING.md).
 
 ## Tests
 
