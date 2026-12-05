@@ -77,6 +77,8 @@ def strip_new_blocks(cfg):
                 skip = False
             continue
         skip = False
+        if line.startswith("  device_state_file: "):   # new in 0.1.1 (last known versions); older binaries ignore it
+            continue
         out.append(line)
     return "\n".join(out).replace("\n\n\n", "\n\n").strip()
 
@@ -113,7 +115,7 @@ try:
         check(f"{case}: gateway.env identical (secrets kept, same AI instructions)", eo == en, (eo, en))
         co = open(os.path.join(old_h, "config.yaml")).read().replace(old_h, "H")
         cn = open(os.path.join(new_h, "config.yaml")).read().replace(new_h, "H")
-        check(f"{case}: config.yaml identical apart from the new multidevice/trace blocks",
+        check(f"{case}: config.yaml identical apart from the new multidevice/trace blocks and device_state_file",
               strip_new_blocks(co) == strip_new_blocks(cn), "\n---old\n" + co + "\n---new\n" + cn)
         r = subprocess.run([BIN, "-config", os.path.join(new_h, "config.yaml"), "-env-file", os.path.join(new_h, "gateway.env"), "-check"],
                            capture_output=True, text=True)
