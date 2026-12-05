@@ -402,11 +402,15 @@ check("laptop-a keeps the previous version and uses links", os.path.islink(a.hom
       open(os.path.join(os.path.realpath(a.home + "/previous"), "VERSION")).read().strip() == "0.1.0")
 check("the hub hears laptop-a's new version", wait_for(lambda: device_versions()["laptop-a"] == ("0.2.0", False), 20), device_versions())
 h = web_home()
-check("website Home flags laptop-b (offline, still 0.1.0) as different from the hub",
-      "differs from the hub" in h and "1 computer(s) run another version" in h, h[-1500:])
+check("website Home: laptop-b (off since before the hub restarted) keeps its version, said to be the last seen one",
+      "version 0.1.0 (last seen <time" in h and ", offline)" in h and "differed from the hub when last seen" in h and
+      "1 offline computer(s) had another version when last seen" in h and "computer(s) run another version" not in h and
+      "unknown (" not in h, h[-1500:])
 st = hub.cli("status").stdout
-check("status on the hub: a version-mismatch line naming LAPTOP-B (off since the hub restarted: version not seen yet)",
-      re.search(r"version mismatch .*LAPTOP-B runs (0\.1\.0|unknown)", st), st)
+check("status on the hub: LAPTOP-B 0.1.0 (last seen <when>, offline), and the mismatch it implies is called stale",
+      re.search(r"LAPTOP-B: 0\.1\.0 \(last seen [0-9-]+ [0-9:]+, offline\)", st) and
+      re.search(r"possible version mismatch .*stale, may be out of date: LAPTOP-B last reported 0\.1\.0", st) and
+      not re.search(r"^version mismatch", st, re.M), st)
 
 # ---- laptop-b boots offline with the old version, then the network comes up
 b.set_net("down")

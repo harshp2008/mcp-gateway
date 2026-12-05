@@ -14,7 +14,8 @@ What it does when this computer is behind the target (latest release, or the hub
   download over HTTPS -> verify SHA-256 against the release's SHA256SUMS -> unpack into versions/<v>-<time>/ (no
   links, no paths outside) -> check the new files (VERSION, `mcpproxyd -version`, Python compiles, updater self-test)
   -> wait until no tool call runs (max 15 min) -> switch the `current` link atomically (the old version stays in
-  versions/ and `previous`) -> render the config with the new CLI -> restart through the service manager -> health
+  versions/ and `previous`) -> render the config with the new CLI -> restart through the service manager (also the
+  remote-approver units, mcp-gateway-approver-<hub>.service: best effort, never a reason to roll back) -> health
   check (the gateway answers /version with the new version for 5 s in a row, within 90 s) -> if not healthy: switch
   back, restore config, restart, mark the version as failed here (not retried until a newer one or --force).
   Every step goes to logs/updater.log. An interrupted update (power cut) is finished or rolled back at next start.
@@ -552,6 +553,33 @@ def restore_state(d):
             os.replace(tmp, os.path.join(HOME, f))
 
 
+def restart_extra_approvers(v):
+    """The remote-approver units (popups for other hubs) run approver.py too and would keep the old code until a
+    reboot. Best effort: whatever happens here is logged and never fails or rolls back an update. Remembers the
+    version they were handled for (`approvers_for`), so the updater's next start does not do it again."""
+    try:
+        results = plat().restart_extra_approvers()
+        for unit, outcome, detail in results:
+            log("extra-approver", unit=unit, outcome=outcome, detail=detail, version=v or "?")
+        if not results:
+            log("extra-approvers", found=0)
+        st = load_state()
+        st["approvers_for"] = v
+        save_state(st)
+    except Exception as e:  # noqa: BLE001 - see above
+        log("extra-approvers-error", error=f"{type(e).__name__}: {e}", note="the update itself is not affected")
+
+
+def settle_approvers():
+    """The updater that installs a version is the OLD one, and 0.1.0 does not know the remote-approver units. So the
+    new updater, started right after the switch, restarts them once."""
+    st = load_state()
+    own = own_version()
+    lr = st.get("last_result") or {}
+    if own and lr.get("result") == "updated" and lr.get("version") == own and st.get("approvers_for") != own:
+        restart_extra_approvers(own)
+
+
 def activate(tree, v):
     """After the switch: service files, config (new CLI), restart, health. -> (ok, why)."""
     p = plat()
@@ -571,6 +599,7 @@ def activate(tree, v):
     log("healthy", version=v)
     ok, d = p.restart_service("approver")
     log("restart", service="approver", ok=ok, detail=d)
+    restart_extra_approvers(v)
     return True, ""
 
 
@@ -588,6 +617,7 @@ def rollback(old_dir, old_v, bad_v, why):
         if ok:
             break
     p.restart_service("approver")
+    restart_extra_approvers(old_v)
     st = load_state()
     st.setdefault("bad", {})[bad_v] = f"{why} ({utcnow()})"
     st.pop("pending", None)
@@ -823,6 +853,10 @@ def run():
     p.os_arch()   # a stub platform stops here, with its plain sentence
     log("start", version=own_version() or "?", platform=p.name, pid=os.getpid())
     resume_pending()
+    try:
+        settle_approvers()
+    except Exception as e:  # noqa: BLE001 - never stops the updater
+        log("extra-approvers-error", error=f"{type(e).__name__}: {e}")
     s = settings()
     now = time.monotonic()
     startup_due, second_due = now, now + SECOND_CHECK
@@ -874,6 +908,8 @@ def run():
             info = local_info()
             own = own_version()
             for d in (info or {}).get("devices") or []:
+                if d.get("stale"):
+                    continue   # the last known version of an offline computer is not news
                 v = str(d.get("version") or "")
                 if v and v != own and now - last_peer.get(v, -1e9) >= PEER_GAP:
                     last_peer[v] = now

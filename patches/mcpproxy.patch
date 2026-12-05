@@ -1717,10 +1717,55 @@ index 165627a..4b3a2fc 100644
  	}
  }
 diff --git a/backend/remote.go b/backend/remote.go
-index 3d257cd..4c0aba9 100644
+index 3d257cd..8f5445e 100644
 --- a/backend/remote.go
 +++ b/backend/remote.go
-@@ -204,6 +204,11 @@ func (b *RemoteBackend) Send(ctx context.Context, msg []byte) error {
+@@ -42,6 +42,12 @@ const mcpSessionHeader = "Mcp-Session-Id"
+ // maxErrorBody bounds how much of an error response we quote back.
+ const maxErrorBody = 2 << 10
+ 
++// DefaultResponseHeaderTimeout is how long a request may wait for the remote's
++// response headers when the config does not say. A node answers a tool call
++// with one JSON object only when the tool is done, so this must outlast the
++// longest call. Local patch (0.1.1): it was 60s, which cut healthy calls.
++const DefaultResponseHeaderTimeout = 15*time.Minute + 30*time.Second
++
+ // RemoteBackend speaks MCP streamable-HTTP: every client message is POSTed to
+ // a single endpoint, and the remote answers with one JSON object or with an
+ // SSE stream carrying several messages. Send normalizes both shapes into the
+@@ -60,6 +66,8 @@ type RemoteBackend struct {
+ 	headers map[string]string
+ 	log     *slog.Logger
+ 
++	headerTimeout time.Duration // wait for response headers
++
+ 	recv chan []byte
+ 	done chan struct{}
+ 	// stop is closed by Close and aborts in-flight response streaming.
+@@ -88,7 +96,13 @@ func NewRemote(name string, cfg config.Backend, log *slog.Logger) *RemoteBackend
+ 	for k, v := range cfg.Headers {
+ 		headers[k] = v
+ 	}
++	headerTimeout := cfg.ResponseTimeout
++	if headerTimeout <= 0 {
++		headerTimeout = DefaultResponseHeaderTimeout
++	}
+ 	return &RemoteBackend{
++		headerTimeout: headerTimeout,
++
+ 		name:    name,
+ 		url:     cfg.URL,
+ 		headers: headers,
+@@ -123,7 +137,7 @@ func (b *RemoteBackend) Start(_ context.Context) error {
+ 				MaxIdleConnsPerHost:   4,
+ 				IdleConnTimeout:       90 * time.Second,
+ 				TLSHandshakeTimeout:   10 * time.Second,
+-				ResponseHeaderTimeout: 60 * time.Second,
++				ResponseHeaderTimeout: b.headerTimeout,
+ 				ForceAttemptHTTP2:     true,
+ 			},
+ 		}
+@@ -204,6 +218,11 @@ func (b *RemoteBackend) Send(ctx context.Context, msg []byte) error {
  		// Notifications and responses carry no payload.
  		resp.Body.Close()
  		return nil
@@ -1732,7 +1777,7 @@ index 3d257cd..4c0aba9 100644
  	case resp.StatusCode >= 300:
  		defer resp.Body.Close()
  		return fmt.Errorf("remote backend %s: http %d: %s", b.name, resp.StatusCode, readExcerpt(resp.Body))
-@@ -319,7 +324,15 @@ func (b *RemoteBackend) Close() error {
+@@ -319,7 +338,15 @@ func (b *RemoteBackend) Close() error {
  		b.mu.Lock()
  		b.closed = true
  		client := b.Client
@@ -1748,7 +1793,7 @@ index 3d257cd..4c0aba9 100644
  
  		// stop first so parked deliveries give up, then drain. Past
  		// this Wait no goroutine can still hold recv.
-@@ -334,6 +347,28 @@ func (b *RemoteBackend) Close() error {
+@@ -334,6 +361,28 @@ func (b *RemoteBackend) Close() error {
  	return nil
  }
  
@@ -2438,6 +2483,39 @@ index 0000000..1bb3527
 +		got := g.Inspect(context.Background(), s, callMsg(t, "terminal", "run_command", nil))
 +		if (got.Verdict == inspect.Allow) != c.allowed {
 +			t.Errorf("%s: verdict %v, want allowed=%v", c.subject, got.Verdict, c.allowed)
++		}
++	}
++}
+diff --git a/cmd/mcpproxyd/calltimeout_test.go b/cmd/mcpproxyd/calltimeout_test.go
+new file mode 100644
+index 0000000..b1302ec
+--- /dev/null
++++ b/cmd/mcpproxyd/calltimeout_test.go
+@@ -0,0 +1,27 @@
++package main
++
++// Local patch (0.1.1): resilience.call_timeout can never be set short enough
++// to cut a tool that is only waiting.
++
++import (
++	"io"
++	"log/slog"
++	"testing"
++	"time"
++
++	"github.com/hoophq/mcpproxy/gateway"
++)
++
++func TestEffectiveCallTimeout(t *testing.T) {
++	log := slog.New(slog.NewTextHandler(io.Discard, nil))
++	for _, tc := range []struct{ set, want time.Duration }{
++		{0, gateway.DefaultCallTimeout},
++		{time.Minute, gateway.MinCallTimeout},
++		{gateway.MinCallTimeout, gateway.MinCallTimeout},
++		{time.Hour, time.Hour},
++	} {
++		if got := effectiveCallTimeout(tc.set, log); got != tc.want {
++			t.Errorf("effectiveCallTimeout(%s) = %s, want %s", tc.set, got, tc.want)
 +		}
 +	}
 +}
@@ -3266,6 +3344,100 @@ index 0000000..adb3caa
 +		t.Fatalf("bad code: %d %v", code, m)
 +	}
 +}
+diff --git a/cmd/mcpproxyd/devstate_web_test.go b/cmd/mcpproxyd/devstate_web_test.go
+new file mode 100644
+index 0000000..e340978
+--- /dev/null
++++ b/cmd/mcpproxyd/devstate_web_test.go
+@@ -0,0 +1,88 @@
++package main
++
++// Local patch (0.1.1): the website's Home and /version show an offline
++// device's last known version as exactly that, never as "unknown", and a
++// device never heard from as unknown.
++
++import (
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"regexp"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/hoophq/mcpproxy/backend"
++	"github.com/hoophq/mcpproxy/config"
++	"github.com/hoophq/mcpproxy/gateway"
++)
++
++func TestHubWebShowsLastKnownVersionOfOfflineDevices(t *testing.T) {
++	withProtocol(t, "0.1.1", "1", "1")
++	dead := httptest.NewServer(http.NotFoundHandler())
++	url := dead.URL
++	dead.Close() // nothing listens: every device is offline
++	state := filepath.Join(t.TempDir(), "device-state.json")
++	if err := os.WriteFile(state, []byte(`{"version":1,"devices":{"laptop-a":{"version":"0.1.0","protocol":1,"last_seen":"2026-12-05T03:04:05Z"}}}`), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	factories, specs := map[string]backend.Factory{}, map[string]gateway.BackendSpec{}
++	for name, label := range map[string]string{"laptop-a": "LAPTOP A", "laptop-b": "LAPTOP B"} {
++		factories[name] = backend.NewFactory(name, config.Backend{Transport: "streamable-http", URL: url + "/mcp"}, nil)
++		specs[name] = gateway.BackendSpec{Kind: config.BackendKindDevice, Label: label, HealthURL: url + "/healthz"}
++	}
++	gw, err := gateway.New(gateway.Options{Backends: factories, Specs: specs, Logger: quietLogger(),
++		DeviceStateFile: state, DeviceProbeInterval: 20 * time.Millisecond, RetryMin: 20 * time.Millisecond, RetryMax: 40 * time.Millisecond,
++		ProbeOnStart: true, MultiDevice: &gateway.MultiDeviceOptions{}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(gw.Close)
++	waitUntil(t, func() bool {
++		down := 0
++		for _, st := range gw.Snapshot() {
++			if st.State == gateway.StateDown {
++				down++
++			}
++		}
++		return down == 2
++	})
++	wt := newWebT(t)
++	wt.w.gw = gw
++	rec := wt.req(http.MethodGet, "/hub/", nil, nil)
++	body := regexp.MustCompile(`\s+`).ReplaceAllString(rec.Body.String(), " ")
++	for _, want := range []string{
++		`version 0.1.0 (last seen <time datetime="`, `, offline)`, "differed from the hub when last seen",
++		"version unknown (not seen yet)",
++		"1 offline computer(s) had another version when last seen (that may be out of date).",
++		"The version of 1 computer(s) is not known yet.",
++	} {
++		if !strings.Contains(body, want) {
++			t.Errorf("home lacks %q", want)
++		}
++	}
++	for _, never := range []string{"computer(s) run another version", "All computers run the same version", "from before versioning", ">differs from the hub<"} {
++		if strings.Contains(body, never) {
++			t.Errorf("home must not say %q from stale data", never)
++		}
++	}
++	if t.Failed() {
++		t.Log(body)
++	}
++
++	v := httptest.NewRecorder()
++	handleVersion(&config.Config{Role: "hub"}, gw)(v, httptest.NewRequest(http.MethodGet, "/version", nil))
++	var got struct{ Devices []deviceVersionView }
++	if err := json.Unmarshal(v.Body.Bytes(), &got); err != nil || len(got.Devices) != 2 {
++		t.Fatalf("/version: %v %s", err, v.Body)
++	}
++	if a := got.Devices[0]; a.Version != "0.1.0" || !a.Stale || a.LastSeen != "2026-12-05T03:04:05Z" || a.State != "down" {
++		t.Fatalf("laptop-a: %+v", a)
++	}
++	if b := got.Devices[1]; b.Version != "" || b.Protocol != 0 || b.Stale || b.LastSeen != "" {
++		t.Fatalf("laptop-b: %+v", b)
++	}
++}
 diff --git a/cmd/mcpproxyd/health.go b/cmd/mcpproxyd/health.go
 new file mode 100644
 index 0000000..350b333
@@ -3618,10 +3790,10 @@ index 0000000..1e0b686
 +}
 diff --git a/cmd/mcpproxyd/hubweb.go b/cmd/mcpproxyd/hubweb.go
 new file mode 100644
-index 0000000..198a708
+index 0000000..fa3151e
 --- /dev/null
 +++ b/cmd/mcpproxyd/hubweb.go
-@@ -0,0 +1,577 @@
+@@ -0,0 +1,594 @@
 +package main
 +
 +// Local patch (2026-12-03, CC-hub-website-and-seamless-devices): the hub's own
@@ -4008,18 +4180,35 @@ index 0000000..198a708
 +		for _, st := range w.gw.Snapshot() {
 +			if st.Kind == "device" {
 +				devs = append(devs, gateway.DeviceView{ID: st.Name, Label: st.Label, Online: st.State != gateway.StateDown,
-+					State: string(st.State), LastSeen: st.LastSeen, Version: st.Version, UpdateNeeded: st.UpdateNeeded})
++					State: string(st.State), LastSeen: st.LastSeen, Version: st.Version, UpdateNeeded: st.UpdateNeeded,
++					Protocol: st.Protocol, Stale: st.Stale})
 +			}
 +		}
 +	}
-+	mismatch := 0
++	// Only what a computer says NOW is a mismatch; what an offline one said
++	// before is reported separately, as possibly out of date.
++	mismatch, staleMismatch, staleSame, unseen := 0, 0, 0, 0
 +	for _, d := range devs {
-+		if d.UpdateNeeded || d.Version != gateway.Version {
++		switch {
++		case d.Hub:
++			if d.Version != gateway.Version {
++				mismatch++
++			}
++		case d.UpdateNeeded:
++			mismatch++
++		case d.Protocol == 0 && d.Version == "":
++			unseen++
++		case d.Stale && d.Version != gateway.Version:
++			staleMismatch++
++		case d.Stale:
++			staleSame++
++		case d.Version != gateway.Version:
 +			mismatch++
 +		}
 +	}
 +	w.render(rw, r, 200, "home", login, map[string]any{"Devices": devs, "Prefs": prefs, "MultiDevice": w.gw.MultiDeviceOn(),
-+		"HubVersion": gateway.Version, "Protocol": gateway.ProtocolNum(), "Pin": updatePin(), "Mismatch": mismatch})
++		"HubVersion": gateway.Version, "Protocol": gateway.ProtocolNum(), "Pin": updatePin(), "Mismatch": mismatch,
++		"StaleMismatch": staleMismatch, "StaleSame": staleSame, "Unseen": unseen})
 +}
 +
 +// ---- add a device ------------------------------------------------------------------
@@ -4378,7 +4567,7 @@ index 0000000..2a5b548
 +{{define "content"}}<p class="card alert">{{.D.Msg}}</p><p><a href="/hub/">Home</a></p>{{end}}
 diff --git a/cmd/mcpproxyd/hubweb/home.html b/cmd/mcpproxyd/hubweb/home.html
 new file mode 100644
-index 0000000..ad11243
+index 0000000..44d3d88
 --- /dev/null
 +++ b/cmd/mcpproxyd/hubweb/home.html
 @@ -0,0 +1,22 @@
@@ -4393,12 +4582,12 @@ index 0000000..ad11243
 +  <span class="dot {{if .Online}}on{{else}}off{{end}}" aria-hidden="true"></span>
 +  <div class="grow"><b>{{.Label}}</b>{{if .Default}} <span class="tag">default</span>{{end}}{{if .Hub}} <span class="tag">this hub</span>{{end}}
 +  <div class="muted">{{if .Online}}online{{else}}OFFLINE{{end}} · last seen {{if .LastSeen.IsZero}}not yet{{else}}<time datetime="{{clock .LastSeen}}">{{utc .LastSeen}}</time> ({{ago .LastSeen}}){{end}}</div>
-+  <div class="muted ver">version {{if .Version}}{{.Version}}{{else}}unknown (from before versioning){{end}}{{if .UpdateNeeded}} <span class="tag warn">update needed</span>{{else if ne .Version $.D.HubVersion}} <span class="tag warn">differs from the hub</span>{{end}}</div></div>
++  <div class="muted ver">version {{if .Version}}{{.Version}}{{else if .Protocol}}unknown (from before versioning){{else}}unknown (not seen yet){{end}}{{if and .Stale (not .LastSeen.IsZero)}} (last seen <time datetime="{{clock .LastSeen}}">{{utc .LastSeen}}</time>, {{if .Online}}not checked yet{{else}}offline{{end}}){{end}}{{if .UpdateNeeded}} <span class="tag warn">update needed</span>{{else if or .Version .Protocol}}{{if ne .Version $.D.HubVersion}} <span class="tag warn">{{if .Stale}}differed from the hub when last seen{{else}}differs from the hub{{end}}</span>{{end}}{{end}}</div></div>
 +</li>
 +{{end}}
 +</ul>
 +<p class="muted">This hub runs version <b>{{.D.HubVersion}}</b> (protocol {{.D.Protocol}}).{{if .D.Pin}} Pinned to <b>{{.D.Pin}}</b>: every computer goes to that version.{{end}}
-+{{if .D.Mismatch}}<b class="warnt">{{.D.Mismatch}} computer(s) run another version.</b> They update by themselves at their next check (hub first, then the others).{{else}}All computers run the same version.{{end}}</p>
++{{if .D.Mismatch}}<b class="warnt">{{.D.Mismatch}} computer(s) run another version.</b> They update by themselves at their next check (hub first, then the others).{{end}}{{if .D.StaleMismatch}} {{.D.StaleMismatch}} offline computer(s) had another version when last seen (that may be out of date).{{end}}{{if .D.Unseen}} The version of {{.D.Unseen}} computer(s) is not known yet.{{end}}{{if not (or .D.Mismatch .D.StaleMismatch .D.Unseen)}}All computers run the same version{{if .D.StaleSame}} (offline ones: when last seen){{end}}.{{end}}</p>
 +{{if .D.MultiDevice}}
 +<p class="muted">Default computer for chats that do not say where they are (phone, web): <b>{{if .D.Prefs.DefaultDevice}}{{range .D.Devices}}{{if .Default}}{{.Label}}{{end}}{{end}}{{else}}none{{end}}</b>.
 +Mode: <b>{{.D.Prefs.Mode}}</b>. <a href="/hub/settings">Change</a></p>
@@ -4988,7 +5177,7 @@ index 0000000..5e828b8
 +	mux.HandleFunc("/favicon.ico", h)
 +}
 diff --git a/cmd/mcpproxyd/main.go b/cmd/mcpproxyd/main.go
-index 75f897e..61af813 100644
+index 75f897e..81d0d43 100644
 --- a/cmd/mcpproxyd/main.go
 +++ b/cmd/mcpproxyd/main.go
 @@ -9,6 +9,7 @@ package main
@@ -5088,7 +5277,19 @@ index 75f897e..61af813 100644
  	}
  	var sink audit.Sink = sinks
  
-@@ -132,8 +173,14 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -121,8 +162,11 @@ func run(cfgPath string, log *slog.Logger) error {
+ 	if err != nil {
+ 		return fmt.Errorf("outbound auth: %w", err)
+ 	}
++	callTimeout := effectiveCallTimeout(cfg.Resilience.CallTimeout, log)
+ 	factories := map[string]backend.Factory{}
+ 	for name, bcfg := range cfg.Backends {
++		// A little longer than the call timeout, so that one ends the call.
++		bcfg.ResponseTimeout = callTimeout + 30*time.Second
+ 		ts, err := outbound.Resolve(ctx, name, bcfg, tokenDeps)
+ 		if err != nil {
+ 			return fmt.Errorf("backend %s auth: %w", name, err)
+@@ -132,8 +176,14 @@ func run(cfgPath string, log *slog.Logger) error {
  
  	// ---- approvals -------------------------------------------------------
  	heldStore := approval.New(cfg.Approvals.Timeout, sink)
@@ -5103,7 +5304,7 @@ index 75f897e..61af813 100644
  	hooks := inspect.Hooks{} // standalone: guardrails/redaction via future plugins
  	pipeline := checks.Assemble(cfg.Policy, hooks, sink, true)
  	if cfg.Optimizer != nil && cfg.Optimizer.TopK > 0 {
-@@ -141,26 +188,107 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -141,26 +191,113 @@ func run(cfgPath string, log *slog.Logger) error {
  	}
  
  	// ---- gateway ----------------------------------------------------------
@@ -5135,7 +5336,13 @@ index 75f897e..61af813 100644
 +		BackendTimeout:      cfg.Resilience.BackendTimeout,
 +		RetryMax:            cfg.Resilience.RetryMax,
 +		DeviceProbeInterval: cfg.Resilience.DeviceProbeInterval,
++		DeviceProbeTimeout:  cfg.Resilience.DeviceProbeTimeout,
++		DeviceDownAfter:     cfg.Resilience.DeviceDownAfter,
++		DeviceRetryFor:      cfg.Resilience.DeviceRetryFor,
++		DeviceLostAfter:     cfg.Resilience.DeviceLostAfter,
++		RequestTimeout:      callTimeout,
 +		CatalogDir:          cfg.Resilience.CatalogDir,
++		DeviceStateFile:     cfg.Resilience.DeviceStateFile,
 +		OnHealthChange:      notifier.hook,
 +		ProbeOnStart:        boolOr(cfg.Resilience.ProbeOnStart, true),
 +		AllowNoBackends:     cfg.Pairing != nil,
@@ -5214,7 +5421,7 @@ index 75f897e..61af813 100644
  		w.WriteHeader(http.StatusOK)
  		_, _ = w.Write([]byte("ok"))
  	})
-@@ -173,6 +301,24 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -173,6 +310,24 @@ func run(cfgPath string, log *slog.Logger) error {
  		mux.Handle("/token", authSrv.Routes())
  		mux.Handle("/register", authSrv.Routes())
  		mux.Handle("/callback", authSrv.Routes())
@@ -5239,7 +5446,7 @@ index 75f897e..61af813 100644
  	} else if cfg.Inbound.Mode == "oidc" {
  		// Serve RFC 9728 protected-resource metadata pointing at the
  		// external issuer, so MCP clients can discover where to
-@@ -188,7 +334,7 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -188,7 +343,7 @@ func run(cfgPath string, log *slog.Logger) error {
  	}
  	errCh := make(chan error, 1)
  	go func() { errCh <- srv.ListenAndServe() }()
@@ -5248,7 +5455,24 @@ index 75f897e..61af813 100644
  
  	select {
  	case <-ctx.Done():
-@@ -209,11 +355,25 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -205,15 +360,42 @@ func run(cfgPath string, log *slog.Logger) error {
+ 	}
+ }
+ 
++// effectiveCallTimeout is resilience.call_timeout with its default and floor:
++// the hub must never cut a call that is only waiting as long as a tool may.
++func effectiveCallTimeout(d time.Duration, log *slog.Logger) time.Duration {
++	switch {
++	case d <= 0:
++		return gateway.DefaultCallTimeout
++	case d < gateway.MinCallTimeout:
++		log.Warn("resilience.call_timeout is too short; using the minimum", "set", d, "using", gateway.MinCallTimeout)
++		return gateway.MinCallTimeout
++	}
++	return d
++}
++
+ // buildResolver wires inbound auth. An embedded auth server validates its
  // own tokens; otherwise the configured inbound mode decides.
  func buildResolver(cfg *config.Config, authSrv *authserver.Server) (gateway.IdentityResolver, error) {
  	if authSrv != nil {
@@ -5274,7 +5498,7 @@ index 75f897e..61af813 100644
  			return authSrv.ValidateToken(r.Context(), tok)
  		}, nil
  	}
-@@ -252,7 +412,22 @@ func buildOutboundDeps(cfg *config.Config, authSrv *authserver.Server, log *slog
+@@ -252,7 +434,22 @@ func buildOutboundDeps(cfg *config.Config, authSrv *authserver.Server, log *slog
  	}
  	store, err := outbound.NewFileStore(stateDir+"/tokens.enc", stateDir+"/tokens.key")
  	if err != nil {
@@ -5298,7 +5522,7 @@ index 75f897e..61af813 100644
  	}
  	deps := outbound.Deps{
  		Store:      store,
-@@ -300,3 +475,11 @@ func (s *logSink) Emit(_ context.Context, ev audit.Event) {
+@@ -300,3 +497,11 @@ func (s *logSink) Emit(_ context.Context, ev audit.Event) {
  	}
  	s.log.Info(string(ev.Type), attrs...)
  }
@@ -6682,10 +6906,10 @@ index 0000000..9e3056e
 +}
 diff --git a/cmd/mcpproxyd/version.go b/cmd/mcpproxyd/version.go
 new file mode 100644
-index 0000000..42bee1c
+index 0000000..bf4b103
 --- /dev/null
 +++ b/cmd/mcpproxyd/version.go
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,133 @@
 +package main
 +
 +// Local patch (2026-12-04): versions on the wire.
@@ -6716,6 +6940,7 @@ index 0000000..42bee1c
 +	"os"
 +	"regexp"
 +	"strings"
++	"time"
 +
 +	"github.com/hoophq/mcpproxy/config"
 +	"github.com/hoophq/mcpproxy/gateway"
@@ -6731,6 +6956,9 @@ index 0000000..42bee1c
 +	Version      string `json:"version,omitempty"`
 +	Protocol     int    `json:"protocol,omitempty"`
 +	UpdateNeeded bool   `json:"update_needed,omitempty"`
++	// Stale: version/protocol are the last known ones, as of LastSeen.
++	Stale    bool   `json:"stale,omitempty"`
++	LastSeen string `json:"last_seen,omitempty"`
 +}
 +
 +// updatePin is the version the owner pinned on this hub ("" = latest).
@@ -6749,8 +6977,12 @@ index 0000000..42bee1c
 +			if st.Kind != "device" {
 +				continue
 +			}
++			seen := ""
++			if !st.LastSeen.IsZero() {
++				seen = st.LastSeen.UTC().Format(time.RFC3339)
++			}
 +			devs = append(devs, deviceVersionView{Name: st.Name, Label: st.Label, State: st.State,
-+				Version: st.Version, Protocol: st.Protocol, UpdateNeeded: st.UpdateNeeded})
++				Version: st.Version, Protocol: st.Protocol, UpdateNeeded: st.UpdateNeeded, Stale: st.Stale, LastSeen: seen})
 +		}
 +		gateway.SetVersionHeaders(w.Header())
 +		w.Header().Set("Content-Type", "application/json")
@@ -6998,7 +7230,7 @@ index 0000000..de0133a
 +	}
 +}
 diff --git a/config/config.go b/config/config.go
-index 421ef69..834f921 100644
+index 421ef69..36f5355 100644
 --- a/config/config.go
 +++ b/config/config.go
 @@ -15,6 +15,10 @@ import (
@@ -7012,7 +7244,7 @@ index 421ef69..834f921 100644
  	// Inbound selects how callers authenticate to the gateway.
  	Inbound Inbound `yaml:"inbound"`
  
-@@ -39,6 +43,154 @@ type Config struct {
+@@ -39,6 +43,171 @@ type Config struct {
  
  	// Optimizer enables semantic tool filtering.
  	Optimizer *Optimizer `yaml:"optimizer,omitempty"`
@@ -7129,12 +7361,29 @@ index 421ef69..834f921 100644
 +	// RetryMax caps the exponential retry backoff of a down backend.
 +	// Default 5m.
 +	RetryMax time.Duration `yaml:"retry_max,omitempty"`
-+	// DeviceProbeInterval is how often a device (hub mode) is probed while
-+	// it is up. Default 30s.
++	// DeviceProbeInterval is the heartbeat period of a device (hub mode), up
++	// or down. Default 5s.
 +	DeviceProbeInterval time.Duration `yaml:"device_probe_interval,omitempty"`
++	// DeviceProbeTimeout bounds one heartbeat. Default 4s.
++	DeviceProbeTimeout time.Duration `yaml:"device_probe_timeout,omitempty"`
++	// DeviceDownAfter: heartbeats failed in a row before a device is marked
++	// down. Default 3. One good probe marks it up again.
++	DeviceDownAfter int `yaml:"device_down_after,omitempty"`
++	// DeviceRetryFor: how long a call keeps trying to reach a device before it
++	// fails as unreachable. Default 15s.
++	DeviceRetryFor time.Duration `yaml:"device_retry_for,omitempty"`
++	// DeviceLostAfter: how long a device has to stay down before calls running
++	// on it are given up. Default 1m.
++	DeviceLostAfter time.Duration `yaml:"device_lost_after,omitempty"`
++	// CallTimeout bounds one request to a backend, approval wait included.
++	// Default 15m; anything under 6m is raised to 6m (tools wait up to 300 s).
++	CallTimeout time.Duration `yaml:"call_timeout,omitempty"`
 +	// StatusFile receives a JSON snapshot of backend health on every
 +	// change (written atomically). Empty = off.
 +	StatusFile string `yaml:"status_file,omitempty"`
++	// DeviceStateFile persists each device's last known version, protocol
++	// and "last seen" (hub). Empty = memory only.
++	DeviceStateFile string `yaml:"device_state_file,omitempty"`
 +	// CatalogDir persists the last known tool list of each device so its
 +	// tools stay listed while it is offline. Empty = memory only.
 +	CatalogDir string `yaml:"catalog_dir,omitempty"`
@@ -7167,7 +7416,7 @@ index 421ef69..834f921 100644
  }
  
  // Inbound authentication modes.
-@@ -49,6 +201,11 @@ type Inbound struct {
+@@ -49,6 +218,11 @@ type Inbound struct {
  	// Static bearer token (mode=static). Env expansion applies.
  	Token string `yaml:"token,omitempty"`
  
@@ -7179,7 +7428,17 @@ index 421ef69..834f921 100644
  	// OIDC settings (mode=oidc).
  	Issuer   string   `yaml:"issuer,omitempty"`
  	Audience string   `yaml:"audience,omitempty"`
-@@ -84,6 +241,23 @@ type Backend struct {
+@@ -73,6 +247,9 @@ type Backend struct {
+ 	// streamable-http: remote endpoint.
+ 	URL     string            `yaml:"url,omitempty"`
+ 	Headers map[string]string `yaml:"headers,omitempty"`
++	// ResponseTimeout (local patch) is how long the remote may take to start
++	// answering. Set by the daemon from resilience.call_timeout.
++	ResponseTimeout time.Duration `yaml:"-"`
+ 
+ 	// Auth selects the outbound token source for remote backends:
+ 	// "none" | "static" (Headers carry it) | "passthrough" | "oauth".
+@@ -84,6 +261,23 @@ type Backend struct {
  
  	// Policy overrides global policy for this backend.
  	Policy *Policy `yaml:"policy,omitempty"`
@@ -7203,7 +7462,7 @@ index 421ef69..834f921 100644
  }
  
  // OAuthClient is manual outbound OAuth configuration.
-@@ -107,6 +281,27 @@ type Policy struct {
+@@ -107,6 +301,27 @@ type Policy struct {
  	// ApprovalTools require human approval before execution (globs).
  	ApprovalTools []string `yaml:"approval_tools,omitempty"`
  
@@ -7231,7 +7490,7 @@ index 421ef69..834f921 100644
  	// BlockSampling / BlockElicitation gate server-initiated requests.
  	// Default true (deny). nil means unset and resolves to true.
  	BlockSampling    *bool `yaml:"block_sampling,omitempty"`
-@@ -156,6 +351,24 @@ type AuthServer struct {
+@@ -156,6 +371,24 @@ type AuthServer struct {
  	SigningKeyFile string `yaml:"signing_key_file,omitempty"`
  	// AccessTokenTTL default 1h.
  	AccessTokenTTL time.Duration `yaml:"access_token_ttl,omitempty"`
@@ -7256,7 +7515,7 @@ index 421ef69..834f921 100644
  }
  
  // Optimizer configures semantic tool filtering.
-@@ -168,6 +381,13 @@ type Optimizer struct {
+@@ -168,6 +401,13 @@ type Optimizer struct {
  	Purpose string `yaml:"purpose,omitempty"`
  }
  
@@ -7270,7 +7529,7 @@ index 421ef69..834f921 100644
  // Load reads and validates a YAML config, expanding ${ENV} references in
  // string values.
  func Load(path string) (*Config, error) {
-@@ -191,7 +411,8 @@ func (c *Config) Validate() error {
+@@ -191,7 +431,8 @@ func (c *Config) Validate() error {
  	if c.Listen == "" {
  		c.Listen = "127.0.0.1:8000"
  	}
@@ -7280,7 +7539,7 @@ index 421ef69..834f921 100644
  		return fmt.Errorf("at least one backend is required")
  	}
  	for name, b := range c.Backends {
-@@ -207,6 +428,17 @@ func (c *Config) Validate() error {
+@@ -207,6 +448,17 @@ func (c *Config) Validate() error {
  		default:
  			return fmt.Errorf("backend %q: unknown transport %q", name, b.Transport)
  		}
@@ -7298,7 +7557,7 @@ index 421ef69..834f921 100644
  	}
  	switch c.Inbound.Mode {
  	case "", "anonymous", "local", "static", "oidc", "github", "awssts":
-@@ -216,7 +448,7 @@ func (c *Config) Validate() error {
+@@ -216,7 +468,7 @@ func (c *Config) Validate() error {
  	if c.Inbound.Mode == "oidc" && c.Inbound.Issuer == "" {
  		return fmt.Errorf("inbound oidc requires issuer")
  	}
@@ -7308,7 +7567,7 @@ index 421ef69..834f921 100644
  	}
  	if c.Approvals.Timeout == 0 {
 diff --git a/gateway/conn.go b/gateway/conn.go
-index 3287427..8866914 100644
+index 3287427..6796318 100644
 --- a/gateway/conn.go
 +++ b/gateway/conn.go
 @@ -3,7 +3,9 @@ package gateway
@@ -7321,7 +7580,7 @@ index 3287427..8866914 100644
  	"sort"
  	"strings"
  	"sync"
-@@ -12,22 +14,53 @@ import (
+@@ -12,22 +14,55 @@ import (
  
  	"github.com/hoophq/mcpproxy/audit"
  	"github.com/hoophq/mcpproxy/backend"
@@ -7351,6 +7610,8 @@ index 3287427..8866914 100644
 +	since   time.Time
 +	respawn bool // a restart is in progress
 +
++	startMu sync.Mutex // one (re)start at a time, see openSlot
++
  	waiters map[string]chan []byte // id key → response delivery
  	replies chan struct{}          // drop replies in flight, see dropS2C
  }
@@ -7377,7 +7638,7 @@ index 3287427..8866914 100644
  func (bc *backendConn) addWaiter(key string) chan []byte {
  	ch := make(chan []byte, 1)
  	bc.mu.Lock()
-@@ -74,6 +107,18 @@ type conn struct {
+@@ -74,6 +109,18 @@ type conn struct {
  	// killReason is the first kill's reason, set before it tears the
  	// session down, so any teardown that wins the race ends it as killed.
  	killReason atomic.Pointer[string]
@@ -7396,7 +7657,7 @@ index 3287427..8866914 100644
  }
  
  func (c *conn) touch() {
-@@ -114,7 +159,13 @@ func (c *conn) shutdown() {
+@@ -114,7 +161,13 @@ func (c *conn) shutdown() {
  	c.shutOnce.Do(func() {
  		close(c.done)
  		for _, bc := range c.backends {
@@ -7411,7 +7672,7 @@ index 3287427..8866914 100644
  		}
  		ev := audit.Event{
  			Time: time.Now(), Type: audit.EventSessionEnd,
-@@ -136,30 +187,171 @@ func (c *conn) kill(reason string) {
+@@ -136,30 +189,187 @@ func (c *conn) kill(reason string) {
  	c.shutdown()
  }
  
@@ -7453,7 +7714,8 @@ index 3287427..8866914 100644
  
 -func (c *conn) dispatchFromBackend(bc *backendConn, raw []byte) {
 +// slotDown marks a session's backend slot down (if gen is still current),
-+// closes that generation and reports to the health registry.
++// closes that generation and reports to the health registry. A device's
++// registry state is left alone: only its heartbeats decide that.
 +func (c *conn) slotDown(bc *backendConn, gen uint64, reason string, tail []string) {
 +	bc.mu.Lock()
 +	if gen != 0 && gen != bc.gen {
@@ -7479,7 +7741,9 @@ index 3287427..8866914 100644
 +	if !wasDown {
 +		c.g.log.Info("backend unavailable in session", "sid", c.state.ID(), "backend", bc.name, "reason", reason)
 +	}
-+	c.g.health.markDown(bc.name, reason, tail)
++	if bc.kind != config.BackendKindDevice {
++		c.g.health.markDown(bc.name, reason, tail)
++	}
 +}
 +
 +// startSlot spawns (or restarts) one backend and runs initialize on it,
@@ -7497,12 +7761,22 @@ index 3287427..8866914 100644
 +	if old != nil {
 +		go old.Close()
 +	}
++	var cause error // what was behind reason, when it was an error
 +	fail := func(reason string, tail []string) (*jsonrpc.Message, error) {
 +		c.slotDown(bc, gen, reason, tail)
++		if cause != nil {
++			return nil, &startError{reason: reason, cause: cause}
++		}
 +		return nil, errors.New(reason)
 +	}
 +	if err := g.precheck(bc.name); err != nil {
 +		return fail(err.Error(), nil)
++	}
++	// Local patch (0.1.1): nothing is sent to a device whose protocol is not
++	// known yet.
++	if reason, err := g.ensureProtocol(bc.name); err != nil {
++		cause = err
++		return fail(reason, nil)
 +	}
 +	// Backends live as long as the session, not the request: ctx is a POST's
 +	// request context and cancels the moment the response is written.
@@ -7533,6 +7807,7 @@ index 3287427..8866914 100644
 +		if errors.Is(err, context.DeadlineExceeded) {
 +			reason = fmt.Sprintf("did not answer initialize within %s (hung?)", g.opts.BackendTimeout)
 +		}
++		cause = err
 +		return fail("initialize failed: "+reason, tailOf(b))
 +	}
 +	if resp.Error != nil {
@@ -7543,9 +7818,21 @@ index 3287427..8866914 100644
 +	bc.reason = ""
 +	bc.since = time.Now()
 +	bc.mu.Unlock()
-+	g.health.markUp(bc.name)
++	if bc.kind != config.BackendKindDevice {
++		g.health.markUp(bc.name)
++	}
 +	return resp, nil
 +}
++
++// startError keeps the error behind a failed start, so a caller can tell an
++// unreachable device from one that answered badly.
++type startError struct {
++	reason string
++	cause  error
++}
++
++func (e *startError) Error() string { return e.reason }
++func (e *startError) Unwrap() error { return e.cause }
 +
 +// respawn brings a down backend back mid-session after the registry saw it
 +// recover, then tells the client its tool list changed.
@@ -7563,18 +7850,8 @@ index 3287427..8866914 100644
 +		return
 +	default:
 +	}
-+	init := &jsonrpc.Message{JSONRPC: "2.0", ID: strID(fmt.Sprintf("gw-reinit-%d", c.reinitSeq.Add(1))),
-+		Method: mcp.MethodInitialize, Params: c.initParams}
-+	if _, err := c.startSlot(c.callerContext(), bc, init); err != nil {
++	if started, err := c.openSlot(c.callerContext(), bc, nil); err != nil || !started {
 +		return
-+	}
-+	if c.initialized.Load() {
-+		if b := bc.current(); b != nil {
-+			n := jsonrpc.Message{JSONRPC: "2.0", Method: mcp.MethodInitialized}
-+			if raw, err := n.Marshal(); err == nil {
-+				_ = b.Send(c.callerContext(), raw)
-+			}
-+		}
 +	}
 +	c.g.log.Info("backend restarted in session", "sid", c.state.ID(), "backend", bc.name)
 +	c.notifyListChanged(bc)
@@ -7592,7 +7869,7 @@ index 3287427..8866914 100644
  	env, err := jsonrpc.Parse(raw)
  	if err != nil {
  		c.g.log.Warn("unparseable message from backend", "backend", bc.name, "err", err)
-@@ -178,7 +370,7 @@ func (c *conn) dispatchFromBackend(bc *backendConn, raw []byte) {
+@@ -178,7 +388,7 @@ func (c *conn) dispatchFromBackend(bc *backendConn, raw []byte) {
  		return
  	}
  	// Server-initiated request or notification → S2C pipeline → SSE.
@@ -7601,7 +7878,7 @@ index 3287427..8866914 100644
  	if !ok {
  		return // denied; error already sent back to backend if request
  	}
-@@ -256,7 +448,9 @@ func (c *conn) dropS2C(m s2cMsg) {
+@@ -256,7 +466,9 @@ func (c *conn) dropS2C(m s2cMsg) {
  					defer func() { <-m.bc.replies }()
  					ctx, cancel := context.WithTimeout(ctx, dropReplyTimeout)
  					defer cancel()
@@ -7612,7 +7889,7 @@ index 3287427..8866914 100644
  				}()
  			default:
  				c.g.log.Debug("drop reply skipped, limit reached", "sid", c.state.ID(), "backend", m.bc.name)
-@@ -274,7 +468,7 @@ func (c *conn) dropS2C(m s2cMsg) {
+@@ -274,7 +486,7 @@ func (c *conn) dropS2C(m s2cMsg) {
  
  // inspectS2C runs the pipeline on a server-initiated message. Returns the
  // (possibly mutated) serialized message and whether to forward it.
@@ -7621,7 +7898,7 @@ index 3287427..8866914 100644
  	ctx := c.callerContext()
  	m := &inspect.Msg{Dir: inspect.S2C, Backend: bc.name, Env: env}
  	dec := c.runPipeline(ctx, m)
-@@ -288,8 +482,8 @@ func (c *conn) inspectS2C(bc *backendConn, env *jsonrpc.Message) ([]byte, bool)
+@@ -288,8 +500,8 @@ func (c *conn) inspectS2C(bc *backendConn, env *jsonrpc.Message) ([]byte, bool)
  	case inspect.Deny:
  		// Answer the server's request with an error so it stops waiting.
  		if env.IsRequest() && dec.Reply != nil {
@@ -7632,7 +7909,7 @@ index 3287427..8866914 100644
  			}
  		}
  		return nil, false
-@@ -357,46 +551,59 @@ func coalesce(a, b string) string {
+@@ -357,46 +569,69 @@ func coalesce(a, b string) string {
  
  // routeTool resolves an aggregated tool name "backend_tool" to (backendConn,
  // bare tool name). A single-backend gateway routes everything to that backend
@@ -7679,11 +7956,21 @@ index 3287427..8866914 100644
  	}
 -	return c.backends[names[0]]
 +	return nil
- }
- 
++}
++
 +// errBackendDown is returned for a request to a slot that is down.
 +var errBackendDown = errors.New("backend is down")
 +
++// send passes one client message to a backend. A device that answers "I do not
++// know this session" has restarted (local patch: ask its protocol again).
++func (c *conn) send(ctx context.Context, bc *backendConn, b backend.Backend, raw []byte) error {
++	err := b.Send(ctx, raw)
++	if bc.kind == config.BackendKindDevice && errors.Is(err, backend.ErrSessionExpired) {
++		c.g.health.unconfirm(bc.name)
++	}
++	return err
+ }
+ 
  // roundTrip sends env to bc and awaits the matching response.
  func (c *conn) roundTrip(ctx context.Context, bc *backendConn, env *jsonrpc.Message) (*jsonrpc.Message, error) {
 +	b := bc.current()
@@ -7696,16 +7983,16 @@ index 3287427..8866914 100644
  	}
  	if env.ID.IsZero() { // notification: no response
 -		return nil, bc.b.Send(ctx, raw)
-+		return nil, b.Send(ctx, raw)
++		return nil, c.send(ctx, bc, b, raw)
  	}
  	ch := bc.addWaiter(env.ID.Key())
  	defer bc.dropWaiter(env.ID.Key())
 -	if err := bc.b.Send(ctx, raw); err != nil {
-+	if err := b.Send(ctx, raw); err != nil {
++	if err := c.send(ctx, bc, b, raw); err != nil {
  		return nil, err
  	}
  	select {
-@@ -404,8 +611,8 @@ func (c *conn) roundTrip(ctx context.Context, bc *backendConn, env *jsonrpc.Mess
+@@ -404,8 +639,8 @@ func (c *conn) roundTrip(ctx context.Context, bc *backendConn, env *jsonrpc.Mess
  		return jsonrpc.Parse(respRaw)
  	case <-ctx.Done():
  		return nil, ctx.Err()
@@ -7716,7 +8003,7 @@ index 3287427..8866914 100644
  	case <-c.done:
  		return nil, fmt.Errorf("session closed")
  	}
-@@ -418,23 +625,44 @@ func coalesceErr(err error) error {
+@@ -418,23 +653,44 @@ func coalesceErr(err error) error {
  	return err
  }
  
@@ -7771,7 +8058,7 @@ index 3287427..8866914 100644
  		}
  		var res mcp.InitializeResult
  		if err := json.Unmarshal(resp.Result, &res); err == nil {
-@@ -446,12 +674,50 @@ func (c *conn) fanoutInitialize(ctx context.Context, env *jsonrpc.Message) (*jso
+@@ -446,12 +702,50 @@ func (c *conn) fanoutInitialize(ctx context.Context, env *jsonrpc.Message) (*jso
  		if first == nil {
  			first = resp
  		}
@@ -7825,7 +8112,7 @@ index 3287427..8866914 100644
  			if b, err := json.Marshal(res); err == nil {
  				first.Result = b
  			}
-@@ -467,57 +733,184 @@ func (c *conn) fanoutInitialize(ctx context.Context, env *jsonrpc.Message) (*jso
+@@ -467,57 +761,195 @@ func (c *conn) fanoutInitialize(ctx context.Context, env *jsonrpc.Message) (*jso
  	return first, nil
  }
  
@@ -7875,9 +8162,11 @@ index 3287427..8866914 100644
 +		if b == nil {
 +			continue
 +		}
-+		if err := b.Send(ctx, raw); err != nil {
++		if err := c.send(ctx, bc, b, raw); err != nil {
 +			c.g.log.Warn("notification not delivered", "sid", c.state.ID(), "backend", name, "method", env.Method, "err", err)
-+			c.slotDown(bc, gen, describeFailure(b, err), tailOf(b))
++			if bc.kind != config.BackendKindDevice || errors.Is(err, backend.ErrSessionExpired) {
++				c.slotDown(bc, gen, describeFailure(b, err), tailOf(b))
++			}
  		}
  	}
  	return nil
@@ -7905,7 +8194,7 @@ index 3287427..8866914 100644
 +		bc.mu.Lock()
 +		b, gen := bc.b, bc.gen
 +		bc.mu.Unlock()
-+		if b == nil {
++		if b == nil || (bc.kind == config.BackendKindDevice && c.g.health.state(name).State == StateDown) {
 +			continue
 +		}
 +		wg.Add(1)
@@ -7922,7 +8211,16 @@ index 3287427..8866914 100644
 +				if errors.Is(err, context.DeadlineExceeded) {
 +					reason = fmt.Sprintf("did not answer tools/list within %s (hung?)", c.g.opts.BackendTimeout)
 +				}
++				if bc.kind == config.BackendKindDevice && !errors.Is(err, backend.ErrSessionExpired) {
++					// One slow or failed answer: this listing uses the last
++					// known catalog, nothing else changes.
++					c.g.log.Info("device did not list its tools", "sid", c.state.ID(), "device", bc.name, "reason", reason)
++					return
++				}
 +				c.slotDown(bc, gen, "tools/list failed: "+reason, tailOf(b))
++				if bc.kind == config.BackendKindDevice {
++					go c.respawn(bc) // it forgot the session: open a new one
++				}
 +				return
 +			}
 +			if resp.Error != nil {
@@ -8036,12 +8334,679 @@ index 3287427..8866914 100644
  	toolsRaw, err := json.Marshal(tools)
  	if err != nil {
  		return nil, err
+diff --git a/gateway/devcall.go b/gateway/devcall.go
+new file mode 100644
+index 0000000..41ce94e
+--- /dev/null
++++ b/gateway/devcall.go
+@@ -0,0 +1,165 @@
++package gateway
++
++// Local patch (0.1.1): one tools/call on a device. See devhealth.go for the
++// rules; nothing here marks a device down.
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"time"
++
++	"github.com/hoophq/mcpproxy/backend"
++	"github.com/hoophq/mcpproxy/jsonrpc"
++	"github.com/hoophq/mcpproxy/mcp"
++)
++
++// openSlot starts this session's copy of a backend unless a healthy one other
++// than stale is already there (several calls may ask at once; one starts it).
++// started says whether this call did it.
++func (c *conn) openSlot(ctx context.Context, bc *backendConn, stale backend.Backend) (started bool, err error) {
++	bc.startMu.Lock()
++	defer bc.startMu.Unlock()
++	bc.mu.Lock()
++	cur, down := bc.b, bc.down
++	bc.mu.Unlock()
++	if cur != nil && !down && cur != stale {
++		return false, nil
++	}
++	if c.initParams == nil {
++		return false, errors.New("the session was not initialized")
++	}
++	init := &jsonrpc.Message{JSONRPC: "2.0", ID: strID(fmt.Sprintf("gw-reinit-%d", c.reinitSeq.Add(1))),
++		Method: mcp.MethodInitialize, Params: c.initParams}
++	if _, err := c.startSlot(ctx, bc, init); err != nil {
++		return false, err
++	}
++	if c.initialized.Load() {
++		if b := bc.current(); b != nil {
++			n := jsonrpc.Message{JSONRPC: "2.0", Method: mcp.MethodInitialized}
++			if raw, merr := n.Marshal(); merr == nil {
++				nctx, cancel := context.WithTimeout(ctx, c.g.opts.BackendTimeout)
++				defer cancel()
++				_ = b.Send(nctx, raw)
++			}
++		}
++	}
++	return true, nil
++}
++
++// openDevice makes the device and this session's connection to it ready for a
++// call. why == "" means ready; otherwise retry says whether trying again soon
++// could help.
++func (c *conn) openDevice(ctx context.Context, bc *backendConn) (why string, retry bool) {
++	g := c.g
++	st := g.health.state(bc.name)
++	if st.UpdateNeeded {
++		return st.Reason, false
++	}
++	if st.State == StateDown {
++		reason, incompatible, err := g.probeNow(bc.name)
++		if err != nil {
++			return reason, !incompatible
++		}
++	}
++	wasDown := bc.isDown()
++	started, err := c.openSlot(ctx, bc, nil)
++	if err != nil {
++		if st := g.health.state(bc.name); st.UpdateNeeded {
++			return st.Reason, false
++		}
++		bc.mu.Lock()
++		reason := bc.reason
++		bc.mu.Unlock()
++		return nonEmpty(reason, err.Error()), unreachable(err)
++	}
++	if started && wasDown {
++		c.notifyListChanged(bc)
++	}
++	return "", false
++}
++
++// deviceCall sends one tools/call to a device and answers it. A failure is the
++// answer of THIS call only.
++func (c *conn) deviceCall(ctx context.Context, bc *backendConn, tool string, env *jsonrpc.Message) (*jsonrpc.Message, error) {
++	g := c.g
++	label := deviceLabel(g.health.state(bc.name))
++	fail := func(text string) (*jsonrpc.Message, error) { return toolErrorResult(env.ID, text), nil }
++	began := time.Now()
++	deadline := began.Add(g.opts.DeviceRetryFor)
++	delay := reconnectMin
++	for {
++		why, retry := c.openDevice(ctx, bc)
++		if why == "" {
++			c.state.TrackRequest(env.ID, bc.name, env.Method, tool)
++			start := time.Now()
++			resp, err := c.deviceRoundTrip(ctx, bc, env)
++			if err == nil {
++				c.auditToolResult(ctx, bc.name, tool, resp, time.Since(start))
++				return c.inspectResponse(ctx, bc.name, env, resp)
++			}
++			c.state.DropPending(env.ID)
++			g.log.Info("call to a device failed", "sid", c.state.ID(), "device", bc.name, "tool", tool, "err", err)
++			switch {
++			case errors.Is(err, errDeviceLost):
++				return fail(fmt.Sprintf("The call did not complete: %s became unreachable while it was running and stayed so. "+
++					"This is a connection problem, not a failed command. It may or may not have finished there: check before running it again.", label))
++			case errors.Is(ctx.Err(), context.DeadlineExceeded):
++				return fail(fmt.Sprintf("The call did not complete: %s sent no answer within %s, the longest the hub waits for one call. "+
++					"The command may still be running there: check before running it again. The computer is not marked offline because of this.",
++					label, g.opts.RequestTimeout))
++			case ctx.Err() != nil:
++				return nil, err // the client gave up
++			case neverSent(err), errors.Is(err, backend.ErrSessionExpired):
++				why, retry = err.Error(), true // it did not run: safe to try again
++			case unreachable(err):
++				return fail(fmt.Sprintf("The call did not complete: %s was unreachable, the connection to it broke (%s). "+
++					"This is a connection problem, not a failed command. It may or may not have run there: check before running it again.",
++					label, trimFor(err.Error(), 200)))
++			default:
++				return fail(fmt.Sprintf("The call did not complete: %s could not take it (%s).", label, trimFor(err.Error(), 300)))
++			}
++		}
++		if retry && backoff(ctx, &delay, deadline) {
++			continue
++		}
++		if errors.Is(ctx.Err(), context.Canceled) {
++			return nil, ctx.Err()
++		}
++		st := g.health.state(bc.name)
++		if st.UpdateNeeded {
++			return fail(g.downMessage(st))
++		}
++		if !retry {
++			return fail(fmt.Sprintf("Nothing ran: no session could be opened on %s: %s", label, trimFor(why, 300)))
++		}
++		text := fmt.Sprintf("Nothing ran: %s was unreachable (kept trying for %s). This is a connection problem, not a failed command. ",
++			label, time.Since(began).Round(time.Second))
++		if st.State == StateDown {
++			return fail(text + g.downMessage(st))
++		}
++		return fail(text + "Error: " + trimFor(why, 300) + ". Try again; call gateway_status for details.")
++	}
++}
++
++// deviceRoundTrip sends one request on the session's open connection.
++func (c *conn) deviceRoundTrip(ctx context.Context, bc *backendConn, env *jsonrpc.Message) (*jsonrpc.Message, error) {
++	cctx, done := c.g.health.track(ctx, bc.name)
++	defer done()
++	b := bc.current()
++	if b == nil {
++		return nil, errBackendDown
++	}
++	resp, err := c.roundTrip(cctx, bc, env)
++	if err != nil && errors.Is(err, backend.ErrSessionExpired) {
++		// The device's gateway restarted and forgot the session (the call never
++		// ran there): open a new one and send it once.
++		if _, oerr := c.openSlot(cctx, bc, b); oerr == nil {
++			resp, err = c.roundTrip(cctx, bc, env)
++		}
++	}
++	if err != nil && errors.Is(context.Cause(cctx), errDeviceLost) {
++		err = fmt.Errorf("%w: %v", errDeviceLost, err)
++	}
++	return resp, err
++}
+diff --git a/gateway/devfirstuse_test.go b/gateway/devfirstuse_test.go
+new file mode 100644
+index 0000000..2891eca
+--- /dev/null
++++ b/gateway/devfirstuse_test.go
+@@ -0,0 +1,82 @@
++package gateway_test
++
++// Local patch (0.1.1): nothing is sent to a device before the hub has heard in
++// this run which protocol it speaks. The heartbeat is set to one hour and no
++// startup probe runs, so only the first use itself can ask.
++
++import (
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/hoophq/mcpproxy/gateway"
++)
++
++func noHeartbeat(o *gateway.Options) {
++	o.DeviceProbeInterval = time.Hour
++	o.DeviceRetryFor = 300 * time.Millisecond
++}
++
++func TestIncompatibleDeviceIsNotUsedBeforeItsFirstProbe(t *testing.T) {
++	setProtocol(t, "2", "2")
++	f := newFlakyNode(t)
++	f.node.setHealthHeaders(map[string]string{gateway.HeaderVersion: "0.1.0", gateway.HeaderProtocol: "1"})
++	hub, c, _ := newFlakyHub(t, f.srv.URL, 0, noHeartbeat) // initialize + tools/list
++	text, isErr := resultText(callTool(c, 3, "main-laptop_terminal_echo"))
++	if !isErr || !strings.Contains(text, "update needed: MAIN-LAPTOP runs 0.1.0 (protocol 1)") {
++		t.Fatalf("got %v %q", isErr, text)
++	}
++	if n := f.mcpSeen.Load(); n != 0 {
++		t.Fatalf("%d requests reached the incompatible computer's gateway", n)
++	}
++	if st := deviceState(hub, "main-laptop"); st.State != gateway.StateDown || !st.UpdateNeeded {
++		t.Fatalf("state: %+v", st)
++	}
++}
++
++// The hub restarted: it lists the computer's tools from its saved catalog but
++// has not heard from it in this run.
++func TestDeviceIsNotUsedWhileItsProtocolCannotBeAsked(t *testing.T) {
++	f := newFlakyNode(t)
++	catalog := t.TempDir()
++	first, _, _ := newFlakyHub(t, f.srv.URL, 0, func(o *gateway.Options) { noHeartbeat(o); o.CatalogDir = catalog })
++	first.Close()
++	f.failHealth.Store(-1) // the health URL fails, the rest would answer
++	f.mcpSeen.Store(0)
++	_, c, _ := newFlakyHub(t, f.srv.URL, 0, func(o *gateway.Options) { noHeartbeat(o); o.CatalogDir = catalog })
++	text, isErr := resultText(callTool(c, 3, "main-laptop_terminal_echo"))
++	if !isErr || !strings.Contains(text, "was unreachable") {
++		t.Fatalf("got %v %q", isErr, text)
++	}
++	if n := f.mcpSeen.Load(); n != 0 {
++		t.Fatalf("%d requests were sent before the protocol was known", n)
++	}
++	f.failHealth.Store(0)
++	if text, isErr := resultText(callTool(c, 4, "main-laptop_terminal_echo")); isErr {
++		t.Fatalf("once it answers, the call runs: %s", text)
++	}
++}
++
++// A node that restarted (and forgot the hub's session) may run something else
++// now: it is asked again before the session is reopened.
++func TestRestartedDeviceIsAskedAgain(t *testing.T) {
++	setProtocol(t, "1", "1")
++	f := newFlakyNode(t)
++	hub, c, _ := newFlakyHub(t, f.srv.URL, 0, noHeartbeat)
++	if text, isErr := resultText(callTool(c, 3, "main-laptop_terminal_echo")); isErr {
++		t.Fatalf("first call: %s", text)
++	}
++	f.node.restart()
++	f.node.setHealthHeaders(map[string]string{gateway.HeaderVersion: "9.0.0", gateway.HeaderProtocol: "2"})
++	before := f.mcpSeen.Load()
++	text, isErr := resultText(callTool(c, 4, "main-laptop_terminal_echo"))
++	if !isErr || !strings.Contains(text, "update needed: MAIN-LAPTOP runs 9.0.0 (protocol 2)") {
++		t.Fatalf("got %v %q", isErr, text)
++	}
++	if n := f.mcpSeen.Load() - before; n != 1 { // the call the new gateway refused (unknown session)
++		t.Fatalf("%d requests reached the restarted computer", n)
++	}
++	if st := deviceState(hub, "main-laptop"); !st.UpdateNeeded {
++		t.Fatalf("state: %+v", st)
++	}
++}
+diff --git a/gateway/devhealth.go b/gateway/devhealth.go
+new file mode 100644
+index 0000000..8eecb34
+--- /dev/null
++++ b/gateway/devhealth.go
+@@ -0,0 +1,266 @@
++package gateway
++
++// Local patch (2026-12-05, 0.1.1), device resilience. The rules:
++//
++//   - Whether a DEVICE is up or down is decided by its heartbeats only (GET of
++//     its health URL every DeviceProbeInterval). It goes down after
++//     DeviceDownAfter failed heartbeats in a row and up again on the first good
++//     probe. A call that fails or times out is an error of that call, nothing
++//     else. (The one immediate "down" is a protocol this hub cannot serve:
++//     that is an answer, not a missed heartbeat.)
++//   - A call to a device that is down (or whose connection fails) retries the
++//     connection with short backoff for DeviceRetryFor before it fails, and
++//     then says the device was unreachable.
++//   - Calls already running are left alone through missed heartbeats. They are
++//     given up only when the device has stayed DOWN for DeviceLostAfter more:
++//     then it is not going to answer.
++//
++// Defaults: with a heartbeat every 5s, 4s per probe and 3 misses, a real
++// outage is noticed after 10 to 19 seconds.
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"strings"
++	"time"
++
++	"github.com/hoophq/mcpproxy/backend"
++	"github.com/hoophq/mcpproxy/config"
++)
++
++// Defaults of the device resilience settings (config "resilience").
++const (
++	DefaultDeviceProbeInterval = 5 * time.Second
++	DefaultDeviceProbeTimeout  = 4 * time.Second
++	DefaultDeviceDownAfter     = 3
++	DefaultDeviceRetryFor      = 15 * time.Second
++	DefaultDeviceLostAfter     = time.Minute
++	// DefaultCallTimeout bounds one request to a backend. It has to be longer
++	// than anything a call legitimately waits for: an approval popup (5 min)
++	// and then a tool's own wait (up to 300 s: open-terminal run_command and
++	// get_process_status take wait <= 300).
++	DefaultCallTimeout = 15 * time.Minute
++	// MinCallTimeout is the shortest call timeout the daemon accepts from the
++	// config: the longest tool wait plus a minute.
++	MinCallTimeout = 6 * time.Minute
++)
++
++const (
++	reconnectMin = 250 * time.Millisecond
++	reconnectMax = 4 * time.Second
++)
++
++// errDeviceLost is why a running call is given up (context cause).
++var errDeviceLost = errors.New("the device stayed unreachable")
++
++// ---- heartbeats ------------------------------------------------------------
++
++// heartbeat probes a device once and counts the result.
++func (h *health) heartbeat(name string) {
++	h.mu.Lock()
++	if st := h.m[name]; st != nil && st.State == StateDown {
++		st.LastRetry = time.Now()
++		st.Retries++
++	}
++	h.mu.Unlock()
++	reason, tail, err := h.g.probe(name)
++	h.recordHeartbeat(name, reason, tail, err)
++}
++
++func (h *health) recordHeartbeat(name, reason string, tail []string, err error) {
++	if err == nil {
++		h.good(name)
++		return
++	}
++	select {
++	case <-h.stop:
++		return
++	default:
++	}
++	incompatible := strings.HasPrefix(reason, updateNeededPrefix)
++	h.mu.Lock()
++	st := h.m[name]
++	if st == nil {
++		h.mu.Unlock()
++		return
++	}
++	h.fails[name]++
++	missed, wasDown, since := h.fails[name], st.State == StateDown, st.Since
++	st.NextRetry = time.Now().Add(h.g.opts.DeviceProbeInterval)
++	h.mu.Unlock()
++	if !wasDown && !incompatible && missed < h.g.opts.DeviceDownAfter {
++		h.g.log.Debug("device missed a heartbeat", "device", name, "missed", missed, "down_after", h.g.opts.DeviceDownAfter, "reason", reason)
++		return
++	}
++	h.markDown(name, reason, tail)
++	if wasDown && !incompatible && time.Since(since) >= h.g.opts.DeviceLostAfter {
++		h.giveUpCalls(name)
++	}
++}
++
++// good records a successful probe of a device: up at once.
++func (h *health) good(name string) {
++	h.mu.Lock()
++	missed := h.fails[name] > 0
++	h.fails[name] = 0
++	prev := StateUnknown
++	if st := h.m[name]; st != nil {
++		prev = st.State
++	}
++	h.mu.Unlock()
++	h.markUp(name)
++	if missed && prev == StateUp {
++		// Not down long enough to count, but a session may have failed to
++		// open its copy during the gap.
++		h.g.backendRecovered(name)
++	}
++}
++
++// ---- running calls ---------------------------------------------------------
++
++// track registers a call running on a device, so that it can be given up if
++// the device is lost. The returned func must be called when the call is over.
++func (h *health) track(ctx context.Context, name string) (context.Context, func()) {
++	ctx, cancel := context.WithCancelCause(ctx)
++	h.mu.Lock()
++	h.callSeq++
++	id := h.callSeq
++	if h.calls[name] == nil {
++		h.calls[name] = map[uint64]context.CancelCauseFunc{}
++	}
++	h.calls[name][id] = cancel
++	h.mu.Unlock()
++	return ctx, func() {
++		h.mu.Lock()
++		delete(h.calls[name], id)
++		h.mu.Unlock()
++		cancel(nil)
++	}
++}
++
++func (h *health) giveUpCalls(name string) {
++	h.mu.Lock()
++	var cancels []context.CancelCauseFunc
++	for _, c := range h.calls[name] {
++		cancels = append(cancels, c)
++	}
++	h.mu.Unlock()
++	if len(cancels) > 0 {
++		h.g.log.Warn("giving up calls on a lost device", "device", name, "calls", len(cancels))
++	}
++	for _, c := range cancels {
++		c(errDeviceLost)
++	}
++}
++
++// ---- protocol known before use ---------------------------------------------
++
++// ensureProtocol makes sure the hub has heard IN THIS RUN which protocol a
++// device speaks, and can serve it, before anything is sent to the device.
++// What the state file remembers does not count. err != nil: do not use it.
++func (g *Gateway) ensureProtocol(name string) (reason string, err error) {
++	sp := g.spec(name)
++	if sp.Kind != config.BackendKindDevice || sp.HealthURL == "" {
++		return "", nil
++	}
++	st := g.health.state(name)
++	if st.UpdateNeeded {
++		msg := UpdateNeededMessage(deviceLabel(st), st.Version, st.Protocol)
++		return msg, errors.New(msg)
++	}
++	if st.confirmed {
++		return "", nil
++	}
++	reason, incompatible, err := g.probeNow(name)
++	switch {
++	case err == nil:
++		return "", nil
++	case incompatible:
++		return reason, errors.New(reason)
++	}
++	return reason, fmt.Errorf("%w: %v", errBackendDown, err) // worth trying again
++}
++
++// unconfirm: the device restarted (it forgot our session), so it may run
++// something else now. It is asked again before its next use.
++func (h *health) unconfirm(name string) {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	if st := h.m[name]; st != nil {
++		st.confirmed = false
++	}
++}
++
++// ---- reconnecting ----------------------------------------------------------
++
++// probeNow probes a device on behalf of a waiting call. A good answer marks it
++// up; a failure is NOT counted as a missed heartbeat (a burst of calls must not
++// take a device down faster than its heartbeats do). incompatible: it answered,
++// with a protocol this hub cannot serve.
++func (g *Gateway) probeNow(name string) (reason string, incompatible bool, err error) {
++	reason, tail, err := g.probe(name)
++	if err == nil {
++		g.health.good(name)
++		return "", false, nil
++	}
++	if strings.HasPrefix(reason, updateNeededPrefix) {
++		g.health.markDown(name, reason, tail)
++		return reason, true, err
++	}
++	return reason, false, err
++}
++
++// reconnect tries to reach a down device with short backoff for at most
++// DeviceRetryFor.
++func (g *Gateway) reconnect(ctx context.Context, name string) bool {
++	deadline := time.Now().Add(g.opts.DeviceRetryFor)
++	delay := reconnectMin
++	for {
++		_, incompatible, err := g.probeNow(name)
++		if err == nil {
++			return true
++		}
++		if incompatible || !backoff(ctx, &delay, deadline) {
++			return false
++		}
++	}
++}
++
++// backoff sleeps the next short delay. false: there is no time left for
++// another attempt, or the caller gave up.
++func backoff(ctx context.Context, delay *time.Duration, deadline time.Time) bool {
++	if !time.Now().Add(*delay).Before(deadline) {
++		return false
++	}
++	select {
++	case <-ctx.Done():
++		return false
++	case <-time.After(*delay):
++	}
++	*delay = min(*delay*2, reconnectMax)
++	return true
++}
++
++// ---- what kind of failure --------------------------------------------------
++
++// neverSent: the connection could not even be opened, so nothing of the
++// request left this computer and sending it again cannot run it twice.
++func neverSent(err error) bool {
++	var op *net.OpError
++	return errors.As(err, &op) && op.Op == "dial"
++}
++
++// unreachable: the failure is the way to the device, not an answer from it.
++func unreachable(err error) bool {
++	var ne net.Error
++	if errors.As(err, &ne) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) ||
++		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errBackendDown) || errors.Is(err, backend.ErrClosed) {
++		return true
++	}
++	// A proxy in front of the device (tailscale serve) answering for it.
++	s := err.Error()
++	return strings.Contains(s, "http 502:") || strings.Contains(s, "http 503:") || strings.Contains(s, "http 504:")
++}
+diff --git a/gateway/devhealth_internal_test.go b/gateway/devhealth_internal_test.go
+new file mode 100644
+index 0000000..054cf72
+--- /dev/null
++++ b/gateway/devhealth_internal_test.go
+@@ -0,0 +1,130 @@
++package gateway
++
++// Local patch (0.1.1): the heartbeat counting itself, driven by hand.
++
++import (
++	"bytes"
++	"errors"
++	"log/slog"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/hoophq/mcpproxy/backend"
++	"github.com/hoophq/mcpproxy/config"
++)
++
++type lockedBuf struct {
++	mu sync.Mutex
++	b  bytes.Buffer
++}
++
++func (l *lockedBuf) Write(p []byte) (int, error) {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	return l.b.Write(p)
++}
++func (l *lockedBuf) count(s string) int {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	return strings.Count(l.b.String(), s)
++}
++
++// handHub is a hub whose own heartbeat never fires during the test.
++func handHub(t *testing.T, logs *lockedBuf) *Gateway {
++	t.Helper()
++	g, err := New(Options{
++		Backends: map[string]backend.Factory{
++			"dev": backend.NewFactory("dev", config.Backend{Transport: "streamable-http", URL: "http://127.0.0.1:1/mcp"}, nil),
++		},
++		Specs:               map[string]BackendSpec{"dev": {Kind: config.BackendKindDevice, Label: "DEV", HealthURL: "http://127.0.0.1:1/healthz"}},
++		DeviceProbeInterval: time.Hour,
++		DeviceDownAfter:     3,
++		Logger:              slog.New(slog.NewTextHandler(logs, nil)),
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(g.Close)
++	return g
++}
++
++func TestHeartbeatCountingAndNoStateLogSpam(t *testing.T) {
++	logs := &lockedBuf{}
++	g := handHub(t, logs)
++	miss := func(n int) {
++		for range n {
++			g.health.recordHeartbeat("dev", "cannot reach the device: timeout", nil, errors.New("timeout"))
++		}
++	}
++	ok := func() { g.health.recordHeartbeat("dev", "", nil, nil) }
++	state := func() string { return g.health.state("dev").State }
++	downs := func() int { return logs.count(`msg="backend down"`) }
++	ups := func() int { return logs.count(`msg="backend recovered"`) }
++
++	ok()
++	// flapping below the limit: nothing happens, nothing is logged
++	for range 20 {
++		miss(2)
++		ok()
++		miss(1)
++		ok()
++	}
++	if state() != StateUp || downs() != 0 || ups() != 0 {
++		t.Fatalf("state %s, %d down and %d recovered lines", state(), downs(), ups())
++	}
++	miss(2)
++	if state() != StateUp {
++		t.Fatal("two misses in a row must not mark down")
++	}
++	miss(1)
++	if state() != StateDown || downs() != 1 {
++		t.Fatalf("third miss in a row: state %s, %d down lines", state(), downs())
++	}
++	since := g.health.state("dev").Since
++	miss(50)
++	if downs() != 1 || !g.health.state("dev").Since.Equal(since) {
++		t.Fatalf("one outage must be reported once, got %d lines", downs())
++	}
++	ok() // first good probe
++	if state() != StateUp || ups() != 1 {
++		t.Fatalf("one good probe: state %s, %d recovered lines", state(), ups())
++	}
++	miss(2)
++	if state() != StateUp {
++		t.Fatal("the count must start again after a recovery")
++	}
++}
++
++// A device refused for its protocol is not marked up by a success from
++// somewhere else, only after a compatible probe or report cleared the flag.
++func TestMarkUpLeavesARefusedDeviceDown(t *testing.T) {
++	g := handHub(t, &lockedBuf{})
++	g.health.setVersion("dev", "0.1.0", 1, true)
++	g.health.markDown("dev", UpdateNeededMessage("DEV", "0.1.0", 1), nil)
++	g.health.markUp("dev")
++	if st := g.health.state("dev"); st.State != StateDown || !st.UpdateNeeded {
++		t.Fatalf("a refused device must stay down: %+v", st)
++	}
++	g.health.setVersion("dev", "0.2.0", 1, false) // what a compatible probe does first
++	g.health.markUp("dev")
++	if st := g.health.state("dev"); st.State != StateUp || st.UpdateNeeded {
++		t.Fatalf("a compatible device must come back: %+v", st)
++	}
++}
++
++// A call-time probe that fails is not a missed heartbeat.
++func TestProbeForACallDoesNotCountAsAMiss(t *testing.T) {
++	logs := &lockedBuf{}
++	g := handHub(t, logs)
++	g.health.recordHeartbeat("dev", "", nil, nil)
++	for range 10 {
++		if _, _, err := g.probeNow("dev"); err == nil {
++			t.Fatal("nothing listens on that port")
++		}
++	}
++	if s := g.health.state("dev").State; s != StateUp {
++		t.Fatalf("state %s", s)
++	}
++}
 diff --git a/gateway/device_test.go b/gateway/device_test.go
 new file mode 100644
-index 0000000..415b150
+index 0000000..eed1369
 --- /dev/null
 +++ b/gateway/device_test.go
-@@ -0,0 +1,264 @@
+@@ -0,0 +1,280 @@
 +package gateway_test
 +
 +// Local patch: hub mode. A hub fronts devices (other gateways, "nodes") as
@@ -8148,6 +9113,22 @@ index 0000000..415b150
 +		o.Specs = map[string]gateway.BackendSpec{"main-laptop": {Kind: config.BackendKindDevice, Label: "MAIN-LAPTOP", HealthURL: nodeURL + "/healthz"}}
 +		o.CatalogDir = catalogDir
 +		o.DeviceProbeInterval = 100 * time.Millisecond
++		o.DeviceRetryFor = time.Second
++		o.RetryMin, o.RetryMax = 100*time.Millisecond, 200*time.Millisecond
++	})
++}
++
++// newStateHub is newHub with the device state file on.
++func newStateHub(t *testing.T, nodeURL, stateFile string) (*gateway.Gateway, *httptest.Server, *events) {
++	t.Helper()
++	t.Setenv("MCP_LABEL", "HUB")
++	return newResilientGateway(t, map[string]backend.Factory{
++		"main-laptop": backend.NewFactory("main-laptop", config.Backend{Transport: "streamable-http", URL: nodeURL + "/mcp"}, nil),
++	}, func(o *gateway.Options) {
++		o.Specs = map[string]gateway.BackendSpec{"main-laptop": {Kind: config.BackendKindDevice, Label: "MAIN-LAPTOP", HealthURL: nodeURL + "/healthz"}}
++		o.DeviceStateFile = stateFile
++		o.DeviceProbeInterval = 100 * time.Millisecond
++		o.DeviceRetryFor = time.Second
 +		o.RetryMin, o.RetryMax = 100*time.Millisecond, 200*time.Millisecond
 +	})
 +}
@@ -8308,10 +9289,10 @@ index 0000000..415b150
 +}
 diff --git a/gateway/devices.go b/gateway/devices.go
 new file mode 100644
-index 0000000..c6c828c
+index 0000000..81b6e21
 --- /dev/null
 +++ b/gateway/devices.go
-@@ -0,0 +1,1642 @@
+@@ -0,0 +1,1672 @@
 +package gateway
 +
 +// Local patch: several computers behind one hub ("multi-device").
@@ -8644,6 +9625,18 @@ index 0000000..c6c828c
 +	}
 +	st := md.g.health.state(d.Backend)
 +	return st.State != StateDown, st
++}
++
++// reachable is online, but for a device that is down it first tries to reach
++// it for the retry window (local patch, 0.1.1): a chat should not be refused
++// because of a short outage that is already over.
++func (md *multiDevice) reachable(ctx context.Context, id string) bool {
++	ok, st := md.online(id)
++	if ok {
++		return true
++	}
++	d, known := md.byID[id]
++	return known && !st.UpdateNeeded && md.g.reconnect(ctx, d.Backend)
 +}
 +
 +// ---- request scope (connector URL / X-Device header) -----------------------
@@ -9000,7 +9993,7 @@ index 0000000..c6c828c
 +	// local tool, so they land here.)
 +	if sc != nil && !sc.Offered.IsZero() && len(boundOf(sc)) == 0 {
 +		if d, ok := md.defaultFor(sc, capIDs); ok {
-+			if on, _ := md.online(d.ID); !on {
++			if !md.reachable(ctx, d.ID) {
 +				return "", "Nothing ran: the default computer " + d.Label + " is offline (" + md.offlineList([]string{d.ID}) +
 +					"). Ask the user which computer to use (" + md.labels(capIDs) + "), then call devices_use with their answer."
 +			}
@@ -9012,6 +10005,24 @@ index 0000000..c6c828c
 +	for _, id := range capIDs {
 +		if ok, _ := md.online(id); ok {
 +			eligible = append(eligible, id)
++		}
++	}
++	if len(eligible) == 0 {
++		// All down: try them all (at once) before saying so.
++		back := make([]bool, len(capIDs))
++		var wg sync.WaitGroup
++		for i, id := range capIDs {
++			wg.Add(1)
++			go func() {
++				defer wg.Done()
++				back[i] = md.reachable(ctx, id)
++			}()
++		}
++		wg.Wait()
++		for i, id := range capIDs {
++			if back[i] {
++				eligible = append(eligible, id)
++			}
 +		}
 +	}
 +	if len(eligible) == 0 {
@@ -9784,7 +10795,7 @@ index 0000000..c6c828c
 +			// chat has no device yet and the user named one in the chat (the
 +			// fallback that works in every app), or it goes back to a
 +			// computer it had. Strict: another computer needs the popup.
-+			if on, _ := md.online(d.ID); !on {
++			if !md.reachable(ctx, d.ID) {
 +				return "Nothing changed: " + d.Label + " is offline (" + md.offlineList([]string{d.ID}) + ").", true
 +			}
 +			md.bind(sid, who, d.ID, "chat", true)
@@ -9795,7 +10806,7 @@ index 0000000..c6c828c
 +		if slices.Contains(allowed, d.ID) {
 +			return d.Label + " is already allowed in this chat.\n\n" + md.listText(sid, capIDs), false
 +		}
-+		if on, _ := md.online(d.ID); !on {
++		if !md.reachable(ctx, d.ID) {
 +			return "Nothing changed: " + d.Label + " is offline (" + md.offlineList([]string{d.ID}) + ").", true
 +		}
 +		if md.relaxed() {
@@ -10607,6 +11618,360 @@ index 0000000..8d1e1a3
 +		t.Fatal("an error was changed")
 +	}
 +}
+diff --git a/gateway/devresilience_test.go b/gateway/devresilience_test.go
+new file mode 100644
+index 0000000..be2b244
+--- /dev/null
++++ b/gateway/devresilience_test.go
+@@ -0,0 +1,348 @@
++package gateway_test
++
++// Local patch (0.1.1): device resilience. Times are scaled down: heartbeats
++// every 50ms, and where a test says "the old 60s" it is a few hundred ms.
++
++import (
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/hoophq/mcpproxy/backend"
++	"github.com/hoophq/mcpproxy/config"
++	"github.com/hoophq/mcpproxy/gateway"
++)
++
++// flakyNode is a node whose heartbeat and tool traffic break separately.
++type flakyNode struct {
++	node         *fakeNode
++	srv          *httptest.Server
++	failHealth   atomic.Int64 // fail this many next heartbeats; negative: all
++	healthOK     atomic.Int64
++	healthFailed atomic.Int64
++	mcpDown      atomic.Bool  // everything but /healthz answers 502
++	mcpSeen      atomic.Int64 // messages POSTed to its gateway (not the DELETE that ends a session)
++}
++
++func newFlakyNode(t *testing.T) *flakyNode {
++	t.Helper()
++	f := &flakyNode{node: newFakeNode(t)}
++	inner := f.node.srv.Config.Handler
++	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.URL.Path == "/healthz" {
++			if n := f.failHealth.Load(); n != 0 {
++				if n > 0 {
++					f.failHealth.Add(-1)
++				}
++				f.healthFailed.Add(1)
++				http.Error(w, "no heartbeat", http.StatusBadGateway)
++				return
++			}
++			f.healthOK.Add(1)
++		} else {
++			if r.Method == http.MethodPost {
++				f.mcpSeen.Add(1)
++			}
++			if f.mcpDown.Load() {
++				http.Error(w, "broken", http.StatusBadGateway)
++				return
++			}
++		}
++		inner.ServeHTTP(w, r)
++	}))
++	t.Cleanup(f.srv.Close)
++	return f
++}
++
++// newFlakyHub is a hub over one flaky node. headerTimeout 0 = the default.
++func newFlakyHub(t *testing.T, url string, headerTimeout time.Duration, tweak func(*gateway.Options)) (*gateway.Gateway, *tclient, *events) {
++	t.Helper()
++	t.Setenv("MCP_LABEL", "HUB")
++	gw, front, ev := newResilientGateway(t, map[string]backend.Factory{
++		"main-laptop": backend.NewFactory("main-laptop", config.Backend{Transport: "streamable-http", URL: url + "/mcp", ResponseTimeout: headerTimeout}, nil),
++	}, func(o *gateway.Options) {
++		o.Specs = map[string]gateway.BackendSpec{"main-laptop": {Kind: config.BackendKindDevice, Label: "MAIN-LAPTOP", HealthURL: url + "/healthz"}}
++		o.DeviceProbeInterval = 50 * time.Millisecond
++		o.DeviceProbeTimeout = time.Second
++		o.DeviceDownAfter = 3
++		o.DeviceRetryFor = 1500 * time.Millisecond
++		o.DeviceLostAfter = 10 * time.Second
++		if tweak != nil {
++			tweak(o)
++		}
++	})
++	c := &tclient{t: t, url: front.URL}
++	c.initialize()
++	listTools(c, 2)
++	return gw, c, ev
++}
++
++func mainState(gw *gateway.Gateway) string {
++	for _, st := range gw.Snapshot() {
++		if st.Name == "main-laptop" {
++			return st.State
++		}
++	}
++	return "?"
++}
++
++// slowCall calls the node's "slow" tool, which answers after ms.
++func slowCall(c *tclient, id, ms int) (string, bool) {
++	c.t.Helper()
++	m, code := c.post(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"main-laptop_terminal_slow","arguments":{"ms":%d}}}`, id, ms))
++	if code != http.StatusOK || m == nil {
++		c.t.Errorf("slow call: HTTP %d", code)
++		return "", true
++	}
++	return resultText(m)
++}
++
++type callResult struct {
++	text  string
++	isErr bool
++}
++
++func slowCallAsync(c *tclient, id, ms int) <-chan callResult {
++	ch := make(chan callResult, 1)
++	go func() {
++		text, isErr := slowCall(c, id, ms)
++		ch <- callResult{text, isErr}
++	}()
++	return ch
++}
++
++func await(t *testing.T, ch <-chan callResult) callResult {
++	t.Helper()
++	select {
++	case r := <-ch:
++		return r
++	case <-time.After(15 * time.Second):
++		t.Fatal("the call never returned")
++		return callResult{}
++	}
++}
++
++// assertStaysUp watches a few more heartbeats and fails if the device went down.
++func assertStaysUp(t *testing.T, gw *gateway.Gateway, f *flakyNode, ev *events) {
++	t.Helper()
++	seen := f.healthOK.Load()
++	waitFor(t, "more heartbeats", func() bool { return f.healthOK.Load() >= seen+3 })
++	if s := mainState(gw); s != gateway.StateUp || ev.has("main-laptop:down") {
++		t.Fatalf("device state %q, down event %v: it must stay up", s, ev.has("main-laptop:down"))
++	}
++}
++
++// The 2026-12-04 bug: a call that outlived the hub's per-request wait (60s
++// then) got a healthy computer marked offline.
++func TestCallHangingPastTheResponseTimeoutDoesNotMarkTheDeviceDown(t *testing.T) {
++	f := newFlakyNode(t)
++	gw, c, ev := newFlakyHub(t, f.srv.URL, 300*time.Millisecond, nil) // "60s"
++	waitFor(t, "device up", func() bool { return mainState(gw) == gateway.StateUp })
++	text, isErr := slowCall(c, 3, 1200)
++	if !isErr || !strings.Contains(text, "MAIN-LAPTOP was unreachable") || !strings.Contains(text, "not a failed command") {
++		t.Fatalf("got %v %q", isErr, text)
++	}
++	assertStaysUp(t, gw, f, ev)
++	if st, _ := resultText(callTool(c, 4, "gateway_status")); !strings.Contains(st, "device MAIN-LAPTOP (main-laptop): UP") {
++		t.Fatalf("status:\n%s", st)
++	}
++	if text, isErr := slowCall(c, 5, 10); isErr {
++		t.Fatalf("the next call must work: %s", text)
++	}
++}
++
++// With the response timeout set longer than the call, the call just works.
++func TestLongCallWithinTheTimeoutsSucceeds(t *testing.T) {
++	f := newFlakyNode(t)
++	gw, c, ev := newFlakyHub(t, f.srv.URL, 5*time.Second, nil)
++	if text, isErr := slowCall(c, 3, 900); isErr || !strings.Contains(text, "slept 900ms") {
++		t.Fatalf("got %v %q", isErr, text)
++	}
++	assertStaysUp(t, gw, f, ev)
++}
++
++func TestCallOverTheCallTimeoutIsThatCallsErrorOnly(t *testing.T) {
++	f := newFlakyNode(t)
++	gw, c, ev := newFlakyHub(t, f.srv.URL, 0, func(o *gateway.Options) { o.RequestTimeout = 400 * time.Millisecond })
++	text, isErr := slowCall(c, 3, 3000)
++	if !isErr || !strings.Contains(text, "sent no answer within") || !strings.Contains(text, "not marked offline") {
++		t.Fatalf("got %v %q", isErr, text)
++	}
++	assertStaysUp(t, gw, f, ev)
++	if text, isErr := slowCall(c, 4, 10); isErr {
++		t.Fatalf("the next call must work: %s", text)
++	}
++}
++
++func TestFailedCallAndListingDoNotChangeTheDeviceState(t *testing.T) {
++	f := newFlakyNode(t)
++	gw, c, ev := newFlakyHub(t, f.srv.URL, 0, nil)
++	waitFor(t, "device up", func() bool { return mainState(gw) == gateway.StateUp })
++	f.mcpDown.Store(true) // tool traffic breaks, heartbeats are fine
++	text, isErr := slowCall(c, 3, 10)
++	if !isErr || !strings.Contains(text, "was unreachable") || !strings.Contains(text, "may or may not have run") {
++		t.Fatalf("got %v %q", isErr, text)
++	}
++	if tools := listTools(c, 4); !contains(tools, "main-laptop_terminal_echo") {
++		t.Fatalf("tools must stay listed: %v", tools)
++	}
++	assertStaysUp(t, gw, f, ev)
++	f.mcpDown.Store(false)
++	if text, isErr := slowCall(c, 5, 10); isErr {
++		t.Fatalf("the next call must work: %s", text)
++	}
++}
++
++func TestMissedHeartbeatsBelowTheLimitDoNotMarkDown(t *testing.T) {
++	f := newFlakyNode(t)
++	gw, _, ev := newFlakyHub(t, f.srv.URL, 0, nil)
++	waitFor(t, "device up", func() bool { return mainState(gw) == gateway.StateUp })
++	for _, misses := range []int64{1, 2} {
++		before := f.healthFailed.Load()
++		f.failHealth.Store(misses)
++		waitFor(t, "the missed heartbeats", func() bool { return f.healthFailed.Load() == before+misses })
++		assertStaysUp(t, gw, f, ev)
++	}
++}
++
++func TestEnoughMissedHeartbeatsMarkDownAndOneGoodProbeMarksUp(t *testing.T) {
++	f := newFlakyNode(t)
++	gw, _, ev := newFlakyHub(t, f.srv.URL, 0, nil)
++	waitFor(t, "device up", func() bool { return mainState(gw) == gateway.StateUp })
++	f.failHealth.Store(-1)
++	waitFor(t, "down", func() bool { return mainState(gw) == gateway.StateDown && ev.has("main-laptop:down") })
++	if n := f.healthFailed.Load(); n < 3 {
++		t.Fatalf("down after only %d failed heartbeats", n)
++	}
++	f.failHealth.Store(0)
++	waitFor(t, "up again", func() bool { return mainState(gw) == gateway.StateUp })
++}
++
++func TestCallToADownDeviceRetriesThenSaysUnreachable(t *testing.T) {
++	f := newFlakyNode(t)
++	gw, c, _ := newFlakyHub(t, f.srv.URL, 0, nil)
++	f.failHealth.Store(-1)
++	f.mcpDown.Store(true)
++	waitFor(t, "down", func() bool { return mainState(gw) == gateway.StateDown })
++	start := time.Now()
++	text, isErr := slowCall(c, 3, 10)
++	took := time.Since(start)
++	for _, want := range []string{"Nothing ran", "was unreachable (kept trying for", "not a failed command", "Device MAIN-LAPTOP is offline"} {
++		if !isErr || !strings.Contains(text, want) {
++			t.Fatalf("want %q in %v %q", want, isErr, text)
++		}
++	}
++	// window 1.5s: attempts at 0, 0.25s and 0.75s
++	if took < 700*time.Millisecond || took > 5*time.Second {
++		t.Fatalf("retried for %s", took)
++	}
++}
++
++func TestCallWaitsForADeviceThatComesBack(t *testing.T) {
++	f := newFlakyNode(t)
++	gw, c, _ := newFlakyHub(t, f.srv.URL, 0, func(o *gateway.Options) { o.DeviceRetryFor = 10 * time.Second })
++	f.failHealth.Store(-1)
++	f.mcpDown.Store(true)
++	waitFor(t, "down", func() bool { return mainState(gw) == gateway.StateDown })
++	failed := f.healthFailed.Load()
++	res := slowCallAsync(c, 3, 10)
++	waitFor(t, "the call to be waiting", func() bool { return f.healthFailed.Load() >= failed+4 })
++	select {
++	case r := <-res:
++		t.Fatalf("the call gave up while the window was open: %q", r.text)
++	default:
++	}
++	f.mcpDown.Store(false)
++	f.failHealth.Store(0)
++	if r := await(t, res); r.isErr {
++		t.Fatalf("the call must run once the device is back: %s", r.text)
++	}
++}
++
++func TestRunningCallSurvivesAHeartbeatOutage(t *testing.T) {
++	f := newFlakyNode(t)
++	gw, c, ev := newFlakyHub(t, f.srv.URL, 0, nil) // lost only after 10s down
++	waitFor(t, "device up", func() bool { return mainState(gw) == gateway.StateUp })
++	res := slowCallAsync(c, 3, 1500)
++	f.failHealth.Store(5) // long enough to be marked down, then back
++	waitFor(t, "down", func() bool { return ev.has("main-laptop:down") })
++	waitFor(t, "up again", func() bool { return mainState(gw) == gateway.StateUp })
++	if r := await(t, res); r.isErr || !strings.Contains(r.text, "slept 1.5s") {
++		t.Fatalf("the running call must survive: %v %q", r.isErr, r.text)
++	}
++}
++
++func TestRunningCallIsGivenUpWhenTheDeviceStaysLost(t *testing.T) {
++	f := newFlakyNode(t)
++	gw, c, _ := newFlakyHub(t, f.srv.URL, 0, func(o *gateway.Options) { o.DeviceLostAfter = 500 * time.Millisecond })
++	waitFor(t, "device up", func() bool { return mainState(gw) == gateway.StateUp })
++	res := slowCallAsync(c, 3, 8000)
++	start := time.Now()
++	f.failHealth.Store(-1)
++	r := await(t, res)
++	if !r.isErr || !strings.Contains(r.text, "became unreachable while it was running") {
++		t.Fatalf("got %v %q", r.isErr, r.text)
++	}
++	if took := time.Since(start); took > 6*time.Second || took < 500*time.Millisecond {
++		t.Fatalf("given up after %s", took)
++	}
++	if s := mainState(gw); s != gateway.StateDown {
++		t.Fatalf("state %q", s)
++	}
++}
++
++// A chat whose device is in a short outage waits for it instead of being
++// refused (multi-device).
++func TestMDCallDuringAShortOutageWaitsForTheDevice(t *testing.T) {
++	a := newMDNode(t, "laptop-a")
++	h := newMDHub(t, []*mdNode{a}, func(o *gateway.Options, _ *gateway.MultiDeviceOptions) {
++		o.DeviceRetryFor = 10 * time.Second
++	})
++	c := h.client(t, "/mcp")
++	c.init()
++	a.offline.Store(true)
++	waitFor(t, "down", func() bool { return h.gw.Snapshot()[0].State == gateway.StateDown })
++	done := make(chan callResult, 1)
++	go func() {
++		text, isErr := c.call("terminal_echo", map[string]any{"x": 1})
++		done <- callResult{text, isErr}
++	}()
++	retries := h.gw.Snapshot()[0].Retries
++	waitFor(t, "some heartbeats while the call waits", func() bool { return h.gw.Snapshot()[0].Retries >= retries+5 })
++	select {
++	case r := <-done:
++		t.Fatalf("answered during the outage: %q", r.text)
++	default:
++	}
++	a.offline.Store(false)
++	if r := await(t, done); r.isErr {
++		t.Fatalf("must run once back: %s", r.text)
++	}
++	if a.calls.Load() != 1 {
++		t.Fatalf("the call ran %d times", a.calls.Load())
++	}
++}
++
++func TestResilienceDefaultsOutlastTheLongestToolWait(t *testing.T) {
++	const longestToolWait = 300 * time.Second // open-terminal: wait <= 300
++	const approvalWait = 5 * time.Minute
++	if gateway.DefaultCallTimeout < longestToolWait+approvalWait {
++		t.Fatalf("call timeout %s", gateway.DefaultCallTimeout)
++	}
++	if gateway.MinCallTimeout <= longestToolWait {
++		t.Fatalf("minimum call timeout %s", gateway.MinCallTimeout)
++	}
++	if backend.DefaultResponseHeaderTimeout <= gateway.DefaultCallTimeout {
++		t.Fatalf("response header timeout %s is not longer than the call timeout %s",
++			backend.DefaultResponseHeaderTimeout, gateway.DefaultCallTimeout)
++	}
++	notice := time.Duration(gateway.DefaultDeviceDownAfter) * gateway.DefaultDeviceProbeInterval
++	worst := notice + gateway.DefaultDeviceProbeTimeout
++	if notice-gateway.DefaultDeviceProbeInterval < 10*time.Second || worst > 20*time.Second {
++		t.Fatalf("an outage is noticed in %s..%s, want 10..20s", notice-gateway.DefaultDeviceProbeInterval, worst)
++	}
++}
 diff --git a/gateway/devscope.go b/gateway/devscope.go
 new file mode 100644
 index 0000000..e64900c
@@ -11209,12 +12574,244 @@ index 0000000..b2f5f77
 +		t.Fatalf("a real choice was dropped: %+v", sc)
 +	}
 +}
+diff --git a/gateway/devstate.go b/gateway/devstate.go
+new file mode 100644
+index 0000000..0a9f4fc
+--- /dev/null
++++ b/gateway/devstate.go
+@@ -0,0 +1,101 @@
++package gateway
++
++// Local patch (2026-12-05, 0.1.1): the last known version and protocol of every
++// device are kept in a state file, so a hub restart does not turn an offline
++// computer's version into "unknown". What is loaded from the file is only for
++// showing it (and is marked stale): whether a device may be USED is decided by
++// what it says in this run (a probe or its own report).
++
++import (
++	"encoding/json"
++	"errors"
++	"os"
++	"time"
++
++	"github.com/hoophq/mcpproxy/internal/atomicfile"
++)
++
++// lastSeenSaveEvery bounds how often a healthy device's "last seen" is written
++// (version changes and up/down transitions are written at once): after a power
++// cut the shown time is at most this much too old.
++const lastSeenSaveEvery = 5 * time.Minute
++
++type savedDevice struct {
++	Version  string    `json:"version,omitempty"`
++	Protocol int       `json:"protocol,omitempty"`
++	LastSeen time.Time `json:"last_seen,omitempty"`
++}
++
++type savedDevices struct {
++	Version int                    `json:"version"`
++	Devices map[string]savedDevice `json:"devices"`
++}
++
++// loadDevices fills the registry from the state file (called by newHealth).
++func (h *health) loadDevices() {
++	p := h.g.opts.DeviceStateFile
++	if p == "" {
++		return
++	}
++	b, err := os.ReadFile(p)
++	if err != nil {
++		if !errors.Is(err, os.ErrNotExist) {
++			h.g.log.Warn("device state file not read", "file", p, "err", err)
++		}
++		return
++	}
++	var f savedDevices
++	if err := json.Unmarshal(b, &f); err != nil {
++		q, _ := atomicfile.Quarantine(p)
++		h.g.log.Error("device state file unreadable; moved aside", "file", p, "moved_to", q, "err", err)
++		return
++	}
++	for name, d := range f.Devices {
++		if st, ok := h.m[name]; ok && st.Kind == "device" {
++			st.Version, st.Protocol, st.LastSeen = d.Version, d.Protocol, d.LastSeen
++		}
++	}
++}
++
++// saveDevices writes the state file (atomically). Writes are serialised and
++// each takes its snapshot inside the lock, so the file never goes back in time.
++// final: the gateway is closing; nothing is written after it.
++func (h *health) saveDevices(final bool) {
++	p := h.g.opts.DeviceStateFile
++	if p == "" {
++		return
++	}
++	h.saveMu.Lock()
++	defer h.saveMu.Unlock()
++	if h.saveClosed {
++		return
++	}
++	h.saveClosed = final
++	f := savedDevices{Version: 1, Devices: map[string]savedDevice{}}
++	h.mu.Lock()
++	for name, st := range h.m {
++		if st.Kind == "device" && (st.Protocol > 0 || !st.LastSeen.IsZero()) {
++			f.Devices[name] = savedDevice{Version: st.Version, Protocol: st.Protocol, LastSeen: st.LastSeen}
++		}
++	}
++	h.savedAt = time.Now()
++	h.mu.Unlock()
++	if len(f.Devices) == 0 {
++		return
++	}
++	b, err := json.MarshalIndent(f, "", "  ")
++	if err == nil {
++		err = WriteFileAtomic(p, append(b, '\n'), 0o600)
++	}
++	if err != nil {
++		h.g.log.Warn("saving device state", "file", p, "err", err)
++	}
++}
++
++// markStale says whether the version shown for a device is only the last known
++// one: not heard from in this run, or offline now. A device refused for its
++// protocol is down but answering, so its version is current.
++func (st *BackendStatus) markStale() {
++	st.Stale = st.Kind == "device" && (st.Protocol > 0 || st.Version != "") &&
++		(!st.confirmed || (st.State == StateDown && !st.UpdateNeeded))
++}
+diff --git a/gateway/devstate_test.go b/gateway/devstate_test.go
+new file mode 100644
+index 0000000..3367a17
+--- /dev/null
++++ b/gateway/devstate_test.go
+@@ -0,0 +1,119 @@
++package gateway_test
++
++// Local patch (0.1.1): the last known version of each device survives a hub
++// restart, is marked stale while it is only that, and a device never seen with
++// a version stays unknown.
++
++import (
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"github.com/hoophq/mcpproxy/gateway"
++)
++
++func hubWithState(t *testing.T, nodeURL, stateFile string) (*gateway.Gateway, func()) {
++	t.Helper()
++	hub, front, _ := newStateHub(t, nodeURL, stateFile)
++	return hub, func() { front.Close(); hub.Close() }
++}
++
++func TestOfflineDeviceKeepsItsVersionAcrossHubRestart(t *testing.T) {
++	setProtocol(t, "1", "1")
++	node := newFakeNode(t)
++	node.setHealthHeaders(map[string]string{gateway.HeaderVersion: "0.1.0", gateway.HeaderProtocol: "1"})
++	state := filepath.Join(t.TempDir(), "device-state.json")
++	hub, stop := hubWithState(t, node.srv.URL, state)
++	waitFor(t, "device up with its version", func() bool {
++		st := deviceState(hub, "main-laptop")
++		return st.State == gateway.StateUp && st.Version == "0.1.0"
++	})
++	if st := deviceState(hub, "main-laptop"); st.Stale {
++		t.Fatalf("a live version is not stale: %+v", st)
++	}
++	// Written at once (not only at close: a power cut keeps it), atomically,
++	// readable only by the owner.
++	waitFor(t, "state file", func() bool { _, err := os.Stat(state); return err == nil })
++	if fi, _ := os.Stat(state); fi.Mode().Perm() != 0o600 {
++		t.Fatalf("mode %v", fi.Mode().Perm())
++	}
++	node.setOffline(true)
++	waitFor(t, "device down", func() bool { return deviceState(hub, "main-laptop").State == gateway.StateDown })
++	st := deviceState(hub, "main-laptop")
++	if st.Version != "0.1.0" || !st.Stale || st.LastSeen.IsZero() {
++		t.Fatalf("offline device: %+v", st)
++	}
++	seen := st.LastSeen
++	stop()
++
++	hub2, stop2 := hubWithState(t, node.srv.URL, state) // restarted, device still off
++	defer stop2()
++	st = deviceState(hub2, "main-laptop") // before any probe has answered
++	if st.Version != "0.1.0" || st.Protocol != 1 || !st.Stale || !st.LastSeen.Equal(seen) {
++		t.Fatalf("after restart (want 0.1.0, stale, last seen %v): %+v", seen, st)
++	}
++	waitFor(t, "down after restart", func() bool { return deviceState(hub2, "main-laptop").State == gateway.StateDown })
++	if st = deviceState(hub2, "main-laptop"); st.Version != "0.1.0" || !st.Stale || !st.LastSeen.Equal(seen) {
++		t.Fatalf("a failed probe must not forget it: %+v", st)
++	}
++	node.setHealthHeaders(map[string]string{gateway.HeaderVersion: "0.1.1", gateway.HeaderProtocol: "1"})
++	node.setOffline(false)
++	waitFor(t, "back with its new version, not stale", func() bool {
++		st := deviceState(hub2, "main-laptop")
++		return st.State == gateway.StateUp && st.Version == "0.1.1" && !st.Stale
++	})
++}
++
++func TestDeviceNeverSeenStaysUnknownAndBadStateFileIsSetAside(t *testing.T) {
++	setProtocol(t, "1", "1")
++	node := newFakeNode(t)
++	node.setOffline(true)
++	dir := t.TempDir()
++	state := filepath.Join(dir, "device-state.json")
++	if err := os.WriteFile(state, []byte(`{"version":1,"devi`), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	hub, stop := hubWithState(t, node.srv.URL, state)
++	defer stop()
++	if m, _ := filepath.Glob(state + ".corrupt-*"); len(m) != 1 {
++		t.Fatalf("corrupt file not set aside: %v", m)
++	}
++	waitFor(t, "down", func() bool { return deviceState(hub, "main-laptop").State == gateway.StateDown })
++	st := deviceState(hub, "main-laptop")
++	if st.Version != "" || st.Protocol != 0 || st.Stale || !st.LastSeen.IsZero() {
++		t.Fatalf("never seen: %+v", st)
++	}
++}
++
++// A device that answered without version headers is "from before versioning"
++// after a restart too, which is not the same as never seen.
++func TestLegacyDeviceIsRememberedAsLegacy(t *testing.T) {
++	setProtocol(t, "1", "1")
++	node := newFakeNode(t)
++	state := filepath.Join(t.TempDir(), "device-state.json")
++	hub, stop := hubWithState(t, node.srv.URL, state)
++	waitFor(t, "probed", func() bool { return deviceState(hub, "main-laptop").Protocol == 1 })
++	stop()
++	var f struct {
++		Devices map[string]struct {
++			Version  string    `json:"version"`
++			Protocol int       `json:"protocol"`
++			LastSeen time.Time `json:"last_seen"`
++		} `json:"devices"`
++	}
++	b, err := os.ReadFile(state)
++	if err != nil || json.Unmarshal(b, &f) != nil {
++		t.Fatalf("state: %v %s", err, b)
++	}
++	if d := f.Devices["main-laptop"]; d.Protocol != 1 || d.Version != "" || d.LastSeen.IsZero() {
++		t.Fatalf("saved: %s", b)
++	}
++	node.setOffline(true)
++	hub2, stop2 := hubWithState(t, node.srv.URL, state)
++	defer stop2()
++	if st := deviceState(hub2, "main-laptop"); st.Protocol != 1 || st.Version != "" || !st.Stale {
++		t.Fatalf("after restart: %+v", st)
++	}
++}
 diff --git a/gateway/devweb.go b/gateway/devweb.go
 new file mode 100644
-index 0000000..a23a743
+index 0000000..9e0349c
 --- /dev/null
 +++ b/gateway/devweb.go
-@@ -0,0 +1,401 @@
+@@ -0,0 +1,404 @@
 +package gateway
 +
 +// Local patch (2026-12-03, CC-hub-website-and-seamless-devices): what the
@@ -11384,6 +12981,9 @@ index 0000000..a23a743
 +	// it for its protocol.
 +	Version      string `json:"version,omitempty"`
 +	UpdateNeeded bool   `json:"update_needed,omitempty"`
++	// Protocol 0 = never heard from; Stale = Version is only the last known.
++	Protocol int  `json:"protocol,omitempty"`
++	Stale    bool `json:"stale,omitempty"`
 +}
 +
 +// ChatView is one chat on the website's Chats page.
@@ -11419,12 +13019,12 @@ index 0000000..a23a743
 +		if d.Hub {
 +			state = "this hub"
 +		}
-+		ver := st.Version
++		ver, proto := st.Version, st.Protocol
 +		if d.Hub {
-+			ver = Version
++			ver, proto = Version, ProtocolNum()
 +		}
 +		out = append(out, DeviceView{ID: d.ID, Label: d.Label, Online: on, State: state, LastSeen: st.LastSeen,
-+			Default: d.ID == def, Hub: d.Hub, Version: ver, UpdateNeeded: st.UpdateNeeded})
++			Default: d.ID == def, Hub: d.Hub, Version: ver, UpdateNeeded: st.UpdateNeeded, Protocol: proto, Stale: st.Stale})
 +	}
 +	return out
 +}
@@ -11617,7 +13217,7 @@ index 0000000..a23a743
 +	return q, err
 +}
 diff --git a/gateway/gateway.go b/gateway/gateway.go
-index dd4228f..9bdc07e 100644
+index dd4228f..5d1fce3 100644
 --- a/gateway/gateway.go
 +++ b/gateway/gateway.go
 @@ -11,10 +11,12 @@ import (
@@ -11633,7 +13233,18 @@ index dd4228f..9bdc07e 100644
  	"github.com/hoophq/mcpproxy/inspect"
  	"github.com/hoophq/mcpproxy/session"
  )
-@@ -45,6 +47,35 @@ type Options struct {
+@@ -36,8 +38,8 @@ type Options struct {
+ 	Sink audit.Sink
+ 	// SessionIdleTimeout reaps sessions with no traffic. 0 = 30m.
+ 	SessionIdleTimeout time.Duration
+-	// RequestTimeout bounds one round-trip to a backend. 0 = 5m, since
+-	// slow tool calls are normal. Approvals hold longer via ctx.
++	// RequestTimeout bounds one request, its approval wait included. 0 =
++	// DefaultCallTimeout: it must outlast the longest tool wait (300 s).
+ 	RequestTimeout time.Duration
+ 	// Held is the approval parking lot; nil disables Hold verdicts
+ 	// (they become Deny).
+@@ -45,6 +47,49 @@ type Options struct {
  	// Observer receives per-message timing/decision telemetry. Optional.
  	Observer Observer
  	Logger   *slog.Logger
@@ -11648,10 +13259,24 @@ index dd4228f..9bdc07e 100644
 +	// RetryMin / RetryMax: exponential backoff for down backends.
 +	// 0 = 5s / 5m.
 +	RetryMin, RetryMax time.Duration
-+	// DeviceProbeInterval: liveness probe period for devices. 0 = 30s.
++	// DeviceProbeInterval: heartbeat period of a device, up or down. 0 = 5s.
 +	DeviceProbeInterval time.Duration
++	// DeviceProbeTimeout bounds one heartbeat. 0 = 4s.
++	DeviceProbeTimeout time.Duration
++	// DeviceDownAfter: heartbeats failed in a row before a device is down.
++	// 0 = 3.
++	DeviceDownAfter int
++	// DeviceRetryFor: how long a call keeps trying to reach a device before it
++	// fails. 0 = 15s.
++	DeviceRetryFor time.Duration
++	// DeviceLostAfter: how long a device has to stay down before calls running
++	// on it are given up. 0 = 1m.
++	DeviceLostAfter time.Duration
 +	// CatalogDir persists device tool catalogs. Empty = memory only.
 +	CatalogDir string
++	// DeviceStateFile keeps each device's last known version, protocol and
++	// "last seen" across restarts. Empty = memory only.
++	DeviceStateFile string
 +	// OnHealthChange is told about every up/down transition.
 +	OnHealthChange HealthHook
 +	// ProbeOnStart checks every backend once in the background at startup.
@@ -11669,7 +13294,7 @@ index dd4228f..9bdc07e 100644
  }
  
  // Observer is the telemetry seam: one call per gateway-processed message.
-@@ -67,6 +98,9 @@ type HeldCall struct {
+@@ -67,6 +112,9 @@ type HeldCall struct {
  	Tool    string
  	Args    []byte
  	Rule    string
@@ -11679,7 +13304,7 @@ index dd4228f..9bdc07e 100644
  }
  
  // Gateway is the shared front for all sessions.
-@@ -77,11 +111,20 @@ type Gateway struct {
+@@ -77,11 +125,20 @@ type Gateway struct {
  	mu     sync.Mutex
  	sess   map[string]*conn
  	closed bool
@@ -11701,10 +13326,13 @@ index dd4228f..9bdc07e 100644
  		return nil, fmt.Errorf("gateway requires at least one backend")
  	}
  	if opts.Sink == nil {
-@@ -96,18 +139,91 @@ func New(opts Options) (*Gateway, error) {
- 	if opts.RequestTimeout == 0 {
- 		opts.RequestTimeout = 5 * time.Minute
+@@ -94,20 +151,105 @@ func New(opts Options) (*Gateway, error) {
+ 		opts.SessionIdleTimeout = 30 * time.Minute
  	}
+ 	if opts.RequestTimeout == 0 {
+-		opts.RequestTimeout = 5 * time.Minute
++		opts.RequestTimeout = DefaultCallTimeout
++	}
 +	if opts.BackendTimeout <= 0 {
 +		opts.BackendTimeout = 10 * time.Second
 +	}
@@ -11718,15 +13346,27 @@ index dd4228f..9bdc07e 100644
 +		opts.RetryMax = opts.RetryMin
 +	}
 +	if opts.DeviceProbeInterval <= 0 {
-+		opts.DeviceProbeInterval = 30 * time.Second
++		opts.DeviceProbeInterval = DefaultDeviceProbeInterval
 +	}
++	if opts.DeviceProbeTimeout <= 0 {
++		opts.DeviceProbeTimeout = DefaultDeviceProbeTimeout
++	}
++	if opts.DeviceDownAfter <= 0 {
++		opts.DeviceDownAfter = DefaultDeviceDownAfter
++	}
++	if opts.DeviceRetryFor <= 0 {
++		opts.DeviceRetryFor = DefaultDeviceRetryFor
++	}
++	if opts.DeviceLostAfter <= 0 {
++		opts.DeviceLostAfter = DefaultDeviceLostAfter
+ 	}
  	g := &Gateway{
  		opts: opts,
  		log:  opts.Logger,
  		sink: opts.Sink,
  		sess: map[string]*conn{},
 +		probeClient: &http.Client{
-+			Timeout:       opts.BackendTimeout,
++			Timeout:       max(opts.BackendTimeout, opts.DeviceProbeTimeout),
 +			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 +		},
 +	}
@@ -11795,7 +13435,7 @@ index dd4228f..9bdc07e 100644
  
  func newSessionID() string {
  	b := make([]byte, 16)
-@@ -127,7 +243,17 @@ func (g *Gateway) putSession(c *conn) {
+@@ -127,7 +269,17 @@ func (g *Gateway) putSession(c *conn) {
  	g.sess[c.state.ID()] = c
  }
  
@@ -11813,7 +13453,7 @@ index dd4228f..9bdc07e 100644
  	g.mu.Lock()
  	c := g.sess[id]
  	delete(g.sess, id)
-@@ -145,6 +271,7 @@ func (g *Gateway) Close() {
+@@ -145,6 +297,7 @@ func (g *Gateway) Close() {
  		return
  	}
  	g.closed = true
@@ -11821,7 +13461,7 @@ index dd4228f..9bdc07e 100644
  	conns := make([]*conn, 0, len(g.sess))
  	for _, c := range g.sess {
  		conns = append(conns, c)
-@@ -177,12 +304,23 @@ func (g *Gateway) reaper() {
+@@ -177,12 +330,23 @@ func (g *Gateway) reaper() {
  			g.log.Info("reaping idle session", "sid", c.state.ID())
  			c.shutdown()
  		}
@@ -11847,7 +13487,7 @@ index dd4228f..9bdc07e 100644
  	c := &conn{
  		g:        g,
  		state:    st,
-@@ -192,24 +330,13 @@ func (g *Gateway) startSession(ctx context.Context, identity inspect.Identity) (
+@@ -192,24 +356,13 @@ func (g *Gateway) startSession(ctx context.Context, identity inspect.Identity) (
  	}
  	c.touch()
  	c.setCaller(ctx)
@@ -11880,10 +13520,10 @@ index dd4228f..9bdc07e 100644
  	g.sink.Emit(ctx, audit.Event{
 diff --git a/gateway/health.go b/gateway/health.go
 new file mode 100644
-index 0000000..a5d5196
+index 0000000..946fd2f
 --- /dev/null
 +++ b/gateway/health.go
-@@ -0,0 +1,838 @@
+@@ -0,0 +1,901 @@
 +package gateway
 +
 +// Local patch: per-backend health. One backend in any state (failing to
@@ -11954,6 +13594,12 @@ index 0000000..a5d5196
 +	Version      string `json:"version,omitempty"`
 +	Protocol     int    `json:"protocol,omitempty"`
 +	UpdateNeeded bool   `json:"update_needed,omitempty"`
++	// Stale: Version/Protocol are the last KNOWN ones (offline, or not heard
++	// from since this gateway started), filled in on every copy handed out.
++	Stale bool `json:"stale,omitempty"`
++	// confirmed: the device said its version in this run (not just loaded
++	// from the state file).
++	confirmed bool
 +}
 +
 +// HealthHook is told about every up/down transition, with a snapshot of all
@@ -11965,11 +13611,18 @@ index 0000000..a5d5196
 +	mu       sync.Mutex
 +	m        map[string]*BackendStatus
 +	probing  map[string]bool
-+	catalogs map[string][]json.RawMessage // device name -> last known raw tools
++	catalogs map[string][]json.RawMessage                  // device name -> last known raw tools
++	fails    map[string]int                                // device name -> heartbeats failed in a row
++	calls    map[string]map[uint64]context.CancelCauseFunc // device name -> calls running on it
++	callSeq  uint64
 +	stop     chan struct{}
 +	stopOnce sync.Once
 +	hookMu   sync.Mutex // serialises hook calls so the status file is never written out of order
 +	catMu    sync.Mutex // serialises catalog saves: compare, remember and write as one step
++
++	saveMu     sync.Mutex // serialises device state writes
++	saveClosed bool       // under saveMu
++	savedAt    time.Time  // under mu: the last device state write
 +}
 +
 +func newHealth(g *Gateway) *health {
@@ -11978,6 +13631,8 @@ index 0000000..a5d5196
 +		m:        map[string]*BackendStatus{},
 +		probing:  map[string]bool{},
 +		catalogs: map[string][]json.RawMessage{},
++		fails:    map[string]int{},
++		calls:    map[string]map[uint64]context.CancelCauseFunc{},
 +		stop:     make(chan struct{}),
 +	}
 +	now := time.Now()
@@ -11993,20 +13648,34 @@ index 0000000..a5d5196
 +			h.loadCatalog(name)
 +		}
 +	}
++	h.loadDevices()
 +	return h
 +}
 +
-+func (h *health) close() { h.stopOnce.Do(func() { close(h.stop) }) }
++func (h *health) close() {
++	h.stopOnce.Do(func() {
++		close(h.stop)
++		h.saveDevices(true)
++	})
++}
 +
 +// setVersion records what a device's health answer said about its version.
 +func (h *health) setVersion(name, version string, protocol int, updateNeeded bool) {
 +	h.mu.Lock()
-+	defer h.mu.Unlock()
++	save := false
 +	if st, ok := h.m[name]; ok {
 +		if version != st.Version || protocol != st.Protocol {
 +			h.g.log.Info("device version", "device", name, "version", version, "protocol", protocol, "update_needed", updateNeeded)
++			save = true
 +		}
++		save = save || !st.confirmed
 +		st.Version, st.Protocol, st.UpdateNeeded = version, protocol, updateNeeded
++		st.confirmed = true
++		st.LastSeen = time.Now() // it just answered
++	}
++	h.mu.Unlock()
++	if save {
++		h.saveDevices(false)
 +	}
 +}
 +
@@ -12016,6 +13685,7 @@ index 0000000..a5d5196
 +	if st, ok := h.m[name]; ok {
 +		cp := *st
 +		cp.Stderr = append([]string(nil), st.Stderr...)
++		cp.markStale()
 +		return cp
 +	}
 +	return BackendStatus{Name: name, State: StateUnknown}
@@ -12026,6 +13696,7 @@ index 0000000..a5d5196
 +	for _, st := range h.m {
 +		cp := *st
 +		cp.Stderr = append([]string(nil), st.Stderr...)
++		cp.markStale()
 +		out = append(out, cp)
 +	}
 +	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
@@ -12066,13 +13737,22 @@ index 0000000..a5d5196
 +	if changed {
 +		all = h.snapshotLocked()
 +	}
-+	startProbe := !h.probing[name]
++	// A device is retried by its own heartbeat (deviceWatch), not by a backoff
++	// loop: it comes back on the first good one.
++	startProbe := !h.probing[name] && st.Kind != "device"
 +	if startProbe {
 +		h.probing[name] = true
++	}
++	if changed && st.Kind == "device" {
++		st.NextRetry = st.Since.Add(h.g.opts.DeviceProbeInterval)
++		cp.NextRetry = st.NextRetry
 +	}
 +	h.mu.Unlock()
 +
 +	if changed {
++		if cp.Kind == "device" {
++			h.saveDevices(false) // the moment "last seen" matters most
++		}
 +		lvl := h.g.log.Warn
 +		if cp.Optional {
 +			lvl = h.g.log.Info
@@ -12094,11 +13774,22 @@ index 0000000..a5d5196
 +		h.mu.Unlock()
 +		return
 +	}
++	if st.Kind == "device" && st.UpdateNeeded {
++		// Local patch (0.1.1): refused for its protocol. Only a compatible
++		// probe or version report (which clears the flag first) brings it
++		// back, so a success from anywhere else cannot.
++		h.mu.Unlock()
++		return
++	}
 +	now := time.Now()
 +	prev := st.State
 +	st.LastSeen = now
 +	if prev == StateUp {
++		due := st.Kind == "device" && now.Sub(h.savedAt) >= lastSeenSaveEvery
 +		h.mu.Unlock()
++		if due {
++			h.saveDevices(false)
++		}
 +		return
 +	}
 +	st.State = StateUp
@@ -12109,6 +13800,9 @@ index 0000000..a5d5196
 +	cp := *st
 +	all := h.snapshotLocked()
 +	h.mu.Unlock()
++	if cp.Kind == "device" {
++		h.saveDevices(false)
++	}
 +
 +	if prev == StateDown {
 +		h.g.log.Info("backend recovered", "backend", name)
@@ -12194,8 +13888,9 @@ index 0000000..a5d5196
 +	}
 +}
 +
-+// deviceWatch keeps probing devices while they are up, so an offline device
-+// is noticed (and reported) without waiting for a client to call it.
++// deviceWatch is a device's heartbeat, up or down: it alone decides which, so
++// an offline device is noticed (and reported) without waiting for a client to
++// call it (see devhealth.go).
 +func (h *health) deviceWatch(name string) {
 +	t := time.NewTicker(h.g.opts.DeviceProbeInterval)
 +	defer t.Stop()
@@ -12205,14 +13900,7 @@ index 0000000..a5d5196
 +			return
 +		case <-t.C:
 +		}
-+		if h.state(name).State == StateDown {
-+			continue // retryLoop owns it
-+		}
-+		if reason, tail, err := h.g.probe(name); err != nil {
-+			h.markDown(name, reason, tail)
-+		} else {
-+			h.markUp(name)
-+		}
++		h.heartbeat(name)
 +	}
 +}
 +
@@ -12230,6 +13918,10 @@ index 0000000..a5d5196
 +			defer wg.Done()
 +			if h.state(n).State != StateUnknown {
 +				return // a session got there first
++			}
++			if h.g.spec(n).Kind == config.BackendKindDevice {
++				h.heartbeat(n)
++				return
 +			}
 +			if reason, tail, err := h.g.probe(n); err != nil {
 +				h.markDown(n, reason, tail)
@@ -12339,7 +14031,7 @@ index 0000000..a5d5196
 +		return err.Error(), nil, err
 +	}
 +	if sp.Kind == config.BackendKindDevice && sp.HealthURL != "" {
-+		ctx, cancel := context.WithTimeout(context.Background(), g.opts.BackendTimeout)
++		ctx, cancel := context.WithTimeout(context.Background(), g.opts.DeviceProbeTimeout)
 +		defer cancel()
 +		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, sp.HealthURL, nil)
 +		resp, err := g.probeClient.Do(req)
@@ -12631,6 +14323,10 @@ index 0000000..a5d5196
 +	for _, st := range all {
 +		bc := c.backends[st.Name]
 +		slotUp := bc != nil && !bc.isDown()
++		if st.Kind == "device" {
++			// Up or down is what the heartbeats say, not how one call went.
++			slotUp = st.State == StateUp || (st.State == StateUnknown && slotUp && bc.started())
++		}
 +		if slotUp || (bc == nil && st.State == StateUp) {
 +			up++
 +		}
@@ -12640,13 +14336,20 @@ index 0000000..a5d5196
 +		}
 +		switch {
 +		case slotUp:
-+			since := st.Since
-+			lines = append(lines, fmt.Sprintf("- %s: UP (since %s)", label, clock(since)))
++			l := fmt.Sprintf("- %s: UP (since %s)", label, clock(st.Since))
++			if st.Kind == "device" && bc != nil && bc.started() && bc.isDown() {
++				l += ". This chat's connection to it failed earlier and is opened again by its next call: " + c.slotStatus(bc, st).Reason
++			}
++			lines = append(lines, l)
 +		case st.State == StateUnknown && bc != nil && !bc.started():
 +			lines = append(lines, fmt.Sprintf("- %s: NOT STARTED in this session", label))
 +		default:
 +			if st.State != StateDown { // this session's copy failed; global view lags
 +				st = c.slotStatus(bc, st)
++			}
++			if st.Kind == "device" && st.State == StateUnknown && (bc == nil || !bc.started()) {
++				lines = append(lines, fmt.Sprintf("- %s: NOT CHECKED YET", label))
++				continue
 +			}
 +			word := "DOWN"
 +			if st.Kind == "device" {
@@ -12723,7 +14426,7 @@ index 0000000..a5d5196
 +	return jsonrpc.ID{Raw: b}
 +}
 diff --git a/gateway/http.go b/gateway/http.go
-index cab3417..d2bcc17 100644
+index cab3417..7da4695 100644
 --- a/gateway/http.go
 +++ b/gateway/http.go
 @@ -3,12 +3,18 @@ package gateway
@@ -12996,7 +14699,7 @@ index cab3417..d2bcc17 100644
  		if resp != nil || err != nil {
  			return resp, err
  		}
-@@ -247,14 +415,81 @@ func (c *conn) handleC2S(ctx context.Context, env *jsonrpc.Message) (*jsonrpc.Me
+@@ -247,14 +415,82 @@ func (c *conn) handleC2S(ctx context.Context, env *jsonrpc.Message) (*jsonrpc.Me
  		if bareEnv.IsNotification() {
  			return nil, c.notifyAll(ctx, bareEnv)
  		}
@@ -13027,6 +14730,11 @@ index cab3417..d2bcc17 100644
 +		if bareEnv.Method == mcp.MethodToolsCall {
 +			if st := c.g.health.state(bc.name); st.UpdateNeeded {
 +				return toolErrorResult(env.ID, c.g.downMessage(st)), nil
++			}
++			// Local patch (0.1.1): a call on a device reconnects, waits and
++			// fails on its own terms (devcall.go).
++			if bc.kind == config.BackendKindDevice {
++				return c.deviceCall(ctx, bc, toolName, bareEnv)
 +			}
 +		}
 +		if bc.isDown() || bc.current() == nil {
@@ -13070,15 +14778,11 @@ index cab3417..d2bcc17 100644
 +					}
 +					return toolErrorResult(env.ID, "The call did not complete: the backend stopped while running it. "+c.g.downMessage(st)), nil
 +				}
-+				if bc.kind == config.BackendKindDevice {
-+					c.slotDown(bc, 0, err.Error(), nil)
-+					return toolErrorResult(env.ID, c.g.downMessage(c.slotStatus(bc, c.g.health.state(bc.name)))), nil
-+				}
 +			}
  			return nil, err
  		}
  		if bareEnv.Method == mcp.MethodToolsCall {
-@@ -297,6 +532,7 @@ func (c *conn) holdForApproval(ctx context.Context, m *inspect.Msg, dec inspect.
+@@ -297,6 +533,7 @@ func (c *conn) holdForApproval(ctx context.Context, m *inspect.Msg, dec inspect.
  	id, resolved, err := held.Hold(ctx, HeldCall{
  		Session: c.state.ID(), User: c.state.Identity().Subject,
  		Backend: m.Backend, Tool: tool, Args: m.Env.Params, Rule: dec.Rule,
@@ -13086,7 +14790,7 @@ index cab3417..d2bcc17 100644
  	})
  	if err != nil {
  		return nil, err
-@@ -416,3 +652,37 @@ func writeJSON(w http.ResponseWriter, status int, msg *jsonrpc.Message) {
+@@ -416,3 +653,37 @@ func writeJSON(w http.ResponseWriter, status int, msg *jsonrpc.Message) {
  	w.WriteHeader(status)
  	_, _ = w.Write(b)
  }
@@ -13864,10 +15568,10 @@ index 0000000..4dc6b06
 +}
 diff --git a/gateway/multidevice_test.go b/gateway/multidevice_test.go
 new file mode 100644
-index 0000000..bf11030
+index 0000000..c3528b5
 --- /dev/null
 +++ b/gateway/multidevice_test.go
-@@ -0,0 +1,1154 @@
+@@ -0,0 +1,1155 @@
 +package gateway_test
 +
 +// Local patch: multi-device mode. A hub fronts several fake node gateways on
@@ -14036,6 +15740,7 @@ index 0000000..bf11030
 +		RetryMin:            100 * time.Millisecond,
 +		RetryMax:            200 * time.Millisecond,
 +		DeviceProbeInterval: 100 * time.Millisecond,
++		DeviceRetryFor:      time.Second,
 +		Logger:              slog.New(slog.NewTextHandler(h.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
 +		MultiDevice:         mo,
 +	}
@@ -15741,10 +17446,10 @@ index 0000000..2e3b9f5
 +func (g *Gateway) TraceOn() bool { return g.tr.enabled() }
 diff --git a/gateway/version.go b/gateway/version.go
 new file mode 100644
-index 0000000..f7095ff
+index 0000000..2e7de4b
 --- /dev/null
 +++ b/gateway/version.go
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,125 @@
 +package gateway
 +
 +// Local patch (2026-12-04): one version number for the whole system and a
@@ -15825,6 +17530,9 @@ index 0000000..f7095ff
 +// speaks protocol p.
 +func ProtocolCompatible(p int) bool { return p >= MinProtocolNum() && p <= ProtocolNum() }
 +
++// updateNeededPrefix starts every reason that means "refused by protocol".
++const updateNeededPrefix = "update needed:"
++
 +// UpdateNeededMessage is the plain sentence for a device whose protocol this
 +// hub cannot serve. It says which side is behind and what happens next.
 +func UpdateNeededMessage(label, devVersion string, devProtocol int) string {
@@ -15863,13 +17571,7 @@ index 0000000..f7095ff
 +		g.health.setVersion(name, version, protocol, true) // markDown keeps the flag only for this reason; set it again anyway
 +	}
 +	if compatible && st.UpdateNeeded {
-+		go func() {
-+			if reason, tail, err := g.probe(name); err != nil {
-+				g.health.markDown(name, reason, tail)
-+			} else {
-+				g.health.markUp(name)
-+			}
-+		}()
++		go func() { _, _, _ = g.probeNow(name) }()
 +	}
 +	return compatible
 +}

@@ -7,7 +7,8 @@ How the updater works: [UPDATES.md](UPDATES.md). **Only Linux has been run.** Wi
 
 Every installed computer updates itself within about 6 hours of a release, so run the gate first.
 
-1. On a branch: change `VERSION` (for example `0.1.1`), open a PR, run the gate on it.
+1. On a branch: change `VERSION` (for example `0.1.2`), write `docs/release-notes/0.1.2.md` (the workflow puts it in
+   the release notes), open a PR, run the gate on it.
 2. The gate (the release workflow runs **no Go tests**, so this is by hand):
 
 ```bash
@@ -267,7 +268,8 @@ sleep 10; curl -fsS -m5 http://127.0.0.1:8765/healthz && echo " <- the old gatew
 ## (c) Main laptop (last)
 
 Run these in a **plain terminal window**, not from a Claude chat: the restart cuts the connection for a few seconds.
-Do exactly the commands of (b), then also restart the popup service for the hub (the installer does not):
+Do exactly the commands of (b), then also restart the popup service for the hub (`install.sh` does not; the updater
+does it by itself from 0.1.1 on):
 
 ```bash
 systemctl --user restart mcp-gateway-approver-rk3188-box.service && systemctl --user is-active mcp-gateway-approver-rk3188-box.service
@@ -278,5 +280,70 @@ themselves. Last check: the box website says all computers run the same version.
 
 ## After all three
 
-From now on a release reaches every computer by itself, hub first. To prove it once, release 0.1.1 and watch
-`mcp-gateway status` on the box and the website Home.
+From now on a release reaches every computer by itself, hub first. The three computers were installed by hand on
+2026-12-05; 0.1.1 is the first release that has to arrive by itself.
+
+---
+
+# Watching the 0.1.1 rollout
+
+Nothing is installed by hand. Cut the release ("Cut a release" above), with all three computers on and a chat open.
+Do not run `mcp-gateway update now` unless a step below says so: the point is that they update themselves.
+
+**1. Before the tag.** All three at 0.1.0, updater active. On the box (define `mg` as in (a1)):
+
+```bash
+mg /var/lib/mcpgw/.mcp-gateway/bin/mcp-gateway status
+```
+
+**2. The hub goes first** (its updater checks every 6 hours ± 30 minutes, and at boot). To not wait, start the hub's
+check by hand; the laptops are still left to themselves:
+
+```bash
+mg /var/lib/mcpgw/.mcp-gateway/bin/mcp-gateway update now
+```
+
+Note: run by hand on a 0.1.0 computer, this is the old code and the running updater keeps running the old code until
+it next restarts. Restart it so the box ends up like the others:
+
+```bash
+mg systemctl --user restart mcp-gateway-updater.service
+```
+
+**3. The laptops follow** within about 5 minutes of the hub reporting 0.1.1 (each device reports to the hub every
+5 minutes and checks at once when the hub's version differs). On each laptop, to watch:
+
+```bash
+tail -n 40 -f ~/.mcp-gateway/logs/updater.log
+```
+
+Expect `download`, `verified`, `staged`, `switched`, `healthy`, `updated`, then `restart-updater`. On Main laptop the
+new updater then logs `extra-approver unit=mcp-gateway-approver-rk3188-box.service outcome=restarted` (the 0.1.0 one
+that did the switch does not know that service). On OLD-LAPTOP and the box, `extra-approvers found=0` is normal.
+
+**4. Check.** On each computer (on the box: the command of step 1):
+
+```bash
+~/.local/bin/mcp-gateway status
+```
+
+Expect `version: 0.1.1`, `last update check: ... up to date (0.1.1)`, and on the box one line per computer with 0.1.1
+and no `version mismatch`. On Main laptop the approver service must have started after the update:
+
+```bash
+systemctl --user show mcp-gateway-approver-rk3188-box.service -p ActiveState -p ActiveEnterTimestamp
+```
+
+The website Home shows 0.1.1 for all three.
+
+**5. Try the fixes** (from a chat, through the hub): run a command that waits 90 s on Main laptop (it must answer, and
+Main laptop must stay online); switch OLD-LAPTOP off (offline within about 20 s, and Home still shows its version
+"(last seen ..., offline)", also after `mcp-gateway restart` on the box); switch it on again (online within seconds).
+
+**If a computer does not update:** `mcp-gateway update` and `mcp-gateway update log` there. A failed health check rolls
+back by itself. To hold or take back the whole system: the hub pin ("Roll back" above); now that there are two
+releases, `update pin 0.1.0` works.
+
+The hub's offline and retry settings (`device_probe_interval`, `device_probe_timeout`, `device_down_after`,
+`device_retry_for`, `device_lost_after`, `call_timeout`) are in
+[ARCHITECTURE.md](ARCHITECTURE.md#when-a-computer-counts-as-offline-hub). The defaults need no change for this rollout.

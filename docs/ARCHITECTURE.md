@@ -22,7 +22,7 @@ Claude Desktop / Code ─────────────┼──► mcppro
 
 | Area | Files | What the patch adds |
 |---|---|---|
-| Backend isolation | `gateway/gateway.go`, `gateway/conn.go`, `gateway/health.go`, `backend/*.go` | Backends start in parallel, each with a timeout. A failing backend is marked down instead of failing the session. One prober per down backend (backoff 5 s to 5 min). `gateway_status` is answered locally. A dying child's last stderr line is kept. |
+| Backend isolation | `gateway/gateway.go`, `gateway/conn.go`, `gateway/health.go`, `backend/*.go` | Backends start in parallel, each with a timeout. A failing backend is marked down instead of failing the session. One prober per down local backend (backoff 5 s to 5 min); computers have a heartbeat instead (below). `gateway_status` is answered locally. A dying child's last stderr line is kept. |
 | Owner notices | `cmd/mcpproxyd/health.go`, `cmd/mcpproxyd/heartbeat.go` | `notify-send` on down/recovered. Approver heartbeat: a missing approver fails gated calls at once. |
 | Power loss | `internal/atomicfile`, `auth/authserver/{keys,store}.go`, `cmd/mcpproxyd/check.go`, `config/config.go` | Atomic writes. Damaged files set aside as `.corrupt-<time>`. Refresh tokens persisted. `-check` / `-probe` for `doctor`. `-env-file`. |
 | OAuth | `auth/authserver/{authorize,cimd,consent,server,token}.go`, `cmd/mcpproxyd/consent.go` | No IdP: every `/authorize` waits for the owner's popup. CIMD (URL client ids, allowlisted hosts, SSRF-safe fetch, cache). `iss` in responses. DCR pruning. CIMD subjects are per sign-in (`oauth:<url>#<id>`). |
@@ -84,6 +84,28 @@ Pairing (`mcp-gateway pair` on the hub, `mcp-gateway join URL CODE` on the devic
 2. The device creates a static token `hub-<hub>`, trusts `client:hub-<hub>` (running `join` is the owner's consent), and sends the code plus its URL and token to the hub's `/pair`.
 3. The hub tests the device back (health URL and an authenticated MCP initialize) before it spends the code. Then it adds the device backend, keeps the token only in `gateway.env`, and restarts. Clients re-initialize by themselves.
 4. If anything fails, the device removes the client and the trust again.
+
+## When a computer counts as offline (hub)
+
+- **Only heartbeats decide** (`/healthz` of the computer). A call that fails or times out is an error of that call.
+  The one immediate "down" is a wire protocol the hub cannot serve.
+- A computer that is offline, or cannot be dialled, is retried by the call for a short time; the error then says it was
+  unreachable and whether the call may have run. A call that was already sent is never sent twice (except when the
+  computer answers that it does not know the session, so nothing ran).
+- Running calls survive missed heartbeats. They are given up when the computer stayed down for `device_lost_after`.
+- Before its first use in a hub run (and after it restarted), a computer is asked its protocol.
+
+Optional top-level keys in the hub's `settings.json` (then `mcp-gateway restart`). Durations are written like `5s`,
+`1m`, `15m`; a value that cannot be read is ignored with a warning.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `device_probe_interval` | `5s` | time between heartbeats, online or offline |
+| `device_probe_timeout` | `4s` | longest wait for one heartbeat |
+| `device_down_after` | `3` | heartbeats missed in a row before "offline" (with the defaults: after 10 to 19 s) |
+| `device_retry_for` | `15s` | how long a call keeps trying to reach the computer |
+| `device_lost_after` | `1m` | how long a computer must stay offline before calls running on it are given up |
+| `call_timeout` | `15m` | longest the hub waits for one call, approval included; under `6m` it is raised to `6m` (tools wait up to 300 s) |
 
 ## Trust model in one paragraph
 
