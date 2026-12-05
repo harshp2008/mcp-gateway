@@ -1,4 +1,4 @@
-# Status (newest record: 2026-12-05-0.1.1-fixes.md)
+# Status (newest record: 2026-12-05-release-0.1.1.md)
 
 ## Done
 - [x] Website on the hub, default computer, relaxed mode, devices_probe, approvals from the website.
@@ -9,14 +9,15 @@
 - [x] `docs/RELEASING.md`: cutting a release, rolling back, first manual install.
 - [x] First install by hand on all three computers (done 2026-12-05): hub and both laptops report 0.1.0, updater active.
 - [x] `"repo_branch"` removed from the box's settings.json (done; the config check printed 0).
-- [x] Fixed on branch `fix/0.1.1` (PR 3, not merged or released): the updater restarts the extra remote-approver units.
+- [x] Fixed on branch `fix/0.1.1` (PR 3): the updater restarts the extra remote-approver units.
 - [x] Fixed there: an offline computer keeps its last known version across hub restarts.
 - [x] Fixed there: one slow or failed call no longer marks a computer offline; heartbeats decide (hub resilience).
 - [x] Fixed there: the hub does not use a computer before it has heard its wire protocol.
+- [x] PR 3 merged (`34bfd0e`); **release `v0.1.1` published** and its files verified (2026-12-05).
 
 ## To do
-- [ ] Review and merge PR 3.
-- [ ] Release 0.1.1 and watch all three computers update themselves (RELEASING.md, "Watching the 0.1.1 rollout").
+- [ ] Merge the docs PR with the 0.1.1 live checklist.
+- [ ] Watch all three computers update themselves to 0.1.1 (RELEASING.md, live checklist), with chat Claude.
 - [ ] During that rollout, check what could not be checked in a sandbox: the extra approver unit restarts on Main
       laptop; a call longer than 60 s from a real chat app; the armv7 binary on the box.
 - [ ] Delete the merged branches when wanted (`feat/versioning`, `docs/release-0.1.0`, `hub-on-headless-arm-box`).

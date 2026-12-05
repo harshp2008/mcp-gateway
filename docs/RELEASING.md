@@ -285,65 +285,217 @@ From now on a release reaches every computer by itself, hub first. The three com
 
 ---
 
-# Watching the 0.1.1 rollout
+# Watching the 0.1.1 rollout (live checklist)
 
-Nothing is installed by hand. Cut the release ("Cut a release" above), with all three computers on and a chat open.
-Do not run `mcp-gateway update now` unless a step below says so: the point is that they update themselves.
+`v0.1.1` was published on 2026-12-05 at 12:44 IST. **Nothing is installed by hand.** Every updater also checks by
+itself every 6 hours (± 30 min), so **the box may already be on 0.1.1 when you look**. That is a pass too: read its log
+(step B) to see it did it alone. The laptops wait for the box ("hub first").
 
-**1. Before the tag.** All three at 0.1.0, updater active. On the box (define `mg` as in (a1)):
+Run these in plain terminal windows, not through a chat: the restarts cut gateway connections for a few seconds.
+Do **not** run `mcp-gateway update now` on any computer.
+
+## A. Before
+
+**Box** (from Main laptop). Define `mg` again after every reconnect:
+
+```bash
+ssh root@"$(tailscale ip -4 rk3188-box)"
+```
+
+```bash
+mg() { runuser -u mcpgw -- env HOME=/var/lib/mcpgw USER=mcpgw XDG_RUNTIME_DIR=/run/user/$(id -u mcpgw) "$@"; }
+```
 
 ```bash
 mg /var/lib/mcpgw/.mcp-gateway/bin/mcp-gateway status
 ```
 
-**2. The hub goes first** (its updater checks every 6 hours ± 30 minutes, and at boot). To not wait, start the hub's
-check by hand; the laptops are still left to themselves:
-
-```bash
-mg /var/lib/mcpgw/.mcp-gateway/bin/mcp-gateway update now
-```
-
-Note: run by hand on a 0.1.0 computer, this is the old code and the running updater keeps running the old code until
-it next restarts. Restart it so the box ends up like the others:
-
-```bash
-mg systemctl --user restart mcp-gateway-updater.service
-```
-
-**3. The laptops follow** within about 5 minutes of the hub reporting 0.1.1 (each device reports to the hub every
-5 minutes and checks at once when the hub's version differs). On each laptop, to watch:
-
-```bash
-tail -n 40 -f ~/.mcp-gateway/logs/updater.log
-```
-
-Expect `download`, `verified`, `staged`, `switched`, `healthy`, `updated`, then `restart-updater`. On Main laptop the
-new updater then logs `extra-approver unit=mcp-gateway-approver-rk3188-box.service outcome=restarted` (the 0.1.0 one
-that did the switch does not know that service). On OLD-LAPTOP and the box, `extra-approvers found=0` is normal.
-
-**4. Check.** On each computer (on the box: the command of step 1):
+**OLD-LAPTOP** and **Main laptop** (each, as your normal user):
 
 ```bash
 ~/.local/bin/mcp-gateway status
 ```
 
-Expect `version: 0.1.1`, `last update check: ... up to date (0.1.1)`, and on the box one line per computer with 0.1.1
-and no `version mismatch`. On Main laptop the approver service must have started after the update:
+Expect `version: 0.1.0`, `mcp-gateway-updater: active`. On Main laptop also note the approver's start time, to compare
+later:
 
 ```bash
 systemctl --user show mcp-gateway-approver-rk3188-box.service -p ActiveState -p ActiveEnterTimestamp
 ```
 
-The website Home shows 0.1.1 for all three.
+**Open the logs** (leave them running; Ctrl-C stops watching, nothing else).
 
-**5. Try the fixes** (from a chat, through the hub): run a command that waits 90 s on Main laptop (it must answer, and
-Main laptop must stay online); switch OLD-LAPTOP off (offline within about 20 s, and Home still shows its version
-"(last seen ..., offline)", also after `mcp-gateway restart` on the box); switch it on again (online within seconds).
+Box:
 
-**If a computer does not update:** `mcp-gateway update` and `mcp-gateway update log` there. A failed health check rolls
-back by itself. To hold or take back the whole system: the hub pin ("Roll back" above); now that there are two
-releases, `update pin 0.1.0` works.
+```bash
+mg tail -n 20 -F /var/lib/mcpgw/.mcp-gateway/logs/updater.log
+```
 
-The hub's offline and retry settings (`device_probe_interval`, `device_probe_timeout`, `device_down_after`,
-`device_retry_for`, `device_lost_after`, `call_timeout`) are in
-[ARCHITECTURE.md](ARCHITECTURE.md#when-a-computer-counts-as-offline-hub). The defaults need no change for this rollout.
+OLD-LAPTOP and Main laptop:
+
+```bash
+tail -n 20 -F ~/.mcp-gateway/logs/updater.log
+```
+
+## B. Make ONLY THE BOX check now
+
+In a second box terminal (define `mg` there too). Restarting the updater service makes it check at once, and the
+service itself does the update. Skip this if the box already says 0.1.1.
+
+```bash
+mg systemctl --user restart mcp-gateway-updater.service
+```
+
+The box log should show, in this order (it waits first if a tool call is running, up to 15 min):
+
+| Line | Meaning |
+|---|---|
+| `start version=0.1.0` | updater restarted |
+| `check trigger=startup own=0.1.0 target=0.1.1 ... action=update` | found the release |
+| `download version=0.1.1 file=mcp-gateway-0.1.1-linux-armv7.tar.gz` | downloading |
+| `verified ... sha256=ebdf7d61731c...` | checksum ok |
+| `staged ... protocol=1`, `idle` | the armv7 binary ran |
+| `switched frm=0.1.0 to=0.1.1` | swap (a `layout` line may come just before) |
+| `restart service=gateway ok=True`, `healthy version=0.1.1` | health ok |
+| `restart service=approver ... left alone` | normal: no desktop on the box |
+| `updated frm=0.1.0 to=0.1.1`, `restart-updater` | success |
+| `start version=0.1.1`, `extra-approvers found=0` | new updater; the box has no extra approver units |
+
+`rolled-back`, `install-failed` or `checksum-mismatch` means it failed: go to F.
+
+## C. The laptops, by themselves
+
+Do nothing. Each laptop asks the box every 5 minutes, so within about **5 minutes** of the box showing 0.1.1 (plus a
+minute or so to update) its log shows:
+
+`peer-version peer=hub version=0.1.1 ... own=0.1.0` → `check trigger=peer ... action=update` → `download` (amd64) →
+`verified ... sha256=16cf7a375535...` → `staged` → `switched` → `healthy` → `updated` → `restart-updater` →
+`start version=0.1.1` → the extra-approver line (step E).
+
+`action=defer reason="hub first: ..."` before the box is done is normal.
+
+**Only if a laptop has not moved 10 minutes after the box finished** (this weakens the proof: it no longer updated by
+itself; write down that you did it), on that laptop:
+
+```bash
+systemctl --user restart mcp-gateway-updater.service
+```
+
+## D. After
+
+Box:
+
+```bash
+mg /var/lib/mcpgw/.mcp-gateway/bin/mcp-gateway status
+```
+
+Each laptop:
+
+```bash
+~/.local/bin/mcp-gateway status
+```
+
+Expect `version: 0.1.1`, `mcp-gateway: active`, `mcp-gateway-updater: active`,
+`last update check: ... up to date (0.1.1)`, and no `version mismatch` (allow 5 minutes).
+
+Website Home must show 0.1.1 for all three. This prints its address (box):
+
+```bash
+python3 -I -c 'import json; print(json.load(open("/var/lib/mcpgw/.mcp-gateway/settings.json"))["tailnet_url"] + "/hub/")'
+```
+
+## E. The extra approver unit (Main laptop)
+
+```bash
+grep extra-approver ~/.mcp-gateway/logs/updater.log
+```
+
+```bash
+systemctl --user show mcp-gateway-approver-rk3188-box.service -p ActiveState -p ActiveEnterTimestamp
+```
+
+Expect `extra-approver unit=mcp-gateway-approver-rk3188-box.service outcome=restarted`, `ActiveState=active`, and a
+start time **later** than the one noted in A (at the update). On OLD-LAPTOP `extra-approvers found=0` is normal.
+
+## Then try the fixes (from a chat, through the hub)
+
+1. Run a command that waits 90 s on Main laptop: it must answer, and Main laptop must stay online.
+2. Switch OLD-LAPTOP off: offline within about 20 s, Home shows "0.1.1 (last seen ..., offline)", also after
+   `mg /var/lib/mcpgw/.mcp-gateway/bin/mcp-gateway restart` on the box.
+3. Switch it on: online within seconds.
+
+---
+
+## F. Rollback: ONLY IF IT FAILED
+
+Do not run anything below if A to E passed. A failed health check already rolls back by itself.
+
+### F1. ONLY IF IT FAILED: whole system back to 0.1.0 (preferred, rehearsed in a sandbox)
+
+On the box. The laptops follow within about 5 minutes.
+
+```bash
+mg /var/lib/mcpgw/.mcp-gateway/bin/mcp-gateway update pin 0.1.0
+```
+
+```bash
+mg systemctl --user restart mcp-gateway-updater.service
+```
+
+Later, to follow releases again: `mg /var/lib/mcpgw/.mcp-gateway/bin/mcp-gateway update unpin`.
+
+### F2. ONLY IF IT FAILED: one computer back to its previous version
+
+On that laptop (on the box use the `mg /var/lib/mcpgw/.mcp-gateway/bin/mcp-gateway` form). 0.1.1 is then skipped there.
+
+```bash
+~/.local/bin/mcp-gateway update rollback
+```
+
+### F3. ONLY IF IT FAILED and F1/F2 did not bring it back: the backup tarballs
+
+These restore the state from **before 0.1.0** (no updater, old settings.json; on the box that includes the old
+`repo_branch`), not 0.1.0. Restoring them over an auto-updated layout was **not rehearsed**.
+
+**Box**, as root:
+
+```bash
+mg() { runuser -u mcpgw -- env HOME=/var/lib/mcpgw USER=mcpgw XDG_RUNTIME_DIR=/run/user/$(id -u mcpgw) "$@"; }
+mg systemctl --user disable --now mcp-gateway-updater.service
+mg systemctl --user stop mcp-gateway.service
+mg rm -f /var/lib/mcpgw/.mcp-gateway/VERSION /var/lib/mcpgw/.mcp-gateway/updater.py /var/lib/mcpgw/.mcp-gateway/platform_adapter.py /var/lib/mcpgw/.config/systemd/user/mcp-gateway-updater.service
+tar -C /var/lib/mcpgw -xzpf /root/mcpgw-backup-pre-0.1.0.tar.gz
+mg systemctl --user daemon-reload
+mg systemctl --user start mcp-gateway.service
+sleep 10; curl -fsS -m5 http://127.0.0.1:8765/healthz && echo " <- the old gateway is back"
+```
+
+**OLD-LAPTOP**:
+
+```bash
+systemctl --user disable --now mcp-gateway-updater.service
+systemctl --user stop mcp-gateway.service
+rm -f ~/.mcp-gateway/VERSION ~/.mcp-gateway/updater.py ~/.mcp-gateway/platform_adapter.py ~/.config/systemd/user/mcp-gateway-updater.service
+tar -C ~ -xzpf ~/mcpgw-backup-pre-0.1.0.tar.gz
+systemctl --user daemon-reload
+systemctl --user start mcp-gateway.service
+systemctl --user restart mcp-gateway-approver.service
+sleep 10; curl -fsS -m5 http://127.0.0.1:8765/healthz && echo " <- the old gateway is back"
+```
+
+**Main laptop** (plain terminal):
+
+```bash
+systemctl --user disable --now mcp-gateway-updater.service
+systemctl --user stop mcp-gateway.service
+rm -f ~/.mcp-gateway/VERSION ~/.mcp-gateway/updater.py ~/.mcp-gateway/platform_adapter.py ~/.config/systemd/user/mcp-gateway-updater.service
+tar -C ~ -xzpf ~/mcpgw-backup-pre-0.1.0.tar.gz
+systemctl --user daemon-reload
+systemctl --user start mcp-gateway.service
+systemctl --user restart mcp-gateway-approver.service
+systemctl --user restart mcp-gateway-approver-rk3188-box.service
+sleep 10; curl -fsS -m5 http://127.0.0.1:8765/healthz && echo " <- the old gateway is back"
+```
+
+The hub's offline and retry settings are in
+[ARCHITECTURE.md](ARCHITECTURE.md#when-a-computer-counts-as-offline-hub); the defaults need no change.
