@@ -6,7 +6,7 @@ fake gateway binaries (shell scripts); the real multi-device run is tests/live_v
 
   python3 -I tests/unit_versioning.py
 """
-import atexit, hashlib, importlib, io, json, os, shutil, subprocess, sys, tarfile, tempfile, threading, time, unittest
+import atexit, contextlib, hashlib, importlib, io, json, os, shutil, subprocess, sys, tarfile, tempfile, threading, time, unittest
 import http.server, re, warnings
 warnings.simplefilter("ignore", ResourceWarning)
 
@@ -585,6 +585,36 @@ class StatusVersions(unittest.TestCase):
     def test_updater_ignores_stale_peer_versions(self):
         src = open(os.path.join(REPO, "gateway", "updater.py")).read()
         self.assertRegex(src, r'if d\.get\("stale"\):\s+continue')
+
+
+class ResilienceSettings(unittest.TestCase):
+    """settings.json -> the hub's `resilience:` block (device heartbeats, reconnect, call timeout)."""
+
+    def yaml(self, settings):
+        home, _ = fresh()
+        cli = load_cli(home)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            lines = cli.resilience_yaml(settings)
+        return lines, err.getvalue()
+
+    def test_nothing_set_writes_nothing(self):
+        self.assertEqual(self.yaml({"role": "hub"}), ([], ""))
+
+    def test_every_setting_is_passed_through(self):
+        lines, err = self.yaml({"device_probe_interval": "5s", "device_probe_timeout": "4s", "device_down_after": 3,
+                                "device_retry_for": "15s", "device_lost_after": "1m", "call_timeout": "1h30m"})
+        self.assertEqual(lines, ["  device_probe_interval: 5s", "  device_probe_timeout: 4s", "  device_retry_for: 15s",
+                                 "  device_lost_after: 1m", "  call_timeout: 1h30m", "  device_down_after: 3"])
+        self.assertEqual(err, "")
+
+    def test_bad_values_are_left_out_and_said(self):
+        for key, bad in [("call_timeout", "15"), ("call_timeout", 900), ("device_probe_interval", "0s"),
+                         ("device_retry_for", "15s\n  notify: false"), ("device_down_after", 0),
+                         ("device_down_after", "3"), ("device_down_after", True)]:
+            lines, err = self.yaml({key: bad})
+            self.assertEqual(lines, [], (key, bad))
+            self.assertIn(key, err)
 
 
 class CheckFlow(unittest.TestCase):

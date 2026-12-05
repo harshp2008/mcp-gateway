@@ -204,6 +204,35 @@ def env_var(prefix, name):
     return prefix + re.sub(r"[^A-Z0-9]", "_", name.upper())
 
 
+# Hub resilience settings: optional top-level keys of settings.json, passed to the
+# hub as written. Unset = the hub's default (docs/UPDATES.md lists them).
+RESILIENCE_DURATIONS = ("device_probe_interval", "device_probe_timeout", "device_retry_for", "device_lost_after",
+                        "call_timeout")
+GO_DURATION = re.compile(r"(\d+(\.\d+)?(ms|s|m|h))+")
+
+
+def resilience_yaml(s):
+    """The extra `resilience:` lines. A bad value is said and left out (the hub then uses its default): render
+    runs at every service start, so it must never stop the gateway over one of these."""
+    out = []
+    for k in RESILIENCE_DURATIONS:
+        v = s.get(k)
+        if v is None:
+            continue
+        if isinstance(v, str) and GO_DURATION.fullmatch(v) and re.search(r"[1-9]", v):
+            out.append(f"  {k}: {v}")
+        else:
+            print(f'settings.json: ignoring "{k}": {v!r} is not a duration such as "5s" or "15m"', file=sys.stderr)
+    n = s.get("device_down_after")
+    if n is not None:
+        if type(n) is int and n >= 1:
+            out.append(f"  device_down_after: {n}")
+        else:
+            print(f'settings.json: ignoring "device_down_after": {n!r} is not a whole number of 1 or more',
+                  file=sys.stderr)
+    return out
+
+
 def render(quiet=False):
     """settings.json -> gateway.env + config.yaml (both written atomically; runs at every service start)."""
     s = load()
@@ -289,6 +318,7 @@ def render(quiet=False):
           f"  status_file: {HOME}/backend-status.json", f"  catalog_dir: {HOME}/catalogs",
           f"  device_state_file: {HOME}/device-state.json",
           "  approver_heartbeat: 20s", f"  notify: {'false' if s.get('notify') is False else 'true'}"]
+    y += resilience_yaml(s)
     if s.get("public_url"):
         y += ["", "auth_server:", f"  issuer: {s['public_url']}", f"  signing_key_file: {HOME}/oauth-signing-key.pem",
               f"  clients_file: {HOME}/oauth-clients.json", f"  refresh_file: {HOME}/oauth-refresh.json",
