@@ -90,6 +90,10 @@ done
 {
   echo "mcp-gateway $VERSION"
   echo
+  if [ -f "$REPO_DIR/docs/release-notes/$VERSION.md" ]; then
+    cat "$REPO_DIR/docs/release-notes/$VERSION.md"
+    echo
+  fi
   echo "| System | Release file | Status |"
   echo "|---|---|---|"
   for b in "${built[@]}"; do echo "| Linux | \`$b\` | supported |"; done

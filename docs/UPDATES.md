@@ -31,8 +31,8 @@ of this project has run on them. Linux arm64 builds (`scripts/release.sh --arch 
 
 ## How each computer learns the others' versions
 
-- **Hub → device, on every connect:** the hub's health probe of a device (`/healthz`, every 30 s and at every
-  reconnect) carries the device's version and protocol in two headers. The hub keeps them per device.
+- **Hub → device, on every connect:** the hub's heartbeat of a device (`/healthz`, every 5 s, and before a first
+  use) carries the device's version and protocol in two headers. The hub keeps them per device.
 - **Device → hub:** the device's updater tells the hub its version (`POST /device/version`, tailnet only, with the
   device's own pairing token) at start and every 5 minutes. The answer carries the hub's version, protocol and
   **pin** (below), or `426 update needed`.
@@ -93,6 +93,12 @@ Every step is written to `~/.mcp-gateway/logs/updater.log` (`mcp-gateway update 
    version answers. The failed version is remembered and skipped.
 10. Healthy: keep only the current and the previous version folders, then restart the updater itself on the new
     code (same service, `exec`).
+
+Besides the gateway and its popup service, an update (and a rollback) restarts the remote-approver services that
+`mcp-gateway approver remote add` made (`mcp-gateway-approver-<hub>.service`), those that are enabled or active. One
+that will not restart is logged (`extra-approver unit=... outcome=failed`) and does not fail the update. Updaters
+before 0.1.1 do not do this, so a new updater also does it once at its first start after being installed by an older
+one. `./install.sh` run by hand does not restart them.
 
 If the computer loses power between steps 6 and 8, the updater finds the unfinished update in
 `~/.mcp-gateway/update-state.json` at its next start and finishes it (health check) or rolls it back.
@@ -155,7 +161,8 @@ A device newer than its hub gets "update the hub first".
 
 ## Making a release
 
-1. Change `VERSION` (for example `0.2.0`), commit, merge to `main`.
+1. Change `VERSION` (for example `0.2.0`), write `docs/release-notes/0.2.0.md` (added to the release notes),
+   commit, merge to `main`.
 2. Tag and push the tag: `git tag v0.2.0 && git push origin v0.2.0`.
 3. The workflow `.github/workflows/release.yml` checks that the tag equals `VERSION`, runs the unit tests, builds
    linux amd64 and linux armv7 with `scripts/release.sh`, checks the archives, records build provenance and

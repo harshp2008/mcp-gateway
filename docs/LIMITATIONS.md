@@ -97,10 +97,10 @@ Future fix: normalise names per backend in `unifiedTools()`.
 Why: the approver shows one popup at a time.
 Workaround: answer or ignore; it closes by itself when another computer answers.
 
-**L17. A hung (not stopped) device shows as up until a call to it times out.**
-Why: `gateway_status` reports the last health result; a device whose gateway hangs (tested with SIGSTOP) still looked "UP" for the first 40 s. The call itself fails after 60 s ("Device X is offline … http2: timeout awaiting response headers") and the hub stays responsive the whole time (other calls answered in 0.3 s). A stopped or unreachable device is reported offline at once.
-Workaround: none needed for safety (nothing runs on the wrong computer); the first call after a hang takes up to 60 s.
-Future fix: probe `/healthz` with a short timeout before each device call, or lower the remote response-header timeout.
+**L17. An outage is noticed after 10 to 19 seconds, and a call caught in it can take a minute to give up.**
+Why: since 0.1.1 only heartbeats decide whether a computer is offline (3 missed, 5 s apart), so one slow call no longer marks a healthy one down. A computer that stops or hangs still looks online until then. A call already running on it is given up a minute after it was declared offline (`device_lost_after`); a computer that answers heartbeats but never finishes a call is waited for up to `call_timeout` (15 min). The hub stays responsive meanwhile.
+Workaround: none needed for safety (nothing runs on the wrong computer).
+Future fix: none planned.
 
 **L18. A headless hub's approvals depend on the PC that answers them.**
 Why: the hub has no screen, so its OAuth-consent and session questions are answered by the remote approver on the owner's PC (`mcp-gateway approver remote add`). With that PC off or logged out, new sign-ins and new sessions of untrusted clients are refused at once (fail closed); already-trusted clients still reach online devices.
