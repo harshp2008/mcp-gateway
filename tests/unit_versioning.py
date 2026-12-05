@@ -506,6 +506,87 @@ class ExtraApprovers(unittest.TestCase):
         self.assertEqual(len(self.restarted()), 1)
 
 
+def load_cli(home):
+    """bin/mcp-gateway as a module (it reads MCPGW_HOME when loaded)."""
+    import importlib.machinery, importlib.util
+    os.environ["MCPGW_HOME"] = home
+    loader = importlib.machinery.SourceFileLoader("mcpgw_cli", os.path.join(REPO, "bin", "mcp-gateway"))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("mcpgw_cli", loader))
+    loader.exec_module(mod)
+    return mod
+
+
+class StatusVersions(unittest.TestCase):
+    """`mcp-gateway status`: an offline computer keeps its last known version, and old data is called old."""
+
+    def lines(self, devices, role="hub", state=None):
+        home, _ = fresh()
+        flat_install(home, "0.1.1")
+        if state:
+            json.dump(state, open(os.path.join(home, "update-state.json"), "w"))
+        cli = load_cli(home)
+        info = {"version": "0.1.1", "protocol": 1, "devices": devices}
+        cli.http_get = lambda url, timeout=5, headers=None, data=None, method=None: (200, json.dumps(info).encode())
+        return cli, cli.version_lines({"role": role})
+
+    def test_offline_keeps_version_and_never_seen_is_unknown(self):
+        seen = "2026-12-05T03:04:05Z"
+        cli, out = self.lines([
+            {"name": "a", "label": "A", "state": "up", "version": "0.1.1", "protocol": 1, "last_seen": seen},
+            {"name": "b", "label": "B", "state": "down", "version": "0.1.0", "protocol": 1, "stale": True, "last_seen": seen},
+            {"name": "c", "label": "C", "state": "down"},
+            {"name": "d", "label": "D", "state": "up", "protocol": 1, "last_seen": seen},
+            {"name": "e", "label": "E", "state": "unknown", "version": "0.1.0", "protocol": 1, "stale": True, "last_seen": seen},
+        ])
+        when = cli.local_time(seen)
+        self.assertRegex(when, r"^2026-12-0\d \d\d:\d\d$")
+        self.assertIn("  A: 0.1.1", out)
+        self.assertIn(f"  B: 0.1.0 (last seen {when}, offline)", out)
+        self.assertIn("  C: unknown (not seen yet) (offline)", out)
+        self.assertIn("  D: unknown (from before versioning)", out)
+        self.assertIn(f"  E: 0.1.0 (last seen {when}, not checked yet)", out)
+        mism = [l for l in out if l.startswith("version mismatch")]
+        self.assertEqual(len(mism), 1, out)
+        head, _, stale = mism[0].partition("stale, may be out of date:")
+        self.assertIn("D runs unknown (from before versioning)", head)   # current data
+        self.assertNotIn("B ", head)
+        self.assertIn("B last reported 0.1.0", stale)
+        self.assertNotIn("C ", mism[0])                                   # nothing is known about C
+
+    def test_stale_data_alone_never_reads_as_a_current_mismatch(self):
+        _, out = self.lines([{"name": "b", "label": "B", "state": "down", "version": "0.1.0", "protocol": 1,
+                              "stale": True, "last_seen": "2026-12-05T03:04:05Z"}])
+        self.assertEqual([l for l in out if l.startswith("version mismatch")], [])
+        stale = [l for l in out if l.startswith("possible version mismatch")]
+        self.assertEqual(len(stale), 1, out)
+        self.assertIn("stale, may be out of date: B last reported 0.1.0", stale[0])
+
+    def test_all_the_same_says_nothing(self):
+        _, out = self.lines([{"name": "b", "label": "B", "state": "down", "version": "0.1.1", "protocol": 1,
+                              "stale": True, "last_seen": "2026-12-05T03:04:05Z"}])
+        self.assertEqual([l for l in out if "mismatch" in l], [])
+
+    def test_a_node_says_when_its_news_from_the_hub_is_old(self):
+        old = {"hub": {"version": "0.1.0", "seen": "2020-01-01T00:00:00Z"}}
+        _, out = self.lines([], role="node", state=old)
+        self.assertTrue(any(l.startswith("possible version mismatch") and "the hub ran 0.1.0 when last reached" in l for l in out), out)
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        _, out = self.lines([], role="node", state={"hub": {"version": "0.1.0", "seen": now}})
+        self.assertTrue(any(l.startswith("version mismatch") and "the hub runs 0.1.0" in l for l in out), out)
+
+    def test_render_turns_the_state_file_on(self):
+        home, _ = fresh()
+        flat_install(home, "0.1.1")
+        r = subprocess.run([sys.executable, "-I", os.path.join(REPO, "bin", "mcp-gateway"), "render", "--quiet"],
+                           env=dict(os.environ, MCPGW_HOME=home), capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"  device_state_file: {home}/device-state.json\n", open(os.path.join(home, "config.yaml")).read())
+
+    def test_updater_ignores_stale_peer_versions(self):
+        src = open(os.path.join(REPO, "gateway", "updater.py")).read()
+        self.assertRegex(src, r'if d\.get\("stale"\):\s+continue')
+
+
 class CheckFlow(unittest.TestCase):
     def test_no_downgrade_and_pin_from_settings(self):
         home, u = fresh(MCPGW_RESTART_CMD="true")

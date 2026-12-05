@@ -908,6 +908,8 @@ def run():
             info = local_info()
             own = own_version()
             for d in (info or {}).get("devices") or []:
+                if d.get("stale"):
+                    continue   # the last known version of an offline computer is not news
                 v = str(d.get("version") or "")
                 if v and v != own and now - last_peer.get(v, -1e9) >= PEER_GAP:
                     last_peer[v] = now
