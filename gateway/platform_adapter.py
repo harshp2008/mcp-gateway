@@ -7,6 +7,7 @@ depends on the operating system:
   asset_name(version)      -> release file for this computer, e.g. mcp-gateway-0.2.0-linux-amd64.tar.gz
   managed_files()          -> [(path in the install home, path in a release tree)]   the files a release replaces
   restart_service(which)   -> (ok, detail)                  restart "gateway" / "approver" through the service manager
+  restart_extra_approvers() -> [(unit, outcome, detail)]    restart the remote-approver units (one per other hub)
   service_active(which)    -> True / False / None (None = no service manager for this home, e.g. a test home)
   refresh_service_files(tree) -> (changed, detail)          service definitions from the release's templates
   network_up()             -> bool                          is there a route to the internet at all
@@ -17,7 +18,7 @@ depends on the operating system:
 Linux is implemented and tested. Windows, macOS and Android are stubs: every method raises NotImplementedOnThisSystem
 with a plain sentence. No code of this project has run on those systems yet ("experimental, not run yet").
 """
-import os, platform as _platform, shlex, subprocess, sys
+import glob, os, platform as _platform, shlex, subprocess, sys
 
 HOME = os.environ.get("MCPGW_HOME") or os.path.expanduser("~/.mcp-gateway")
 DEFAULT_HOME = os.path.expanduser("~/.mcp-gateway")
@@ -54,6 +55,7 @@ class Platform:
     def asset_name(self, version): self._no("choosing the release file")
     def managed_files(self): self._no("the install layout")
     def restart_service(self, which): self._no("restarting the service")
+    def restart_extra_approvers(self): self._no("restarting the remote-approver services")
     def service_active(self, which): self._no("reading the service state")
     def refresh_service_files(self, tree): self._no("installing service definitions")
     def network_up(self): self._no("network detection")
@@ -105,6 +107,32 @@ class LinuxPlatform(Platform):
             return True, "approver not running here (remote approver or no desktop): left alone"
         r = self._sctl("restart", unit)
         return r.returncode == 0, (r.stderr or r.stdout).strip() or "restarted " + unit
+
+    def restart_extra_approvers(self):
+        """`mcp-gateway approver remote add` writes one unit per other hub, mcp-gateway-approver-<hub>.service, which
+        runs the same approver.py. Restart each that is enabled or active (a unit the owner disabled and stopped stays
+        so). -> [(unit, "restarted" | "skipped" | "failed", detail)], [] when there is none. Never raises for one
+        unit: the others are still tried."""
+        if not self._real_services():
+            return []
+        udir = os.path.expanduser("~/.config/systemd/user")
+        out = []
+        for path in sorted(glob.glob(os.path.join(glob.escape(udir), "mcp-gateway-approver-*.service"))):
+            unit = os.path.basename(path)
+            try:
+                active = self._sctl("is-active", unit).stdout.strip()
+                enabled = self._sctl("is-enabled", unit).stdout.strip()
+                if active != "active" and not enabled.startswith("enabled"):
+                    out.append((unit, "skipped", f"{enabled or 'not enabled'}, {active or 'not active'}"))
+                    continue
+                r = self._sctl("restart", unit)
+                if r.returncode == 0:
+                    out.append((unit, "restarted", f"was {active or 'inactive'}"))
+                else:
+                    out.append((unit, "failed", (r.stderr or r.stdout).strip()[-200:] or f"exit {r.returncode}"))
+            except Exception as e:  # noqa: BLE001 - one unit (or a hanging systemctl) must not stop the rest
+                out.append((unit, "failed", f"{type(e).__name__}: {e}"[:200]))
+        return out
 
     def service_active(self, which):
         if not self._real_services():

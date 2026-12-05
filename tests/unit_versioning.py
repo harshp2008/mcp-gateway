@@ -6,7 +6,7 @@ fake gateway binaries (shell scripts); the real multi-device run is tests/live_v
 
   python3 -I tests/unit_versioning.py
 """
-import atexit, hashlib, importlib, io, json, os, shutil, subprocess, sys, tarfile, tempfile, threading, unittest
+import atexit, hashlib, importlib, io, json, os, shutil, subprocess, sys, tarfile, tempfile, threading, time, unittest
 import http.server, re, warnings
 warnings.simplefilter("ignore", ResourceWarning)
 
@@ -195,7 +195,7 @@ class Platforms(unittest.TestCase):
             for call in (lambda: p.os_arch(), lambda: p.asset_name("0.1.0"), lambda: p.managed_files(),
                          lambda: p.restart_service("gateway"), lambda: p.network_up(), lambda: p.busy({}),
                          lambda: p.link("a", "b"), lambda: p.self_replace([]), lambda: p.refresh_service_files("t"),
-                         lambda: p.service_active("gateway")):
+                         lambda: p.service_active("gateway"), lambda: p.restart_extra_approvers()):
                 with self.assertRaises(pa.NotImplementedOnThisSystem) as cm:
                     call()
                 self.assertIn("experimental, not run yet", str(cm.exception))
@@ -343,6 +343,167 @@ class Switch(unittest.TestCase):
         self.assertEqual(u.install(self.release(make_tree(os.path.join(ROOT, f"t{_n[0]}d"), "0.3.0"))), "updated")
         self.assertEqual(u.tree_version(os.path.realpath(u.PREV)), "0.2.5")
         self.assertTrue(u.linked())
+
+
+# A fake `systemctl` for ONE test home (never the real one: it is first on PATH only for that test). It records every
+# call and answers from files next to it: <unit>.active / .enabled hold the answer, <unit>.fail makes restart fail.
+FAKE_SYSTEMCTL = """#!/bin/sh
+d="$(dirname "$0")"
+[ "$1" = --user ] && shift
+echo "$*" >> "$d/calls"
+case "$1" in
+  is-active) cat "$d/$2.active" 2>/dev/null || { echo inactive; exit 3; } ;;
+  is-enabled) cat "$d/$2.enabled" 2>/dev/null || { echo disabled; exit 1; } ;;
+  restart) if [ -e "$d/$2.fail" ]; then echo "Job for $2 failed." >&2; exit 1; fi ;;
+esac
+exit 0
+"""
+
+
+class ExtraApprovers(unittest.TestCase):
+    """The remote-approver units, mcp-gateway-approver-<hub>.service (`mcp-gateway approver remote add`)."""
+
+    def setUp(self):
+        saved = {k: os.environ.get(k) for k in ("HOME", "PATH", "XDG_RUNTIME_DIR")}
+        self.addCleanup(lambda: [os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+                                 for k, v in saved.items()])
+        base = tempfile.mkdtemp(prefix="appr-", dir=ROOT)
+        self.user = os.path.join(base, "user")
+        self.units = os.path.join(self.user, ".config", "systemd", "user")
+        self.bin = os.path.join(base, "bin")
+        self.home = os.path.join(self.user, ".mcp-gateway")      # the DEFAULT home of this fake user: it has services
+        for d in (self.units, self.bin, os.path.join(self.home, "bin")):
+            os.makedirs(d)
+        open(os.path.join(self.bin, "systemctl"), "w").write(FAKE_SYSTEMCTL)
+        os.chmod(os.path.join(self.bin, "systemctl"), 0o755)
+        open(os.path.join(self.units, "mcp-gateway.service"), "w").write(f"ExecStart={self.home}/bin/mcpproxyd\n")
+        os.environ.update(HOME=self.user, PATH=self.bin + os.pathsep + saved["PATH"])
+        os.environ["MCPGW_HOME"] = self.home
+        for k in [k for k in os.environ if k.startswith("MCPGW_UPD_")]:
+            del os.environ[k]
+        os.environ.update(MCPGW_RESTART_CMD="true", MCPGW_UPD_IDLE_MAX="0")
+        import platform_adapter, updater
+        importlib.reload(platform_adapter)
+        self.pa, self.u = platform_adapter, importlib.reload(updater)
+        self.u.local_info = lambda timeout=3: {"busy": 0}
+
+    def unit(self, name, active=None, enabled=None, fail=False):
+        open(os.path.join(self.units, name), "w").write("[Service]\n")
+        for suffix, v in (("active", active), ("enabled", enabled), ("fail", "1" if fail else None)):
+            if v:
+                open(os.path.join(self.bin, f"{name}.{suffix}"), "w").write(v + "\n")
+
+    def calls(self):
+        try:
+            return open(os.path.join(self.bin, "calls")).read().splitlines()
+        except OSError:
+            return []
+
+    def restarted(self):
+        return [c.split(" ", 1)[1] for c in self.calls() if c.startswith("restart mcp-gateway-approver-")]
+
+    def test_only_enabled_or_active_units_are_restarted(self):
+        self.unit("mcp-gateway-approver-boxa.service", active="active", enabled="enabled")
+        self.unit("mcp-gateway-approver-boxb.service", enabled="enabled")          # enabled, not running
+        self.unit("mcp-gateway-approver-boxc.service")                            # disabled and stopped: left alone
+        self.unit("mcp-gateway-approver-boxd.service", active="active")           # running, not enabled
+        self.unit("mcp-gateway-approver.service", active="active", enabled="enabled")   # the main one: not "extra"
+        res = {u: o for u, o, _ in self.pa.LinuxPlatform().restart_extra_approvers()}
+        self.assertEqual(res, {"mcp-gateway-approver-boxa.service": "restarted",
+                               "mcp-gateway-approver-boxb.service": "restarted",
+                               "mcp-gateway-approver-boxc.service": "skipped",
+                               "mcp-gateway-approver-boxd.service": "restarted"})
+        self.assertEqual(self.restarted(), ["mcp-gateway-approver-boxa.service", "mcp-gateway-approver-boxb.service",
+                                            "mcp-gateway-approver-boxd.service"])
+
+    def test_none_present(self):
+        self.assertEqual(self.pa.LinuxPlatform().restart_extra_approvers(), [])
+        self.u.restart_extra_approvers("0.2.0")
+        self.assertIn("extra-approvers found=0", open(self.u.LOGF).read())
+        self.assertEqual(self.restarted(), [])
+
+    def test_test_home_never_touches_services(self):
+        self.unit("mcp-gateway-approver-boxa.service", active="active", enabled="enabled")
+        os.environ["MCPGW_HOME"] = os.path.join(self.user, "elsewhere")
+        pa = importlib.reload(self.pa)
+        self.assertEqual(pa.LinuxPlatform().restart_extra_approvers(), [])
+        self.assertEqual(self.calls(), [])
+
+    def release(self, v):
+        flat_install(self.home, "0.1.0")
+        return Switch.release(self, make_tree(os.path.join(ROOT, f"ta{_n[0]}-{v}-{os.path.basename(os.path.dirname(self.user))}"), v))
+
+    def test_update_restarts_them_and_a_failure_does_not_roll_back(self):
+        u = self.u
+        u.healthy = lambda v, timeout=None, legacy_ok=False: True
+        self.unit("mcp-gateway-approver-boxa.service", active="active", enabled="enabled", fail=True)
+        self.unit("mcp-gateway-approver-boxb.service", active="active", enabled="enabled")
+        self.assertEqual(u.install(self.release("0.2.0")), "updated")
+        self.assertEqual(open(os.path.join(self.home, "VERSION")).read().strip(), "0.2.0")
+        self.assertEqual(self.restarted(), ["mcp-gateway-approver-boxa.service", "mcp-gateway-approver-boxb.service"])
+        log = open(u.LOGF).read()
+        self.assertRegex(log, r"extra-approver unit=mcp-gateway-approver-boxa\.service outcome=failed")
+        self.assertRegex(log, r"extra-approver unit=mcp-gateway-approver-boxb\.service outcome=restarted")
+        st = u.load_state()
+        self.assertEqual(st["last_result"]["result"], "updated")
+        self.assertNotIn("bad", st)
+        u.settle_approvers()                        # the new updater's start must not do it a second time
+        self.assertEqual(len(self.restarted()), 2)
+
+    def test_an_exception_while_restarting_them_does_not_roll_back(self):
+        u = self.u
+        u.healthy = lambda v, timeout=None, legacy_ok=False: True
+
+        def boom(self_):
+            raise subprocess.TimeoutExpired("systemctl", 60)
+        u.pa.LinuxPlatform.restart_extra_approvers = boom
+        self.addCleanup(importlib.reload, self.pa)
+        self.assertEqual(u.install(self.release("0.2.0")), "updated")
+        self.assertIn("extra-approvers-error", open(u.LOGF).read())
+
+    def test_rollback_restarts_them_on_the_old_version(self):
+        u = self.u
+        u.healthy = lambda v, timeout=None, legacy_ok=False: v == "0.1.0"
+        self.unit("mcp-gateway-approver-boxa.service", active="active", enabled="enabled")
+        self.assertEqual(u.install(self.release("0.2.0")), "rolled-back")
+        self.assertEqual(self.restarted(), ["mcp-gateway-approver-boxa.service"])
+        self.assertEqual(u.load_state()["approvers_for"], "0.1.0")
+
+    def test_new_updater_restarts_them_after_an_old_updater_installed_it(self):
+        """0.1.0's updater does the switch to 0.1.1 and knows nothing of these units. What it leaves behind is
+        last_result=updated and no approvers_for; the new updater then starts (`updater.py run`)."""
+        self.unit("mcp-gateway-approver-boxa.service", active="active", enabled="enabled")
+        flat_install(self.home, "0.1.1")
+        state = os.path.join(self.home, "update-state.json")
+        json.dump({"last_result": {"time": "x", "result": "updated", "version": "0.1.1", "from": "0.1.0"}},
+                  open(state, "w"))
+        net = os.path.join(self.bin, "net")
+        open(net, "w").write("down")                 # no release check: nothing leaves this computer
+
+        def run_updater_until(cond):
+            p = subprocess.Popen([sys.executable, "-I", os.path.join(self.home, "updater.py"), "run"],
+                                 env=dict(os.environ, MCPGW_HOME=self.home, MCPGW_NET_STATE_FILE=net,
+                                          MCPGW_UPD_TICK="0.05", MCPGW_PORT="9"),
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                deadline = time.monotonic() + 30
+                while not cond():
+                    self.assertLess(time.monotonic(), deadline, "timed out waiting for the updater")
+                    time.sleep(0.02)
+            finally:
+                p.kill()
+                p.wait()
+
+        def logged(what):
+            try:
+                return open(os.path.join(self.home, "logs", "updater.log")).read().count(what)
+            except OSError:
+                return 0
+        run_updater_until(lambda: logged(" offline trigger=startup") >= 1 and len(self.restarted()) >= 1)
+        self.assertEqual(self.restarted(), ["mcp-gateway-approver-boxa.service"])
+        self.assertEqual(json.load(open(state))["approvers_for"], "0.1.1")
+        run_updater_until(lambda: logged(" offline trigger=startup") >= 2)     # a second start (reboot): not again
+        self.assertEqual(len(self.restarted()), 1)
 
 
 class CheckFlow(unittest.TestCase):
