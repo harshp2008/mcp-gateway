@@ -387,7 +387,9 @@ class CLI(unittest.TestCase):
             out = [json.loads(l) for l in r.stdout.splitlines()]
             self.assertEqual([o["id"] for o in out], [1, 2, 3, 4])
             self.assertEqual(out[1]["result"]["tools"][0]["name"], "device_whoami")
-            self.assertIn("6 digits", out[2]["result"]["content"][0]["text"])
+            # a malformed code is not rejected locally any more: the hub names the next step (here: no hub)
+            self.assertIn("not part of a hub", out[2]["result"]["content"][0]["text"])
+            self.assertEqual(out[1]["result"]["tools"][0]["inputSchema"].get("required"), None)  # the code is optional
             self.assertIn("not part of a hub", out[3]["result"]["content"][0]["text"])
 
     def test_whoami_config_prints_snippets_only(self):
