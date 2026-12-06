@@ -16,4 +16,4 @@
 - To do: make those two checks wait for the catalog / popup (test-only fix).
 
 ## 3. PR
-- Pushed fix/session-code-expiry and opened a PR (not merged); link in the tracker and the final report.
+- Pushed fix/session-code-expiry and opened a PR (not merged); https://github.com/harshp2008/mcp-gateway/pull/5 (open, not merged).
