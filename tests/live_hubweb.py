@@ -451,8 +451,13 @@ for _ in range(50):
 st, pg, _ = web("/hub/approvals")
 check("strict: moving the chat to laptop-2 shows a question on the website Approvals page",
       ids and "LAPTOP-2" in pg and 'value="accept"' in pg, (ids, pg[:800]))
-check("strict: the PC popup shows too (laptop-2's own popup)", any(it.get("tool") == "device-add" or it.get("tool") == "device-pick"
-                                                                   for it in n2.items), n2.items)
+# wait for the condition (the popup is visible to laptop-2's approver), not a fixed time: it is polled every 0.2 s
+pc_popup = lambda: any(it.get("tool") == "device-add" or it.get("tool") == "device-pick" for it in n2.items)
+for _ in range(100):
+    if pc_popup():
+        break
+    time.sleep(0.1)
+check("strict: the PC popup shows too (laptop-2's own popup)", pc_popup(), n2.items)
 qid = next((i for i in ids if i.startswith("q")), ids[0] if ids else "")
 st, _, hd = web(f"/hub/questions/{qid}", {"csrf": csrf(pg), "action": "accept"})
 th.join(30)
@@ -499,7 +504,25 @@ c3 = Client(hub.url, HT)
 c3.initialize()
 text_of_call(c3, "probe_where")
 r = text_of_call(c3, "probe_where", {"device": "laptop-2"})
-check("relaxed: before the removal the chat can use laptop-2", "I am laptop-2" in r["text"], r)
+def _diag():
+    try:
+        cat = [t.get("name") for t in json.load(open(os.path.join(hub.home, "catalogs", "laptop-2.json")))]
+    except OSError as e:
+        cat = f"(no catalog file: {e})"
+    try:
+        cl = Client(n2.url, n2.env_value("CLIENT_TOKEN_TESTER"))
+        cl.initialize()
+        code, raw = cl.request("tools/list")
+        st = cl.call("gateway_status")
+        direct = {"code": code, "keys": list((raw.get("result") or {}).keys()) if isinstance(raw, dict) else raw,
+                  "extra": {k: v for k, v in (raw.get("result") or {}).items() if k != "tools"} if isinstance(raw, dict) else None,
+                  "names": [t["name"] for t in (raw.get("result") or {}).get("tools", [])] if isinstance(raw, dict) else None,
+                  "status": str(st)[:700]}
+    except Exception as e:
+        direct = f"(direct list failed: {e})"
+    return {"hub_catalog_file": cat, "laptop2_lists_now": direct}
+check("relaxed: before the removal the chat can use laptop-2", "I am laptop-2" in r["text"],
+      (r, None if "I am laptop-2" in r["text"] else _diag()))
 st, pg, _ = web("/hub/chats")
 keys_now = re.findall(r'action="/hub/chats/([0-9a-f]{16})"', pg)
 removed = False
