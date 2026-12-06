@@ -2000,7 +2000,7 @@ index 2fa7279..d217fac 100644
  	if strings.Join(got, ",") != strings.Join(want, ",") {
  		t.Fatalf("pipeline order =\n  %v\nwant\n  %v", got, want)
 diff --git a/checks/checks.go b/checks/checks.go
-index cfb2add..694a303 100644
+index cfb2add..1caee60 100644
 --- a/checks/checks.go
 +++ b/checks/checks.go
 @@ -62,14 +62,17 @@ const (
@@ -2022,6 +2022,39 @@ index cfb2add..694a303 100644
  	)
  	if hooks.GuardInput != nil {
  		out = append(out, NewGuardrails(hooks, sink))
+@@ -133,6 +136,32 @@ func toolsListResult(m *inspect.Msg) (*mcp.ToolsListResult, bool) {
+ 	return &res, true
+ }
+ 
++// setToolsResult writes res back as the tools/list result of m, keeping every other field of the original result
++// (ttlMs, cacheScope, and the _gw_incomplete mark a node puts there: local patch 0.1.2).
++func setToolsResult(m *inspect.Msg, res *mcp.ToolsListResult) error {
++	var fields map[string]json.RawMessage
++	if err := json.Unmarshal(m.Env.Result, &fields); err != nil || fields == nil {
++		fields = map[string]json.RawMessage{}
++	}
++	tools, err := json.Marshal(res.Tools)
++	if err != nil {
++		return err
++	}
++	fields["tools"] = tools
++	if res.NextCursor != "" {
++		c, _ := json.Marshal(res.NextCursor)
++		fields["nextCursor"] = c
++	} else {
++		delete(fields, "nextCursor")
++	}
++	b, err := json.Marshal(fields)
++	if err != nil {
++		return err
++	}
++	m.Env.Result = b
++	return nil
++}
++
+ // rawName reads the "name" field of a raw JSON object.
+ func rawName(raw json.RawMessage) string {
+ 	var t struct {
 diff --git a/checks/cmdguard.go b/checks/cmdguard.go
 new file mode 100644
 index 0000000..29d892a
@@ -2145,10 +2178,10 @@ index 0000000..29d892a
 +}
 diff --git a/checks/label.go b/checks/label.go
 new file mode 100644
-index 0000000..fc64169
+index 0000000..6acc459
 --- /dev/null
 +++ b/checks/label.go
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,64 @@
 +package checks
 +
 +import (
@@ -2209,12 +2242,75 @@ index 0000000..fc64169
 +		}
 +	}
 +	if changed {
-+		if b, err := json.Marshal((*mcp.ToolsListResult)(res)); err == nil {
-+			m.Env.Result = b
-+		}
++		_ = setToolsResult(m, (*mcp.ToolsListResult)(res))
 +	}
 +	return inspect.AllowAll
 +}
+diff --git a/checks/labelfields_test.go b/checks/labelfields_test.go
+new file mode 100644
+index 0000000..abf65a6
+--- /dev/null
++++ b/checks/labelfields_test.go
+@@ -0,0 +1,23 @@
++package checks
++
++import (
++	"encoding/json"
++	"testing"
++
++	"github.com/hoophq/mcpproxy/inspect"
++	"github.com/hoophq/mcpproxy/jsonrpc"
++	"github.com/hoophq/mcpproxy/mcp"
++)
++
++// A tools/list rewrite keeps the other result fields (a node's _gw_incomplete must reach its hub).
++func TestSetToolsResultKeepsOtherFields(t *testing.T) {
++	m := &inspect.Msg{Env: &jsonrpc.Message{Result: json.RawMessage(`{"tools":[{"name":"a"}],"_gw_incomplete":["probe"],"ttlMs":5}`)}}
++	if err := setToolsResult(m, &mcp.ToolsListResult{Tools: []json.RawMessage{json.RawMessage(`{"name":"b"}`)}}); err != nil {
++		t.Fatal(err)
++	}
++	var f map[string]json.RawMessage
++	_ = json.Unmarshal(m.Env.Result, &f)
++	if string(f["_gw_incomplete"]) != `["probe"]` || string(f["ttlMs"]) != "5" || string(f["tools"]) != `[{"name":"b"}]` {
++		t.Fatalf("got %s", m.Env.Result)
++	}
++}
+diff --git a/checks/overrides.go b/checks/overrides.go
+index ce0c7b1..475c1cc 100644
+--- a/checks/overrides.go
++++ b/checks/overrides.go
+@@ -88,9 +88,7 @@ func (o *Overrides) rewriteCatalog(s inspect.Session, m *inspect.Msg, res *mcp.T
+ 	}
+ 	// Re-marshal in place so downstream checks and the client both see the
+ 	// rewritten catalog.
+-	if b, err := json.Marshal(res); err == nil {
+-		m.Env.Result = b
+-	}
++	_ = setToolsResult(m, res)
+ }
+ 
+ // unrename rewrites params.name from the exposed alias back to the real tool
+diff --git a/checks/policy.go b/checks/policy.go
+index ec32750..a1c85bd 100644
+--- a/checks/policy.go
++++ b/checks/policy.go
+@@ -2,7 +2,6 @@ package checks
+ 
+ import (
+ 	"context"
+-	"encoding/json"
+ 	"fmt"
+ 	"strings"
+ 
+@@ -95,7 +94,5 @@ func (p *Policy) filterCatalog(_ inspect.Session, m *inspect.Msg) {
+ 		return
+ 	}
+ 	res.Tools = kept
+-	if b, err := json.Marshal(res); err == nil {
+-		m.Env.Result = b
+-	}
++	_ = setToolsResult(m, res)
+ }
 diff --git a/checks/sessiongate.go b/checks/sessiongate.go
 new file mode 100644
 index 0000000..91751fa
@@ -7568,8 +7664,202 @@ index 421ef69..c5f47da 100644
  		return fmt.Errorf("inbound static requires token")
  	}
  	if c.Approvals.Timeout == 0 {
+diff --git a/gateway/catalograce_test.go b/gateway/catalograce_test.go
+new file mode 100644
+index 0000000..450f8b2
+--- /dev/null
++++ b/gateway/catalograce_test.go
+@@ -0,0 +1,188 @@
++package gateway_test
++
++// Local patch (0.1.2): a laptop that is online but whose tool list was read while its own backends were still
++// starting must never make the hub answer "has no tool called X" for a tool the laptop has.
++
++import (
++	"bytes"
++	"context"
++	"github.com/hoophq/mcpproxy/internal/testmcp"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/hoophq/mcpproxy/audit"
++	"github.com/hoophq/mcpproxy/backend"
++	"github.com/hoophq/mcpproxy/checks"
++	"github.com/hoophq/mcpproxy/config"
++	"github.com/hoophq/mcpproxy/gateway"
++	"github.com/hoophq/mcpproxy/inspect"
++)
++
++// initNoList opens a chat the way a resumed or tool-calling-only client does: initialize, no tools/list.
++func (c *mdClient) initNoList() {
++	c.t.Helper()
++	m, code := c.post(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"t","version":"0"},"capabilities":{}}}`)
++	if code != 200 || m["result"] == nil {
++		c.t.Fatalf("initialize: %d %v", code, m)
++	}
++	c.post(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
++}
++
++func catalogFileHas(dir, dev, tool string) (exists, has bool) {
++	b, err := os.ReadFile(filepath.Join(dir, dev+".json"))
++	if err != nil {
++		return false, false
++	}
++	return true, strings.Contains(string(b), `"`+tool+`"`)
++}
++
++func partialHub(t *testing.T, flagged bool) (*mdHub, []*mdNode, string) {
++	t.Helper()
++	nodes := twoNodes(t)
++	nodes[0].partialList.Store(true)
++	nodes[0].partialFlag.Store(flagged)
++	dir := t.TempDir()
++	h := newMDHub(t, nodes, func(o *gateway.Options, _ *gateway.MultiDeviceOptions) { o.CatalogDir = dir })
++	waitOnline(t, h)
++	// The hub has read laptop-a's partial list when a call for a tool it lacks is not answered from "nothing known":
++	// wait on the real condition, a catalog held for laptop-a (a flagged one is memory only, so ask the hub).
++	waitFor(t, "hub holds laptop-a's partial catalog", func() bool { return h.gw.CatalogHeld("laptop-a") })
++	return h, nodes, dir
++}
++
++func echoOK(t *testing.T, c *mdClient) {
++	t.Helper()
++	text, isErr := c.call("terminal_echo", map[string]any{"text": "hi"})
++	if isErr || strings.Contains(text, "no tool called") {
++		t.Fatalf("a tool laptop-a has was refused (isErr=%v): %q", isErr, text)
++	}
++}
++
++// The race itself: the hub read laptop-a's catalog while laptop-a's backends were not up (an older node does not say
++// so); they are up now; a chat that never lists tools calls one. Before the fix: refused with "has no tool called".
++func TestMDPartialCatalogIsNotAHardNoSuchTool(t *testing.T) {
++	h, nodes, _ := partialHub(t, false)
++	nodes[0].partialList.Store(false)
++	c := h.client(t, "/mcp/d/laptop-a")
++	c.initNoList()
++	echoOK(t, c)
++}
++
++// The node says it is incomplete and recovers while the call waits: the call runs.
++func TestMDCallWaitsForTheCatalogOfAStartingLaptop(t *testing.T) {
++	h, nodes, _ := partialHub(t, true)
++	c := h.client(t, "/mcp/d/laptop-a")
++	c.initNoList()
++	go func() { time.Sleep(400 * time.Millisecond); nodes[0].partialList.Store(false) }()
++	echoOK(t, c)
++}
++
++// The node stays incomplete: a clear try-again answer, never "has no tool called".
++func TestMDStillStartingLaptopGivesTryAgain(t *testing.T) {
++	h, _, _ := partialHub(t, true)
++	c := h.client(t, "/mcp/d/laptop-a")
++	c.initNoList()
++	text, isErr := c.call("terminal_echo", map[string]any{"text": "hi"})
++	if !isErr || strings.Contains(text, "no tool called") || !strings.Contains(text, "try the same call again") {
++		t.Fatalf("got isErr=%v %q", isErr, text)
++	}
++}
++
++// A laptop that restarts and answers a partial list never replaces the good list the hub holds (memory or disk).
++func TestMDPartialListNeverReplacesAGoodCatalog(t *testing.T) {
++	nodes := twoNodes(t)
++	dir := t.TempDir()
++	h := newMDHub(t, nodes, func(o *gateway.Options, _ *gateway.MultiDeviceOptions) { o.CatalogDir = dir })
++	waitOnline(t, h)
++	c := h.client(t, "/mcp/d/laptop-a")
++	c.init() // lists: the hub holds the full catalog
++	waitFor(t, "good catalog on disk", func() bool { _, has := catalogFileHas(dir, "laptop-a", "terminal_echo"); return has })
++	nodes[0].partialList.Store(true)
++	nodes[0].partialFlag.Store(true)
++	c2 := h.client(t, "/mcp/d/laptop-a")
++	c2.init() // a chat lists while laptop-a is partial
++	if _, has := catalogFileHas(dir, "laptop-a", "terminal_echo"); !has {
++		t.Fatal("the good catalog on disk was replaced by a partial one")
++	}
++	nodes[0].partialList.Store(false)
++	echoOK(t, c2)
++}
++
++// A real node whose backend is down says so in its tools/list (the field the hub reads).
++func TestNodeListNamesTheBackendsMissingFromIt(t *testing.T) {
++	n := newMDNode(t, "laptop-x")
++	t.Setenv("MCP_LABEL", "LAPTOP-X") // a labelled node, like every real one: the label check rewrites the list
++	pipe := checks.Assemble(config.Policy{}, inspect.Hooks{}, audit.Discard, false)
++	gw, err := gateway.New(gateway.Options{
++		Backends: map[string]backend.Factory{
++			"dead": backend.NewFactory("dead", config.Backend{Transport: "streamable-http", URL: "http://127.0.0.1:1/mcp"}, nil),
++			"ok":   backend.NewFactory("ok", config.Backend{Transport: "streamable-http", URL: n.srv.URL + "/mcp"}, nil),
++		},
++		Pipeline:       pipe,
++		BackendTimeout: 2 * time.Second,
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer gw.Close()
++	srv := httptest.NewServer(gw.Handler())
++	defer srv.Close()
++	c := &mdClient{t: t, url: srv.URL + "/mcp", header: map[string]string{}}
++	c.initNoList()
++	m, _ := c.post(`{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}`)
++	res, _ := m["result"].(map[string]any)
++	if res["_gw_incomplete"] == nil {
++		t.Fatalf("no _gw_incomplete in %v", m)
++	}
++}
++
++// A client that hangs up while a backend is starting must not mark that backend down for everyone.
++func TestClientHangupDuringBackendStartDoesNotMarkItDown(t *testing.T) {
++	inner := testmcp.New().HTTPHandler()
++	var slow atomic.Bool
++	tm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		b, _ := io.ReadAll(r.Body)
++		r.Body = io.NopCloser(bytes.NewReader(b))
++		if slow.Load() && bytes.Contains(b, []byte(`"initialize"`)) {
++			select {
++			case <-time.After(1500 * time.Millisecond):
++			case <-r.Context().Done():
++			}
++		}
++		inner.ServeHTTP(w, r)
++	}))
++	defer tm.Close()
++	gw, err := gateway.New(gateway.Options{
++		Backends:       map[string]backend.Factory{"b": backend.NewFactory("b", config.Backend{Transport: "streamable-http", URL: tm.URL}, nil)},
++		Pipeline:       checks.Assemble(config.Policy{}, inspect.Hooks{}, audit.Discard, false),
++		BackendTimeout: 5 * time.Second,
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer gw.Close()
++	srv := httptest.NewServer(gw.Handler())
++	defer srv.Close()
++	slow.Store(true)
++	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
++	defer cancel()
++	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/mcp", strings.NewReader(
++		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"t","version":"0"},"capabilities":{}}}`))
++	req.Header.Set("Content-Type", "application/json")
++	if resp, err := http.DefaultClient.Do(req); err == nil {
++		resp.Body.Close()
++	}
++	time.Sleep(500 * time.Millisecond) // the gateway has seen the hang-up and given up on the start
++	for _, st := range gw.Snapshot() {
++		if st.Name == "b" && st.State == gateway.StateDown {
++			t.Fatalf("backend marked down because a client hung up: %+v", st)
++		}
++	}
++}
 diff --git a/gateway/conn.go b/gateway/conn.go
-index 3287427..6796318 100644
+index 3287427..6e259bc 100644
 --- a/gateway/conn.go
 +++ b/gateway/conn.go
 @@ -3,7 +3,9 @@ package gateway
@@ -7674,7 +7964,7 @@ index 3287427..6796318 100644
  		}
  		ev := audit.Event{
  			Time: time.Now(), Type: audit.EventSessionEnd,
-@@ -136,30 +189,187 @@ func (c *conn) kill(reason string) {
+@@ -136,30 +189,195 @@ func (c *conn) kill(reason string) {
  	c.shutdown()
  }
  
@@ -7719,6 +8009,11 @@ index 3287427..6796318 100644
 +// closes that generation and reports to the health registry. A device's
 +// registry state is left alone: only its heartbeats decide that.
 +func (c *conn) slotDown(bc *backendConn, gen uint64, reason string, tail []string) {
++	c.slotDownScoped(bc, gen, reason, tail, true)
++}
++
++// slotDownScoped is slotDown; global=false leaves the shared health registry alone (this session's slot only).
++func (c *conn) slotDownScoped(bc *backendConn, gen uint64, reason string, tail []string, global bool) {
 +	bc.mu.Lock()
 +	if gen != 0 && gen != bc.gen {
 +		bc.mu.Unlock()
@@ -7743,7 +8038,7 @@ index 3287427..6796318 100644
 +	if !wasDown {
 +		c.g.log.Info("backend unavailable in session", "sid", c.state.ID(), "backend", bc.name, "reason", reason)
 +	}
-+	if bc.kind != config.BackendKindDevice {
++	if global && bc.kind != config.BackendKindDevice {
 +		c.g.health.markDown(bc.name, reason, tail)
 +	}
 +}
@@ -7765,7 +8060,10 @@ index 3287427..6796318 100644
 +	}
 +	var cause error // what was behind reason, when it was an error
 +	fail := func(reason string, tail []string) (*jsonrpc.Message, error) {
-+		c.slotDown(bc, gen, reason, tail)
++		// Local patch (0.1.2): the caller hanging up (a hub that restarted, a client that left) while the
++		// backend was starting says nothing about the backend: only this session's slot is closed, the
++		// backend is not marked down for every other session.
++		c.slotDownScoped(bc, gen, reason, tail, ctx.Err() == nil)
 +		if cause != nil {
 +			return nil, &startError{reason: reason, cause: cause}
 +		}
@@ -7871,7 +8169,7 @@ index 3287427..6796318 100644
  	env, err := jsonrpc.Parse(raw)
  	if err != nil {
  		c.g.log.Warn("unparseable message from backend", "backend", bc.name, "err", err)
-@@ -178,7 +388,7 @@ func (c *conn) dispatchFromBackend(bc *backendConn, raw []byte) {
+@@ -178,7 +396,7 @@ func (c *conn) dispatchFromBackend(bc *backendConn, raw []byte) {
  		return
  	}
  	// Server-initiated request or notification → S2C pipeline → SSE.
@@ -7880,7 +8178,7 @@ index 3287427..6796318 100644
  	if !ok {
  		return // denied; error already sent back to backend if request
  	}
-@@ -256,7 +466,9 @@ func (c *conn) dropS2C(m s2cMsg) {
+@@ -256,7 +474,9 @@ func (c *conn) dropS2C(m s2cMsg) {
  					defer func() { <-m.bc.replies }()
  					ctx, cancel := context.WithTimeout(ctx, dropReplyTimeout)
  					defer cancel()
@@ -7891,7 +8189,7 @@ index 3287427..6796318 100644
  				}()
  			default:
  				c.g.log.Debug("drop reply skipped, limit reached", "sid", c.state.ID(), "backend", m.bc.name)
-@@ -274,7 +486,7 @@ func (c *conn) dropS2C(m s2cMsg) {
+@@ -274,7 +494,7 @@ func (c *conn) dropS2C(m s2cMsg) {
  
  // inspectS2C runs the pipeline on a server-initiated message. Returns the
  // (possibly mutated) serialized message and whether to forward it.
@@ -7900,7 +8198,7 @@ index 3287427..6796318 100644
  	ctx := c.callerContext()
  	m := &inspect.Msg{Dir: inspect.S2C, Backend: bc.name, Env: env}
  	dec := c.runPipeline(ctx, m)
-@@ -288,8 +500,8 @@ func (c *conn) inspectS2C(bc *backendConn, env *jsonrpc.Message) ([]byte, bool)
+@@ -288,8 +508,8 @@ func (c *conn) inspectS2C(bc *backendConn, env *jsonrpc.Message) ([]byte, bool)
  	case inspect.Deny:
  		// Answer the server's request with an error so it stops waiting.
  		if env.IsRequest() && dec.Reply != nil {
@@ -7911,7 +8209,7 @@ index 3287427..6796318 100644
  			}
  		}
  		return nil, false
-@@ -357,46 +569,69 @@ func coalesce(a, b string) string {
+@@ -357,46 +577,69 @@ func coalesce(a, b string) string {
  
  // routeTool resolves an aggregated tool name "backend_tool" to (backendConn,
  // bare tool name). A single-backend gateway routes everything to that backend
@@ -7994,7 +8292,7 @@ index 3287427..6796318 100644
  		return nil, err
  	}
  	select {
-@@ -404,8 +639,8 @@ func (c *conn) roundTrip(ctx context.Context, bc *backendConn, env *jsonrpc.Mess
+@@ -404,8 +647,8 @@ func (c *conn) roundTrip(ctx context.Context, bc *backendConn, env *jsonrpc.Mess
  		return jsonrpc.Parse(respRaw)
  	case <-ctx.Done():
  		return nil, ctx.Err()
@@ -8005,7 +8303,7 @@ index 3287427..6796318 100644
  	case <-c.done:
  		return nil, fmt.Errorf("session closed")
  	}
-@@ -418,23 +653,44 @@ func coalesceErr(err error) error {
+@@ -418,23 +661,44 @@ func coalesceErr(err error) error {
  	return err
  }
  
@@ -8060,7 +8358,7 @@ index 3287427..6796318 100644
  		}
  		var res mcp.InitializeResult
  		if err := json.Unmarshal(resp.Result, &res); err == nil {
-@@ -446,12 +702,50 @@ func (c *conn) fanoutInitialize(ctx context.Context, env *jsonrpc.Message) (*jso
+@@ -446,12 +710,50 @@ func (c *conn) fanoutInitialize(ctx context.Context, env *jsonrpc.Message) (*jso
  		if first == nil {
  			first = resp
  		}
@@ -8114,7 +8412,7 @@ index 3287427..6796318 100644
  			if b, err := json.Marshal(res); err == nil {
  				first.Result = b
  			}
-@@ -467,57 +761,195 @@ func (c *conn) fanoutInitialize(ctx context.Context, env *jsonrpc.Message) (*jso
+@@ -467,62 +769,213 @@ func (c *conn) fanoutInitialize(ctx context.Context, env *jsonrpc.Message) (*jso
  	return first, nil
  }
  
@@ -8265,9 +8563,7 @@ index 3287427..6796318 100644
 +			if d.Hub {
 +				hub = d.ID
 +			}
- 		}
--		if resp.Error != nil {
--			return resp, nil
++		}
 +		for i, name := range names {
 +			bc := c.backends[name]
 +			var list []json.RawMessage
@@ -8275,7 +8571,7 @@ index 3287427..6796318 100644
 +				list = r.tools
 +				mergeListFields(merged, r.fields)
 +				if bc.kind == config.BackendKindDevice {
-+					c.g.health.storeCatalog(name, r.tools)
++					c.g.health.storeCatalog(name, r.tools, incompleteIn(r.fields))
 +				}
 +			} else if bc.kind == config.BackendKindDevice {
 +				list, _ = c.g.health.cachedCatalog(name)
@@ -8287,7 +8583,9 @@ index 3287427..6796318 100644
 +			for _, rawTool := range list {
 +				per[hub] = append(per[hub], prefixToolName(rawTool, name+"_"))
 +			}
-+		}
+ 		}
+-		if resp.Error != nil {
+-			return resp, nil
 +		def := md.prefs.get().DefaultDevice
 +		if !c.descDefault.CompareAndSwap(nil, &def) {
 +			def = *c.descDefault.Load()
@@ -8299,16 +8597,16 @@ index 3287427..6796318 100644
 +		toolsRaw, err := json.Marshal(tools)
 +		if err != nil {
 +			return nil, err
-+		}
-+		merged["tools"] = toolsRaw
-+		b, err := json.Marshal(merged)
-+		if err != nil {
-+			return nil, err
  		}
 -		var res []json.RawMessage
 -		if raw, ok := fields["tools"]; ok {
 -			if err := json.Unmarshal(raw, &res); err != nil {
 -				return nil, fmt.Errorf("tools/list %s: bad tools array: %w", name, err)
++		merged["tools"] = toolsRaw
++		b, err := json.Marshal(merged)
++		if err != nil {
++			return nil, err
++		}
 +		return &jsonrpc.Message{JSONRPC: "2.0", ID: env.ID, Result: b}, nil
 +	}
 +	for i, name := range names {
@@ -8317,7 +8615,7 @@ index 3287427..6796318 100644
 +			list = r.tools
 +			mergeListFields(merged, r.fields)
 +			if c.backends[name].kind == config.BackendKindDevice {
-+				c.g.health.storeCatalog(name, r.tools)
++				c.g.health.storeCatalog(name, r.tools, incompleteIn(r.fields))
  			}
 +		} else if c.backends[name].kind == config.BackendKindDevice {
 +			list, _ = c.g.health.cachedCatalog(name) // offline: last known tools
@@ -8336,6 +8634,33 @@ index 3287427..6796318 100644
  	toolsRaw, err := json.Marshal(tools)
  	if err != nil {
  		return nil, err
+ 	}
+ 	merged["tools"] = toolsRaw
++	// Local patch (0.1.2): say which backends are missing from this list (not started yet, down, or too slow), so
++	// a hub does not take a list read while this computer was still starting for the whole truth.
++	var missing []string
++	for i, name := range names {
++		if results[i] == nil && c.backends[name].kind != config.BackendKindDevice {
++			missing = append(missing, name)
++		}
++	}
++	if len(missing) > 0 {
++		if raw, merr := json.Marshal(missing); merr == nil {
++			merged[incompleteField] = raw
++		}
++	}
+ 	b, err := json.Marshal(merged)
+ 	if err != nil {
+ 		return nil, err
+@@ -555,6 +1008,8 @@ func (c *conn) backendNames() []string {
+ func mergeListFields(dst, src map[string]json.RawMessage) {
+ 	for k, v := range src {
+ 		switch k {
++		case incompleteField:
++			// Local patch (0.1.2): only the hub reads it (see refreshCatalog); never passed on to a chat.
+ 		case "tools", "nextCursor":
+ 			// Rebuilt by the caller; a per-backend cursor is meaningless
+ 			// once several catalogs are concatenated.
 diff --git a/gateway/devcall.go b/gateway/devcall.go
 new file mode 100644
 index 0000000..41ce94e
@@ -9715,10 +10040,10 @@ index 0000000..eed1369
 +}
 diff --git a/gateway/devices.go b/gateway/devices.go
 new file mode 100644
-index 0000000..910e67c
+index 0000000..199e9dd
 --- /dev/null
 +++ b/gateway/devices.go
-@@ -0,0 +1,1742 @@
+@@ -0,0 +1,1780 @@
 +package gateway
 +
 +// Local patch: several computers behind one hub ("multi-device").
@@ -10294,13 +10619,51 @@ index 0000000..910e67c
 +	if tool == toolDeviceStatus {
 +		bare = StatusToolName
 +	}
-+	if cat, ok := md.g.health.cachedCatalog(d.Backend); ok && !catalogHas(cat, bare) {
-+		return routed{refusal: fmt.Sprintf("Nothing ran: %s has no tool called %q.%s", d.Label, tool, md.whereElse(tool)),
-+			decision: "refused:no-such-tool"}
++	if text, decision := md.catalogMiss(ctx, d, bare, tool); decision != "" {
++		return routed{refusal: text, decision: decision}
 +	}
 +	r.bc, r.bare = c.backends[d.Backend], bare
 +	r.env, _ = splitDeviceArg(env, bare)
 +	return r
++}
++
++// catalogMiss decides a call for a tool missing from the device's known tool list (local patch 0.1.2). The known
++// list can be old, or have been read while the computer was still starting, so a miss is never answered from it
++// alone: the list is read again now, and again for up to DeviceRetryFor while the computer says it is still
++// starting. Only a complete, fresh list that lacks the tool gives the hard "has no tool called". If the computer is
++// still starting its tools, the answer says so and to try again in a moment. decision == "" means: go ahead.
++func (md *multiDevice) catalogMiss(ctx context.Context, d Device, bare, tool string) (text, decision string) {
++	h := md.g.health
++	cat, ok, _ := h.catalogState(d.Backend)
++	if !ok || catalogHas(cat, bare) {
++		return "", ""
++	}
++	if h.state(d.Backend).State != StateDown {
++		deadline := time.Now().Add(md.g.opts.DeviceRetryFor)
++		delay := reconnectMin
++		for {
++			rctx, cancel := context.WithTimeout(ctx, md.g.opts.BackendTimeout)
++			read := md.g.refreshCatalogCtx(rctx, d.Backend)
++			cancel()
++			var partial bool
++			cat, ok, partial = h.catalogState(d.Backend)
++			if ok && catalogHas(cat, bare) {
++				return "", ""
++			}
++			if !read || !partial || ctx.Err() != nil || !backoff(ctx, &delay, deadline) {
++				if read && partial {
++					return fmt.Sprintf("Nothing ran: %s is online but is still starting some of its tools, and %q is not available yet. "+
++						"This is temporary, not a missing tool: try the same call again in a few seconds.", d.Label, tool), "refused:tools-starting"
++				}
++				break
++			}
++		}
++	}
++	if _, _, partial := h.catalogState(d.Backend); partial {
++		return fmt.Sprintf("Nothing ran: %s is online but its tool list is not complete yet, and %q is not on it. "+
++			"This is temporary: try the same call again in a few seconds.", d.Label, tool), "refused:tools-starting"
++	}
++	return fmt.Sprintf("Nothing ran: %s has no tool called %q.%s", d.Label, tool, md.whereElse(tool)), "refused:no-such-tool"
 +}
 +
 +// relaxed reports whether the owner chose relaxed mode.
@@ -13716,7 +14079,7 @@ index 0000000..dd3bfcf
 +	return q, err
 +}
 diff --git a/gateway/gateway.go b/gateway/gateway.go
-index dd4228f..5d1fce3 100644
+index dd4228f..d4f11fb 100644
 --- a/gateway/gateway.go
 +++ b/gateway/gateway.go
 @@ -11,10 +11,12 @@ import (
@@ -13803,10 +14166,12 @@ index dd4228f..5d1fce3 100644
  }
  
  // Gateway is the shared front for all sessions.
-@@ -77,11 +125,20 @@ type Gateway struct {
+@@ -77,11 +125,22 @@ type Gateway struct {
  	mu     sync.Mutex
  	sess   map[string]*conn
  	closed bool
++	// catRefresh: device name -> a one-slot channel, so one catalog read per device runs at a time (local patch 0.1.2).
++	catRefresh sync.Map
 +
 +	health      *health
 +	probeClient *http.Client
@@ -13825,7 +14190,7 @@ index dd4228f..5d1fce3 100644
  		return nil, fmt.Errorf("gateway requires at least one backend")
  	}
  	if opts.Sink == nil {
-@@ -94,20 +151,105 @@ func New(opts Options) (*Gateway, error) {
+@@ -94,20 +153,105 @@ func New(opts Options) (*Gateway, error) {
  		opts.SessionIdleTimeout = 30 * time.Minute
  	}
  	if opts.RequestTimeout == 0 {
@@ -13934,7 +14299,7 @@ index dd4228f..5d1fce3 100644
  
  func newSessionID() string {
  	b := make([]byte, 16)
-@@ -127,7 +269,17 @@ func (g *Gateway) putSession(c *conn) {
+@@ -127,7 +271,17 @@ func (g *Gateway) putSession(c *conn) {
  	g.sess[c.state.ID()] = c
  }
  
@@ -13952,7 +14317,7 @@ index dd4228f..5d1fce3 100644
  	g.mu.Lock()
  	c := g.sess[id]
  	delete(g.sess, id)
-@@ -145,6 +297,7 @@ func (g *Gateway) Close() {
+@@ -145,6 +299,7 @@ func (g *Gateway) Close() {
  		return
  	}
  	g.closed = true
@@ -13960,7 +14325,7 @@ index dd4228f..5d1fce3 100644
  	conns := make([]*conn, 0, len(g.sess))
  	for _, c := range g.sess {
  		conns = append(conns, c)
-@@ -177,12 +330,23 @@ func (g *Gateway) reaper() {
+@@ -177,12 +332,23 @@ func (g *Gateway) reaper() {
  			g.log.Info("reaping idle session", "sid", c.state.ID())
  			c.shutdown()
  		}
@@ -13986,7 +14351,7 @@ index dd4228f..5d1fce3 100644
  	c := &conn{
  		g:        g,
  		state:    st,
-@@ -192,24 +356,13 @@ func (g *Gateway) startSession(ctx context.Context, identity inspect.Identity) (
+@@ -192,24 +358,13 @@ func (g *Gateway) startSession(ctx context.Context, identity inspect.Identity) (
  	}
  	c.touch()
  	c.setCaller(ctx)
@@ -14019,10 +14384,10 @@ index dd4228f..5d1fce3 100644
  	g.sink.Emit(ctx, audit.Event{
 diff --git a/gateway/health.go b/gateway/health.go
 new file mode 100644
-index 0000000..946fd2f
+index 0000000..742cd6d
 --- /dev/null
 +++ b/gateway/health.go
-@@ -0,0 +1,901 @@
+@@ -0,0 +1,962 @@
 +package gateway
 +
 +// Local patch: per-backend health. One backend in any state (failing to
@@ -14111,6 +14476,7 @@ index 0000000..946fd2f
 +	m        map[string]*BackendStatus
 +	probing  map[string]bool
 +	catalogs map[string][]json.RawMessage                  // device name -> last known raw tools
++	catPart  map[string]bool                               // device name -> that list was read while the device was still starting
 +	fails    map[string]int                                // device name -> heartbeats failed in a row
 +	calls    map[string]map[uint64]context.CancelCauseFunc // device name -> calls running on it
 +	callSeq  uint64
@@ -14130,6 +14496,7 @@ index 0000000..946fd2f
 +		m:        map[string]*BackendStatus{},
 +		probing:  map[string]bool{},
 +		catalogs: map[string][]json.RawMessage{},
++		catPart:  map[string]bool{},
 +		fails:    map[string]int{},
 +		calls:    map[string]map[uint64]context.CancelCauseFunc{},
 +		stop:     make(chan struct{}),
@@ -14466,9 +14833,36 @@ index 0000000..946fd2f
 +	return t, ok
 +}
 +
++// incompleteField is the tools/list result field a node uses to name the backends missing from its list
++// (local patch 0.1.2). A hub that sees it does not take that list for the whole truth.
++const incompleteField = "_gw_incomplete"
++
++// incompleteIn reports whether a device's tools/list result says some of its backends are missing.
++func incompleteIn(fields map[string]json.RawMessage) bool {
++	raw, ok := fields[incompleteField]
++	if !ok {
++		return false
++	}
++	var names []string
++	return json.Unmarshal(raw, &names) == nil && len(names) > 0
++}
++
++// catalogState is cachedCatalog plus whether the list is known to be partial.
++func (h *health) catalogState(name string) (tools []json.RawMessage, ok, partial bool) {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	tools, ok = h.catalogs[name]
++	return tools, ok, h.catPart[name]
++}
++
 +// storeCatalog remembers a device's fresh tool list (and persists it when it
 +// changed), so the tools stay listed while the device is offline.
-+func (h *health) storeCatalog(name string, tools []json.RawMessage) {
++//
++// Local patch (0.1.2): a list the device itself marks incomplete (its backends
++// were still starting) never replaces a known list and is never written to
++// disk; with nothing known it is kept in memory only, flagged partial, so a
++// call for a tool missing from it re-reads the list instead of being refused.
++func (h *health) storeCatalog(name string, tools []json.RawMessage, incomplete bool) {
 +	b, err := json.Marshal(tools)
 +	if err != nil {
 +		return
@@ -14476,9 +14870,19 @@ index 0000000..946fd2f
 +	h.catMu.Lock()
 +	defer h.catMu.Unlock()
 +	h.mu.Lock()
++	if incomplete {
++		if _, known := h.catalogs[name]; !known || h.catPart[name] {
++			h.catalogs[name] = tools
++			h.catPart[name] = true
++		}
++		h.mu.Unlock()
++		return
++	}
 +	old, _ := json.Marshal(h.catalogs[name])
-+	same := string(old) == string(b)
++	_, had := h.catalogs[name]
++	same := had && !h.catPart[name] && string(old) == string(b)
 +	h.catalogs[name] = tools
++	delete(h.catPart, name)
 +	h.mu.Unlock()
 +	if same {
 +		return
@@ -14629,25 +15033,38 @@ index 0000000..946fd2f
 +
 +// refreshCatalog fetches a device's tool list in a short session of its own
 +// and stores it (local patch, hub mode). Failures are only logged: the next
-+// client listing refreshes it too.
-+func (g *Gateway) refreshCatalog(name string) {
-+	if g.spec(name).Kind != config.BackendKindDevice {
-+		return
-+	}
++// client listing refreshes it too. It reports whether a list was read.
++func (g *Gateway) refreshCatalog(name string) bool {
 +	ctx, cancel := context.WithTimeout(context.Background(), 2*g.opts.BackendTimeout)
 +	defer cancel()
++	return g.refreshCatalogCtx(ctx, name)
++}
++
++// refreshCatalogCtx is refreshCatalog bounded by ctx. One read per device at a time: a caller that finds one
++// running waits for it, then reads again (so what it gets is newer than its call).
++func (g *Gateway) refreshCatalogCtx(ctx context.Context, name string) bool {
++	if g.spec(name).Kind != config.BackendKindDevice {
++		return false
++	}
++	slot, _ := g.catRefresh.LoadOrStore(name, make(chan struct{}, 1))
++	select {
++	case slot.(chan struct{}) <- struct{}{}:
++		defer func() { <-slot.(chan struct{}) }()
++	case <-ctx.Done():
++		return false
++	}
 +	b, err := g.opts.Backends[name](ctx)
 +	if err != nil {
-+		return
++		return false
 +	}
 +	defer b.Close()
 +	if err := b.Start(ctx); err != nil {
-+		return
++		return false
 +	}
 +	if _, err := rawRequest(ctx, b, "gw-cat-init", mcp.MethodInitialize,
 +		json.RawMessage(`{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"mcp-hub-catalog","version":"1"}}`)); err != nil {
 +		g.log.Debug("device catalog refresh: initialize", "device", name, "err", err)
-+		return
++		return false
 +	}
 +	n := jsonrpc.Message{JSONRPC: "2.0", Method: mcp.MethodInitialized}
 +	if raw, err := n.Marshal(); err == nil {
@@ -14656,15 +15073,18 @@ index 0000000..946fd2f
 +	resp, err := rawRequest(ctx, b, "gw-cat-list", mcp.MethodToolsList, json.RawMessage(`{}`))
 +	if err != nil {
 +		g.log.Debug("device catalog refresh: tools/list", "device", name, "err", err)
-+		return
++		return false
 +	}
-+	var res struct {
-+		Tools []json.RawMessage `json:"tools"`
++	var res map[string]json.RawMessage
++	if err := json.Unmarshal(resp.Result, &res); err != nil {
++		return false
 +	}
-+	if err := json.Unmarshal(resp.Result, &res); err != nil || res.Tools == nil {
-+		return
++	var tools []json.RawMessage
++	if err := json.Unmarshal(res["tools"], &tools); err != nil || tools == nil {
++		return false
 +	}
-+	g.health.storeCatalog(name, res.Tools)
++	g.health.storeCatalog(name, tools, incompleteIn(res))
++	return true
 +}
 +
 +func tailOf(b backend.Backend) []string {
@@ -14923,6 +15343,12 @@ index 0000000..946fd2f
 +func strID(s string) jsonrpc.ID {
 +	b, _ := json.Marshal(s)
 +	return jsonrpc.ID{Raw: b}
++}
++
++// CatalogHeld reports whether the hub holds any tool list for a device (tests).
++func (g *Gateway) CatalogHeld(name string) bool {
++	_, ok := g.health.cachedCatalog(name)
++	return ok
 +}
 diff --git a/gateway/http.go b/gateway/http.go
 index cab3417..7da4695 100644
@@ -16067,10 +16493,10 @@ index 0000000..4dc6b06
 +}
 diff --git a/gateway/multidevice_test.go b/gateway/multidevice_test.go
 new file mode 100644
-index 0000000..85314cd
+index 0000000..3e669af
 --- /dev/null
 +++ b/gateway/multidevice_test.go
-@@ -0,0 +1,1155 @@
+@@ -0,0 +1,1176 @@
 +package gateway_test
 +
 +// Local patch: multi-device mode. A hub fronts several fake node gateways on
@@ -16110,10 +16536,14 @@ index 0000000..85314cd
 +	name    string
 +	calls   atomic.Int64
 +	offline atomic.Bool
-+	gw      *gateway.Gateway
-+	srv     *httptest.Server
-+	mu      sync.Mutex
-+	h       http.Handler
++	// partialList: tools/list answers with only gateway_status, as a node does while its backends are still
++	// starting (they are left out of the list until they are up).
++	partialList atomic.Bool
++	partialFlag atomic.Bool // the partial list also carries _gw_incomplete (what a node of this version sends)
++	gw          *gateway.Gateway
++	srv         *httptest.Server
++	mu          sync.Mutex
++	h           http.Handler
 +}
 +
 +func newMDNode(t *testing.T, name string) *mdNode {
@@ -16156,6 +16586,23 @@ index 0000000..85314cd
 +		if r.URL.Path == "/healthz" {
 +			_, _ = w.Write([]byte("ok"))
 +			return
++		}
++		if n.partialList.Load() && r.Method == http.MethodPost {
++			b, _ := io.ReadAll(r.Body)
++			r.Body = io.NopCloser(bytes.NewReader(b))
++			var m struct {
++				ID     json.RawMessage `json:"id"`
++				Method string          `json:"method"`
++			}
++			if json.Unmarshal(b, &m) == nil && m.Method == "tools/list" {
++				w.Header().Set("Content-Type", "application/json")
++				extra := ""
++				if n.partialFlag.Load() {
++					extra = `,"_gw_incomplete":["terminal","maps"]`
++				}
++				fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"gateway_status","description":"x","inputSchema":{"type":"object"}}]%s}}`, m.ID, extra)
++				return
++			}
 +		}
 +		n.h.ServeHTTP(w, r)
 +	}))
