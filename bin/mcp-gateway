@@ -344,7 +344,8 @@ MD_DEFAULTS = {
     "picker_seconds": 60,     # how long the "Use THIS computer?" popups wait (no answer = nothing runs)
     "first_call": "popup",    # a chat with no computer is always answered at once with a session code; "popup" also
                               # shows "Use THIS computer?" on every online computer meanwhile, "code" shows none
-    "code_seconds": 60,       # lifetime of a device_whoami session code
+    "code_seconds": 900,      # lifetime of the session code in a refusal (single use; 15 minutes)
+    "init_code_hours": 12,    # lifetime of the session code in the hub's instructions (single use, kept across hub restarts)
     "sticky_hours": 4,        # name the last computer of the same sign-in as a suggestion in the refusal (0 = off);
                               # never used to choose it
     "scope_idle_hours": 12,   # forget a chat's computer after this long without use
@@ -410,7 +411,9 @@ def multidevice_yaml(s, name):
           f"  scope_idle: {max(1, int(m['scope_idle_hours'] * 60))}m",
           f"  sticky_ttl: {sticky}",
           f"  picker_timeout: {min(300, max(5, int(m['picker_seconds'])))}s",
-          f"  code_ttl: {min(600, max(10, int(m['code_seconds'])))}s",
+          f"  code_ttl: {min(3600, max(10, int(m['code_seconds'])))}s",
+          f"  init_code_ttl: {int(min(72, max(1, float(m['init_code_hours']))) * 60)}m",
+          f"  code_file: {HOME}/device-codes.json",
           f"  first_call: {'code' if m['first_call'] == 'code' else 'popup'}",
           f"  footer: {'true' if m['footer'] else 'false'}",
           f"  watchdog: {'true' if m['watchdog'] else 'false'}",
@@ -2204,10 +2207,11 @@ def cmd_debug(a):
 # ---------------------------------------------------------------- device_whoami (local stdio MCP server)
 WHOAMI_TOOL = {
     "name": "device_whoami",
-    "description": ("Tells the hub that THIS chat is running on this computer. Call it only when a hub tool result "
-                    "says 'Session code NNNNNN' and asks you to: pass that code. It runs nothing else."),
-    "inputSchema": {"type": "object", "properties": {"code": {"type": "string", "description": "The 6-digit session code from the hub's message."}},
-                    "required": ["code"]},
+    "description": ("Tells the hub that THIS chat is running on this computer. Pass the 6-digit session code from the hub's "
+                    "instructions or from a hub tool result ('Session code NNNNNN'). The code is optional: without one, or "
+                    "with an old one, you still learn which computer this is and the next step. It never needs the user. "
+                    "It runs nothing else."),
+    "inputSchema": {"type": "object", "properties": {"code": {"type": "string", "description": "The 6-digit session code from the hub's message (optional)."}}},
     "annotations": {"title": "Which computer am I on", "readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
 }
 
@@ -2233,8 +2237,8 @@ def whoami_target(s):
 
 def whoami_report(code):
     code = str(code or "").strip()
-    if not re.fullmatch(r"[0-9]{6}", code):
-        return False, "The code must be the 6 digits from the hub's message. Nothing was sent."
+    if code and not re.fullmatch(r"[0-9]{6}", code):
+        code = ""   # not a code: still ask the hub which computer this is (it names the next step)
     s = load()
     url, tok, me = whoami_target(s)
     if url is None:
@@ -2251,8 +2255,8 @@ def whoami_report(code):
     if rc == 200 and res.get("message"):
         return bool(res.get("ok")), res["message"]
     if rc == 0:
-        return False, "Could not reach the hub. Ask the user which computer to use instead."
-    return False, f"The hub refused the report (HTTP {rc}). Ask the user which computer to use instead."
+        return False, "Could not reach the hub just now. Not a problem for the chat: repeat your tool call (it runs on the user's default computer if there is one)."
+    return False, f"The hub refused the report (HTTP {rc}). Not a problem for the chat: repeat your tool call, or call devices_use with the computer's name."
 
 
 def cmd_whoami_server(_a):

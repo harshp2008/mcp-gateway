@@ -265,7 +265,8 @@ _, r = w.call("probe_where")
 check("after device_whoami the chat runs on laptop-1", "I am laptop-1" in r["text"] and "reported by device_whoami" in r["text"], r)
 out = n2.cli("whoami-server", stdin="\n".join(json.dumps(x) for x in msgs) + "\n", timeout=30)
 lines = [json.loads(l) for l in out.stdout.splitlines() if l.strip()]
-check("the same code again is refused (single use)", lines and lines[-1]["result"]["isError"] and "not valid" in lines[-1]["result"]["content"][0]["text"], out.stdout)
+check("the same code again is refused (single use)", lines and not lines[-1]["result"]["isError"] and "no longer valid" in lines[-1]["result"]["content"][0]["text"]
+      and "already used" in lines[-1]["result"]["content"][0]["text"] and "devices_use" in lines[-1]["result"]["content"][0]["text"], out.stdout)
 check("the code is not in any log", m and not any(m.group(1) in open(i.home + "/gw.log").read() for i in (hub, n1, n2)))
 
 # ---- devices_remove then devices_use of another computer needs the popup there

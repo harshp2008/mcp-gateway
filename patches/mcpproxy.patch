@@ -2795,7 +2795,7 @@ index 0000000..193c56c
 +}
 diff --git a/cmd/mcpproxyd/devices.go b/cmd/mcpproxyd/devices.go
 new file mode 100644
-index 0000000..ee8b337
+index 0000000..cf6fe84
 --- /dev/null
 +++ b/cmd/mcpproxyd/devices.go
 @@ -0,0 +1,274 @@
@@ -2867,7 +2867,7 @@ index 0000000..ee8b337
 +		HubDevice: m.HubDevice, HubLabel: m.HubLabel,
 +		ScopeFile: m.ScopeFile, StickyFile: m.StickyFile,
 +		ScopeIdle: m.ScopeIdle, StickyTTL: sticky,
-+		PickerTimeout: m.PickerTimeout, CodeTTL: m.CodeTTL, HintAge: m.HintAge,
++		PickerTimeout: m.PickerTimeout, CodeTTL: m.CodeTTL, CodeFile: m.CodeFile, HintAge: m.HintAge,
 +		FirstCall: m.FirstCall,
 +		Footer:    boolOr(m.Footer, true), Watchdog: boolOr(m.Watchdog, true), Resume: boolOr(m.Resume, true),
 +		HintHigh: m.HintHigh, HintLow: m.HintLow,
@@ -3075,7 +3075,7 @@ index 0000000..ee8b337
 +}
 diff --git a/cmd/mcpproxyd/devices_test.go b/cmd/mcpproxyd/devices_test.go
 new file mode 100644
-index 0000000..adb3caa
+index 0000000..56470f9
 --- /dev/null
 +++ b/cmd/mcpproxyd/devices_test.go
 @@ -0,0 +1,265 @@
@@ -3340,7 +3340,7 @@ index 0000000..adb3caa
 +		t.Fatalf("hub report: %d %v", code, m)
 +	}
 +	code, m = postReport(t, srv.URL, "Bearer device-a-token-0123456789", `{"kind":"whoami","code":"123456"}`)
-+	if code != 200 || m["ok"] != false || !strings.Contains(fmt.Sprint(m["message"]), "not valid") {
++	if code != 200 || m["ok"] != true || !strings.Contains(fmt.Sprint(m["message"]), "no longer valid") {
 +		t.Fatalf("bad code: %d %v", code, m)
 +	}
 +}
@@ -7230,7 +7230,7 @@ index 0000000..de0133a
 +	}
 +}
 diff --git a/config/config.go b/config/config.go
-index 421ef69..36f5355 100644
+index 421ef69..c5f47da 100644
 --- a/config/config.go
 +++ b/config/config.go
 @@ -15,6 +15,10 @@ import (
@@ -7244,7 +7244,7 @@ index 421ef69..36f5355 100644
  	// Inbound selects how callers authenticate to the gateway.
  	Inbound Inbound `yaml:"inbound"`
  
-@@ -39,6 +43,171 @@ type Config struct {
+@@ -39,6 +43,173 @@ type Config struct {
  
  	// Optimizer enables semantic tool filtering.
  	Optimizer *Optimizer `yaml:"optimizer,omitempty"`
@@ -7298,6 +7298,8 @@ index 421ef69..36f5355 100644
 +	FirstCall string `yaml:"first_call,omitempty"`
 +	// CodeTTL: lifetime of a device_whoami session code. Default 60s.
 +	CodeTTL time.Duration `yaml:"code_ttl,omitempty"`
++	// CodeFile keeps session codes (hashed) across a hub restart.
++	CodeFile string `yaml:"code_file,omitempty"`
 +	// Footer adds "Ran on X. Allowed in this chat: ..." to results. nil = on.
 +	Footer *bool `yaml:"footer,omitempty"`
 +	// Watchdog hint thresholds (scores 0..1) and freshness. A clear winner
@@ -7416,7 +7418,7 @@ index 421ef69..36f5355 100644
  }
  
  // Inbound authentication modes.
-@@ -49,6 +218,11 @@ type Inbound struct {
+@@ -49,6 +220,11 @@ type Inbound struct {
  	// Static bearer token (mode=static). Env expansion applies.
  	Token string `yaml:"token,omitempty"`
  
@@ -7428,7 +7430,7 @@ index 421ef69..36f5355 100644
  	// OIDC settings (mode=oidc).
  	Issuer   string   `yaml:"issuer,omitempty"`
  	Audience string   `yaml:"audience,omitempty"`
-@@ -73,6 +247,9 @@ type Backend struct {
+@@ -73,6 +249,9 @@ type Backend struct {
  	// streamable-http: remote endpoint.
  	URL     string            `yaml:"url,omitempty"`
  	Headers map[string]string `yaml:"headers,omitempty"`
@@ -7438,7 +7440,7 @@ index 421ef69..36f5355 100644
  
  	// Auth selects the outbound token source for remote backends:
  	// "none" | "static" (Headers carry it) | "passthrough" | "oauth".
-@@ -84,6 +261,23 @@ type Backend struct {
+@@ -84,6 +263,23 @@ type Backend struct {
  
  	// Policy overrides global policy for this backend.
  	Policy *Policy `yaml:"policy,omitempty"`
@@ -7462,7 +7464,7 @@ index 421ef69..36f5355 100644
  }
  
  // OAuthClient is manual outbound OAuth configuration.
-@@ -107,6 +301,27 @@ type Policy struct {
+@@ -107,6 +303,27 @@ type Policy struct {
  	// ApprovalTools require human approval before execution (globs).
  	ApprovalTools []string `yaml:"approval_tools,omitempty"`
  
@@ -7490,7 +7492,7 @@ index 421ef69..36f5355 100644
  	// BlockSampling / BlockElicitation gate server-initiated requests.
  	// Default true (deny). nil means unset and resolves to true.
  	BlockSampling    *bool `yaml:"block_sampling,omitempty"`
-@@ -156,6 +371,24 @@ type AuthServer struct {
+@@ -156,6 +373,24 @@ type AuthServer struct {
  	SigningKeyFile string `yaml:"signing_key_file,omitempty"`
  	// AccessTokenTTL default 1h.
  	AccessTokenTTL time.Duration `yaml:"access_token_ttl,omitempty"`
@@ -7515,7 +7517,7 @@ index 421ef69..36f5355 100644
  }
  
  // Optimizer configures semantic tool filtering.
-@@ -168,6 +401,13 @@ type Optimizer struct {
+@@ -168,6 +403,13 @@ type Optimizer struct {
  	Purpose string `yaml:"purpose,omitempty"`
  }
  
@@ -7529,7 +7531,7 @@ index 421ef69..36f5355 100644
  // Load reads and validates a YAML config, expanding ${ENV} references in
  // string values.
  func Load(path string) (*Config, error) {
-@@ -191,7 +431,8 @@ func (c *Config) Validate() error {
+@@ -191,7 +433,8 @@ func (c *Config) Validate() error {
  	if c.Listen == "" {
  		c.Listen = "127.0.0.1:8000"
  	}
@@ -7539,7 +7541,7 @@ index 421ef69..36f5355 100644
  		return fmt.Errorf("at least one backend is required")
  	}
  	for name, b := range c.Backends {
-@@ -207,6 +448,17 @@ func (c *Config) Validate() error {
+@@ -207,6 +450,17 @@ func (c *Config) Validate() error {
  		default:
  			return fmt.Errorf("backend %q: unknown transport %q", name, b.Transport)
  		}
@@ -7557,7 +7559,7 @@ index 421ef69..36f5355 100644
  	}
  	switch c.Inbound.Mode {
  	case "", "anonymous", "local", "static", "oidc", "github", "awssts":
-@@ -216,7 +468,7 @@ func (c *Config) Validate() error {
+@@ -216,7 +470,7 @@ func (c *Config) Validate() error {
  	if c.Inbound.Mode == "oidc" && c.Inbound.Issuer == "" {
  		return fmt.Errorf("inbound oidc requires issuer")
  	}
@@ -8505,6 +8507,430 @@ index 0000000..41ce94e
 +	}
 +	return resp, err
 +}
+diff --git a/gateway/devcodes.go b/gateway/devcodes.go
+new file mode 100644
+index 0000000..2661723
+--- /dev/null
++++ b/gateway/devcodes.go
+@@ -0,0 +1,164 @@
++package gateway
++
++// Local patch: session codes that survive a hub restart.
++//
++// A session code links a device_whoami report (which knows the computer but
++// not the chat) to the chat that was handed the code. Before this file the
++// codes lived in memory only, so a hub restart, or a chat resumed after the
++// laptop restarted, held a code the hub no longer knew ("wrong, expired or
++// already used"). Now:
++//
++//   - codes are kept on disk (CodeFile) as SHA-256 hashes, never in clear
++//     text (a code is not logged or written anywhere in the clear);
++//   - a spent or expired code stays as a short-lived tombstone, so the hub
++//     can say WHY a code does not work (and what to do next);
++//   - a chat may hold a few live codes at once (the one in its instructions
++//     and a later one from a refusal), so getting a fresh code never kills
++//     the one the chat already remembers.
++//
++// Codes are still 6 random digits, single use, bound to one session, and the
++// per-device attempt limits (10/min, 30 failures/hour) still apply.
++
++import (
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"os"
++	"time"
++
++	"github.com/hoophq/mcpproxy/internal/atomicfile"
++)
++
++const (
++	// codeTombstone: how long a spent or expired code is remembered so the
++	// reason can be named.
++	codeTombstone = 24 * time.Hour
++	// maxLiveCodesPerSession bounds the guessable surface of one chat.
++	maxLiveCodesPerSession = 3
++	// failuresPerHour: wrong or stale codes one device may send per hour.
++	failuresPerHour = 30
++)
++
++// codeState is what a lookup found.
++type codeState int
++
++const (
++	codeUnknown codeState = iota
++	codeLive
++	codeExpired
++	codeSpent
++)
++
++type pendingCode struct {
++	Key     string    `json:"sid"` // sidKey of the session (never the session id)
++	Expires time.Time `json:"expires"`
++	Issued  time.Time `json:"issued"`
++	Spent   bool      `json:"spent,omitempty"`
++	// plain is the code itself, only in memory (so a still-live code can be
++	// handed out again); empty after a restart.
++	plain string
++}
++
++type codeFile struct {
++	Codes map[string]*pendingCode `json:"codes"`
++}
++
++func codeKey(code string) string {
++	h := sha256.Sum256([]byte("mcpgw-session-code:" + code))
++	return hex.EncodeToString(h[:])
++}
++
++// loadCodes reads the code file (md.mu need not be held: called at start).
++func (md *multiDevice) loadCodes() {
++	path := md.opts.CodeFile
++	if path == "" {
++		return
++	}
++	b, err := os.ReadFile(path)
++	if errors.Is(err, os.ErrNotExist) {
++		return
++	}
++	var f codeFile
++	if err == nil {
++		err = json.Unmarshal(b, &f)
++	}
++	if err != nil {
++		q, qerr := atomicfile.Quarantine(path)
++		md.log.Error("session code file unreadable; moved aside, chats will get fresh codes",
++			"file", path, "moved_to", q, "err", err, "move_err", qerr)
++		return
++	}
++	now := md.now()
++	for k, pc := range f.Codes {
++		if pc != nil && pc.Key != "" && now.Sub(pc.Expires) < codeTombstone {
++			md.codes[k] = pc
++		}
++	}
++}
++
++// saveCodesLocked prunes and writes the code file; md.mu must be held.
++func (md *multiDevice) saveCodesLocked() {
++	now := md.now()
++	for k, pc := range md.codes {
++		if now.Sub(pc.Expires) >= codeTombstone {
++			delete(md.codes, k)
++		}
++	}
++	if md.opts.CodeFile == "" {
++		return
++	}
++	b, err := json.Marshal(codeFile{Codes: md.codes})
++	if err == nil {
++		err = atomicfile.Write(md.opts.CodeFile, b, 0o600)
++	}
++	if err != nil {
++		md.log.Error("could not save session codes (they will not survive a restart)", "err", err)
++	}
++}
++
++// lookupCodeLocked finds a code by its text.
++func (md *multiDevice) lookupCodeLocked(code string) (*pendingCode, codeState) {
++	if !codeRe.MatchString(code) {
++		return nil, codeUnknown
++	}
++	pc, ok := md.codes[codeKey(code)]
++	switch {
++	case !ok:
++		return nil, codeUnknown
++	case pc.Spent:
++		return pc, codeSpent
++	case !md.now().Before(pc.Expires):
++		return pc, codeExpired
++	}
++	return pc, codeLive
++}
++
++// spendSessionCodesLocked marks every live code of a chat spent (the chat has
++// a device now). Tombstones stay so a later reuse gets a precise answer.
++func (md *multiDevice) spendSessionCodesLocked(key string) {
++	for _, pc := range md.codes {
++		if pc.Key == key && !pc.Spent {
++			pc.Spent = true
++		}
++	}
++	md.saveCodesLocked()
++}
++
++// failureBudgetLocked records one failed code report and tells whether the
++// device is over its hourly budget.
++func (md *multiDevice) failureBudgetLocked(dev string) (over bool) {
++	now := md.now()
++	h := md.whoamiFails[dev][:0]
++	for _, t := range md.whoamiFails[dev] {
++		if now.Sub(t) < time.Hour {
++			h = append(h, t)
++		}
++	}
++	md.whoamiFails[dev] = h
++	return len(h) >= failuresPerHour
++}
++
++func (md *multiDevice) noteFailureLocked(dev string) {
++	md.whoamiFails[dev] = append(md.whoamiFails[dev], md.now())
++}
+diff --git a/gateway/devcodes_test.go b/gateway/devcodes_test.go
+new file mode 100644
+index 0000000..d51dedd
+--- /dev/null
++++ b/gateway/devcodes_test.go
+@@ -0,0 +1,248 @@
++package gateway_test
++
++import (
++	"os"
++	"path/filepath"
++	"regexp"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/hoophq/mcpproxy/gateway"
++)
++
++// whoami reports a code from a computer.
++var regexpSessionCode = regexp.MustCompile(`session code is ([0-9]{6})`)
++var regexpSessionCodeRe = regexp.MustCompile(`Session code ([0-9]{6})`)
++
++func whoami(h *mdHub, dev, code string) (string, bool) {
++	return h.gw.DeviceReport(dev, gateway.Report{Kind: "whoami", Code: code})
++}
++
++// initCode initializes a chat and returns the session code its instructions
++// name (the code a resumed chat keeps holding).
++func initCode(t *testing.T, c *mdClient) string {
++	t.Helper()
++	m, code := c.post(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"t","version":"0"},"capabilities":{}}}`)
++	if code != 200 || m["result"] == nil {
++		t.Fatalf("initialize: %d %v", code, m)
++	}
++	c.post(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
++	res, _ := m["result"].(map[string]any)
++	ins, _ := res["instructions"].(string)
++	mm := regexpSessionCode.FindStringSubmatch(ins)
++	if mm == nil {
++		t.Fatalf("no session code in the instructions: %q", ins)
++	}
++	return mm[1]
++}
++
++func codeHub(t *testing.T, dir string, nodes []*mdNode, tweak func(*gateway.MultiDeviceOptions)) *mdHub {
++	t.Setenv("MCP_INSTRUCTIONS", "This is a hub.")
++	return newMDHub(t, nodes, func(_ *gateway.Options, mo *gateway.MultiDeviceOptions) {
++		mo.Ask = nil
++		mo.ScopeFile, mo.StickyFile = filepath.Join(dir, "scopes.json"), filepath.Join(dir, "sticky.json")
++		mo.CodeFile = filepath.Join(dir, "codes.json")
++		mo.StickyTTL = -1
++		if tweak != nil {
++			tweak(mo)
++		}
++	})
++}
++
++// A code the hub never issued (an older connection's) is not an error: it
++// says where the chat is and what to do next, and binds nothing.
++func TestCodeStaleIsNonFatalAndBindsNothing(t *testing.T) {
++	h := codeHub(t, t.TempDir(), twoNodes(t), func(mo *gateway.MultiDeviceOptions) { mo.Mode = "relaxed" })
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	c.init()
++	msg, ok := whoami(h, "laptop-b", "405603")
++	if !ok || !strings.Contains(msg, "no longer valid") || !strings.Contains(msg, "LAPTOP-B") ||
++		!strings.Contains(msg, `devices_use with device "LAPTOP-B"`) || !strings.Contains(msg, "no popup") ||
++		!strings.Contains(msg, "does not need to be asked") {
++		t.Fatalf("stale code: ok=%v %q", ok, msg)
++	}
++	if strings.Contains(msg, "405603") || strings.Contains(h.logs.String(), "405603") {
++		t.Fatal("the code was echoed or logged")
++	}
++	// Not bound: the chat still has no computer.
++	if text, isErr := c.call("terminal_echo", nil); !isErr || !strings.Contains(text, "No computer chosen yet") {
++		t.Fatalf("stale code must bind nothing: %q", text)
++	}
++	// And the next step works: devices_use by the label from the message.
++	if text, isErr := c.call("devices_use", map[string]any{"device": "LAPTOP-B"}); isErr {
++		t.Fatalf("devices_use: %q", text)
++	}
++	if text, _ := c.call("terminal_echo", nil); !strings.Contains(text, "Ran on LAPTOP-B") {
++		t.Fatalf("after devices_use: %q", text)
++	}
++}
++
++// No code at all: the report says which computer this is and the next step.
++func TestCodeOptional(t *testing.T) {
++	h := codeHub(t, t.TempDir(), twoNodes(t), nil)
++	waitOnline(t, h)
++	msg, ok := whoami(h, "laptop-a", "")
++	if !ok || !strings.Contains(msg, "running on LAPTOP-A") || !strings.Contains(msg, "devices_use") {
++		t.Fatalf("no code: ok=%v %q", ok, msg)
++	}
++}
++
++// An expired code is explained, never fatal; a fresh refusal code works.
++func TestCodeExpiredIsNonFatal(t *testing.T) {
++	h := codeHub(t, t.TempDir(), twoNodes(t), func(mo *gateway.MultiDeviceOptions) {
++		mo.CodeTTL = 300 * time.Millisecond
++		mo.InitCodeTTL = 300 * time.Millisecond
++	})
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	old := initCode(t, c)
++	time.Sleep(450 * time.Millisecond)
++	msg, ok := whoami(h, "laptop-b", old)
++	if !ok || !strings.Contains(msg, "expired") || !strings.Contains(msg, "devices_use") {
++		t.Fatalf("expired: ok=%v %q", ok, msg)
++	}
++	text, _ := c.call("terminal_echo", nil)
++	m := regexpSessionCodeRe.FindStringSubmatch(text)
++	if m == nil || m[1] == old {
++		t.Fatalf("the refusal must carry a fresh code: %q", text)
++	}
++	if msg, ok := whoami(h, "laptop-b", m[1]); !ok || !strings.Contains(msg, "Done: this chat now runs") {
++		t.Fatalf("fresh code: %q", msg)
++	}
++}
++
++// A code is single use; a reuse from the computer the chat is on is a
++// harmless "nothing to do", from another computer it changes nothing.
++func TestCodeReusedIsNonFatal(t *testing.T) {
++	h := codeHub(t, t.TempDir(), twoNodes(t), nil)
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	code := initCode(t, c)
++	if msg, ok := whoami(h, "laptop-b", code); !ok || !strings.Contains(msg, "Done") {
++		t.Fatalf("first use: %q", msg)
++	}
++	msg, ok := whoami(h, "laptop-b", code)
++	if !ok || !strings.Contains(msg, "Nothing to do") || !strings.Contains(msg, "LAPTOP-B") {
++		t.Fatalf("reuse on the same computer: ok=%v %q", ok, msg)
++	}
++	msg, ok = whoami(h, "laptop-a", code)
++	if !ok || !strings.Contains(msg, "already used") || !strings.Contains(msg, "devices_use") {
++		t.Fatalf("reuse from another computer: ok=%v %q", ok, msg)
++	}
++	if text, _ := c.call("terminal_echo", nil); !strings.Contains(text, "Ran on LAPTOP-B") {
++		t.Fatalf("reuse moved the chat: %q", text)
++	}
++}
++
++// The code in the instructions outlives the old 60 s and a refusal code does
++// not kill it (a chat may hold both).
++func TestCodeInstructionsCodeSurvivesARefusalCode(t *testing.T) {
++	h := codeHub(t, t.TempDir(), twoNodes(t), nil)
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	initC := initCode(t, c)
++	c.post(`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`)
++	text, _ := c.call("terminal_echo", nil)
++	if m := regexpSessionCodeRe.FindStringSubmatch(text); m == nil {
++		t.Fatalf("no code in refusal: %q", text)
++	}
++	if msg, ok := whoami(h, "laptop-a", initC); !ok || !strings.Contains(msg, "Done") {
++		t.Fatalf("instructions code died: %q", msg)
++	}
++}
++
++// Hub restart: the code the chat holds still works afterwards, the chat is
++// resumed under its own session id, and neither the code nor the session id
++// is written in clear text.
++func TestCodeSurvivesHubRestartAndResumedChat(t *testing.T) {
++	nodes := twoNodes(t)
++	dir := t.TempDir()
++	h := codeHub(t, dir, nodes, nil)
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	code := initCode(t, c)
++	c.post(`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`)
++	sid := c.sid
++	h.front.Close()
++	h.gw.Close()
++
++	b, err := os.ReadFile(filepath.Join(dir, "codes.json"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if strings.Contains(string(b), code) || strings.Contains(string(b), sid) {
++		t.Fatal("the code file holds a code or a session id in clear text")
++	}
++	if st, _ := os.Stat(filepath.Join(dir, "codes.json")); st.Mode().Perm() != 0o600 {
++		t.Fatalf("code file mode %v", st.Mode().Perm())
++	}
++
++	h2 := codeHub(t, dir, nodes, nil) // the restarted hub, same files
++	waitOnline(t, h2)
++	c.url = h2.front.URL + "/mcp" // the resumed chat: same session id
++	msg, ok := whoami(h2, "laptop-b", code)
++	if !ok || !strings.Contains(msg, "Done: this chat now runs its tools on LAPTOP-B") {
++		t.Fatalf("code lost across a hub restart: ok=%v %q", ok, msg)
++	}
++	text, isErr := c.call("terminal_echo", nil)
++	if isErr || !strings.Contains(text, "Ran on LAPTOP-B") || c.sid != sid {
++		t.Fatalf("resumed chat: %q (same sid=%v)", text, c.sid == sid)
++	}
++	// A second restart: the code is spent for good (tombstone persisted).
++	h2.front.Close()
++	h2.gw.Close()
++	h3 := codeHub(t, dir, nodes, nil)
++	waitOnline(t, h3)
++	if msg, ok := whoami(h3, "laptop-a", code); !ok || !strings.Contains(msg, "already used") {
++		t.Fatalf("spent code after restart: ok=%v %q", ok, msg)
++	}
++	if strings.Contains(h3.logs.String(), code) || strings.Contains(h2.logs.String(), code) {
++		t.Fatal("a session code appears in the log")
++	}
++}
++
++// A NEW connection (new session id) whose chat still holds an old code: the
++// old code never binds the new chat, and the new chat has a way forward.
++func TestCodeOfAnOlderConnectionDoesNotBindANewOne(t *testing.T) {
++	nodes := twoNodes(t)
++	dir := t.TempDir()
++	h := codeHub(t, dir, nodes, func(mo *gateway.MultiDeviceOptions) { mo.Mode = "relaxed" })
++	waitOnline(t, h)
++	old := h.client(t, "/mcp")
++	oldCode := initCode(t, old)
++	fresh := h.client(t, "/mcp")
++	_ = initCode(t, fresh)
++	// The old connection's code binds the OLD session only.
++	if msg, ok := whoami(h, "laptop-a", oldCode); !ok || !strings.Contains(msg, "Done") {
++		t.Fatalf("old code: %q", msg)
++	}
++	if text, isErr := fresh.call("terminal_echo", nil); !isErr || !strings.Contains(text, "No computer chosen yet") {
++		t.Fatalf("a code of another connection bound the new chat: %q", text)
++	}
++	msg, ok := whoami(h, "laptop-b", oldCode)
++	if !ok || !strings.Contains(msg, "already used") || !strings.Contains(msg, "devices_use") {
++		t.Fatalf("second try with the old code must still give a next step: %q", msg)
++	}
++}
++
++// Wrong codes are budgeted per hour per computer, and the real code of a
++// chat survives the guesses.
++func TestCodeFailureBudget(t *testing.T) {
++	h := codeHub(t, t.TempDir(), twoNodes(t), nil)
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	code := initCode(t, c)
++	var refused bool
++	for i := 0; i < 40 && !refused; i++ {
++		msg, ok := whoami(h, "laptop-a", "000001")
++		refused = !ok && strings.Contains(msg, "Too many")
++	}
++	if !refused {
++		t.Fatal("endless wrong codes were never refused")
++	}
++	if msg, ok := whoami(h, "laptop-b", code); !ok || !strings.Contains(msg, "Done") {
++		t.Fatalf("the real code must survive guessing from another computer: %q", msg)
++	}
++}
 diff --git a/gateway/devfirstuse_test.go b/gateway/devfirstuse_test.go
 new file mode 100644
 index 0000000..2891eca
@@ -9289,10 +9715,10 @@ index 0000000..eed1369
 +}
 diff --git a/gateway/devices.go b/gateway/devices.go
 new file mode 100644
-index 0000000..81b6e21
+index 0000000..910e67c
 --- /dev/null
 +++ b/gateway/devices.go
-@@ -0,0 +1,1672 @@
+@@ -0,0 +1,1742 @@
 +package gateway
 +
 +// Local patch: several computers behind one hub ("multi-device").
@@ -9348,8 +9774,10 @@ index 0000000..81b6e21
 +	ScopeIdle             time.Duration // default 12h
 +	StickyTTL             time.Duration // <= 0: off
 +	PickerTimeout         time.Duration // default 60s
-+	CodeTTL               time.Duration // default 60s
-+	HintAge               time.Duration // default 2m
++	CodeTTL               time.Duration // default 15m (code in a refusal)
++	// CodeFile keeps session codes (hashed) across a hub restart.
++	CodeFile string
++	HintAge  time.Duration // default 2m
 +	// FirstCall: "popup" (default) answers a chat with no device at once
 +	// and shows "Use THIS computer?" on every online device in the
 +	// background; "code" answers at once with no popups. The first call is
@@ -9453,11 +9881,6 @@ index 0000000..81b6e21
 +	json.RawMessage(`{"name":"` + toolDevicesRemove + `","description":"Stops this chat from using a computer.","inputSchema":{"type":"object","properties":{"device":{"type":"string","description":"Name of the computer, as devices_list shows it."}},"required":["device"]},"annotations":{"title":"Remove device","readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}`),
 +}
 +
-+type pendingCode struct {
-+	sid     string
-+	expires time.Time
-+}
-+
 +type pickRun struct {
 +	done  chan struct{}
 +	ended time.Time
@@ -9477,11 +9900,12 @@ index 0000000..81b6e21
 +
 +	mu      sync.Mutex
 +	hints   map[string]Hint
-+	codes   map[string]pendingCode // code -> session
-+	picks   map[string]*pickRun    // session key -> latest picker
++	codes   map[string]*pendingCode // hash of code -> session (see devcodes.go)
++	picks   map[string]*pickRun     // session key -> latest picker
 +	waiters map[string][]chan struct{}
 +	// whoamiHits: recent code reports per device (rate limit).
-+	whoamiHits map[string][]time.Time
++	whoamiHits  map[string][]time.Time
++	whoamiFails map[string][]time.Time // failed codes per device, last hour
 +
 +	prefs *prefsStore
 +	webq  *webQuestions
@@ -9495,7 +9919,7 @@ index 0000000..81b6e21
 +		o.PickerTimeout = 60 * time.Second
 +	}
 +	if o.CodeTTL <= 0 {
-+		o.CodeTTL = 60 * time.Second
++		o.CodeTTL = 15 * time.Minute
 +	}
 +	if o.HintAge <= 0 {
 +		o.HintAge = 2 * time.Minute
@@ -9513,11 +9937,11 @@ index 0000000..81b6e21
 +		o.PopupDelay = 20 * time.Second
 +	}
 +	if o.InitCodeTTL <= 0 {
-+		o.InitCodeTTL = 30 * time.Minute
++		o.InitCodeTTL = 12 * time.Hour
 +	}
 +	md := &multiDevice{g: g, opts: o, byID: map[string]Device{}, log: g.log, now: time.Now,
-+		hints: map[string]Hint{}, codes: map[string]pendingCode{}, picks: map[string]*pickRun{},
-+		waiters: map[string][]chan struct{}{}, whoamiHits: map[string][]time.Time{}}
++		hints: map[string]Hint{}, codes: map[string]*pendingCode{}, picks: map[string]*pickRun{},
++		waiters: map[string][]chan struct{}{}, whoamiHits: map[string][]time.Time{}, whoamiFails: map[string][]time.Time{}}
 +	hasLocal := false
 +	for name := range g.opts.Backends {
 +		if g.spec(name).Kind == config.BackendKindDevice {
@@ -9547,6 +9971,7 @@ index 0000000..81b6e21
 +	}
 +	sort.Slice(md.devs, func(i, j int) bool { return md.devs[i].Label < md.devs[j].Label })
 +	md.scopes = newScopeStore(o.ScopeFile, o.ScopeIdle, g.log)
++	md.loadCodes()
 +	md.sticky = newStickyStore(o.StickyFile, o.StickyTTL, g.log)
 +	md.prefs = newPrefsStore(o.PrefsFile, Prefs{DefaultDevice: o.DefaultDevice, Mode: o.Mode}, g.log)
 +	md.webq = newWebQuestions()
@@ -10058,7 +10483,24 @@ index 0000000..81b6e21
 +// bind makes dev the chat's current device (and allowed) and remembers it
 +// for the sign-in. keepOthers=false replaces the allowed set.
 +func (md *multiDevice) bind(sid, who, dev, how string, keepOthers bool) *Scope {
-+	sc := md.scopes.update(sid, who, func(s *Scope) {
++	sc := md.scopes.update(sid, who, bindFn(dev, how, keepOthers))
++	md.afterBind(sidKey(sid), who, dev, how)
++	return sc
++}
++
++// bindKey is bind for a chat known only by its session key (a session code
++// carries the key, never the session id). nil: no such chat any more.
++func (md *multiDevice) bindKey(key, dev, how string, keepOthers bool) *Scope {
++	sc, ok := md.scopes.updateKey(key, bindFn(dev, how, keepOthers))
++	if !ok {
++		return nil
++	}
++	md.afterBind(key, sc.Who, dev, how)
++	return sc
++}
++
++func bindFn(dev, how string, keepOthers bool) func(*Scope) {
++	return func(s *Scope) {
 +		if !keepOthers {
 +			s.Allowed = nil
 +		}
@@ -10069,22 +10511,20 @@ index 0000000..81b6e21
 +		s.Current = dev
 +		s.How = how
 +		s.Announced = false
-+	})
++	}
++}
++
++func (md *multiDevice) afterBind(key, who, dev, how string) {
 +	md.sticky.set(who, dev)
 +	md.mu.Lock()
-+	ws := md.waiters[sidKey(sid)]
-+	delete(md.waiters, sidKey(sid))
-+	for code, pc := range md.codes {
-+		if pc.sid == sid {
-+			delete(md.codes, code) // the chat has a device: its code is spent
-+		}
-+	}
++	ws := md.waiters[key]
++	delete(md.waiters, key)
++	md.spendSessionCodesLocked(key) // the chat has a device: its codes are spent
 +	md.mu.Unlock()
 +	for _, w := range ws {
 +		close(w)
 +	}
-+	md.log.Info("device chosen for a chat", "session", sidKey(sid)[:12], "device", dev, "how", how)
-+	return sc
++	md.log.Info("device chosen for a chat", "session", key[:12], "device", dev, "how", how)
 +}
 +
 +func union(a, b []string) []string {
@@ -10159,23 +10599,40 @@ index 0000000..81b6e21
 +func (md *multiDevice) newCode(sid string) string { return md.newCodeTTL(sid, md.opts.CodeTTL) }
 +
 +func (md *multiDevice) newCodeTTL(sid string, ttl time.Duration) string {
++	key := sidKey(sid)
 +	md.mu.Lock()
 +	defer md.mu.Unlock()
 +	now := md.now()
-+	for code, pc := range md.codes {
-+		if pc.sid == sid && pc.expires.Sub(now) >= md.opts.CodeTTL/3 {
-+			return code
++	live := 0
++	for _, pc := range md.codes {
++		if pc.Key == key && !pc.Spent && now.Before(pc.Expires) {
++			live++
++			// A live code this chat already holds in the clear is reused
++			// (when it has more than a third of its life left).
++			if pc.plain != "" && pc.Expires.Sub(now) >= ttl/3 {
++				return pc.plain
++			}
 +		}
 +	}
-+	for code, pc := range md.codes {
-+		if pc.sid == sid || now.After(pc.expires) {
-+			delete(md.codes, code)
++	if live >= maxLiveCodesPerSession {
++		// Retire the oldest so the budget per chat stays small.
++		var oldK string
++		var oldT time.Time
++		for k, pc := range md.codes {
++			if pc.Key == key && !pc.Spent && now.Before(pc.Expires) && (oldK == "" || pc.Issued.Before(oldT)) {
++				oldK, oldT = k, pc.Issued
++			}
 +		}
++		delete(md.codes, oldK)
 +	}
 +	for i := 0; i < 20; i++ {
 +		code := randomCode()
-+		if _, used := md.codes[code]; code != "" && !used {
-+			md.codes[code] = pendingCode{sid: sid, expires: now.Add(ttl)}
++		if code == "" {
++			continue
++		}
++		if _, used := md.codes[codeKey(code)]; !used {
++			md.codes[codeKey(code)] = &pendingCode{Key: key, Expires: now.Add(ttl), Issued: now, plain: code}
++			md.saveCodesLocked()
 +			return code
 +		}
 +	}
@@ -10433,6 +10890,22 @@ index 0000000..81b6e21
 +var signalRe = regexp.MustCompile(`^[a-z0-9_.:-]{1,40}$`)
 +var codeRe = regexp.MustCompile(`^[0-9]{6}$`)
 +
++// settleHint is the next step for a chat whose device_whoami could not bind
++// it by code: always something the chat can do on its own.
++func (md *multiDevice) settleHint(d Device) string {
++	h := "Next step: call devices_use with device \"" + d.Label + "\", then repeat your tool call"
++	if md.relaxed() {
++		h += " (no popup in relaxed mode)."
++	} else {
++		h += " (a popup may ask the user once on that computer)."
++	}
++	h += " If you would rather not, repeat your tool call: its reply carries a fresh session code to pass to device_whoami"
++	if dd, ok := md.defaultFor(nil, md.allIDs()); ok {
++		h += ", or it runs on the default computer " + dd.Label
++	}
++	return h + "."
++}
++
 +// DeviceReport handles a report from an authenticated device. It returns a
 +// plain sentence for the reporter. Codes are never logged.
 +func (g *Gateway) DeviceReport(device string, r Report) (string, bool) {
@@ -10447,9 +10920,15 @@ index 0000000..81b6e21
 +	switch r.Kind {
 +	case "whoami":
 +		code := strings.TrimSpace(r.Code)
++		if code == "" {
++			// No code: the hub cannot tell which chat is asking, and it
++			// never guesses. Say where this chat is, and how to settle it.
++			return "This chat is running on " + d.Label + ". " + md.settleHint(d), true
++		}
 +		md.mu.Lock()
-+		// At most 10 code reports per device per minute: a 6-digit code
-+		// cannot be guessed by trying many (the real code stays valid).
++		// At most 10 code reports per device per minute and 30 failures
++		// per hour: a 6-digit code cannot be guessed by trying many (the
++		// real code stays valid).
 +		now := md.now()
 +		hits := md.whoamiHits[d.ID][:0]
 +		for _, t := range md.whoamiHits[d.ID] {
@@ -10457,25 +10936,42 @@ index 0000000..81b6e21
 +				hits = append(hits, t)
 +			}
 +		}
-+		if len(hits) >= 10 {
++		if len(hits) >= 10 || md.failureBudgetLocked(d.ID) {
 +			md.whoamiHits[d.ID] = hits
 +			md.mu.Unlock()
-+			md.log.Warn("device_whoami: too many code reports from one device; refused for a minute", "device", device)
-+			return "Too many session codes from this computer in the last minute. Wait a minute, or ask the user which computer to use.", false
++			md.log.Warn("device_whoami: too many code reports from one device; refused for a while", "device", device)
++			return "Too many session codes from this computer lately. Do not retry with codes. " + md.settleHint(d), false
 +		}
 +		md.whoamiHits[d.ID] = append(hits, now)
-+		pc, found := md.codes[code]
-+		valid := found && codeRe.MatchString(code) && md.now().Before(pc.expires)
-+		if found {
-+			delete(md.codes, code) // single use, even when expired
++		pc, state := md.lookupCodeLocked(code)
++		switch state {
++		case codeLive:
++			pc.Spent = true // single use
++			md.saveCodesLocked()
++		case codeExpired, codeSpent, codeUnknown:
++			md.noteFailureLocked(d.ID)
++		}
++		var spentKey string
++		if pc != nil {
++			spentKey = pc.Key
 +		}
 +		md.mu.Unlock()
-+		if !valid {
-+			md.log.Info("device_whoami: code rejected (wrong, expired or already used)", "device", device)
-+			return "That session code is not valid (wrong, expired after " + md.opts.CodeTTL.String() +
-+				", or already used). Ask the user which computer to use, then call devices_use.", false
++		if state != codeLive {
++			why := map[codeState]string{
++				codeUnknown: "the hub does not know it (it belongs to an older connection)",
++				codeExpired: "it expired (it was issued for an earlier connection)",
++				codeSpent:   "it was already used",
++			}[state]
++			md.log.Info("device_whoami: code not accepted", "device", device, "why", why)
++			if state == codeSpent {
++				if sc := md.scopes.getKey(spentKey); sc != nil && sc.Current == d.ID {
++					return "Nothing to do: this chat already runs its tools on " + d.Label + ". Just repeat your tool call.", true
++				}
++			}
++			return "That session code is no longer valid: " + why + ". This is NOT an error and the user does not need to be asked. " +
++				"This chat is running on " + d.Label + ". " + md.settleHint(d), true
 +		}
-+		sc := md.scopes.get(pc.sid)
++		sc := md.scopes.getKey(pc.Key)
 +		if sc == nil {
 +			return "That chat has ended. Nothing changed.", false
 +		}
@@ -10493,7 +10989,7 @@ index 0000000..81b6e21
 +			return "This chat used " + md.labels(prev) + " before. Moving it to " + d.Label + " needs the user's OK on the popup there: " +
 +				"call devices_use with device \"" + d.Label + "\". Nothing changed.", false
 +		}
-+		md.bind(pc.sid, sc.Who, d.ID, "whoami", false)
++		md.bindKey(pc.Key, d.ID, "whoami", false)
 +		return "Done: this chat now runs its tools on " + d.Label + ". Try the call again.", true
 +	case "hint", "proxy":
 +		if r.Score < 0 || r.Score > 1 {
@@ -11974,10 +12470,10 @@ index 0000000..be2b244
 +}
 diff --git a/gateway/devscope.go b/gateway/devscope.go
 new file mode 100644
-index 0000000..e64900c
+index 0000000..5908f94
 --- /dev/null
 +++ b/gateway/devscope.go
-@@ -0,0 +1,438 @@
+@@ -0,0 +1,440 @@
 +package gateway
 +
 +// Local patch: per-session device scope and the per-sign-in sticky device.
@@ -12153,15 +12649,17 @@ index 0000000..e64900c
 +}
 +
 +// get returns a copy of the session's scope, or nil.
-+func (s *scopeStore) get(sid string) *Scope {
++func (s *scopeStore) get(sid string) *Scope { return s.getKey(sidKey(sid)) }
++
++func (s *scopeStore) getKey(key string) *Scope {
 +	s.mu.Lock()
 +	defer s.mu.Unlock()
-+	v := s.m[sidKey(sid)]
++	v := s.m[key]
 +	if v == nil {
 +		return nil
 +	}
 +	if s.idle > 0 && s.now().Sub(v.Used) > s.idle {
-+		delete(s.m, sidKey(sid))
++		delete(s.m, key)
 +		s.saveLocked()
 +		return nil
 +	}
@@ -12808,10 +13306,10 @@ index 0000000..3367a17
 +}
 diff --git a/gateway/devweb.go b/gateway/devweb.go
 new file mode 100644
-index 0000000..9e0349c
+index 0000000..dd3bfcf
 --- /dev/null
 +++ b/gateway/devweb.go
-@@ -0,0 +1,404 @@
+@@ -0,0 +1,405 @@
 +package gateway
 +
 +// Local patch (2026-12-03, CC-hub-website-and-seamless-devices): what the
@@ -13186,11 +13684,12 @@ index 0000000..9e0349c
 +	md.mu.Lock()
 +	ws := md.waiters[key]
 +	delete(md.waiters, key)
-+	for code, pc := range md.codes {
-+		if sidKey(pc.sid) == key {
-+			delete(md.codes, code)
++	for _, pc := range md.codes {
++		if pc.Key == key {
++			pc.Spent = true
 +		}
 +	}
++	md.saveCodesLocked()
 +	md.mu.Unlock()
 +	for _, w := range ws {
 +		close(w)
@@ -15568,7 +16067,7 @@ index 0000000..4dc6b06
 +}
 diff --git a/gateway/multidevice_test.go b/gateway/multidevice_test.go
 new file mode 100644
-index 0000000..c3528b5
+index 0000000..85314cd
 --- /dev/null
 +++ b/gateway/multidevice_test.go
 @@ -0,0 +1,1155 @@
@@ -16368,7 +16867,7 @@ index 0000000..c3528b5
 +	other.init()
 +	otherText, _ := other.call("terminal_echo", nil)
 +
-+	if msg, ok := h.gw.DeviceReport("laptop-b", gateway.Report{Kind: "whoami", Code: "000000"}); ok || !strings.Contains(msg, "not valid") {
++	if msg, ok := h.gw.DeviceReport("laptop-b", gateway.Report{Kind: "whoami", Code: "000000"}); !ok || !strings.Contains(msg, "no longer valid") || !strings.Contains(msg, "devices_use") {
 +		t.Fatalf("wrong code accepted: %q", msg)
 +	}
 +	if msg, ok := h.gw.DeviceReport("laptop-b", gateway.Report{Kind: "whoami", Code: code}); !ok || !strings.Contains(msg, "LAPTOP-B") {
@@ -16378,8 +16877,8 @@ index 0000000..c3528b5
 +		t.Fatalf("got %q", text)
 +	}
 +	// Single use: a replay is refused.
-+	if _, ok := h.gw.DeviceReport("laptop-a", gateway.Report{Kind: "whoami", Code: code}); ok {
-+		t.Fatal("replayed code accepted")
++	if msg, _ := h.gw.DeviceReport("laptop-a", gateway.Report{Kind: "whoami", Code: code}); !strings.Contains(msg, "no longer valid") || !strings.Contains(msg, "already used") {
++		t.Fatalf("replayed code accepted or unexplained: %q", msg)
 +	}
 +	// The code bound only its own session: the other chat still has none.
 +	if text, isErr := other.call("terminal_echo", nil); !isErr || !strings.Contains(text, "No computer chosen yet") {
@@ -16391,8 +16890,8 @@ index 0000000..c3528b5
 +	fresh, _ := other.call("terminal_echo", nil)
 +	fm := codeRe.FindStringSubmatch(fresh)
 +	time.Sleep(500 * time.Millisecond)
-+	if _, ok := h.gw.DeviceReport("laptop-a", gateway.Report{Kind: "whoami", Code: fm[1]}); ok {
-+		t.Fatal("expired code accepted")
++	if msg, _ := h.gw.DeviceReport("laptop-a", gateway.Report{Kind: "whoami", Code: fm[1]}); !strings.Contains(msg, "no longer valid") || !strings.Contains(msg, "expired") {
++		t.Fatalf("expired code accepted or unexplained: %q", msg)
 +	}
 +	for _, cd := range []string{code, om[1], fm[1]} {
 +		if strings.Contains(h.logs.String(), cd) {
