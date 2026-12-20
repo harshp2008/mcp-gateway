@@ -10,7 +10,7 @@ gateway was not touched. **Not tried with the real gortex** (fake backends only,
 ## Metadata
 - Base: `458996c`. Code commits: `ed0207d` (patch), `bee27cd` (CLI), `2ba8910` (installer, docs), `a523160` (tests),
   then the commits with this record.
-- PR: @@PR@@
+- PR: https://github.com/harshp2008/mcp-gateway/pull/9
 - Upstream: `hoophq/mcpproxy` `5566d29d02165158a57164ff8c3c23dd895355cc` (unchanged pin).
 - Go: 1.27.4 linux/amd64 (below). Wire protocol: 1 (unchanged). `VERSION`: 0.1.2 (unchanged).
 
