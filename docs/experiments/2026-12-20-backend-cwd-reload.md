@@ -1,7 +1,7 @@
 # 2026-12-20: per-backend cwd, one-backend restart, gortex template, health probe
 
 Branch `feat/backend-cwd-reload`, from `458996c` (v0.1.2). Run by: Claude Code session on Main laptop.
-Start: 12:25 IST. End: 13:15 IST.
+Start: 12:25 IST. End: 13:11 IST.
 
 ## Result
 All four tasks are implemented and pass in a sandbox. Nothing was merged, tagged, released or installed; the live
