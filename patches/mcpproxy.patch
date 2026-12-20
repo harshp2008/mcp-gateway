@@ -1667,6 +1667,402 @@ index 814e4a1..9b71c10 100644
 +// session (HTTP 404 on a request carrying Mcp-Session-Id), typically because
 +// it restarted. The caller should start a new session (local patch).
 +var ErrSessionExpired = errors.New("remote session expired")
+diff --git a/backend/launch.go b/backend/launch.go
+new file mode 100644
+index 0000000..f16d50b
+--- /dev/null
++++ b/backend/launch.go
+@@ -0,0 +1,120 @@
++// Local patch (backend cwd): the launcher.
++//
++// Setting the folder on the child is not enough for every server: some read
++// their PARENT's working folder (`gortex mcp --proxy` does), and a child
++// spawned straight from the gateway has the gateway's own folder there. So a
++// backend with a cwd is started through a small launcher: this same program,
++// run again with launchArg, in the backend's folder. It starts the server as
++// its own child, hands it the pipes, stays alive as its parent (it never
++// replaces itself with the server) and exits with the server's status. Both
++// the server's folder and its parent's folder are then the configured cwd.
++//
++// A backend without a cwd is spawned directly, exactly as before.
++
++package backend
++
++import (
++	"errors"
++	"fmt"
++	"io/fs"
++	"os"
++	"os/exec"
++	"os/signal"
++	"path/filepath"
++	"runtime"
++	"strings"
++	"syscall"
++)
++
++// launchArg marks a run of this program as the launcher. Its argv is
++// [self, launchArg, path, argv0, args...]: path is what to execute and
++// argv0 onwards is the command line the server sees.
++const launchArg = "__mcpgw_launch__"
++
++// launcherName is the launcher's argv[0], so process lists (and anything
++// looking for the gateway by name) do not mistake it for the gateway.
++const launcherName = "mcp-gateway-launch"
++
++// init (not main) so every program that can spawn such a backend can also be
++// its launcher, test binaries included: without this a test binary given
++// launchArg would run its tests again instead.
++func init() {
++	if len(os.Args) > 3 && os.Args[1] == launchArg {
++		os.Exit(launch(os.Args[2], os.Args[3:]))
++	}
++}
++
++// launch runs path with argv as a child, waits for it and returns its exit
++// status (128+signal when a signal ended it).
++func launch(path string, argv []string) int {
++	cmd := exec.Command(path)
++	cmd.Args = argv
++	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
++	// The gateway signals the whole process group, so the server gets those
++	// directly; catching them keeps the launcher alive until the server has
++	// exited. A signal sent to the launcher alone is passed on.
++	sigs := make(chan os.Signal, 8)
++	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
++	tieToParent(cmd)
++	if err := cmd.Start(); err != nil {
++		fmt.Fprintf(os.Stderr, "%s: cannot start %q: %v\n", launcherName, argv[0], err)
++		return 127
++	}
++	// The pipes belong to the server now: if it closes one, the gateway must
++	// see that, not a copy kept open here.
++	releaseStdio()
++	go func() {
++		for s := range sigs {
++			_ = cmd.Process.Signal(s)
++		}
++	}()
++	err := cmd.Wait()
++	var exit *exec.ExitError
++	switch {
++	case err == nil:
++		return 0
++	case errors.As(err, &exit):
++		if ws, ok := exit.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
++			return 128 + int(ws.Signal())
++		}
++		return exit.ExitCode()
++	}
++	fmt.Fprintf(os.Stderr, "%s: %v\n", launcherName, err)
++	return 1
++}
++
++// selfPath is the program to run as the launcher. On Linux /proc/self/exe is
++// the running binary even after an update replaced the file on disk.
++func selfPath() (string, error) {
++	if runtime.GOOS == "linux" {
++		return "/proc/self/exe", nil
++	}
++	return os.Executable()
++}
++
++// launcherArgs turns a backend's command into the launcher's command line. A
++// bare command name is looked up in the gateway's PATH, as a direct spawn
++// does; a path is left for the launcher to resolve inside cwd.
++func launcherArgs(command []string, cwd string) (string, []string, error) {
++	path := command[0]
++	if !strings.ContainsRune(path, filepath.Separator) {
++		p, err := exec.LookPath(path)
++		if err != nil {
++			return "", nil, err
++		}
++		path = p
++	} else {
++		full := path
++		if !filepath.IsAbs(full) {
++			full = filepath.Join(cwd, full)
++		}
++		if _, err := os.Stat(full); errors.Is(err, fs.ErrNotExist) {
++			return "", nil, err
++		}
++	}
++	self, err := selfPath()
++	if err != nil {
++		return "", nil, err
++	}
++	return self, append([]string{launchArg, path}, command...), nil
++}
+diff --git a/backend/launch_linux.go b/backend/launch_linux.go
+new file mode 100644
+index 0000000..e192cc9
+--- /dev/null
++++ b/backend/launch_linux.go
+@@ -0,0 +1,27 @@
++package backend
++
++import (
++	"os"
++	"os/exec"
++	"runtime"
++	"syscall"
++)
++
++// tieToParent ends the server with the launcher: a launcher killed on its own
++// must not leave a server holding the gateway's pipes. Pdeathsig follows the
++// thread that started the child, so keep this goroutine on it.
++func tieToParent(cmd *exec.Cmd) {
++	runtime.LockOSThread()
++	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
++}
++
++// releaseStdio points the launcher's own stdin and stdout at /dev/null.
++func releaseStdio() {
++	null, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
++	if err != nil {
++		return
++	}
++	defer null.Close()
++	_ = syscall.Dup3(int(null.Fd()), 0, 0)
++	_ = syscall.Dup3(int(null.Fd()), 1, 0)
++}
+diff --git a/backend/launch_other.go b/backend/launch_other.go
+new file mode 100644
+index 0000000..23c3cf5
+--- /dev/null
++++ b/backend/launch_other.go
+@@ -0,0 +1,10 @@
++//go:build !linux
++
++package backend
++
++import "os/exec"
++
++// Only Linux has been run. Elsewhere the launcher just waits.
++func tieToParent(*exec.Cmd) {}
++
++func releaseStdio() {}
+diff --git a/backend/launch_test.go b/backend/launch_test.go
+new file mode 100644
+index 0000000..43885be
+--- /dev/null
++++ b/backend/launch_test.go
+@@ -0,0 +1,215 @@
++//go:build linux
++
++package backend
++
++// Local patch (backend cwd): the launcher. The fake server is a shell script
++// that reports its own folder and its parent's, the two things a server can
++// look at.
++
++import (
++	"context"
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/hoophq/mcpproxy/config"
++)
++
++// whereScript prints one JSON line about its own process, then waits for EOF.
++const whereScript = `printf '{"cwd":"%s","parent_cwd":"%s","pwd":"%s","ppid":%s,"pid":%s,"arg":"%s"}\n' \
++  "$(pwd -P)" "$(readlink /proc/$PPID/cwd)" "$PWD" "$PPID" "$$" "$1"; cat >/dev/null`
++
++type where struct {
++	Cwd       string `json:"cwd"`
++	ParentCwd string `json:"parent_cwd"`
++	Pwd       string `json:"pwd"`
++	PPid      int    `json:"ppid"`
++	Pid       int    `json:"pid"`
++	Arg       string `json:"arg"`
++}
++
++func realDir(t *testing.T) string {
++	t.Helper()
++	d, err := filepath.EvalSymlinks(t.TempDir())
++	if err != nil {
++		t.Fatal(err)
++	}
++	return d
++}
++
++func startStdio(t *testing.T, cfg config.Backend) *StdioBackend {
++	t.Helper()
++	cfg.Transport = TransportStdio
++	b := NewStdio("w", cfg, nil)
++	if err := b.Start(context.Background()); err != nil {
++		t.Fatalf("Start: %v", err)
++	}
++	t.Cleanup(func() { _ = b.Close() })
++	return b
++}
++
++func readLine(t *testing.T, b *StdioBackend) []byte {
++	t.Helper()
++	select {
++	case line, ok := <-b.Recv():
++		if !ok {
++			<-b.Done()
++			t.Fatalf("backend ended: %v %v", b.Err(), b.StderrTail())
++		}
++		return line
++	case <-time.After(10 * time.Second):
++		t.Fatal("no output")
++	}
++	return nil
++}
++
++func report(t *testing.T, b *StdioBackend) where {
++	t.Helper()
++	var w where
++	line := readLine(t, b)
++	if err := json.Unmarshal(line, &w); err != nil {
++		t.Fatalf("%v in %s", err, line)
++	}
++	return w
++}
++
++func alive(pid int) bool {
++	st, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
++	if err != nil {
++		return false
++	}
++	i := strings.LastIndexByte(string(st), ')')
++	return i < 0 || !strings.HasPrefix(string(st)[i+1:], " Z")
++}
++
++func waitGone(t *testing.T, pid int) {
++	t.Helper()
++	for end := time.Now().Add(10 * time.Second); alive(pid); time.Sleep(20 * time.Millisecond) {
++		if time.Now().After(end) {
++			t.Fatalf("process %d is still running", pid)
++		}
++	}
++}
++
++func TestCwdIsSetOnTheServerAndItsParent(t *testing.T) {
++	dir := filepath.Join(realDir(t), "with space $x")
++	if err := os.Mkdir(dir, 0o700); err != nil {
++		t.Fatal(err)
++	}
++	b := startStdio(t, config.Backend{Cwd: dir, Command: []string{"sh", "-c", whereScript, "sh", "one two"}})
++	w := report(t, b)
++	if w.Cwd != dir || w.ParentCwd != dir || w.Pwd != dir {
++		t.Errorf("cwd %q, parent cwd %q, PWD %q, want all %q", w.Cwd, w.ParentCwd, w.Pwd, dir)
++	}
++	if w.PPid == os.Getpid() {
++		t.Error("the server is a direct child of the gateway; its parent folder cannot be the cwd")
++	}
++	if w.Arg != "one two" {
++		t.Errorf("argument = %q", w.Arg)
++	}
++	// The launcher is not the gateway by name.
++	cmdline, err := os.ReadFile("/proc/" + strconv.Itoa(w.PPid) + "/cmdline")
++	if err != nil || !strings.HasPrefix(string(cmdline), launcherName+"\x00") {
++		t.Errorf("launcher cmdline = %q, %v", cmdline, err)
++	}
++	if err := b.Close(); err != nil {
++		t.Fatal(err)
++	}
++	waitGone(t, w.Pid)
++	waitGone(t, w.PPid)
++}
++
++func TestWithoutCwdNothingChanges(t *testing.T) {
++	b := startStdio(t, config.Backend{Command: []string{"sh", "-c", whereScript}})
++	w := report(t, b)
++	own, _ := os.Getwd()
++	if w.PPid != os.Getpid() || w.Cwd != own || w.ParentCwd != own {
++		t.Errorf("want a direct child in %q, got %+v", own, w)
++	}
++}
++
++func TestCwdMissingNamesBackendAndPath(t *testing.T) {
++	missing := filepath.Join(realDir(t), "gone")
++	b := NewStdio("gortex", config.Backend{Transport: TransportStdio, Cwd: missing, Command: []string{"cat"}}, nil)
++	err := b.Start(context.Background())
++	if err == nil || !strings.Contains(err.Error(), `backend "gortex"`) || !strings.Contains(err.Error(), missing) ||
++		!strings.Contains(err.Error(), "does not exist") {
++		t.Fatalf("Start = %v", err)
++	}
++	_ = b.Close()
++}
++
++func TestCwdCommandNotFoundFailsAtStart(t *testing.T) {
++	for _, cmd := range []string{"no-such-mcp-server-xyz", "./no-such-server"} {
++		b := NewStdio("w", config.Backend{Transport: TransportStdio, Cwd: realDir(t), Command: []string{cmd}}, nil)
++		err := b.Start(context.Background())
++		if err == nil || !strings.Contains(err.Error(), cmd) {
++			t.Errorf("Start(%q) = %v", cmd, err)
++		}
++		_ = b.Close()
++	}
++}
++
++func TestCwdRelativeCommandIsResolvedInCwd(t *testing.T) {
++	dir := realDir(t)
++	if err := os.WriteFile(filepath.Join(dir, "server.sh"), []byte("#!/bin/sh\n"+whereScript+"\n"), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	b := startStdio(t, config.Backend{Cwd: dir, Command: []string{"./server.sh"}})
++	if w := report(t, b); w.Cwd != dir || w.ParentCwd != dir {
++		t.Errorf("got %+v", w)
++	}
++}
++
++// Exit status and last words come through the launcher.
++func TestCwdKeepsExitStatusAndStderr(t *testing.T) {
++	b := startStdio(t, config.Backend{Cwd: realDir(t), Command: []string{"sh", "-c", "echo broken here >&2; exit 7"}})
++	select {
++	case <-b.Done():
++	case <-time.After(10 * time.Second):
++		t.Fatal("did not exit")
++	}
++	if err := b.Err(); err == nil || !strings.Contains(err.Error(), "exit status 7") {
++		t.Errorf("Err = %v", err)
++	}
++	if tail := strings.Join(b.StderrTail(), "\n"); !strings.Contains(tail, "broken here") {
++		t.Errorf("stderr = %q", tail)
++	}
++}
++
++// A server that ignores EOF and SIGTERM, and its own child, still go.
++func TestCwdCloseReapsAStubbornTree(t *testing.T) {
++	b := NewStdio("w", config.Backend{Transport: TransportStdio, Cwd: realDir(t), Command: []string{"sh", "-c",
++		`trap '' TERM; sleep 60 & echo "{\"pid\":$$,\"ppid\":$!}"; wait`}}, nil)
++	b.ShutdownGrace = 500 * time.Millisecond
++	if err := b.Start(context.Background()); err != nil {
++		t.Fatal(err)
++	}
++	w := report(t, b) // here ppid carries the grandchild's pid
++	if err := b.Close(); err != nil {
++		t.Fatal(err)
++	}
++	waitGone(t, w.Pid)
++	waitGone(t, w.PPid)
++}
++
++// A launcher killed on its own takes the server with it.
++func TestCwdKilledLauncherEndsTheServer(t *testing.T) {
++	b := startStdio(t, config.Backend{Cwd: realDir(t), Command: []string{"sh", "-c",
++		`echo "{\"pid\":$$,\"ppid\":$PPID}"; exec sleep 60`}})
++	w := report(t, b)
++	if err := syscall.Kill(w.PPid, syscall.SIGKILL); err != nil {
++		t.Fatal(err)
++	}
++	waitGone(t, w.Pid)
++	select {
++	case <-b.Done():
++	case <-time.After(10 * time.Second):
++		t.Fatal("backend not reported as ended")
++	}
++}
 diff --git a/backend/lineconn.go b/backend/lineconn.go
 index 165627a..4b3a2fc 100644
 --- a/backend/lineconn.go
@@ -1865,7 +2261,7 @@ index 5be2158..6dc304c 100644
 +	}
 +}
 diff --git a/backend/stdio.go b/backend/stdio.go
-index 782e05a..ada8f9d 100644
+index 782e05a..e0e2192 100644
 --- a/backend/stdio.go
 +++ b/backend/stdio.go
 @@ -15,6 +15,10 @@ import (
@@ -1879,7 +2275,51 @@ index 782e05a..ada8f9d 100644
  // politeGrace caps how long Close waits for the child to notice stdin EOF
  // before it starts sending signals.
  const politeGrace = 250 * time.Millisecond
-@@ -140,10 +144,18 @@ func (b *StdioBackend) Start(ctx context.Context) error {
+@@ -84,8 +88,10 @@ func (b *StdioBackend) Start(ctx context.Context) error {
+ 		return fmt.Errorf("stdio backend %s: empty command", b.name)
+ 	}
+ 
+-	cmd := exec.CommandContext(ctx, b.cfg.Command[0], b.cfg.Command[1:]...)
+-	cmd.Env = mergeEnv(os.Environ(), b.cfg.Env)
++	cmd, err := b.command(ctx)
++	if err != nil {
++		return err
++	}
+ 	setProcGroup(cmd)
+ 	// The default CommandContext cancel kills only the direct child; take
+ 	// the whole group down instead so grandchildren cannot linger.
+@@ -136,14 +142,49 @@ func (b *StdioBackend) Start(ctx context.Context) error {
+ 	return nil
+ }
+ 
++// command builds the child process (local patch). With a cwd it is the
++// launcher (launch.go) running in that folder; without, the command itself.
++func (b *StdioBackend) command(ctx context.Context) (*exec.Cmd, error) {
++	env := mergeEnv(os.Environ(), b.cfg.Env)
++	if b.cfg.Cwd == "" {
++		cmd := exec.CommandContext(ctx, b.cfg.Command[0], b.cfg.Command[1:]...)
++		cmd.Env = env
++		return cmd, nil
++	}
++	if err := config.CheckCwd(b.name, b.cfg); err != nil {
++		return nil, err
++	}
++	path, args, err := launcherArgs(b.cfg.Command, b.cfg.Cwd)
++	if err != nil {
++		return nil, fmt.Errorf("stdio backend %s: starting %q: %w", b.name, b.cfg.Command[0], err)
++	}
++	cmd := exec.CommandContext(ctx, path, args...)
++	cmd.Args[0] = launcherName
++	cmd.Dir = b.cfg.Cwd
++	// Shells and some servers believe $PWD over asking the system.
++	if _, set := b.cfg.Env["PWD"]; !set {
++		env = append(env[:len(env):len(env)], "PWD="+b.cfg.Cwd)
++	}
++	cmd.Env = env
++	return cmd, nil
++}
++
+ // reap waits for the child, releases the readers, then closes Recv and Done
  // in that order so no send races the close.
  func (b *StdioBackend) reap(cmd *exec.Cmd, readers *sync.WaitGroup) {
  	waitErr := cmd.Wait()
@@ -1901,7 +2341,7 @@ index 782e05a..ada8f9d 100644
  	close(b.conn.recv)
  	b.mu.Lock()
  	// A nonzero status during Close comes from our own SIGTERM or
-@@ -173,6 +185,10 @@ func (b *StdioBackend) Send(_ context.Context, msg []byte) error {
+@@ -173,6 +214,10 @@ func (b *StdioBackend) Send(_ context.Context, msg []byte) error {
  
  func (b *StdioBackend) Recv() <-chan []byte { return b.conn.recv }
  
@@ -2582,6 +3022,540 @@ index 0000000..1bb3527
 +		}
 +	}
 +}
+diff --git a/cmd/mcpproxyd/admin.go b/cmd/mcpproxyd/admin.go
+new file mode 100644
+index 0000000..0fa45cc
+--- /dev/null
++++ b/cmd/mcpproxyd/admin.go
+@@ -0,0 +1,209 @@
++package main
++
++// Local patch (backend restart):
++//
++//   POST /admin/backends/{name}/restart
++//
++// re-reads the config and env file and restarts that ONE backend with its new
++// entry, while the other backends and every client session carry on. It is
++// what `mcp-gateway backend restart NAME` calls. For this computer only:
++//
++//   - the path is in neither the tailnet nor the Funnel serve list;
++//   - the TCP peer must be loopback and the request must carry no proxy
++//     header (tailscale serve proxies from 127.0.0.1 but adds them);
++//   - the bearer must be the approvals API token (gateway.env, mode 600).
++//
++// Only the named backend's entry is applied. Everything else that changed in
++// the file is listed as waiting for a full restart.
++
++import (
++	"bufio"
++	"context"
++	"crypto/subtle"
++	"encoding/json"
++	"errors"
++	"log/slog"
++	"net"
++	"net/http"
++	"os"
++	"sort"
++	"strings"
++	"sync"
++	"time"
++
++	"gopkg.in/yaml.v3"
++
++	"github.com/hoophq/mcpproxy/auth/outbound"
++	"github.com/hoophq/mcpproxy/backend"
++	"github.com/hoophq/mcpproxy/config"
++	"github.com/hoophq/mcpproxy/gateway"
++)
++
++type restarter struct {
++	cfgPath, envFile string
++	token            string
++	gw               *gateway.Gateway
++	deps             outbound.Deps
++	callTimeout      time.Duration
++	log              *slog.Logger
++
++	mu      sync.Mutex
++	running map[string]string // backend -> fingerprint of the entry in use
++}
++
++func newRestarter(cfgPath, envFile string, cfg *config.Config, gw *gateway.Gateway, deps outbound.Deps,
++	callTimeout time.Duration, log *slog.Logger) *restarter {
++	r := &restarter{cfgPath: cfgPath, envFile: envFile, token: cfg.Approvals.APIToken, gw: gw, deps: deps,
++		callTimeout: callTimeout, log: log, running: map[string]string{}}
++	for name, b := range cfg.Backends {
++		r.running[name] = entryFingerprint(b)
++	}
++	return r
++}
++
++// entryFingerprint is a backend entry as written, to tell whether it changed.
++func entryFingerprint(b config.Backend) string {
++	out, err := yaml.Marshal(b)
++	if err != nil {
++		return err.Error()
++	}
++	return string(out)
++}
++
++// fromThisComputer reports whether r came straight from a local program.
++func fromThisComputer(r *http.Request) bool {
++	host, _, err := net.SplitHostPort(r.RemoteAddr)
++	if err != nil {
++		return false
++	}
++	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
++		return false
++	}
++	for h := range r.Header {
++		if strings.HasPrefix(h, "X-Forwarded-") || strings.HasPrefix(h, "Tailscale-") || h == "Forwarded" || h == "Origin" {
++			return false
++		}
++	}
++	return true
++}
++
++// loadCurrent reads the config as a fresh start would, taking ${ENV} values
++// from the env file first. The process environment is left alone.
++func (rs *restarter) loadCurrent() (*config.Config, error) {
++	file := map[string]string{}
++	if rs.envFile != "" {
++		f, err := os.Open(rs.envFile)
++		if err != nil {
++			return nil, err
++		}
++		defer f.Close()
++		sc := bufio.NewScanner(f)
++		for sc.Scan() {
++			if k, v, ok := parseEnvLine(sc.Text()); ok {
++				file[k] = v
++			}
++		}
++		if err := sc.Err(); err != nil {
++			return nil, err
++		}
++	}
++	return config.LoadWith(rs.cfgPath, func(k string) string {
++		if v, ok := file[k]; ok {
++			return v
++		}
++		return os.Getenv(k)
++	})
++}
++
++// pending lists the other backends whose entry in cfg is not what runs.
++func (rs *restarter) pending(cfg *config.Config, except string) []string {
++	out := []string{}
++	for name, b := range cfg.Backends {
++		if was, ok := rs.running[name]; name != except && (!ok || was != entryFingerprint(b)) {
++			out = append(out, name)
++		}
++	}
++	for name := range rs.running {
++		if _, ok := cfg.Backends[name]; !ok && name != except {
++			out = append(out, name)
++		}
++	}
++	sort.Strings(out)
++	return out
++}
++
++type restartAnswer struct {
++	gateway.RestartReport
++	ConfigChanged bool     `json:"config_changed"`
++	Pending       []string `json:"pending_full_restart"`
++}
++
++// restart applies the named backend's current entry. The int is the HTTP
++// status for an error; nothing was touched when there is one.
++func (rs *restarter) restart(ctx context.Context, name string) (restartAnswer, int, error) {
++	rs.mu.Lock()
++	defer rs.mu.Unlock()
++	var ans restartAnswer
++	if _, ok := rs.running[name]; !ok {
++		return ans, http.StatusNotFound, errors.New("the running gateway has no backend " + name +
++			"; adding one needs a full restart (mcp-gateway restart)")
++	}
++	cfg, err := rs.loadCurrent()
++	if err != nil {
++		return ans, http.StatusUnprocessableEntity, errors.New("the config cannot be loaded, nothing was restarted: " + err.Error())
++	}
++	b, ok := cfg.Backends[name]
++	if !ok {
++		return ans, http.StatusUnprocessableEntity, errors.New("backend " + name +
++			" is no longer in the config; removing one needs a full restart (mcp-gateway restart)")
++	}
++	if b.Kind == config.BackendKindDevice {
++		return ans, http.StatusUnprocessableEntity, gateway.ErrNotRestartable
++	}
++	// A broken entry is refused here, so the old process keeps serving.
++	for _, check := range []func(string, config.Backend) error{config.CheckCwd, config.CheckProbe} {
++		if err := check(name, b); err != nil {
++			return ans, http.StatusUnprocessableEntity, errors.New(err.Error() + "; nothing was restarted")
++		}
++	}
++	bcfg := b
++	bcfg.ResponseTimeout = rs.callTimeout + 30*time.Second
++	ts, err := outbound.Resolve(ctx, name, bcfg, rs.deps)
++	if err != nil {
++		return ans, http.StatusUnprocessableEntity, errors.New("backend auth, nothing was restarted: " + err.Error())
++	}
++	rep, err := rs.gw.RestartBackend(name, backend.NewFactory(name, bcfg, ts), gatewaySpecs(cfg)[name])
++	if err != nil {
++		return ans, http.StatusUnprocessableEntity, err
++	}
++	now := entryFingerprint(b)
++	ans = restartAnswer{RestartReport: rep, ConfigChanged: rs.running[name] != now, Pending: rs.pending(cfg, name)}
++	rs.running[name] = now
++	return ans, http.StatusOK, nil
++}
++
++func (rs *restarter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
++	reply := func(code int, v any) {
++		w.Header().Set("Content-Type", "application/json")
++		w.Header().Set("Cache-Control", "no-store")
++		w.WriteHeader(code)
++		_ = json.NewEncoder(w).Encode(v)
++	}
++	fail := func(code int, msg string) { reply(code, map[string]string{"error": msg}) }
++	if !fromThisComputer(r) {
++		fail(http.StatusForbidden, "only from this computer")
++		return
++	}
++	if rs.token == "" || subtle.ConstantTimeCompare([]byte(bearerToken(r)), []byte(rs.token)) != 1 {
++		fail(http.StatusUnauthorized, "missing or wrong token")
++		return
++	}
++	// Finish even if the caller stops waiting: half a restart is worse.
++	ans, code, err := rs.restart(context.WithoutCancel(r.Context()), r.PathValue("name"))
++	if err != nil {
++		rs.log.Warn("backend restart refused", "backend", r.PathValue("name"), "err", err)
++		fail(code, err.Error())
++		return
++	}
++	reply(code, ans)
++}
+diff --git a/cmd/mcpproxyd/admin_test.go b/cmd/mcpproxyd/admin_test.go
+new file mode 100644
+index 0000000..265d159
+--- /dev/null
++++ b/cmd/mcpproxyd/admin_test.go
+@@ -0,0 +1,313 @@
++package main
++
++// Local patch (backend cwd, health probe, backend restart): the restart
++// endpoint, `-check` and `-probe`. The fake server is this test binary.
++
++import (
++	"bufio"
++	"encoding/json"
++	"fmt"
++	"io"
++	"log/slog"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"slices"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/hoophq/mcpproxy/backend"
++	"github.com/hoophq/mcpproxy/gateway"
++)
++
++func TestMain(m *testing.M) {
++	if os.Getenv("MCPGW_ADMIN_FAKE") != "" {
++		adminFake()
++		return
++	}
++	os.Exit(m.Run())
++}
++
++// adminFake is a stdio MCP server: its "health" tool fails when HEALTH is set,
++// and it leaves its VERSION in the file STAMP.
++func adminFake() {
++	if p := os.Getenv("STAMP"); p != "" {
++		_ = os.WriteFile(p, []byte(os.Getenv("VERSION")), 0o600)
++	}
++	sc := bufio.NewScanner(os.Stdin)
++	for sc.Scan() {
++		var m struct {
++			ID     json.RawMessage `json:"id"`
++			Method string          `json:"method"`
++		}
++		if json.Unmarshal(sc.Bytes(), &m) != nil || m.ID == nil {
++			continue
++		}
++		result := `{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"f","version":"1"}}`
++		if m.Method == "tools/call" {
++			b, _ := json.Marshal(map[string]any{"isError": os.Getenv("HEALTH") != "",
++				"content": []map[string]string{{"type": "text", "text": os.Getenv("HEALTH")}}})
++			result = string(b)
++		}
++		fmt.Printf("{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":%s}\n", m.ID, result)
++	}
++	os.Exit(0)
++}
++
++const adminToken = "approval-secret"
++
++type adminRig struct {
++	t                     *testing.T
++	dir, cfg, env, stampA string
++	rs                    *restarter
++	gw                    *gateway.Gateway
++}
++
++type entry struct{ name, cwd, extra string }
++
++func (r *adminRig) write(entries ...entry) {
++	r.t.Helper()
++	var y strings.Builder
++	y.WriteString("approvals:\n  api_token: ${APPROVAL}\nbackends:\n")
++	for _, e := range entries {
++		fmt.Fprintf(&y, "  %s:\n    transport: stdio\n    command: [%q, \"-test.run=^$\"]\n", e.name, os.Args[0])
++		if e.cwd != "" {
++			fmt.Fprintf(&y, "    cwd: %q\n", e.cwd)
++		}
++		fmt.Fprintf(&y, "    env:\n      MCPGW_ADMIN_FAKE: \"1\"\n      VERSION: ${BACKEND_VERSION}\n      STAMP: %q\n",
++			filepath.Join(r.dir, e.name+".stamp"))
++		y.WriteString(e.extra)
++	}
++	if err := os.WriteFile(r.cfg, []byte(y.String()), 0o600); err != nil {
++		r.t.Fatal(err)
++	}
++}
++
++func (r *adminRig) writeEnv(version string) {
++	r.t.Helper()
++	body := "# secrets\nAPPROVAL=" + adminToken + "\nBACKEND_VERSION=\"" + version + "\"\n"
++	if err := os.WriteFile(r.env, []byte(body), 0o600); err != nil {
++		r.t.Fatal(err)
++	}
++}
++
++func (r *adminRig) stamp(name string) string {
++	b, _ := os.ReadFile(filepath.Join(r.dir, name+".stamp"))
++	return string(b)
++}
++
++// start builds the gateway from the files as run() does.
++func (r *adminRig) start() {
++	r.t.Helper()
++	log := slog.New(slog.NewTextHandler(io.Discard, nil))
++	r.rs = &restarter{cfgPath: r.cfg, envFile: r.env}
++	cfg, err := r.rs.loadCurrent()
++	if err != nil {
++		r.t.Fatal(err)
++	}
++	factories := map[string]backend.Factory{}
++	for name, b := range cfg.Backends {
++		factories[name] = backend.NewFactory(name, b, nil)
++	}
++	r.gw, err = gateway.New(gateway.Options{Backends: factories, Specs: gatewaySpecs(cfg), Logger: log,
++		ProbeOnStart: true, BackendTimeout: 5 * time.Second})
++	if err != nil {
++		r.t.Fatal(err)
++	}
++	r.t.Cleanup(r.gw.Close)
++	r.rs = newRestarter(r.cfg, r.env, cfg, r.gw, outboundNone(), time.Minute, log)
++	for end := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
++		checked := 0
++		for _, st := range r.gw.Snapshot() {
++			if st.State != gateway.StateUnknown {
++				checked++
++			}
++		}
++		if checked == len(cfg.Backends) {
++			return
++		}
++		if time.Now().After(end) {
++			r.t.Fatal("the backends were never checked")
++		}
++	}
++}
++
++func newAdminRig(t *testing.T) *adminRig {
++	dir := t.TempDir()
++	r := &adminRig{t: t, dir: dir, cfg: filepath.Join(dir, "config.yaml"), env: filepath.Join(dir, "gateway.env")}
++	r.writeEnv("1")
++	return r
++}
++
++type call struct {
++	name, token, remote string
++	header              [2]string
++}
++
++func (r *adminRig) post(c call) (int, restartAnswer, string) {
++	r.t.Helper()
++	mux := http.NewServeMux()
++	mux.Handle("POST /admin/backends/{name}/restart", r.rs)
++	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/admin/backends/"+c.name+"/restart", nil)
++	req.RemoteAddr = "127.0.0.1:5000"
++	if c.remote != "" {
++		req.RemoteAddr = c.remote
++	}
++	if c.token != "" {
++		req.Header.Set("Authorization", "Bearer "+c.token)
++	}
++	if c.header[0] != "" {
++		req.Header.Set(c.header[0], c.header[1])
++	}
++	w := httptest.NewRecorder()
++	mux.ServeHTTP(w, req)
++	var ans restartAnswer
++	var e struct{ Error string }
++	_ = json.Unmarshal(w.Body.Bytes(), &ans)
++	_ = json.Unmarshal(w.Body.Bytes(), &e)
++	return w.Code, ans, e.Error
++}
++
++func TestRestartEndpointIsForThisComputerOnly(t *testing.T) {
++	r := newAdminRig(t)
++	r.write(entry{name: "a"})
++	r.start()
++	for _, c := range []struct {
++		call call
++		want int
++	}{
++		{call{name: "a", token: adminToken, remote: "100.64.0.7:4000"}, http.StatusForbidden},
++		{call{name: "a", token: adminToken, header: [2]string{"X-Forwarded-For", "100.64.0.7"}}, http.StatusForbidden},
++		{call{name: "a", token: adminToken, header: [2]string{"Tailscale-User-Login", "me@example.com"}}, http.StatusForbidden},
++		{call{name: "a", token: adminToken, header: [2]string{"Origin", "http://evil.example"}}, http.StatusForbidden},
++		{call{name: "a"}, http.StatusUnauthorized},
++		{call{name: "a", token: "wrong"}, http.StatusUnauthorized},
++		{call{name: "a", token: adminToken, remote: "[::1]:4000"}, http.StatusOK},
++	} {
++		if code, _, msg := r.post(c.call); code != c.want {
++			t.Errorf("%+v: %d %s, want %d", c.call, code, msg, c.want)
++		}
++	}
++	// No token configured: nobody gets in.
++	r.rs.token = ""
++	if code, _, _ := r.post(call{name: "a"}); code != http.StatusUnauthorized {
++		t.Errorf("empty token: %d", code)
++	}
++}
++
++func TestRestartEndpointReadsTheChangedConfig(t *testing.T) {
++	r := newAdminRig(t)
++	r.write(entry{name: "a"}, entry{name: "b"})
++	r.start()
++	if r.stamp("a") != "1" {
++		t.Fatalf("stamp %q", r.stamp("a"))
++	}
++	cwd := t.TempDir()
++	r.writeEnv("2") // a value the entry refers to
++	r.write(entry{name: "a", cwd: cwd}, entry{name: "b", extra: "    hint: changed\n"}, entry{name: "c"})
++	code, ans, msg := r.post(call{name: "a", token: adminToken})
++	if code != http.StatusOK || !ans.OK || !ans.ConfigChanged {
++		t.Fatalf("%d %+v %s", code, ans, msg)
++	}
++	if !slices.Equal(ans.Pending, []string{"b", "c"}) {
++		t.Errorf("waiting for a full restart: %v", ans.Pending)
++	}
++	if r.stamp("a") != "2" || r.stamp("b") != "1" {
++		t.Errorf("a runs %q, b runs %q", r.stamp("a"), r.stamp("b"))
++	}
++	if os.Getenv("BACKEND_VERSION") != "" || os.Getenv("APPROVAL") != "" {
++		t.Error("the gateway's own environment was changed")
++	}
++	// Asked again with nothing changed: still restarted, and said so.
++	code, ans, _ = r.post(call{name: "a", token: adminToken})
++	if code != http.StatusOK || ans.ConfigChanged {
++		t.Errorf("second restart: %d %+v", code, ans)
++	}
++}
++
++func TestRestartEndpointRefusesWithoutTouchingAnything(t *testing.T) {
++	r := newAdminRig(t)
++	r.write(entry{name: "a"}, entry{name: "b"})
++	r.start()
++	r.writeEnv("2")
++	refused := func(name string, want int, words ...string) {
++		t.Helper()
++		code, _, msg := r.post(call{name: name, token: adminToken})
++		if code != want {
++			t.Errorf("%s: %d %s, want %d", name, code, msg, want)
++		}
++		for _, w := range words {
++			if !strings.Contains(msg, w) {
++				t.Errorf("%s: %q lacks %q", name, msg, w)
++			}
++		}
++		for _, st := range r.gw.Snapshot() {
++			if st.State != gateway.StateUp || st.Restarted != nil {
++				t.Errorf("%s: backend %s was touched: %+v", name, st.Name, st)
++			}
++		}
++		if r.stamp("a") != "1" {
++			t.Errorf("%s: a was started again", name)
++		}
++	}
++	missing := filepath.Join(r.dir, "gone")
++	r.write(entry{name: "a", cwd: missing}, entry{name: "b"})
++	refused("a", http.StatusUnprocessableEntity, `backend "a"`, missing, "does not exist", "nothing was restarted")
++	r.write(entry{name: "a", extra: "    probe: {tool: \"\"}\n"}, entry{name: "b"})
++	refused("a", http.StatusUnprocessableEntity, "probe needs a tool name")
++	r.write(entry{name: "b"})
++	refused("a", http.StatusUnprocessableEntity, "full restart")
++	r.write(entry{name: "a"}, entry{name: "b"}, entry{name: "c"})
++	refused("c", http.StatusNotFound, "full restart")
++	if err := os.WriteFile(r.cfg, []byte("backends: [broken"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	refused("a", http.StatusUnprocessableEntity, "cannot be loaded")
++}
++
++func TestCheckAndProbeReportCwdAndProbe(t *testing.T) {
++	r := newAdminRig(t)
++	missing := filepath.Join(r.dir, "gone")
++	probe := "    probe: {\"tool\": \"health\"}\n"
++	r.write(entry{name: "a", cwd: missing}, entry{name: "b", cwd: r.dir, extra: probe},
++		entry{name: "c", extra: "      HEALTH: repository not tracked\n" + probe})
++	t.Setenv("APPROVAL", adminToken)
++	t.Setenv("BACKEND_VERSION", "1")
++
++	got := map[string]checkResult{}
++	for _, c := range runCheck(r.cfg) {
++		got[c.Name] = c
++	}
++	if c := got["config "+r.cfg]; !c.OK {
++		t.Errorf("config: %+v (one bad folder must not fail the whole config)", c)
++	}
++	if c := got["backend a cwd"]; c.OK || !strings.Contains(c.Detail, `backend "a"`) || !strings.Contains(c.Detail, missing) {
++		t.Errorf("a: %+v", c)
++	}
++	if c := got["backend b cwd"]; !c.OK {
++		t.Errorf("b: %+v", c)
++	}
++	if c := got["backend b probe"]; !c.OK {
++		t.Errorf("b probe: %+v", c)
++	}
++
++	res, err := runProbe(r.cfg)
++	if err != nil {
++		t.Fatal(err)
++	}
++	by := map[string]probeResult{}
++	for _, p := range res {
++		by[p.Name] = p
++	}
++	if p := by["a"]; p.OK || !strings.Contains(p.Reason, "does not exist") {
++		t.Errorf("a: %+v", p)
++	}
++	if p := by["b"]; !p.OK {
++		t.Errorf("b: %+v", p)
++	}
++	if p := by["c"]; p.OK || !strings.Contains(p.Reason, "health probe health failed: repository not tracked") {
++		t.Errorf("c: %+v", p)
++	}
++}
 diff --git a/cmd/mcpproxyd/calltimeout_test.go b/cmd/mcpproxyd/calltimeout_test.go
 new file mode 100644
 index 0000000..b1302ec
@@ -2617,10 +3591,10 @@ index 0000000..b1302ec
 +}
 diff --git a/cmd/mcpproxyd/check.go b/cmd/mcpproxyd/check.go
 new file mode 100644
-index 0000000..eacccf1
+index 0000000..634a4c4
 --- /dev/null
 +++ b/cmd/mcpproxyd/check.go
-@@ -0,0 +1,194 @@
+@@ -0,0 +1,218 @@
 +package main
 +
 +// Local patch: offline checks used by `mcp-gateway doctor` and by systemd.
@@ -2655,22 +3629,30 @@ index 0000000..eacccf1
 +	defer f.Close()
 +	sc := bufio.NewScanner(f)
 +	for sc.Scan() {
-+		line := strings.TrimSpace(sc.Text())
-+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
-+			continue
++		if k, v, ok := parseEnvLine(sc.Text()); ok {
++			_ = os.Setenv(k, v)
 +		}
-+		k, v, ok := strings.Cut(line, "=")
-+		if !ok {
-+			continue
-+		}
-+		k = strings.TrimSpace(k)
-+		v = strings.TrimSpace(v)
-+		if len(v) >= 2 && (v[0] == '"' && v[len(v)-1] == '"' || v[0] == '\'' && v[len(v)-1] == '\'') {
-+			v = v[1 : len(v)-1]
-+		}
-+		_ = os.Setenv(k, v)
 +	}
 +	return sc.Err()
++}
++
++// parseEnvLine reads one line of an env file; ok is false for comments, blank
++// lines and lines without "=".
++func parseEnvLine(line string) (k, v string, ok bool) {
++	line = strings.TrimSpace(line)
++	if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
++		return "", "", false
++	}
++	k, v, ok = strings.Cut(line, "=")
++	if !ok {
++		return "", "", false
++	}
++	k = strings.TrimSpace(k)
++	v = strings.TrimSpace(v)
++	if len(v) >= 2 && (v[0] == '"' && v[len(v)-1] == '"' || v[0] == '\'' && v[len(v)-1] == '\'') {
++		v = v[1 : len(v)-1]
++	}
++	return k, v, true
 +}
 +
 +type checkResult struct {
@@ -2693,6 +3675,22 @@ index 0000000..eacccf1
 +	add("config "+cfgPath, err, fmt.Sprintf("%d backends", lenBackends(cfg)))
 +	if err != nil {
 +		return out
++	}
++	// Local patch (cwd, probe): per backend, in name order. Load accepts these
++	// so that one bad entry never stops the gateway; say it here.
++	names := make([]string, 0, len(cfg.Backends))
++	for name := range cfg.Backends {
++		names = append(names, name)
++	}
++	sort.Strings(names)
++	for _, name := range names {
++		b := cfg.Backends[name]
++		if b.Cwd != "" {
++			add("backend "+name+" cwd", config.CheckCwd(name, b), b.Cwd)
++		}
++		if b.Probe != nil {
++			add("backend "+name+" probe", config.CheckProbe(name, b), "calls "+b.Probe.Tool)
++		}
 +	}
 +	jsonFile := func(label, path string) {
 +		if path == "" {
@@ -3536,7 +4534,7 @@ index 0000000..e340978
 +}
 diff --git a/cmd/mcpproxyd/health.go b/cmd/mcpproxyd/health.go
 new file mode 100644
-index 0000000..350b333
+index 0000000..14edca4
 --- /dev/null
 +++ b/cmd/mcpproxyd/health.go
 @@ -0,0 +1,154 @@
@@ -3678,7 +4676,7 @@ index 0000000..350b333
 +		}
 +		out[name] = gateway.BackendSpec{
 +			Optional: b.Optional, Hint: b.Hint, Precheck: b.Precheck,
-+			Kind: b.Kind, Label: label, HealthURL: b.HealthURL,
++			Kind: b.Kind, Label: label, HealthURL: b.HealthURL, Probe: b.Probe,
 +		}
 +	}
 +	return out
@@ -5273,7 +6271,7 @@ index 0000000..5e828b8
 +	mux.HandleFunc("/favicon.ico", h)
 +}
 diff --git a/cmd/mcpproxyd/main.go b/cmd/mcpproxyd/main.go
-index 75f897e..81d0d43 100644
+index 75f897e..55dd671 100644
 --- a/cmd/mcpproxyd/main.go
 +++ b/cmd/mcpproxyd/main.go
 @@ -9,6 +9,7 @@ package main
@@ -5350,6 +6348,22 @@ index 75f897e..81d0d43 100644
  		return
  	}
  
+@@ -56,13 +88,13 @@ func main() {
+ 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: lvl}))
+ 	slog.SetDefault(log)
+ 
+-	if err := run(*cfgPath, log); err != nil {
++	if err := run(*cfgPath, *envFile, log); err != nil {
+ 		log.Error("fatal", "err", err)
+ 		os.Exit(1)
+ 	}
+ }
+ 
+-func run(cfgPath string, log *slog.Logger) error {
++func run(cfgPath, envFile string, log *slog.Logger) error {
+ 	cfg, err := config.Load(cfgPath)
+ 	if err != nil {
+ 		return fmt.Errorf("loading config: %w", err)
 @@ -74,11 +106,20 @@ func run(cfgPath string, log *slog.Logger) error {
  	// ---- audit sinks --------------------------------------------------
  	sinks := audit.MultiSink{newLogSink(log)}
@@ -5400,7 +6414,7 @@ index 75f897e..81d0d43 100644
  	hooks := inspect.Hooks{} // standalone: guardrails/redaction via future plugins
  	pipeline := checks.Assemble(cfg.Policy, hooks, sink, true)
  	if cfg.Optimizer != nil && cfg.Optimizer.TopK > 0 {
-@@ -141,26 +191,113 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -141,26 +191,116 @@ func run(cfgPath string, log *slog.Logger) error {
  	}
  
  	// ---- gateway ----------------------------------------------------------
@@ -5474,6 +6488,9 @@ index 75f897e..81d0d43 100644
 +		cfg.Approvals.APIToken, cfg.Policy.SessionTrustFile, log)))
 +	mux.Handle("/approvals/", hb.wrap(http.StripPrefix("/approvals",
 +		approval.NewAPI(heldStore, cfg.Approvals.APIToken))))
++	// Local patch (backend restart): this computer only, see admin.go.
++	mux.Handle("POST /admin/backends/{name}/restart",
++		newRestarter(cfgPath, envFile, cfg, gw, tokenDeps, callTimeout, log))
 +	var pair *pairing
 +	if cfg.Pairing != nil {
 +		pair = newPairing(*cfg.Pairing, cfg.Backends, log)
@@ -5517,7 +6534,7 @@ index 75f897e..81d0d43 100644
  		w.WriteHeader(http.StatusOK)
  		_, _ = w.Write([]byte("ok"))
  	})
-@@ -173,6 +310,24 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -173,6 +313,24 @@ func run(cfgPath string, log *slog.Logger) error {
  		mux.Handle("/token", authSrv.Routes())
  		mux.Handle("/register", authSrv.Routes())
  		mux.Handle("/callback", authSrv.Routes())
@@ -5542,7 +6559,7 @@ index 75f897e..81d0d43 100644
  	} else if cfg.Inbound.Mode == "oidc" {
  		// Serve RFC 9728 protected-resource metadata pointing at the
  		// external issuer, so MCP clients can discover where to
-@@ -188,7 +343,7 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -188,7 +346,7 @@ func run(cfgPath string, log *slog.Logger) error {
  	}
  	errCh := make(chan error, 1)
  	go func() { errCh <- srv.ListenAndServe() }()
@@ -5551,7 +6568,7 @@ index 75f897e..81d0d43 100644
  
  	select {
  	case <-ctx.Done():
-@@ -205,15 +360,42 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -205,15 +363,42 @@ func run(cfgPath string, log *slog.Logger) error {
  	}
  }
  
@@ -5594,7 +6611,7 @@ index 75f897e..81d0d43 100644
  			return authSrv.ValidateToken(r.Context(), tok)
  		}, nil
  	}
-@@ -252,7 +434,22 @@ func buildOutboundDeps(cfg *config.Config, authSrv *authserver.Server, log *slog
+@@ -252,7 +437,22 @@ func buildOutboundDeps(cfg *config.Config, authSrv *authserver.Server, log *slog
  	}
  	store, err := outbound.NewFileStore(stateDir+"/tokens.enc", stateDir+"/tokens.key")
  	if err != nil {
@@ -5618,7 +6635,7 @@ index 75f897e..81d0d43 100644
  	}
  	deps := outbound.Deps{
  		Store:      store,
-@@ -300,3 +497,11 @@ func (s *logSink) Emit(_ context.Context, ev audit.Event) {
+@@ -300,3 +500,11 @@ func (s *logSink) Emit(_ context.Context, ev audit.Event) {
  	}
  	s.log.Info(string(ev.Type), attrs...)
  }
@@ -5630,6 +6647,18 @@ index 75f897e..81d0d43 100644
 +	}
 +	return o
 +}
+diff --git a/cmd/mcpproxyd/outbound_none_test.go b/cmd/mcpproxyd/outbound_none_test.go
+new file mode 100644
+index 0000000..c9c0957
+--- /dev/null
++++ b/cmd/mcpproxyd/outbound_none_test.go
+@@ -0,0 +1,6 @@
++package main
++
++import "github.com/hoophq/mcpproxy/auth/outbound"
++
++// outboundNone: stdio backends need no outbound auth.
++func outboundNone() outbound.Deps { return outbound.Deps{} }
 diff --git a/cmd/mcpproxyd/pairing.go b/cmd/mcpproxyd/pairing.go
 new file mode 100644
 index 0000000..12e0e1f
@@ -7326,10 +8355,22 @@ index 0000000..de0133a
 +	}
 +}
 diff --git a/config/config.go b/config/config.go
-index 421ef69..c5f47da 100644
+index 421ef69..b417a70 100644
 --- a/config/config.go
 +++ b/config/config.go
-@@ -15,6 +15,10 @@ import (
+@@ -4,8 +4,11 @@
+ package config
+ 
+ import (
++	"errors"
+ 	"fmt"
++	"io/fs"
+ 	"os"
++	"path/filepath"
+ 	"time"
+ 
+ 	"gopkg.in/yaml.v3"
+@@ -15,6 +18,10 @@ import (
  type Config struct {
  	Listen string `yaml:"listen"` // e.g. 127.0.0.1:8000
  
@@ -7340,7 +8381,7 @@ index 421ef69..c5f47da 100644
  	// Inbound selects how callers authenticate to the gateway.
  	Inbound Inbound `yaml:"inbound"`
  
-@@ -39,6 +43,173 @@ type Config struct {
+@@ -39,6 +46,173 @@ type Config struct {
  
  	// Optimizer enables semantic tool filtering.
  	Optimizer *Optimizer `yaml:"optimizer,omitempty"`
@@ -7514,7 +8555,7 @@ index 421ef69..c5f47da 100644
  }
  
  // Inbound authentication modes.
-@@ -49,6 +220,11 @@ type Inbound struct {
+@@ -49,6 +223,11 @@ type Inbound struct {
  	// Static bearer token (mode=static). Env expansion applies.
  	Token string `yaml:"token,omitempty"`
  
@@ -7526,7 +8567,7 @@ index 421ef69..c5f47da 100644
  	// OIDC settings (mode=oidc).
  	Issuer   string   `yaml:"issuer,omitempty"`
  	Audience string   `yaml:"audience,omitempty"`
-@@ -73,6 +249,9 @@ type Backend struct {
+@@ -73,6 +252,9 @@ type Backend struct {
  	// streamable-http: remote endpoint.
  	URL     string            `yaml:"url,omitempty"`
  	Headers map[string]string `yaml:"headers,omitempty"`
@@ -7536,7 +8577,7 @@ index 421ef69..c5f47da 100644
  
  	// Auth selects the outbound token source for remote backends:
  	// "none" | "static" (Headers carry it) | "passthrough" | "oauth".
-@@ -84,6 +263,23 @@ type Backend struct {
+@@ -84,6 +266,89 @@ type Backend struct {
  
  	// Policy overrides global policy for this backend.
  	Policy *Policy `yaml:"policy,omitempty"`
@@ -7557,10 +8598,76 @@ index 421ef69..c5f47da 100644
 +	Label string `yaml:"label,omitempty"`
 +	// HealthURL (local patch, devices): cheap liveness probe (GET, 200 = up).
 +	HealthURL string `yaml:"health_url,omitempty"`
++	// Cwd (local patch, stdio) is the folder the server runs in. It is set on
++	// the process itself and on its parent (see backend/launch.go). Checked by
++	// CheckCwd: by `mcpproxyd -check` and at every start of the backend, never
++	// by Load, so one missing folder never stops the gateway.
++	Cwd string `yaml:"cwd,omitempty"`
++	// Probe (local patch) is a tool call the health check makes: the backend
++	// counts as up only while it succeeds. Nil = up when initialize answers.
++	Probe *Probe `yaml:"probe,omitempty"`
++}
++
++// Probe (local patch) is a backend's health probe. The gateway calls the tool
++// itself, outside every client session and without the inspection pipeline
++// (approvals, command guard), so it must be cheap and read-only.
++type Probe struct {
++	// Tool is the backend's own tool name, without the "<backend>_" prefix.
++	Tool string `yaml:"tool"`
++	// Arguments of the call. Empty = {}.
++	Arguments map[string]any `yaml:"arguments,omitempty"`
++	// Interval between checks while the backend is up. Default 5m, at least
++	// MinProbeInterval. A down backend is retried with the usual backoff.
++	Interval time.Duration `yaml:"interval,omitempty"`
++}
++
++// Probe interval bounds (local patch).
++const (
++	DefaultProbeInterval = 5 * time.Minute
++	MinProbeInterval     = 10 * time.Second
++)
++
++// CheckCwd (local patch) reports why a backend's cwd cannot be used. The
++// message names the backend and the path. Nil when no cwd is set.
++func CheckCwd(name string, b Backend) error {
++	if b.Cwd == "" {
++		return nil
++	}
++	bad := func(why string) error { return fmt.Errorf("backend %q: cwd %q %s", name, b.Cwd, why) }
++	if b.Transport != "stdio" {
++		return bad("only applies to a stdio backend")
++	}
++	if !filepath.IsAbs(b.Cwd) {
++		return bad("is not an absolute path")
++	}
++	fi, err := os.Stat(b.Cwd)
++	switch {
++	case errors.Is(err, fs.ErrNotExist):
++		return bad("does not exist")
++	case err != nil:
++		return bad("cannot be read: " + err.Error())
++	case !fi.IsDir():
++		return bad("is not a folder")
++	}
++	return nil
++}
++
++// CheckProbe (local patch) reports a probe that could never run.
++func CheckProbe(name string, b Backend) error {
++	if b.Probe == nil {
++		return nil
++	}
++	if b.Probe.Tool == "" {
++		return fmt.Errorf("backend %q: probe needs a tool name", name)
++	}
++	if b.Kind == BackendKindDevice {
++		return fmt.Errorf("backend %q: a device cannot have a probe (set it on that computer)", name)
++	}
++	return nil
  }
  
  // OAuthClient is manual outbound OAuth configuration.
-@@ -107,6 +303,27 @@ type Policy struct {
+@@ -107,6 +372,27 @@ type Policy struct {
  	// ApprovalTools require human approval before execution (globs).
  	ApprovalTools []string `yaml:"approval_tools,omitempty"`
  
@@ -7588,7 +8695,7 @@ index 421ef69..c5f47da 100644
  	// BlockSampling / BlockElicitation gate server-initiated requests.
  	// Default true (deny). nil means unset and resolves to true.
  	BlockSampling    *bool `yaml:"block_sampling,omitempty"`
-@@ -156,6 +373,24 @@ type AuthServer struct {
+@@ -156,6 +442,24 @@ type AuthServer struct {
  	SigningKeyFile string `yaml:"signing_key_file,omitempty"`
  	// AccessTokenTTL default 1h.
  	AccessTokenTTL time.Duration `yaml:"access_token_ttl,omitempty"`
@@ -7613,7 +8720,7 @@ index 421ef69..c5f47da 100644
  }
  
  // Optimizer configures semantic tool filtering.
-@@ -168,6 +403,13 @@ type Optimizer struct {
+@@ -168,14 +472,28 @@ type Optimizer struct {
  	Purpose string `yaml:"purpose,omitempty"`
  }
  
@@ -7627,7 +8734,23 @@ index 421ef69..c5f47da 100644
  // Load reads and validates a YAML config, expanding ${ENV} references in
  // string values.
  func Load(path string) (*Config, error) {
-@@ -191,7 +433,8 @@ func (c *Config) Validate() error {
++	return LoadWith(path, os.Getenv)
++}
++
++// LoadWith (local patch) is Load with the lookup of ${ENV} references given,
++// so a running gateway can read a changed config and env file without
++// changing its own environment.
++func LoadWith(path string, getenv func(string) string) (*Config, error) {
+ 	b, err := os.ReadFile(path)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	expanded := os.Expand(string(b), func(k string) string { return os.Getenv(k) })
++	expanded := os.Expand(string(b), getenv)
+ 	var c Config
+ 	if err := yaml.Unmarshal([]byte(expanded), &c); err != nil {
+ 		return nil, fmt.Errorf("parsing %s: %w", path, err)
+@@ -191,7 +509,8 @@ func (c *Config) Validate() error {
  	if c.Listen == "" {
  		c.Listen = "127.0.0.1:8000"
  	}
@@ -7637,7 +8760,7 @@ index 421ef69..c5f47da 100644
  		return fmt.Errorf("at least one backend is required")
  	}
  	for name, b := range c.Backends {
-@@ -207,6 +450,17 @@ func (c *Config) Validate() error {
+@@ -207,6 +526,17 @@ func (c *Config) Validate() error {
  		default:
  			return fmt.Errorf("backend %q: unknown transport %q", name, b.Transport)
  		}
@@ -7655,7 +8778,7 @@ index 421ef69..c5f47da 100644
  	}
  	switch c.Inbound.Mode {
  	case "", "anonymous", "local", "static", "oidc", "github", "awssts":
-@@ -216,7 +470,7 @@ func (c *Config) Validate() error {
+@@ -216,7 +546,7 @@ func (c *Config) Validate() error {
  	if c.Inbound.Mode == "oidc" && c.Inbound.Issuer == "" {
  		return fmt.Errorf("inbound oidc requires issuer")
  	}
@@ -7664,6 +8787,109 @@ index 421ef69..c5f47da 100644
  		return fmt.Errorf("inbound static requires token")
  	}
  	if c.Approvals.Timeout == 0 {
+diff --git a/config/cwdprobe_test.go b/config/cwdprobe_test.go
+new file mode 100644
+index 0000000..4a62e5e
+--- /dev/null
++++ b/config/cwdprobe_test.go
+@@ -0,0 +1,97 @@
++package config
++
++// Local patch (backend cwd, health probe).
++
++import (
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++)
++
++const cwdProbeYAML = `
++backends:
++  gortex:
++    transport: stdio
++    command: ["gortex", "mcp", "${WHICH}"]
++    cwd: %q
++    probe: {"tool": "graph_stats", "arguments": {"repo": "a", "n": 2}, "interval": "90s"}
++  plain:
++    transport: stdio
++    command: ["cat"]
++`
++
++func write(t *testing.T, body string) string {
++	t.Helper()
++	p := filepath.Join(t.TempDir(), "config.yaml")
++	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	return p
++}
++
++func TestLoadCwdAndProbe(t *testing.T) {
++	missing := filepath.Join(t.TempDir(), "not-there")
++	p := write(t, strings.Replace(cwdProbeYAML, "%q", `"`+missing+`"`, 1))
++	// A missing folder never stops Load: the gateway must still start.
++	c, err := LoadWith(p, func(k string) string { return map[string]string{"WHICH": "--proxy"}[k] })
++	if err != nil {
++		t.Fatal(err)
++	}
++	g := c.Backends["gortex"]
++	if g.Cwd != missing || g.Command[2] != "--proxy" {
++		t.Errorf("cwd %q, command %q", g.Cwd, g.Command)
++	}
++	if g.Probe == nil || g.Probe.Tool != "graph_stats" || g.Probe.Arguments["repo"] != "a" ||
++		g.Probe.Interval != 90*time.Second {
++		t.Errorf("probe = %+v", g.Probe)
++	}
++	if pl := c.Backends["plain"]; pl.Cwd != "" || pl.Probe != nil {
++		t.Errorf("plain backend got %q %+v", pl.Cwd, pl.Probe)
++	}
++}
++
++func TestCheckCwd(t *testing.T) {
++	dir := t.TempDir()
++	file := filepath.Join(dir, "f")
++	if err := os.WriteFile(file, nil, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	stdio := func(cwd string) Backend { return Backend{Transport: "stdio", Cwd: cwd} }
++	for _, ok := range []Backend{stdio(""), stdio(dir), {Transport: "streamable-http"}} {
++		if err := CheckCwd("x", ok); err != nil {
++			t.Errorf("%+v: %v", ok, err)
++		}
++	}
++	for _, c := range []struct {
++		b    Backend
++		want string
++	}{
++		{stdio(filepath.Join(dir, "gone")), "does not exist"},
++		{stdio(file), "is not a folder"},
++		{stdio("relative/dir"), "not an absolute path"},
++		{Backend{Transport: "streamable-http", Cwd: dir}, "only applies to a stdio backend"},
++	} {
++		err := CheckCwd("gortex", c.b)
++		if err == nil || !strings.Contains(err.Error(), c.want) || !strings.Contains(err.Error(), `"gortex"`) ||
++			!strings.Contains(err.Error(), c.b.Cwd) {
++			t.Errorf("CheckCwd(%q) = %v, want %q with the backend and path", c.b.Cwd, err, c.want)
++		}
++	}
++}
++
++func TestCheckProbe(t *testing.T) {
++	if err := CheckProbe("x", Backend{}); err != nil {
++		t.Error(err)
++	}
++	if err := CheckProbe("x", Backend{Probe: &Probe{Tool: "t"}}); err != nil {
++		t.Error(err)
++	}
++	if err := CheckProbe("x", Backend{Probe: &Probe{}}); err == nil {
++		t.Error("a probe without a tool was accepted")
++	}
++	if err := CheckProbe("x", Backend{Kind: BackendKindDevice, Probe: &Probe{Tool: "t"}}); err == nil {
++		t.Error("a probe on a device was accepted")
++	}
++}
 diff --git a/gateway/catalograce_test.go b/gateway/catalograce_test.go
 new file mode 100644
 index 0000000..450f8b2
@@ -7859,7 +9085,7 @@ index 0000000..450f8b2
 +	}
 +}
 diff --git a/gateway/conn.go b/gateway/conn.go
-index 3287427..6e259bc 100644
+index 3287427..a8bf4ed 100644
 --- a/gateway/conn.go
 +++ b/gateway/conn.go
 @@ -3,7 +3,9 @@ package gateway
@@ -7872,7 +9098,7 @@ index 3287427..6e259bc 100644
  	"sort"
  	"strings"
  	"sync"
-@@ -12,22 +14,55 @@ import (
+@@ -12,22 +14,57 @@ import (
  
  	"github.com/hoophq/mcpproxy/audit"
  	"github.com/hoophq/mcpproxy/backend"
@@ -7901,6 +9127,8 @@ index 3287427..6e259bc 100644
 +	reason  string
 +	since   time.Time
 +	respawn bool // a restart is in progress
++	// restarts counts the owner's restarts of this backend (local patch).
++	restarts uint64
 +
 +	startMu sync.Mutex // one (re)start at a time, see openSlot
 +
@@ -7930,7 +9158,7 @@ index 3287427..6e259bc 100644
  func (bc *backendConn) addWaiter(key string) chan []byte {
  	ch := make(chan []byte, 1)
  	bc.mu.Lock()
-@@ -74,6 +109,18 @@ type conn struct {
+@@ -74,6 +111,18 @@ type conn struct {
  	// killReason is the first kill's reason, set before it tears the
  	// session down, so any teardown that wins the race ends it as killed.
  	killReason atomic.Pointer[string]
@@ -7949,7 +9177,7 @@ index 3287427..6e259bc 100644
  }
  
  func (c *conn) touch() {
-@@ -114,7 +161,13 @@ func (c *conn) shutdown() {
+@@ -114,7 +163,13 @@ func (c *conn) shutdown() {
  	c.shutOnce.Do(func() {
  		close(c.done)
  		for _, bc := range c.backends {
@@ -7964,7 +9192,7 @@ index 3287427..6e259bc 100644
  		}
  		ev := audit.Event{
  			Time: time.Now(), Type: audit.EventSessionEnd,
-@@ -136,30 +189,195 @@ func (c *conn) kill(reason string) {
+@@ -136,30 +191,205 @@ func (c *conn) kill(reason string) {
  	c.shutdown()
  }
  
@@ -8081,7 +9309,7 @@ index 3287427..6e259bc 100644
 +	// Backends live as long as the session, not the request: ctx is a POST's
 +	// request context and cancels the moment the response is written.
 +	bctx := context.WithoutCancel(ctx)
-+	b, err := g.opts.Backends[bc.name](bctx)
++	b, err := g.factory(bc.name)(bctx)
 +	if err != nil {
 +		return fail(err.Error(), nil)
 +	}
@@ -8090,7 +9318,13 @@ index 3287427..6e259bc 100644
 +		return fail(err.Error(), tailOf(b))
 +	}
 +	bc.mu.Lock()
-+	if bc.gen != gen { // superseded while starting
++	ended := false
++	select {
++	case <-c.done: // the session ended: shutdown() will not see this child
++		ended = true
++	default:
++	}
++	if ended || bc.gen != gen { // superseded while starting
 +		bc.mu.Unlock()
 +		_ = b.Close()
 +		return nil, errors.New("superseded")
@@ -8114,12 +9348,16 @@ index 3287427..6e259bc 100644
 +		return fail("initialize returned an error: "+resp.Error.Message, tailOf(b))
 +	}
 +	bc.mu.Lock()
++	if bc.gen != gen { // restarted while initializing: this copy is already closed
++		bc.mu.Unlock()
++		return nil, errors.New("superseded")
++	}
 +	bc.down = false
 +	bc.reason = ""
 +	bc.since = time.Now()
 +	bc.mu.Unlock()
 +	if bc.kind != config.BackendKindDevice {
-+		g.health.markUp(bc.name)
++		g.health.sessionUp(bc.name)
 +	}
 +	return resp, nil
 +}
@@ -8169,7 +9407,7 @@ index 3287427..6e259bc 100644
  	env, err := jsonrpc.Parse(raw)
  	if err != nil {
  		c.g.log.Warn("unparseable message from backend", "backend", bc.name, "err", err)
-@@ -178,7 +396,7 @@ func (c *conn) dispatchFromBackend(bc *backendConn, raw []byte) {
+@@ -178,7 +408,7 @@ func (c *conn) dispatchFromBackend(bc *backendConn, raw []byte) {
  		return
  	}
  	// Server-initiated request or notification → S2C pipeline → SSE.
@@ -8178,7 +9416,7 @@ index 3287427..6e259bc 100644
  	if !ok {
  		return // denied; error already sent back to backend if request
  	}
-@@ -256,7 +474,9 @@ func (c *conn) dropS2C(m s2cMsg) {
+@@ -256,7 +486,9 @@ func (c *conn) dropS2C(m s2cMsg) {
  					defer func() { <-m.bc.replies }()
  					ctx, cancel := context.WithTimeout(ctx, dropReplyTimeout)
  					defer cancel()
@@ -8189,7 +9427,7 @@ index 3287427..6e259bc 100644
  				}()
  			default:
  				c.g.log.Debug("drop reply skipped, limit reached", "sid", c.state.ID(), "backend", m.bc.name)
-@@ -274,7 +494,7 @@ func (c *conn) dropS2C(m s2cMsg) {
+@@ -274,7 +506,7 @@ func (c *conn) dropS2C(m s2cMsg) {
  
  // inspectS2C runs the pipeline on a server-initiated message. Returns the
  // (possibly mutated) serialized message and whether to forward it.
@@ -8198,7 +9436,7 @@ index 3287427..6e259bc 100644
  	ctx := c.callerContext()
  	m := &inspect.Msg{Dir: inspect.S2C, Backend: bc.name, Env: env}
  	dec := c.runPipeline(ctx, m)
-@@ -288,8 +508,8 @@ func (c *conn) inspectS2C(bc *backendConn, env *jsonrpc.Message) ([]byte, bool)
+@@ -288,8 +520,8 @@ func (c *conn) inspectS2C(bc *backendConn, env *jsonrpc.Message) ([]byte, bool)
  	case inspect.Deny:
  		// Answer the server's request with an error so it stops waiting.
  		if env.IsRequest() && dec.Reply != nil {
@@ -8209,7 +9447,7 @@ index 3287427..6e259bc 100644
  			}
  		}
  		return nil, false
-@@ -357,46 +577,69 @@ func coalesce(a, b string) string {
+@@ -357,46 +589,69 @@ func coalesce(a, b string) string {
  
  // routeTool resolves an aggregated tool name "backend_tool" to (backendConn,
  // bare tool name). A single-backend gateway routes everything to that backend
@@ -8253,8 +9491,7 @@ index 3287427..6e259bc 100644
 +		if bc := c.backends[name]; bc.current() != nil && !bc.isDown() {
 +			return bc
 +		}
- 	}
--	return c.backends[names[0]]
++	}
 +	return nil
 +}
 +
@@ -8267,7 +9504,8 @@ index 3287427..6e259bc 100644
 +	err := b.Send(ctx, raw)
 +	if bc.kind == config.BackendKindDevice && errors.Is(err, backend.ErrSessionExpired) {
 +		c.g.health.unconfirm(bc.name)
-+	}
+ 	}
+-	return c.backends[names[0]]
 +	return err
  }
  
@@ -8292,7 +9530,7 @@ index 3287427..6e259bc 100644
  		return nil, err
  	}
  	select {
-@@ -404,8 +647,8 @@ func (c *conn) roundTrip(ctx context.Context, bc *backendConn, env *jsonrpc.Mess
+@@ -404,8 +659,8 @@ func (c *conn) roundTrip(ctx context.Context, bc *backendConn, env *jsonrpc.Mess
  		return jsonrpc.Parse(respRaw)
  	case <-ctx.Done():
  		return nil, ctx.Err()
@@ -8303,7 +9541,7 @@ index 3287427..6e259bc 100644
  	case <-c.done:
  		return nil, fmt.Errorf("session closed")
  	}
-@@ -418,23 +661,44 @@ func coalesceErr(err error) error {
+@@ -418,23 +673,44 @@ func coalesceErr(err error) error {
  	return err
  }
  
@@ -8358,7 +9596,7 @@ index 3287427..6e259bc 100644
  		}
  		var res mcp.InitializeResult
  		if err := json.Unmarshal(resp.Result, &res); err == nil {
-@@ -446,12 +710,50 @@ func (c *conn) fanoutInitialize(ctx context.Context, env *jsonrpc.Message) (*jso
+@@ -446,12 +722,50 @@ func (c *conn) fanoutInitialize(ctx context.Context, env *jsonrpc.Message) (*jso
  		if first == nil {
  			first = resp
  		}
@@ -8412,7 +9650,7 @@ index 3287427..6e259bc 100644
  			if b, err := json.Marshal(res); err == nil {
  				first.Result = b
  			}
-@@ -467,62 +769,213 @@ func (c *conn) fanoutInitialize(ctx context.Context, env *jsonrpc.Message) (*jso
+@@ -467,62 +781,213 @@ func (c *conn) fanoutInitialize(ctx context.Context, env *jsonrpc.Message) (*jso
  	return first, nil
  }
  
@@ -8652,7 +9890,7 @@ index 3287427..6e259bc 100644
  	b, err := json.Marshal(merged)
  	if err != nil {
  		return nil, err
-@@ -555,6 +1008,8 @@ func (c *conn) backendNames() []string {
+@@ -555,6 +1020,8 @@ func (c *conn) backendNames() []string {
  func mergeListFields(dst, src map[string]json.RawMessage) {
  	for k, v := range src {
  		switch k {
@@ -14078,8 +15316,25 @@ index 0000000..dd3bfcf
 +	}
 +	return q, err
 +}
+diff --git a/gateway/export_test.go b/gateway/export_test.go
+new file mode 100644
+index 0000000..3112c09
+--- /dev/null
++++ b/gateway/export_test.go
+@@ -0,0 +1,11 @@
++package gateway
++
++import "time"
++
++// ExpireProbeForTest makes a backend's periodic probe due now, so a test does
++// not wait config.MinProbeInterval.
++func (g *Gateway) ExpireProbeForTest(name string) {
++	g.health.mu.Lock()
++	defer g.health.mu.Unlock()
++	g.health.checked[name] = time.Time{}
++}
 diff --git a/gateway/gateway.go b/gateway/gateway.go
-index dd4228f..d4f11fb 100644
+index dd4228f..e4a1d14 100644
 --- a/gateway/gateway.go
 +++ b/gateway/gateway.go
 @@ -11,10 +11,12 @@ import (
@@ -14166,7 +15421,7 @@ index dd4228f..d4f11fb 100644
  }
  
  // Gateway is the shared front for all sessions.
-@@ -77,11 +125,22 @@ type Gateway struct {
+@@ -77,11 +125,28 @@ type Gateway struct {
  	mu     sync.Mutex
  	sess   map[string]*conn
  	closed bool
@@ -14181,6 +15436,12 @@ index dd4228f..d4f11fb 100644
 +	resumeMu sync.Mutex // one session resume at a time
 +
 +	busy atomic.Int64 // tools/call requests in flight (local patch, versioning: the updater waits for 0)
++
++	// local patch (backend restart): replacements for entries of
++	// opts.Backends and opts.Specs, which are never written after New.
++	swapMu    sync.RWMutex
++	swapped   map[string]swappedBackend
++	restartMu sync.Mutex // one restart at a time
  }
  
  // New builds a Gateway.
@@ -14190,7 +15451,7 @@ index dd4228f..d4f11fb 100644
  		return nil, fmt.Errorf("gateway requires at least one backend")
  	}
  	if opts.Sink == nil {
-@@ -94,20 +153,105 @@ func New(opts Options) (*Gateway, error) {
+@@ -94,20 +159,103 @@ func New(opts Options) (*Gateway, error) {
  		opts.SessionIdleTimeout = 30 * time.Minute
  	}
  	if opts.RequestTimeout == 0 {
@@ -14247,6 +15508,7 @@ index dd4228f..d4f11fb 100644
 +	if opts.ProbeOnStart {
 +		go g.health.probeAll()
  	}
++	go g.health.probeLoop()
  	go g.reaper()
  	return g, nil
  }
@@ -14262,9 +15524,6 @@ index dd4228f..d4f11fb 100644
 +	}
 +	return g.probe(name)
 +}
-+
-+// spec returns the resilience metadata of a backend (zero value if none).
-+func (g *Gateway) spec(name string) BackendSpec { return g.opts.Specs[name] }
 +
 +// aggregated reports whether tool-prefix aggregation is active. A hub with
 +// a single device still prefixes, so the device's own gateway_status never
@@ -14299,7 +15558,7 @@ index dd4228f..d4f11fb 100644
  
  func newSessionID() string {
  	b := make([]byte, 16)
-@@ -127,7 +271,17 @@ func (g *Gateway) putSession(c *conn) {
+@@ -127,7 +275,17 @@ func (g *Gateway) putSession(c *conn) {
  	g.sess[c.state.ID()] = c
  }
  
@@ -14317,7 +15576,7 @@ index dd4228f..d4f11fb 100644
  	g.mu.Lock()
  	c := g.sess[id]
  	delete(g.sess, id)
-@@ -145,6 +299,7 @@ func (g *Gateway) Close() {
+@@ -145,6 +303,7 @@ func (g *Gateway) Close() {
  		return
  	}
  	g.closed = true
@@ -14325,7 +15584,7 @@ index dd4228f..d4f11fb 100644
  	conns := make([]*conn, 0, len(g.sess))
  	for _, c := range g.sess {
  		conns = append(conns, c)
-@@ -177,12 +332,23 @@ func (g *Gateway) reaper() {
+@@ -177,12 +336,23 @@ func (g *Gateway) reaper() {
  			g.log.Info("reaping idle session", "sid", c.state.ID())
  			c.shutdown()
  		}
@@ -14351,7 +15610,7 @@ index dd4228f..d4f11fb 100644
  	c := &conn{
  		g:        g,
  		state:    st,
-@@ -192,24 +358,13 @@ func (g *Gateway) startSession(ctx context.Context, identity inspect.Identity) (
+@@ -192,24 +362,13 @@ func (g *Gateway) startSession(ctx context.Context, identity inspect.Identity) (
  	}
  	c.touch()
  	c.setCaller(ctx)
@@ -14384,10 +15643,10 @@ index dd4228f..d4f11fb 100644
  	g.sink.Emit(ctx, audit.Event{
 diff --git a/gateway/health.go b/gateway/health.go
 new file mode 100644
-index 0000000..742cd6d
+index 0000000..c963ae5
 --- /dev/null
 +++ b/gateway/health.go
-@@ -0,0 +1,962 @@
+@@ -0,0 +1,1018 @@
 +package gateway
 +
 +// Local patch: per-backend health. One backend in any state (failing to
@@ -14435,6 +15694,8 @@ index 0000000..742cd6d
 +	Kind      string // "" (local) or config.BackendKindDevice
 +	Label     string // display name for devices
 +	HealthURL string // devices: GET probe
++	// Probe (local patch): the backend is up only while this call succeeds.
++	Probe *config.Probe
 +}
 +
 +// BackendStatus is one backend's health, as gateway_status, the status file
@@ -14461,6 +15722,8 @@ index 0000000..742cd6d
 +	// Stale: Version/Protocol are the last KNOWN ones (offline, or not heard
 +	// from since this gateway started), filled in on every copy handed out.
 +	Stale bool `json:"stale,omitempty"`
++	// Restarted (local patch): when the owner last restarted this backend alone.
++	Restarted *time.Time `json:"restarted,omitempty"`
 +	// confirmed: the device said its version in this run (not just loaded
 +	// from the state file).
 +	confirmed bool
@@ -14475,6 +15738,10 @@ index 0000000..742cd6d
 +	mu       sync.Mutex
 +	m        map[string]*BackendStatus
 +	probing  map[string]bool
++	stopping map[string]chan struct{}                      // backend -> closed to end its retry loop (local patch)
++	gen      map[string]uint64                             // backend -> restarts so far
++	checked  map[string]time.Time                          // backend -> last health check
++	checking map[string]bool                               // backend -> periodic probe running
 +	catalogs map[string][]json.RawMessage                  // device name -> last known raw tools
 +	catPart  map[string]bool                               // device name -> that list was read while the device was still starting
 +	fails    map[string]int                                // device name -> heartbeats failed in a row
@@ -14495,6 +15762,10 @@ index 0000000..742cd6d
 +		g:        g,
 +		m:        map[string]*BackendStatus{},
 +		probing:  map[string]bool{},
++		stopping: map[string]chan struct{}{},
++		gen:      map[string]uint64{},
++		checked:  map[string]time.Time{},
++		checking: map[string]bool{},
 +		catalogs: map[string][]json.RawMessage{},
 +		catPart:  map[string]bool{},
 +		fails:    map[string]int{},
@@ -14503,6 +15774,7 @@ index 0000000..742cd6d
 +	}
 +	now := time.Now()
 +	for name := range g.opts.Backends {
++		h.checked[name] = now // the first periodic probe is one interval after the start-up check
 +		sp := g.spec(name)
 +		kind := "local"
 +		if sp.Kind == config.BackendKindDevice {
@@ -14605,9 +15877,11 @@ index 0000000..742cd6d
 +	}
 +	// A device is retried by its own heartbeat (deviceWatch), not by a backoff
 +	// loop: it comes back on the first good one.
-+	startProbe := !h.probing[name] && st.Kind != "device"
-+	if startProbe {
++	var retry chan struct{}
++	if !h.probing[name] && st.Kind != "device" {
++		retry = make(chan struct{})
 +		h.probing[name] = true
++		h.stopping[name] = retry
 +	}
 +	if changed && st.Kind == "device" {
 +		st.NextRetry = st.Since.Add(h.g.opts.DeviceProbeInterval)
@@ -14626,8 +15900,8 @@ index 0000000..742cd6d
 +		lvl("backend down", "backend", name, "reason", reason, "optional", cp.Optional)
 +		h.fire(cp, all)
 +	}
-+	if startProbe {
-+		go h.retryLoop(name)
++	if retry != nil {
++		go h.retryLoop(name, retry)
 +	}
 +}
 +
@@ -14697,11 +15971,15 @@ index 0000000..742cd6d
 +	}()
 +}
 +
-+// retryLoop probes a down backend with exponential backoff until it answers.
-+func (h *health) retryLoop(name string) {
++// retryLoop probes a down backend with exponential backoff until it answers,
++// or until a restart closes stop.
++func (h *health) retryLoop(name string, stop chan struct{}) {
 +	defer func() {
 +		h.mu.Lock()
-+		h.probing[name] = false
++		if h.stopping[name] == stop { // not already replaced after a restart
++			delete(h.stopping, name)
++			h.probing[name] = false
++		}
 +		h.mu.Unlock()
 +	}()
 +	delay := h.g.opts.RetryMin
@@ -14719,6 +15997,8 @@ index 0000000..742cd6d
 +		select {
 +		case <-h.stop:
 +			return
++		case <-stop:
++			return
 +		case <-time.After(delay):
 +		}
 +		h.mu.Lock()
@@ -14729,9 +16009,13 @@ index 0000000..742cd6d
 +		}
 +		st.LastRetry = time.Now()
 +		st.Retries++
++		gen := h.gen[name]
 +		h.mu.Unlock()
 +
 +		reason, tail, err := h.g.probe(name)
++		if h.generation(name) != gen {
++			return // restarted while this check ran
++		}
 +		if err == nil {
 +			h.markUp(name)
 +			return
@@ -14789,11 +16073,9 @@ index 0000000..742cd6d
 +				h.heartbeat(n)
 +				return
 +			}
-+			if reason, tail, err := h.g.probe(n); err != nil {
-+				h.markDown(n, reason, tail)
-+			} else {
-+				h.markUp(n)
-+			}
++			gen := h.generation(n)
++			reason, tail, err := h.g.probe(n)
++			h.applyProbe(n, gen, reason, tail, err)
 +		}(n)
 +	}
 +	wg.Wait()
@@ -14958,7 +16240,7 @@ index 0000000..742cd6d
 +		}
 +		return "", nil, nil
 +	}
-+	factory := g.opts.Backends[name]
++	factory := g.factory(name)
 +	ctx, cancel := context.WithTimeout(context.Background(), g.opts.BackendTimeout)
 +	defer cancel()
 +	b, err := factory(context.Background())
@@ -14993,6 +16275,15 @@ index 0000000..742cd6d
 +			if env.Error != nil {
 +				err := fmt.Errorf("initialize returned error: %s", env.Error.Message)
 +				return err.Error(), tailOf(b), err
++			}
++			if sp.Probe != nil {
++				if err := callProbe(ctx, b, sp.Probe); err != nil {
++					if errors.Is(err, context.DeadlineExceeded) {
++						err = fmt.Errorf("no answer within %s", g.opts.BackendTimeout)
++					}
++					err = fmt.Errorf("health probe %s failed: %w", sp.Probe.Tool, err)
++					return err.Error(), tailOf(b), err
++				}
 +			}
 +			return "", nil, nil
 +		case <-ctx.Done():
@@ -15053,7 +16344,7 @@ index 0000000..742cd6d
 +	case <-ctx.Done():
 +		return false
 +	}
-+	b, err := g.opts.Backends[name](ctx)
++	b, err := g.factory(name)(ctx)
 +	if err != nil {
 +		return false
 +	}
@@ -15238,10 +16529,18 @@ index 0000000..742cd6d
 +	}
 +	where := os.Getenv("MCP_LABEL")
 +	up := 0
++	locals := 0
 +	lines := []string{}
 +	for _, st := range all {
 +		bc := c.backends[st.Name]
 +		slotUp := bc != nil && !bc.isDown()
++		probed := g.spec(st.Name).Probe != nil
++		if probed && st.State == StateDown {
++			slotUp = false // the process runs, but the health probe says it does not work
++		}
++		if st.Kind != "device" {
++			locals++
++		}
 +		if st.Kind == "device" {
 +			// Up or down is what the heartbeats say, not how one call went.
 +			slotUp = st.State == StateUp || (st.State == StateUnknown && slotUp && bc.started())
@@ -15258,6 +16557,12 @@ index 0000000..742cd6d
 +			l := fmt.Sprintf("- %s: UP (since %s)", label, clock(st.Since))
 +			if st.Kind == "device" && bc != nil && bc.started() && bc.isDown() {
 +				l += ". This chat's connection to it failed earlier and is opened again by its next call: " + c.slotStatus(bc, st).Reason
++			}
++			if probed && st.State == StateUnknown {
++				l += ". Health probe not finished yet"
++			}
++			if st.Restarted != nil {
++				l += ". Restarted " + clock(*st.Restarted)
 +			}
 +			lines = append(lines, l)
 +		case st.State == StateUnknown && bc != nil && !bc.started():
@@ -15307,6 +16612,12 @@ index 0000000..742cd6d
 +			if st.Optional {
 +				l += " (marked optional: expected to be offline sometimes)"
 +			}
++			if st.Restarted != nil {
++				l += ". Restarted " + clock(*st.Restarted)
++			}
++			if st.Kind != "device" {
++				l += ". To restart just this one: `mcp-gateway backend restart " + st.Name + "`"
++			}
 +			lines = append(lines, l+".")
 +		}
 +	}
@@ -15317,6 +16628,10 @@ index 0000000..742cd6d
 +	head += fmt.Sprintf(": %d of %d backends up (checked %s).", up, len(all), time.Now().Format("15:04:05"))
 +	out := head + "\n" + strings.Join(lines, "\n") +
 +		"\nDown backends are retried automatically with backoff (up to every " + g.opts.RetryMax.String() + "); nothing needs restarting by hand."
++	if locals > 0 {
++		out += "\nAfter changing one local tool server's settings, `mcp-gateway backend restart <name>`" +
++			" on " + coalesce(where, "the gateway computer") + " restarts only that one."
++	}
 +	if g.md != nil {
 +		out += "\n" + g.md.statusLines()
 +	}
@@ -15351,7 +16666,7 @@ index 0000000..742cd6d
 +	return ok
 +}
 diff --git a/gateway/http.go b/gateway/http.go
-index cab3417..7da4695 100644
+index cab3417..dc73f01 100644
 --- a/gateway/http.go
 +++ b/gateway/http.go
 @@ -3,12 +3,18 @@ package gateway
@@ -15624,7 +16939,7 @@ index cab3417..7da4695 100644
  		if resp != nil || err != nil {
  			return resp, err
  		}
-@@ -247,14 +415,82 @@ func (c *conn) handleC2S(ctx context.Context, env *jsonrpc.Message) (*jsonrpc.Me
+@@ -247,14 +415,87 @@ func (c *conn) handleC2S(ctx context.Context, env *jsonrpc.Message) (*jsonrpc.Me
  		if bareEnv.IsNotification() {
  			return nil, c.notifyAll(ctx, bareEnv)
  		}
@@ -15671,6 +16986,7 @@ index cab3417..7da4695 100644
  		}
  		c.state.TrackRequest(bareEnv.ID, bc.name, bareEnv.Method, toolName)
  		start := time.Now()
++		used, restarts := bc.current(), bc.restartedSince()
  		resp, err := c.roundTrip(ctx, bc, bareEnv)
 +		if err != nil && errors.Is(err, backend.ErrSessionExpired) {
 +			// A node gateway restarted and forgot our session: start a new
@@ -15694,8 +17010,12 @@ index cab3417..7da4695 100644
 +			if bareEnv.Method == mcp.MethodToolsCall && ctx.Err() == nil {
 +				// The backend died or refused the call. Answer as a failed
 +				// tool call so the model can explain it; the session lives on.
++				if bc.restartedSince() != restarts { // local patch: the owner restarted it under this call
++					return toolErrorResult(env.ID, fmt.Sprintf("The call did not complete: the %q tool server was restarted "+
++						"while running it. It may or may not have finished: check before running it again.", bc.name)), nil
++				}
 +				b := bc.current()
-+				if b == nil || errors.Is(err, errBackendDown) || isTerminated(b) {
++				if b == nil || errors.Is(err, errBackendDown) || isTerminated(b) || (used != nil && isTerminated(used)) {
 +					st := c.slotStatus(bc, c.g.health.state(bc.name))
 +					if !bc.isDown() {
 +						st.Reason = err.Error()
@@ -15707,7 +17027,7 @@ index cab3417..7da4695 100644
  			return nil, err
  		}
  		if bareEnv.Method == mcp.MethodToolsCall {
-@@ -297,6 +533,7 @@ func (c *conn) holdForApproval(ctx context.Context, m *inspect.Msg, dec inspect.
+@@ -297,6 +538,7 @@ func (c *conn) holdForApproval(ctx context.Context, m *inspect.Msg, dec inspect.
  	id, resolved, err := held.Hold(ctx, HeldCall{
  		Session: c.state.ID(), User: c.state.Identity().Subject,
  		Backend: m.Backend, Tool: tool, Args: m.Env.Params, Rule: dec.Rule,
@@ -15715,7 +17035,7 @@ index cab3417..7da4695 100644
  	})
  	if err != nil {
  		return nil, err
-@@ -416,3 +653,37 @@ func writeJSON(w http.ResponseWriter, status int, msg *jsonrpc.Message) {
+@@ -416,3 +658,37 @@ func writeJSON(w http.ResponseWriter, status int, msg *jsonrpc.Message) {
  	w.WriteHeader(status)
  	_, _ = w.Write(b)
  }
@@ -17673,12 +18993,223 @@ index 0000000..3e669af
 +		t.Fatalf("the real code must still work from another computer: %q", msg)
 +	}
 +}
+diff --git a/gateway/probetool.go b/gateway/probetool.go
+new file mode 100644
+index 0000000..00bdfd4
+--- /dev/null
++++ b/gateway/probetool.go
+@@ -0,0 +1,205 @@
++package gateway
++
++// Local patch (health probe): a backend may declare a probe, a cheap
++// read-only tool call. "It started" is not "it works": a backend with a probe
++// is up only while the probe succeeds. The check runs at startup, every probe
++// interval while up, with backoff while down, after `backend restart` and in
++// `mcp-gateway doctor`.
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"strings"
++	"time"
++	"unicode/utf8"
++
++	"github.com/hoophq/mcpproxy/backend"
++	"github.com/hoophq/mcpproxy/config"
++	"github.com/hoophq/mcpproxy/jsonrpc"
++	"github.com/hoophq/mcpproxy/mcp"
++)
++
++// probeTick is how often the periodic checker looks for a due probe.
++const probeTick = time.Second
++
++// maxProbeError bounds the backend's error text kept as the down reason.
++const maxProbeError = 500
++
++// callProbe makes the probe call on a started, initialized backend. The error
++// carries the backend's own words.
++func callProbe(ctx context.Context, b backend.Backend, p *config.Probe) error {
++	tool, args := p.Tool, p.Arguments
++	if args == nil {
++		args = map[string]any{}
++	}
++	note := jsonrpc.Message{JSONRPC: "2.0", Method: mcp.MethodInitialized}
++	if raw, err := note.Marshal(); err == nil {
++		if err := b.Send(ctx, raw); err != nil {
++			return err
++		}
++	}
++	params, err := json.Marshal(map[string]any{"name": tool, "arguments": args})
++	if err != nil {
++		return fmt.Errorf("arguments: %w", err)
++	}
++	resp, err := rawRequest(ctx, b, "gw-health", mcp.MethodToolsCall, params)
++	if err != nil {
++		return err
++	}
++	var res struct {
++		IsError bool `json:"isError"`
++		Content []struct {
++			Text string `json:"text"`
++		} `json:"content"`
++	}
++	if err := json.Unmarshal(resp.Result, &res); err != nil {
++		return fmt.Errorf("unreadable result: %w", err)
++	}
++	if !res.IsError {
++		return nil
++	}
++	var text []string
++	for _, c := range res.Content {
++		if t := strings.TrimSpace(c.Text); t != "" {
++			text = append(text, t)
++		}
++	}
++	if len(text) == 0 {
++		return errors.New("the tool reported an error without a message")
++	}
++	return errors.New(clip(strings.Join(text, " "), maxProbeError))
++}
++
++// clip cuts s to about n bytes on a rune boundary.
++func clip(s string, n int) string {
++	if len(s) <= n {
++		return s
++	}
++	for n > 0 && !utf8.RuneStart(s[n]) {
++		n--
++	}
++	return s[:n] + "…"
++}
++
++func probeInterval(p *config.Probe) time.Duration {
++	switch {
++	case p.Interval <= 0:
++		return config.DefaultProbeInterval
++	case p.Interval < config.MinProbeInterval:
++		return config.MinProbeInterval
++	}
++	return p.Interval
++}
++
++// probeLoop re-checks up backends that have a probe. Down ones belong to
++// retryLoop.
++func (h *health) probeLoop() {
++	t := time.NewTicker(probeTick)
++	defer t.Stop()
++	for {
++		select {
++		case <-h.stop:
++			return
++		case <-t.C:
++		}
++		for name := range h.g.opts.Backends {
++			if h.probeDue(name) {
++				go h.runDueProbe(name)
++			}
++		}
++	}
++}
++
++func (h *health) probeDue(name string) bool {
++	sp := h.g.spec(name)
++	if sp.Probe == nil || sp.Kind == config.BackendKindDevice {
++		return false
++	}
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	st := h.m[name]
++	if st == nil || st.State == StateDown || h.checking[name] || time.Since(h.checked[name]) < probeInterval(sp.Probe) {
++		return false
++	}
++	h.checking[name] = true
++	return true
++}
++
++func (h *health) runDueProbe(name string) {
++	gen := h.generation(name)
++	reason, tail, err := h.g.probe(name)
++	h.mu.Lock()
++	h.checking[name] = false
++	h.mu.Unlock()
++	h.applyProbe(name, gen, reason, tail, err)
++}
++
++// generation counts a backend's configurations: a check that started before a
++// restart says nothing about what runs now.
++func (h *health) generation(name string) uint64 {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	return h.gen[name]
++}
++
++// applyProbe records the outcome of a check made for generation gen.
++func (h *health) applyProbe(name string, gen uint64, reason string, tail []string, err error) {
++	h.mu.Lock()
++	current := h.gen[name] == gen
++	if current {
++		h.checked[name] = time.Now()
++	}
++	h.mu.Unlock()
++	if !current {
++		return
++	}
++	if err != nil {
++		h.markDown(name, reason, tail)
++		return
++	}
++	h.markUp(name)
++}
++
++// sessionUp records that a session started a backend. With a probe that is
++// not proof the backend works, so the state stays with the health check, which
++// runs at once if it never has.
++func (h *health) sessionUp(name string) {
++	if h.g.spec(name).Probe == nil {
++		h.markUp(name)
++		return
++	}
++	h.mu.Lock()
++	first := false
++	if st := h.m[name]; st != nil {
++		st.LastSeen = time.Now()
++		if first = st.State == StateUnknown && !h.checking[name]; first {
++			h.checking[name] = true
++		}
++	}
++	h.mu.Unlock()
++	if first {
++		go h.runDueProbe(name)
++	}
++}
++
++// reset forgets what is known about a backend that is being restarted and ends
++// its retry loop.
++func (h *health) reset(name string, sp BackendSpec) {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	st, ok := h.m[name]
++	if !ok {
++		return
++	}
++	h.gen[name]++
++	if stop := h.stopping[name]; stop != nil {
++		close(stop)
++		delete(h.stopping, name)
++		h.probing[name] = false
++	}
++	now := time.Now()
++	*st = BackendStatus{Name: name, Kind: st.Kind, Label: sp.Label, State: StateUnknown, Optional: sp.Optional,
++		Hint: sp.Hint, Since: now, Restarted: &now}
++}
 diff --git a/gateway/resilience_test.go b/gateway/resilience_test.go
 new file mode 100644
-index 0000000..f6072c9
+index 0000000..d8c7404
 --- /dev/null
 +++ b/gateway/resilience_test.go
-@@ -0,0 +1,484 @@
+@@ -0,0 +1,486 @@
 +package gateway_test
 +
 +// Local patch: backend isolation. One backend in any state must never break
@@ -17734,6 +19265,8 @@ index 0000000..f6072c9
 +		}
 +	}
 +	switch mode {
++	case "fake":
++		runFake() // restart_test.go
 +	case "ok":
 +		_ = testmcp.New().ServeStdio(context.Background(), os.Stdin, os.Stdout)
 +		os.Exit(0)
@@ -18161,6 +19694,758 @@ index 0000000..f6072c9
 +	c.initialize()
 +	if tools := listTools(c, 3); len(tools) != 1 || tools[0] != "gateway_status" {
 +		t.Fatalf("got %v", tools)
++	}
++}
+diff --git a/gateway/restart.go b/gateway/restart.go
+new file mode 100644
+index 0000000..8557630
+--- /dev/null
++++ b/gateway/restart.go
+@@ -0,0 +1,224 @@
++package gateway
++
++// Local patch (backend restart): replace ONE local backend while the gateway
++// keeps running. Its configuration is swapped, its process in every session is
++// stopped, the new one is health-checked, and each session that had the
++// backend gets a new copy and a tools/list_changed. Other backends and the
++// client sessions themselves are not touched.
++//
++// The set of backends does not change here: adding or removing one, and
++// everything outside the backend's own entry (policy, approvals, devices),
++// still needs a gateway restart.
++
++import (
++	"errors"
++	"sort"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/hoophq/mcpproxy/backend"
++	"github.com/hoophq/mcpproxy/config"
++)
++
++// Errors of RestartBackend.
++var (
++	ErrNoSuchBackend  = errors.New("not a backend of the running gateway")
++	ErrNotRestartable = errors.New("a device is not restarted from here: restart the backend on that computer")
++)
++
++// RestartReport says what RestartBackend did.
++type RestartReport struct {
++	Backend string `json:"backend"`
++	// OK: the new backend passed its health check (and its probe, if any).
++	OK     bool     `json:"ok"`
++	State  string   `json:"state"`
++	Reason string   `json:"reason,omitempty"`
++	Stderr []string `json:"stderr,omitempty"`
++	// SessionsRestarted / SessionsFailed: client sessions that got, or could
++	// not get, a new copy. When the check fails none is tried: they get one
++	// when the gateway's retry succeeds.
++	SessionsRestarted int `json:"sessions_restarted"`
++	SessionsFailed    int `json:"sessions_failed,omitempty"`
++}
++
++type swappedBackend struct {
++	factory backend.Factory
++	spec    BackendSpec
++}
++
++// factory returns how to build a backend now.
++func (g *Gateway) factory(name string) backend.Factory {
++	g.swapMu.RLock()
++	defer g.swapMu.RUnlock()
++	if s, ok := g.swapped[name]; ok {
++		return s.factory
++	}
++	return g.opts.Backends[name]
++}
++
++// spec returns the resilience metadata of a backend (zero value if none).
++func (g *Gateway) spec(name string) BackendSpec {
++	g.swapMu.RLock()
++	defer g.swapMu.RUnlock()
++	if s, ok := g.swapped[name]; ok {
++		return s.spec
++	}
++	return g.opts.Specs[name]
++}
++
++// restartedSince counts a slot's owner restarts, so a call that died under one
++// can say so.
++func (bc *backendConn) restartedSince() uint64 {
++	bc.mu.Lock()
++	defer bc.mu.Unlock()
++	return bc.restarts
++}
++
++// RestartBackend swaps in factory and spec for the backend name and restarts
++// it everywhere. It returns once the new backend is checked and the sessions
++// have their new copy. Calls running on the old process fail.
++func (g *Gateway) RestartBackend(name string, factory backend.Factory, spec BackendSpec) (RestartReport, error) {
++	rep := RestartReport{Backend: name}
++	if _, ok := g.opts.Backends[name]; !ok {
++		return rep, ErrNoSuchBackend
++	}
++	if g.spec(name).Kind == config.BackendKindDevice || spec.Kind == config.BackendKindDevice {
++		return rep, ErrNotRestartable
++	}
++	g.restartMu.Lock()
++	defer g.restartMu.Unlock()
++
++	g.swapMu.Lock()
++	if g.swapped == nil {
++		g.swapped = map[string]swappedBackend{}
++	}
++	g.swapped[name] = swappedBackend{factory: factory, spec: spec}
++	g.swapMu.Unlock()
++	g.health.reset(name, spec)
++
++	g.mu.Lock()
++	conns := make([]*conn, 0, len(g.sess))
++	for _, c := range g.sess {
++		conns = append(conns, c)
++	}
++	g.mu.Unlock()
++
++	// Stop every old process first: the new one may need what it holds (a
++	// port, a lock).
++	var stopping sync.WaitGroup
++	var had []*conn
++	for _, c := range conns {
++		bc := c.backends[name]
++		if bc == nil {
++			continue
++		}
++		bc.mu.Lock()
++		old := bc.b
++		bc.b = nil
++		bc.gen++
++		bc.restarts++
++		if bc.tried {
++			bc.down, bc.reason, bc.since = true, "restarting", time.Now()
++			had = append(had, c)
++		}
++		bc.mu.Unlock()
++		if old != nil {
++			stopping.Add(1)
++			go func() {
++				defer stopping.Done()
++				_ = old.Close()
++			}()
++		}
++	}
++	stopping.Wait()
++	// Now, not after a successful check: a failed restart recovers through the
++	// retry loop, and the new definitions must not end the session then either.
++	for _, c := range conns {
++		c.rebaseline(name)
++	}
++	g.log.Info("backend restarting (asked by the owner)", "backend", name, "sessions", len(had))
++
++	gen := g.health.generation(name)
++	reason, tail, err := g.probe(name)
++	g.health.applyProbe(name, gen, reason, tail, err)
++	if err != nil {
++		rep.State, rep.Reason, rep.Stderr = StateDown, reason, tail
++		for _, c := range had {
++			bc := c.backends[name]
++			bc.mu.Lock()
++			if bc.down {
++				bc.reason = reason
++			}
++			bc.mu.Unlock()
++		}
++		return rep, nil
++	}
++	rep.OK, rep.State = true, StateUp
++
++	var ok, failed atomic.Int64
++	var wg sync.WaitGroup
++	for _, c := range had {
++		wg.Add(1)
++		go func(c *conn) {
++			defer wg.Done()
++			bc := c.backends[name]
++			select {
++			case <-c.done:
++				return
++			default:
++			}
++			started, err := c.openSlot(c.callerContext(), bc, nil)
++			switch {
++			case err != nil:
++				failed.Add(1)
++				return
++			case !started:
++				// Somebody else (a call, the recovery hook) opened it first.
++				if bc.isDown() {
++					failed.Add(1)
++					return
++				}
++			}
++			ok.Add(1)
++			c.notifyListChanged(bc)
++		}(c)
++	}
++	wg.Wait()
++	rep.SessionsRestarted, rep.SessionsFailed = int(ok.Load()), int(failed.Load())
++	if st := g.health.state(name); st.State == StateDown {
++		rep.OK, rep.State, rep.Reason, rep.Stderr = false, StateDown, st.Reason, st.Stderr
++	}
++	g.log.Info("backend restarted", "backend", name, "state", rep.State, "sessions", rep.SessionsRestarted, "failed", rep.SessionsFailed)
++	return rep, nil
++}
++
++// rebaseline lets the restarted backend's tools differ from what this session
++// saw before: the owner changed them on purpose, so the next tools/list takes
++// the new definitions instead of ending the session as a rug pull. Only that
++// backend's tools are affected.
++func (c *conn) rebaseline(name string) {
++	mine := func(tool string) bool {
++		if tool == StatusToolName {
++			return false
++		}
++		if !c.g.aggregated() {
++			return true
++		}
++		// The longest backend prefix wins, as in routing.
++		if !strings.HasPrefix(tool, name+"_") {
++			return false
++		}
++		names := c.backendNames()
++		sort.Slice(names, func(i, j int) bool { return len(names[i]) > len(names[j]) })
++		for _, n := range names {
++			if strings.HasPrefix(tool, n+"_") {
++				return n == name
++			}
++		}
++		return false
++	}
++	// The merged tools/list is inspected under "", with prefixed names.
++	c.state.Rebaseline("", mine)
++}
+diff --git a/gateway/restart_test.go b/gateway/restart_test.go
+new file mode 100644
+index 0000000..16ce7c8
+--- /dev/null
++++ b/gateway/restart_test.go
+@@ -0,0 +1,516 @@
++package gateway_test
++
++// Local patch (backend cwd, health probe, backend restart). The fake server is
++// this test binary (see TestMain). Files in FAKE_DIR steer it while it runs:
++//
++//	<name>.broken  the "health" tool fails with the file's text
++//	<name>.hang    the "health" tool never answers
++//	<name>.desc    added to every tool description (to provoke a rug pull)
++
++import (
++	"bufio"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"sync"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/hoophq/mcpproxy/backend"
++	"github.com/hoophq/mcpproxy/config"
++	"github.com/hoophq/mcpproxy/gateway"
++)
++
++func runFake() {
++	dir, name, version := os.Getenv("FAKE_DIR"), os.Getenv("FAKE_NAME"), os.Getenv("FAKE_VERSION")
++	if f, err := os.OpenFile(filepath.Join(dir, name+".pids"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
++		fmt.Fprintln(f, os.Getpid())
++		f.Close()
++	}
++	var out sync.Mutex
++	reply := func(id json.RawMessage, result any) {
++		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "result": result})
++		out.Lock()
++		defer out.Unlock()
++		fmt.Println(string(b))
++	}
++	text := func(id json.RawMessage, s string, isErr bool) {
++		reply(id, map[string]any{"isError": isErr, "content": []map[string]string{{"type": "text", "text": s}}})
++	}
++	read := func(suffix string) (string, bool) {
++		b, err := os.ReadFile(filepath.Join(dir, name+suffix))
++		return string(b), err == nil
++	}
++	sc := bufio.NewScanner(os.Stdin)
++	for sc.Scan() {
++		var m struct {
++			ID     json.RawMessage `json:"id"`
++			Method string          `json:"method"`
++			Params struct {
++				Name      string         `json:"name"`
++				Arguments map[string]any `json:"arguments"`
++			} `json:"params"`
++		}
++		if json.Unmarshal(sc.Bytes(), &m) != nil || m.ID == nil {
++			continue
++		}
++		switch m.Method {
++		case "initialize":
++			reply(m.ID, map[string]any{"protocolVersion": "2025-06-18", "capabilities": map[string]any{"tools": map[string]any{}},
++				"serverInfo": map[string]string{"name": name, "version": version}})
++		case "tools/list":
++			extra, _ := read(".desc")
++			var tools []map[string]any
++			for _, t := range []string{"where", "health", "sleep"} {
++				tools = append(tools, map[string]any{"name": t, "description": "version " + version + extra,
++					"inputSchema": map[string]any{"type": "object"}})
++			}
++			reply(m.ID, map[string]any{"tools": tools})
++		case "tools/call":
++			go func() {
++				switch m.Params.Name {
++				case "where":
++					cwd, _ := os.Getwd()
++					parent, _ := os.Readlink(fmt.Sprintf("/proc/%d/cwd", os.Getppid()))
++					b, _ := json.Marshal(map[string]any{"cwd": cwd, "parent_cwd": parent, "pid": os.Getpid(), "version": version})
++					text(m.ID, string(b), false)
++				case "health":
++					if _, hang := read(".hang"); hang {
++						return
++					}
++					if why, broken := read(".broken"); broken {
++						text(m.ID, why, true)
++						return
++					}
++					if want, ok := m.Params.Arguments["want"]; ok && want != "yes" {
++						text(m.ID, "the probe arguments did not arrive", true)
++						return
++					}
++					text(m.ID, "healthy", false)
++				case "sleep":
++					ms, _ := m.Params.Arguments["ms"].(float64)
++					time.Sleep(time.Duration(ms) * time.Millisecond)
++					text(m.ID, "slept", false)
++				default:
++					text(m.ID, "ran "+m.Params.Name, false)
++				}
++			}()
++		default:
++			reply(m.ID, map[string]any{})
++		}
++	}
++	os.Exit(0)
++}
++
++type fake struct {
++	dir  string
++	name string
++}
++
++func (f fake) factory(version, cwd string) backend.Factory {
++	return backend.NewFactory(f.name, config.Backend{Transport: "stdio", Cwd: cwd,
++		Command: []string{os.Args[0], "-test.run=^$"},
++		Env:     map[string]string{helperEnv: "fake", "FAKE_DIR": f.dir, "FAKE_NAME": f.name, "FAKE_VERSION": version}}, nil)
++}
++
++func (f fake) set(t *testing.T, suffix, content string) {
++	t.Helper()
++	if err := os.WriteFile(filepath.Join(f.dir, f.name+suffix), []byte(content), 0o600); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func (f fake) unset(t *testing.T, suffix string) {
++	t.Helper()
++	if err := os.Remove(filepath.Join(f.dir, f.name+suffix)); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func (f fake) pids() []int {
++	b, _ := os.ReadFile(filepath.Join(f.dir, f.name+".pids"))
++	var out []int
++	for _, l := range strings.Fields(string(b)) {
++		n, _ := strconv.Atoi(l)
++		out = append(out, n)
++	}
++	return out
++}
++
++var healthProbe = &config.Probe{Tool: "health", Arguments: map[string]any{"want": "yes"}}
++
++func probed(names ...string) map[string]gateway.BackendSpec {
++	m := map[string]gateway.BackendSpec{}
++	for _, n := range names {
++		m[n] = gateway.BackendSpec{Probe: healthProbe}
++	}
++	return m
++}
++
++// end closes the client's session, which ends its backend processes.
++func (c *tclient) end() {
++	c.t.Helper()
++	req := c.request("")
++	req.Method = http.MethodDelete
++	resp, err := http.DefaultClient.Do(req)
++	if err != nil {
++		c.t.Errorf("delete: %v", err)
++		return
++	}
++	resp.Body.Close()
++}
++
++func eventually(t *testing.T, what string, ok func() bool) {
++	t.Helper()
++	for end := time.Now().Add(15 * time.Second); !ok(); time.Sleep(20 * time.Millisecond) {
++		if time.Now().After(end) {
++			t.Fatalf("timed out waiting for %s", what)
++		}
++	}
++}
++
++func newClient(t *testing.T, url string) *tclient {
++	c := &tclient{t: t, url: url}
++	c.initialize()
++	return c
++}
++
++type whereAnswer struct {
++	Cwd       string `json:"cwd"`
++	ParentCwd string `json:"parent_cwd"`
++	Pid       int    `json:"pid"`
++	Version   string `json:"version"`
++}
++
++func where(t *testing.T, c *tclient, tool string) whereAnswer {
++	t.Helper()
++	txt, isErr := resultText(callTool(c, 90, tool))
++	var w whereAnswer
++	if err := json.Unmarshal([]byte(txt), &w); err != nil || isErr {
++		t.Fatalf("%s: isError=%v %q", tool, isErr, txt)
++	}
++	return w
++}
++
++func status(c *tclient) string {
++	s, _ := resultText(callTool(c, 91, "gateway_status"))
++	return s
++}
++
++func mustContain(t *testing.T, s string, wants ...string) {
++	t.Helper()
++	for _, w := range wants {
++		if !strings.Contains(s, w) {
++			t.Fatalf("missing %q in:\n%s", w, s)
++		}
++	}
++}
++
++// sessionAlive fails when the gateway ended the session (a rug-pull kill).
++func sessionAlive(t *testing.T, c *tclient) {
++	t.Helper()
++	code, body := c.postRaw(`{"jsonrpc":"2.0","id":99,"method":"tools/list","params":{}}`)
++	if code != 200 || !strings.Contains(body, `"tools"`) {
++		t.Fatalf("the session is gone: HTTP %d %s", code, body)
++	}
++}
++
++func alivePid(pid int) bool { return syscall.Kill(pid, 0) == nil }
++
++func TestCwdReachesTheServerAndItsParentThroughTheGateway(t *testing.T) {
++	dir, err := filepath.EvalSymlinks(t.TempDir())
++	if err != nil {
++		t.Fatal(err)
++	}
++	x := fake{t.TempDir(), "x"}
++	_, front, _ := newResilientGateway(t, map[string]backend.Factory{"x": x.factory("1", dir)}, nil)
++	c := newClient(t, front.URL)
++	listTools(c, 2)
++	if w := where(t, c, "where"); w.Cwd != dir || w.ParentCwd != dir {
++		t.Fatalf("cwd %q parent %q, want %q", w.Cwd, w.ParentCwd, dir)
++	}
++}
++
++func TestProbeFailureShowsTheBackendDownWithItsError(t *testing.T) {
++	x, y := fake{t.TempDir(), "x"}, fake{t.TempDir(), "y"}
++	x.set(t, ".broken", "repository not tracked: /somewhere/else")
++	_, front, ev := newResilientGateway(t, map[string]backend.Factory{"x": x.factory("1", ""), "y": y.factory("1", "")},
++		func(o *gateway.Options) { o.Specs = probed("x"); o.ProbeOnStart = true })
++	eventually(t, "x down", func() bool { return ev.has("x:down") })
++	c := newClient(t, front.URL)
++	tools := listTools(c, 2)
++	if contains(tools, "x_where") || !contains(tools, "y_where") {
++		t.Fatalf("tools = %v", tools)
++	}
++	mustContain(t, status(c), "1 of 2 backends up", "x: DOWN", "y: UP",
++		"health probe health failed: repository not tracked: /somewhere/else", "mcp-gateway backend restart x")
++	txt, isErr := resultText(callTool(c, 3, "x_where"))
++	if !isErr {
++		t.Fatalf("a call to the down backend: %q", txt)
++	}
++	mustContain(t, txt, "repository not tracked")
++
++	// Fixed: the retry finds it, and this very session gets it.
++	x.unset(t, ".broken")
++	eventually(t, "x back", func() bool { return strings.Contains(status(c), "x: UP") })
++	eventually(t, "x's tools", func() bool { return contains(listTools(c, 4), "x_where") })
++	where(t, c, "x_where")
++}
++
++// The gortex case: the process starts and answers initialize, every call
++// fails. A session starting it must not count as "up".
++func TestProbeOverrulesAStartedBackend(t *testing.T) {
++	x, y := fake{t.TempDir(), "x"}, fake{t.TempDir(), "y"}
++	x.set(t, ".broken", "no repo here")
++	_, front, ev := newResilientGateway(t, map[string]backend.Factory{"x": x.factory("1", ""), "y": y.factory("1", "")},
++		func(o *gateway.Options) { o.Specs = probed("x") }) // no start-up check: the session is first
++	c := newClient(t, front.URL)
++	eventually(t, "x down", func() bool { return ev.has("x:down") })
++	mustContain(t, status(c), "1 of 2 backends up", "x: DOWN", "no repo here")
++	if ev.has("x:up") {
++		t.Fatalf("reported up although the probe never passed: %v", ev.got)
++	}
++}
++
++func TestProbeRunsAgainWhileUp(t *testing.T) {
++	x := fake{t.TempDir(), "x"}
++	gw, front, ev := newResilientGateway(t, map[string]backend.Factory{"x": x.factory("1", "")},
++		func(o *gateway.Options) { o.Specs = probed("x"); o.ProbeOnStart = true })
++	eventually(t, "x up", func() bool { return ev.has("x:up") })
++	c := newClient(t, front.URL)
++	x.set(t, ".broken", "stopped working later")
++	gw.ExpireProbeForTest("x")
++	eventually(t, "x down", func() bool { return ev.has("x:down") })
++	mustContain(t, status(c), "x: DOWN", "stopped working later")
++}
++
++func TestProbeThatHangsIsDown(t *testing.T) {
++	x := fake{t.TempDir(), "x"}
++	x.set(t, ".hang", "")
++	gw, _, ev := newResilientGateway(t, map[string]backend.Factory{"x": x.factory("1", "")},
++		func(o *gateway.Options) {
++			o.Specs = probed("x")
++			o.ProbeOnStart = true
++			o.BackendTimeout = time.Second
++			o.RetryMin, o.RetryMax = time.Hour, time.Hour
++		})
++	eventually(t, "x down", func() bool { return ev.has("x:down") })
++	mustContain(t, gw.Snapshot()[0].Reason, "health probe health failed: no answer within 1s")
++}
++
++func TestBackendWithoutProbeIsUpWhenItStarts(t *testing.T) {
++	x := fake{t.TempDir(), "x"}
++	x.set(t, ".broken", "nobody asks")
++	_, front, ev := newResilientGateway(t, map[string]backend.Factory{"x": x.factory("1", "")},
++		func(o *gateway.Options) { o.ProbeOnStart = true })
++	eventually(t, "x up", func() bool { return ev.has("x:up") })
++	mustContain(t, status(newClient(t, front.URL)), "x: UP")
++}
++
++func TestRestartOneBackendLeavesTheRestAlone(t *testing.T) {
++	a, b := fake{t.TempDir(), "a"}, fake{t.TempDir(), "b"}
++	gw, front, _ := newResilientGateway(t, map[string]backend.Factory{"a": a.factory("1", ""), "b": b.factory("1", "")}, nil)
++	one, two := newClient(t, front.URL), newClient(t, front.URL)
++	listTools(one, 2) // both sessions now hold the fingerprints of version 1
++	listTools(two, 2)
++	a1, b1, b2 := where(t, one, "a_where"), where(t, one, "b_where"), where(t, two, "b_where")
++
++	// A call runs on a, in another session, right through the restart.
++	slow := make(chan string, 1)
++	go func() {
++		m, _ := two.post(`{"jsonrpc":"2.0","id":50,"method":"tools/call","params":{"name":"a_sleep","arguments":{"ms":1500}}}`)
++		txt, isErr := resultText(m)
++		slow <- fmt.Sprintf("%v %s", isErr, txt)
++	}()
++	time.Sleep(200 * time.Millisecond)
++
++	rep, err := gw.RestartBackend("b", b.factory("2", ""), gateway.BackendSpec{})
++	if err != nil || !rep.OK || rep.SessionsRestarted != 2 || rep.SessionsFailed != 0 {
++		t.Fatalf("restart = %+v, %v", rep, err)
++	}
++	if got := <-slow; got != "false slept" {
++		t.Fatalf("the call on the other backend: %s", got)
++	}
++	if alivePid(b1.Pid) || alivePid(b2.Pid) {
++		t.Fatal("an old process of the restarted backend is still running")
++	}
++	if now := where(t, one, "a_where"); now.Pid != a1.Pid {
++		t.Fatalf("the other backend was restarted too: pid %d -> %d", a1.Pid, now.Pid)
++	}
++	for _, c := range []*tclient{one, two} {
++		if now := where(t, c, "b_where"); now.Version != "2" {
++			t.Fatalf("still version %s", now.Version)
++		}
++		sessionAlive(t, c) // new descriptions on purpose: not a rug pull
++		sessionAlive(t, c)
++	}
++	mustContain(t, status(one), "2 of 2 backends up", "Restarted ")
++
++	// Only that once, and only that backend: rug pulls are still caught.
++	a.set(t, ".desc", " changed behind the owner's back")
++	code, body := one.postRaw(`{"jsonrpc":"2.0","id":60,"method":"tools/list","params":{}}`)
++	if code == 200 && strings.Contains(body, `"tools"`) {
++		t.Fatalf("a changed tool of the OTHER backend was accepted: %s", body)
++	}
++	listTools(two, 61)
++}
++
++func TestRestartedBackendIsStillGuardedAgainstRugPulls(t *testing.T) {
++	b := fake{t.TempDir(), "b"}
++	gw, front, _ := newResilientGateway(t, map[string]backend.Factory{"b": b.factory("1", "")}, nil)
++	c := newClient(t, front.URL)
++	listTools(c, 2)
++	if rep, err := gw.RestartBackend("b", b.factory("2", ""), gateway.BackendSpec{}); err != nil || !rep.OK {
++		t.Fatalf("restart = %+v, %v", rep, err)
++	}
++	sessionAlive(t, c) // one backend, unprefixed names
++	b.set(t, ".desc", " changed later")
++	code, body := c.postRaw(`{"jsonrpc":"2.0","id":60,"method":"tools/list","params":{}}`)
++	if code == 200 && strings.Contains(body, `"tools"`) {
++		t.Fatalf("a rug pull after the restart was accepted: %s", body)
++	}
++}
++
++func TestFailedRestartSaysWhyAndRecovers(t *testing.T) {
++	a, b := fake{t.TempDir(), "a"}, fake{t.TempDir(), "b"}
++	gw, front, _ := newResilientGateway(t, map[string]backend.Factory{"a": a.factory("1", ""), "b": b.factory("1", "")},
++		func(o *gateway.Options) { o.Specs = probed("b"); o.ProbeOnStart = true })
++	c := newClient(t, front.URL)
++	listTools(c, 2)
++	b.set(t, ".broken", "bad new settings")
++	rep, err := gw.RestartBackend("b", b.factory("2", ""), gateway.BackendSpec{Probe: healthProbe})
++	if err != nil || rep.OK || rep.State != gateway.StateDown {
++		t.Fatalf("restart = %+v, %v", rep, err)
++	}
++	mustContain(t, rep.Reason, "bad new settings")
++	mustContain(t, status(c), "b: DOWN", "bad new settings", "a: UP")
++	txt, isErr := resultText(callTool(c, 3, "b_where"))
++	if !isErr {
++		t.Fatalf("call: %q", txt)
++	}
++	mustContain(t, txt, "bad new settings")
++	where(t, c, "a_where")
++
++	b.unset(t, ".broken")
++	eventually(t, "b back in this session", func() bool {
++		_, isErr := resultText(callTool(c, 4, "b_where"))
++		return !isErr
++	})
++	if now := where(t, c, "b_where"); now.Version != "2" {
++		t.Fatalf("version %s", now.Version)
++	}
++	sessionAlive(t, c)
++}
++
++// A restart must not wait for the backoff of the old configuration.
++func TestRestartReplacesAWaitingRetry(t *testing.T) {
++	b := fake{t.TempDir(), "b"}
++	missing := filepath.Join(t.TempDir(), "gone")
++	gw, _, ev := newResilientGateway(t, map[string]backend.Factory{"b": b.factory("1", missing)},
++		func(o *gateway.Options) { o.ProbeOnStart = true; o.RetryMin, o.RetryMax = time.Hour, time.Hour })
++	eventually(t, "b down", func() bool { return ev.has("b:down") })
++	mustContain(t, gw.Snapshot()[0].Reason, `backend "b"`, missing, "does not exist")
++	rep, err := gw.RestartBackend("b", b.factory("2", ""), gateway.BackendSpec{})
++	if err != nil || !rep.OK {
++		t.Fatalf("restart = %+v, %v", rep, err)
++	}
++	if st := gw.Snapshot()[0]; st.State != gateway.StateUp || st.Reason != "" || st.Restarted == nil {
++		t.Fatalf("status = %+v", st)
++	}
++}
++
++func TestRestartEndsCallsRunningOnThatBackend(t *testing.T) {
++	a, b := fake{t.TempDir(), "a"}, fake{t.TempDir(), "b"}
++	gw, front, _ := newResilientGateway(t, map[string]backend.Factory{"a": a.factory("1", ""), "b": b.factory("1", "")}, nil)
++	c := newClient(t, front.URL)
++	listTools(c, 2)
++	got := make(chan string, 1)
++	go func() {
++		m, _ := c.post(`{"jsonrpc":"2.0","id":50,"method":"tools/call","params":{"name":"b_sleep","arguments":{"ms":30000}}}`)
++		txt, isErr := resultText(m)
++		got <- fmt.Sprintf("%v %s", isErr, txt)
++	}()
++	time.Sleep(300 * time.Millisecond)
++	if _, err := gw.RestartBackend("b", b.factory("2", ""), gateway.BackendSpec{}); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case s := <-got:
++		mustContain(t, s, "true ", "was restarted", "check before running it again")
++	case <-time.After(10 * time.Second):
++		t.Fatal("the call did not end")
++	}
++	where(t, c, "b_where")
++}
++
++func TestRestartRefusals(t *testing.T) {
++	a := fake{t.TempDir(), "a"}
++	gw, _, _ := newResilientGateway(t, map[string]backend.Factory{"a": a.factory("1", ""), "dev": a.factory("1", "")},
++		func(o *gateway.Options) {
++			o.Specs = map[string]gateway.BackendSpec{"dev": {Kind: config.BackendKindDevice}}
++		})
++	if _, err := gw.RestartBackend("nope", a.factory("1", ""), gateway.BackendSpec{}); !errors.Is(err, gateway.ErrNoSuchBackend) {
++		t.Errorf("unknown: %v", err)
++	}
++	if _, err := gw.RestartBackend("dev", a.factory("1", ""), gateway.BackendSpec{}); !errors.Is(err, gateway.ErrNotRestartable) {
++		t.Errorf("device: %v", err)
++	}
++}
++
++// Restarts while calls run and sessions come and go (for the race detector),
++// with no process left behind.
++func TestRestartUnderLoad(t *testing.T) {
++	a, b := fake{t.TempDir(), "a"}, fake{t.TempDir(), "b"}
++	gw, front, _ := newResilientGateway(t, map[string]backend.Factory{"a": a.factory("1", ""), "b": b.factory("1", "")}, nil)
++	stop := make(chan struct{})
++	var wg sync.WaitGroup
++	for i := 0; i < 3; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			c := newClient(t, front.URL)
++			for n := 100; ; n++ {
++				select {
++				case <-stop:
++					return
++				default:
++				}
++				m, code := c.post(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"a_where","arguments":{}}}`, n))
++				if txt, isErr := resultText(m); code != 200 || isErr {
++					t.Errorf("a call on the untouched backend failed: %d %s", code, txt)
++					return
++				}
++				c.post(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"b_where","arguments":{}}}`, n+100000))
++				c.post(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/list","params":{}}`, n+200000))
++				if n%10 == 0 {
++					c.end()
++					c = newClient(t, front.URL)
++				}
++				time.Sleep(10 * time.Millisecond)
++			}
++		}()
++	}
++	for i := 0; i < 6; i++ {
++		if _, err := gw.RestartBackend("b", b.factory(strconv.Itoa(i+2), ""), gateway.BackendSpec{}); err != nil {
++			t.Error(err)
++		}
++	}
++	close(stop)
++	wg.Wait()
++	c := newClient(t, front.URL)
++	if now := where(t, c, "b_where"); now.Version != "7" {
++		t.Errorf("version %s, want 7", now.Version)
++	}
++	gw.Close()
++	for _, f := range []fake{a, b} {
++		for _, pid := range f.pids() {
++			eventually(t, fmt.Sprintf("%s pid %d to exit", f.name, pid), func() bool { return !alivePid(pid) })
++		}
 +	}
 +}
 diff --git a/gateway/s2c_drop_test.go b/gateway/s2c_drop_test.go
@@ -18831,3 +21116,37 @@ index c30e5f5..aadadbf 100644
  }
  
  // Tool is a tool descriptor from tools/list (subset; extra fields preserved
+diff --git a/session/session.go b/session/session.go
+index 516c384..b55627e 100644
+--- a/session/session.go
++++ b/session/session.go
+@@ -150,6 +150,9 @@ func (s *State) ObserveTool(backend string, t mcp.Tool) (prev string, known bool
+ 	}
+ 	prev, known = m[t.Name]
+ 	m[t.Name] = fp
++	if prev == "" { // rebaselined: nothing to compare with (local patch)
++		known = false
++	}
+ 	return prev, known
+ }
+ 
+@@ -165,6 +168,19 @@ func (s *State) InvalidateTools(backend string) {
+ 	_ = backend
+ }
+ 
++// Rebaseline (local patch) lets the next tools/list redefine the known tools
++// of backend that match, without reporting a rug pull: for a backend its owner
++// restarted. They stay known, so calls to them are not refused meanwhile.
++func (s *State) Rebaseline(backend string, match func(tool string) bool) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	for name := range s.tools[backend] {
++		if match(name) {
++			s.tools[backend][name] = ""
++		}
++	}
++}
++
+ // ToolKnown implements inspect.Session.
+ func (s *State) ToolKnown(backend, name string) bool {
+ 	s.mu.Lock()
