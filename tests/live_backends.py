@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.join(REPO, "tests"))
 from mcpclient import Client  # noqa: E402
 
 BIN = sys.argv[1] if len(sys.argv) > 1 else os.path.join(REPO, ".work", "mcpproxyd")
-PORT = 18799
+PORT = 18811
 URL = f"http://127.0.0.1:{PORT}"
 
 # The fake MCP server (stdio). argv: NAME STATE_DIR. `check` fails while STATE_DIR/NAME.broken exists.
