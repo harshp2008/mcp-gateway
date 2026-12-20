@@ -7,6 +7,7 @@
 #   ./install.sh --role node --hub URL --code CODE a computer controlled through a hub (URL + code: `mcp-gateway pair`)
 #   ./install.sh --yes                             no questions (closes and reopens Claude Desktop without asking!)
 #   ./install.sh --uninstall [--dry-run] [--yes] [--keep-data]
+# If gortex is installed it is offered as a backend (question, default no; never with --yes).
 # More: --url URL  --no-desktop  --no-funnel  --no-open-terminal  --no-backends
 # Running it again upgrades in place and keeps trust, OAuth clients and the signing key (backed up first,
 # restored automatically if the upgrade fails). Full log: ~/.mcp-gateway/logs/install-<time>.log
@@ -38,7 +39,7 @@ while [ $# -gt 0 ]; do
     --no-desktop) DESKTOP=0; shift;;
     --no-funnel) FUNNEL=0; shift;;
     --no-open-terminal) OPENTERM=0; shift;;
-    -h|--help) sed -n 2,13p "$0"; exit 0;;
+    -h|--help) sed -n 2,14p "$0"; exit 0;;
     *) echo "unknown option: $1   (see: ./install.sh --help)"; exit 1;;
   esac
 done
@@ -103,6 +104,28 @@ run_step() {
   if [ "${MCPGW_TEST_FAIL_STEP:-}" = "$N" ]; then log "forced failure (MCPGW_TEST_FAIL_STEP)"; fail "$what (forced by MCPGW_TEST_FAIL_STEP for testing)"; fi
   if "$@" >> "$LOG" 2>&1; then echo ok; else fail "$what" "${FIX:-see the log}"; fi
   FIX=""
+}
+
+# gortex (code search) is an optional backend: offered when it is on PATH, added only on a typed "y".
+# Never with --yes, never with --no-backends, never without a terminal to ask on.
+offer_gortex() {
+  [ "$BACKENDS" = 1 ] && [ "$YES" = 0 ] || return 0
+  command -v gortex >/dev/null 2>&1 || return 0
+  { : < /dev/tty; } 2>/dev/null || return 0
+  python3 -I -c 'import json,sys; sys.exit(0 if "gortex" in json.load(open(sys.argv[1])).get("backends",{}) else 1)' \
+    "$HOME_DIR/settings.json" 2>/dev/null && return 0
+  say ""
+  say "gortex (code search over your tracked repositories) is installed here. It is not used unless you say yes."
+  say "What it can do through the gateway, and its one-folder limit: docs/GORTEX.md"
+  if ! ask "Add gortex as a backend?"; then
+    say "Not added. Later: mcp-gateway backend add gortex --cwd FOLDER"; return 0
+  fi
+  local dir
+  printf 'Folder it should work in, holding your tracked repositories (empty = do not add): ' > /dev/tty
+  read -r dir < /dev/tty
+  case "$dir" in "~") dir="$HOME";; "~/"*) dir="$HOME/${dir#??}";; esac
+  if [ -z "$dir" ]; then say "Not added."; return 0; fi
+  "$CLI" backend add gortex --cwd "$dir" || say "Not added. Later: mcp-gateway backend add gortex --cwd FOLDER"
 }
 
 # ------------------------------------------------------------------ role (first install only)
@@ -338,6 +361,7 @@ FIX="re-run ./install.sh"; run_step "Installing the CLI, approval popup and serv
 FIX="mcp-gateway render   (shows the error)"; run_step "Configuring (name, backends, config)" configure
 FIX="mcp-gateway logs   (then: systemctl --user restart mcp-gateway)"; run_step "Starting the gateway and checking it answers" start_services
 BACKUP_KEPT="$BACKUP"; BACKUP=""   # past this point nothing is rolled back
+offer_gortex
 
 # ------------------------------------------------------------------ optional, interactive parts
 PUBLIC=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("public_url",""))' "$HOME_DIR/settings.json")

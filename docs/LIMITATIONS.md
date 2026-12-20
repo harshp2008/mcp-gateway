@@ -25,6 +25,24 @@ Workaround: `"update": {"auto": false}` in settings.json, then `mcp-gateway upda
 **L28. Not verified yet with a real GitHub Release and the real computers.**
 Why: no tag or release exists yet (on purpose); everything ran against a local fake release server, in sandboxes. The first real rollout is by hand (docs/UPDATES.md, "First rollout").
 
+## Backend settings (2026-12-20)
+
+**L29. `backend restart` applies one backend's own entry, and fails the calls running on it.**
+Why: adding or removing a backend, and every other setting (policy, approvals, clients, devices), is read once at start.
+Workaround: `mcp-gateway restart` for those; the restart command lists other backends whose changes are waiting.
+
+**L30. A probe call skips the approval checks and the command guard.**
+Why: it is the gateway's own health call, named by the owner in `settings.json`.
+Workaround: probe only tools that read.
+
+**L31. `cwd`: a `precheck` does not run in it, and `$` in the path is read as a variable.**
+Why: the precheck runs as before; `config.yaml` expands `${VAR}` and `$VAR` everywhere.
+Workaround: none needed for ordinary folder names.
+
+**L32. Not tried with the real gortex.**
+Why: the tests use fake backends and never touch the running gateway.
+Workaround: after installing the release, `mcp-gateway backend add gortex --cwd FOLDER`, then ask for `gateway_status`.
+
 ## Multi-device (several computers behind one hub)
 
 **L1. Device scoping is a seatbelt, not a security boundary.**
