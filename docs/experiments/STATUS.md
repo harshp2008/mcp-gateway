@@ -1,4 +1,4 @@
-# Status (newest record: 2026-12-05-release-0.1.1.md)
+# Status (newest record: 2026-12-20-backend-cwd-reload.md)
 
 ## Done
 - [x] Website on the hub, default computer, relaxed mode, devices_probe, approvals from the website.
@@ -13,14 +13,27 @@
 - [x] Fixed there: an offline computer keeps its last known version across hub restarts.
 - [x] Fixed there: one slow or failed call no longer marks a computer offline; heartbeats decide (hub resilience).
 - [x] Fixed there: the hub does not use a computer before it has heard its wire protocol.
-- [x] PR 3 merged (`34bfd0e`); **release `v0.1.1` published** and its files verified (2026-12-05).
+- [x] PR 3 merged (`34bfd0e`); **release `v0.1.1` published** and its files verified (2026-12-05). PR 4 (its record and
+      live checklist) merged; the laptops ran the released 0.1.1.
+- [x] Session codes survive hub restarts; an old or unknown code is no longer an error (PR 5, 2026-12-07).
+- [x] A partial tool list from a laptop still starting is no longer taken as the whole (PR 6, 2026-12-07).
+- [x] **Release `v0.1.2` published** (2026-12-07, PR 8). Main laptop runs it (seen 2026-12-16 and 2026-12-20).
+- [x] 2026-12-16, Main laptop only, by hand in the live settings: the gortex backend's `exec` removed so it sees its
+      repositories.
+- [x] On branch `feat/backend-cwd-reload` (not merged, not released): backend `cwd`, `backend restart NAME`, gortex
+      template offered by the installer, backend `probe` (2026-12-20).
 
 ## To do
-- [ ] Merge the docs PR with the 0.1.1 live checklist.
-- [ ] Watch all three computers update themselves to 0.1.1 (RELEASING.md, live checklist), with chat Claude.
-- [ ] During that rollout, check what could not be checked in a sandbox: the extra approver unit restarts on Main
-      laptop; a call longer than 60 s from a real chat app; the armv7 binary on the box.
-- [ ] Delete the merged branches when wanted (`feat/versioning`, `docs/release-0.1.0`, `hub-on-headless-arm-box`).
+- [ ] Review and merge the `feat/backend-cwd-reload` PR; release it when wanted (RELEASING.md).
+- [ ] After that release, on Main laptop: replace the hand-written gortex command with `cwd` and the probe
+      (`mcp-gateway backend add gortex --cwd FOLDER`), then check `gateway_status`. Not tried with the real gortex.
+- [ ] Decide whether `~/mcp-gateway-repo`, outside the projects folder, should be searchable by gortex (second backend,
+      or move it).
+- [ ] Confirm the box and the old laptop updated to 0.1.2 (no record of it).
+- [ ] Still unrecorded from the 0.1.1 rollout: the extra approver unit restarting on Main laptop; a call longer than
+      60 s from a real chat app; the armv7 binary on the box.
+- [ ] Delete the merged branches when wanted (`feat/versioning`, `docs/release-0.1.0`, `docs/release-0.1.1`,
+      `docs/merge-prs-5-6`, `fix/*`, `release/0.1.2`, `hub-on-headless-arm-box`).
 - [ ] Later: signature/attestation check on devices (L24); Windows/macOS/Android adapters and builds (experimental,
       not run yet); arm64 file; Go tests in the release workflow; newer action versions (Node 20 warning).
 - [ ] Still open from before: the phone checklist; time a new Claude Desktop chat on the old laptop; delete
@@ -29,7 +42,10 @@
 ## Bugs
 - A computer never reached since pairing has no tool list: a call to it is refused at once with the "offline" sentence,
   without the retry (noticed 2026-12-05, harmless).
-- L24-L28.
+- `tests/unit_multidevice.py` fails one test when the shell has `MCP_LABEL` set (2026-12-20, test only).
+- `tests/live_pairing.py` 25/27: two "node off" checks still expect the pre-0.1.1 immediate offline (2026-12-20,
+  test only; same on unmodified v0.1.2).
+- L24-L32.
 - From before: merged `terminal_*` descriptions carry the main laptop's text; L20; `live_resilience.py` "call to dead
   backend" flake (did not happen in the 2026-12-05 run); plain `mcp-gateway desktop` still imports other local servers;
   the Funnel check of `/hub` was made from inside the tailnet only.
