@@ -237,6 +237,24 @@ meta = json.loads(body) if code == 200 else {}
 check("metadata advertises client_id_metadata_document_supported", meta.get("client_id_metadata_document_supported") is True, meta)
 check("metadata still advertises the DCR registration_endpoint", meta.get("registration_endpoint") == ISSUER + "/register", meta)
 
+# ------------------------------------------------------------------ 1b: the connect window (0.1.5, audit D5)
+# Closed (the default after start): /authorize answers the closed page, no popup is held, no document fetched.
+n_fetch, n_seen = len(fetches), len(seen)
+a = authorize(CIMD_ID)
+time.sleep(1)      # the fake owner polls every 0.3 s: give a stray popup time to show up
+check("closed connect window: /authorize -> 403 page, no redirect",
+      a["status"] == 403 and "Connecting a new app is closed" in a["body"] and not (a["loc"] and a["loc"].netloc),
+      (a["status"], a["body"][:200]))
+check("closed connect window: no popup, no identity document fetched",
+      len(seen) == n_seen and len(fetches) == n_fetch, (seen[n_seen:], fetches[n_fetch:]))
+r = subprocess.run(CLI + ["connect", "status", "--local", "--json"], env=ENV, capture_output=True, text=True)
+st = json.loads(r.stdout or "{}")
+check("connect status: enabled, closed, 1 refused",
+      st.get("enabled") is True and st.get("open") is False and st.get("refused_while_closed") == 1, (r.stdout, r.stderr))
+r = subprocess.run(CLI + ["connect", "open", "--local", "--minutes", "30"], env=ENV, capture_output=True, text=True)
+check("connect open --minutes 30 (the CLI, through the approvals API)", r.returncode == 0 and "OPEN" in r.stdout,
+      (r.stdout, r.stderr))
+
 # ------------------------------------------------------------------ 2: CIMD happy path
 n_seen = len(seen)
 a = authorize(CIMD_ID)

@@ -23,12 +23,22 @@ index a309753..8f3d31f 100644
  		Age:        age,
  		AgeSeconds: age.Seconds(),
 diff --git a/auth/authserver/authorize.go b/auth/authserver/authorize.go
-index 4af08a9..bc94e54 100644
+index 4af08a9..c261398 100644
 --- a/auth/authserver/authorize.go
 +++ b/auth/authserver/authorize.go
-@@ -22,6 +22,22 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
+@@ -21,7 +21,32 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
+ 	clientID := q.Get("client_id")
  	redirectURI := q.Get("redirect_uri")
  
++	// Local patch (audit D5): with no IdP every /authorize ends in an owner
++	// popup, so a closed connect window refuses here, first: no popup, no
++	// consent slot taken, no client metadata fetched. Nothing is redirected
++	// (the client and redirect URI are not checked yet). See connectwindow.go.
++	if s.connect != nil && s.upstream == nil && !s.connect.IsOpen() {
++		s.refuseClosed(w, clientID)
++		return
++	}
++
  	c, ok := s.store.getClient(clientID)
 +	cimdHost := ""
 +	if !ok && s.cimd != nil && isURLClientID(clientID) {
@@ -49,7 +59,7 @@ index 4af08a9..bc94e54 100644
  	if !ok {
  		writeOAuthError(w, http.StatusBadRequest, "invalid_client", "unknown client_id")
  		return
-@@ -79,13 +95,35 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
+@@ -79,13 +104,35 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
  	}
  
  	if s.upstream == nil {
@@ -92,7 +102,7 @@ index 4af08a9..bc94e54 100644
  		s.issueCode(w, r, g)
  		return
  	}
-@@ -178,7 +216,9 @@ func (s *Server) issueCode(w http.ResponseWriter, r *http.Request, g *grant) {
+@@ -178,7 +225,9 @@ func (s *Server) issueCode(w http.ResponseWriter, r *http.Request, g *grant) {
  	g.CodeIssued = s.now()
  	s.store.putCode(g)
  
@@ -103,7 +113,7 @@ index 4af08a9..bc94e54 100644
  	if err != nil {
  		// Registration validated the URI, so client input cannot reach this
  		// branch; fail closed rather than redirect somewhere odd.
-@@ -264,3 +304,25 @@ func verifyPKCE(verifier, challenge string) bool {
+@@ -264,3 +313,25 @@ func verifyPKCE(verifier, challenge string) bool {
  	sum := sha256.Sum256([]byte(verifier))
  	return base64.RawURLEncoding.EncodeToString(sum[:]) == challenge
  }
@@ -934,6 +944,595 @@ index 0000000..9b2e02d
 +		t.Fatalf("DCR subject changed: %q", got)
 +	}
 +}
+diff --git a/auth/authserver/connectwindow.go b/auth/authserver/connectwindow.go
+new file mode 100644
+index 0000000..7b22eaa
+--- /dev/null
++++ b/auth/authserver/connectwindow.go
+@@ -0,0 +1,250 @@
++package authserver
++
++// Local patch (2026-12-23, security audit D5): the "connect window".
++//
++// The problem. A hub's /authorize is on the public internet (Tailscale
++// Funnel), and with no upstream IdP every /authorize asks the owner in a popup
++// (see the consent hook, consent.go). So anyone who adds the hub's public URL
++// as a connector in THEIR OWN Claude account makes a popup appear on the
++// owner's laptops that looks exactly like the owner's own sign-in (same app
++// name, same hosts). One wrong "Approve" hands that stranger the hub and every
++// computer behind it. A stranger can also keep the one consent slot (and the
++// hourly cap) busy, so the owner cannot connect.
++//
++// The fix. With a ConnectWindow installed (SetConnectWindow), /authorize only
++// goes on to the popup while the owner has opened a window, 10 minutes by
++// default (`mcp-gateway connect open`, or the Connect page of the hub
++// website). Outside it /authorize answers a plain page that says how to open
++// one, and raises no popup, so strangers can neither prompt the owner nor
++// occupy the slot.
++//
++// Not gated, on purpose (none of them raises a popup):
++//   - /token: the code exchange that follows an approved popup, and refresh
++//     tokens, so chats that are already connected keep working;
++//   - /register (DCR): a registered client still needs /authorize;
++//   - /.well-known metadata, and every authenticated MCP request.
++//
++// Closed-window attempts are cheap to answer and cheap to log: at most one
++// log line per client id per hour, at most closedLogCap lines per hour in all
++// (client ids are attacker-chosen), and more than closedPerMinute refusals in
++// a minute get a bare 429.
++//
++// The window lives in memory only: a gateway restart closes it (fail closed).
++
++import (
++	"fmt"
++	"log/slog"
++	"net/http"
++	"strings"
++	"sync"
++	"time"
++	"unicode"
++)
++
++const (
++	// DefaultConnectWindow is how long `connect open` opens the window.
++	DefaultConnectWindow = 10 * time.Minute
++	// MaxConnectWindow is the longest window anyone may open.
++	MaxConnectWindow = 60 * time.Minute
++
++	closedLogEvery   = time.Hour // one log line per client id per this
++	closedLogCap     = 20        // log lines per hour for all clients together
++	closedLogClients = 256       // client ids remembered for the per-client rule
++	closedPerMinute  = 30        // refusals answered with the page per minute; more get 429
++)
++
++// ConnectWindowStatus is what `mcp-gateway connect status` shows.
++type ConnectWindowStatus struct {
++	Open             bool   `json:"open"`
++	Until            string `json:"until,omitempty"` // RFC 3339 UTC, while open
++	RemainingSeconds int    `json:"remaining_seconds"`
++	OpenedBy         string `json:"opened_by,omitempty"`
++	// Refused counts /authorize requests refused because the window was
++	// closed, since the gateway started; LastRefused is the latest one.
++	Refused     int    `json:"refused_while_closed"`
++	LastRefused string `json:"last_refused,omitempty"`
++}
++
++// ConnectWindow decides whether /authorize may raise the owner's popup.
++// Safe for concurrent use.
++type ConnectWindow struct {
++	mu  sync.Mutex
++	now func() time.Time
++	log *slog.Logger
++
++	until    time.Time // the window is open while now < until
++	openedBy string
++
++	refused     int
++	lastRefused time.Time
++
++	logged    map[string]time.Time // client id -> last closed-window log line
++	logHour   time.Time            // start of the current hourly log budget
++	logLines  int                  // lines used from that budget
++	logMuted  bool                 // the "further attempts not logged" line was written
++	rateStart time.Time            // start of the current one-minute refusal budget
++	rateCount int
++}
++
++// NewConnectWindow returns a closed window. log may be nil.
++func NewConnectWindow(log *slog.Logger) *ConnectWindow {
++	if log == nil {
++		log = slog.Default()
++	}
++	return &ConnectWindow{now: time.Now, log: log.With("component", "connect-window"), logged: map[string]time.Time{}}
++}
++
++// SetConnectWindow installs the gate on /authorize (local patch). nil, the
++// default, means no gate: every /authorize goes on to the consent hook. It
++// has no effect with an upstream IdP (no popup there).
++func (s *Server) SetConnectWindow(c *ConnectWindow) { s.connect = c }
++
++// Open opens (or re-opens, replacing the end time) the window for d, which
++// must be between one minute and MaxConnectWindow. by says who opened it, for
++// the log and the status ("local", "tailnet:<login>", "hub website: <login>").
++func (c *ConnectWindow) Open(d time.Duration, by string) (ConnectWindowStatus, error) {
++	if d < time.Minute || d > MaxConnectWindow {
++		return c.Status(), fmt.Errorf("a connect window is 1 to %d minutes long", int(MaxConnectWindow.Minutes()))
++	}
++	c.mu.Lock()
++	c.until = c.now().Add(d)
++	c.openedBy = clean(by, 120)
++	c.mu.Unlock()
++	c.log.Info("connect window opened: new apps may sign in (each one still needs your approval)",
++		"minutes", int(d.Minutes()), "by", clean(by, 120))
++	return c.Status(), nil
++}
++
++// Close closes the window at once. Popups already showing stay until answered.
++func (c *ConnectWindow) Close(by string) ConnectWindowStatus {
++	c.mu.Lock()
++	was := c.now().Before(c.until)
++	c.until = time.Time{}
++	c.openedBy = ""
++	c.mu.Unlock()
++	if was {
++		c.log.Info("connect window closed", "by", clean(by, 120))
++	}
++	return c.Status()
++}
++
++// Status reports the window as it is now.
++func (c *ConnectWindow) Status() ConnectWindowStatus {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	now := c.now()
++	st := ConnectWindowStatus{Refused: c.refused}
++	if !c.lastRefused.IsZero() {
++		st.LastRefused = c.lastRefused.UTC().Format(time.RFC3339)
++	}
++	if now.Before(c.until) {
++		st.Open = true
++		st.Until = c.until.UTC().Format(time.RFC3339)
++		st.RemainingSeconds = int((c.until.Sub(now) + time.Second - 1) / time.Second)
++		st.OpenedBy = c.openedBy
++	}
++	return st
++}
++
++// IsOpen reports whether /authorize may go on to the popup now.
++func (c *ConnectWindow) IsOpen() bool {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	return c.now().Before(c.until)
++}
++
++// noteRefused records one closed-window /authorize and writes at most the
++// log lines the limits allow. It reports whether the caller is over the
++// per-minute limit (answer 429 instead of the page).
++func (c *ConnectWindow) noteRefused(clientID string) (tooMany bool) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	now := c.now()
++	c.refused++
++	c.lastRefused = now
++
++	if now.Sub(c.rateStart) >= time.Minute {
++		c.rateStart, c.rateCount = now, 0
++	}
++	c.rateCount++
++	tooMany = c.rateCount > closedPerMinute
++
++	if now.Sub(c.logHour) >= time.Hour {
++		c.logHour, c.logLines, c.logMuted = now, 0, false
++	}
++	key := clean(clientID, 200)
++	if t, ok := c.logged[key]; ok && now.Sub(t) < closedLogEvery {
++		return tooMany
++	}
++	if c.logLines >= closedLogCap {
++		if !c.logMuted {
++			c.logMuted = true
++			c.log.Warn("connect window closed: more sign-in attempts this hour are refused without a log line",
++				"limit_per_hour", closedLogCap)
++		}
++		return tooMany
++	}
++	if len(c.logged) >= closedLogClients {
++		for k, t := range c.logged {
++			if now.Sub(t) >= closedLogEvery {
++				delete(c.logged, k)
++			}
++		}
++	}
++	if len(c.logged) < closedLogClients {
++		c.logged[key] = now
++	}
++	c.logLines++
++	c.log.Warn("connect window closed: refused a new sign-in without a popup "+
++		"(if this was you: mcp-gateway connect open, then try again)", "client_id", key)
++	return tooMany
++}
++
++// clean makes caller-supplied text safe and short for a log line or status.
++func clean(s string, max int) string {
++	s = strings.Map(func(r rune) rune {
++		if unicode.IsControl(r) {
++			return -1
++		}
++		return r
++	}, s)
++	if len(s) > max {
++		s = s[:max]
++	}
++	return s
++}
++
++// closedPage is the whole answer to a closed-window /authorize. It is a
++// constant: nothing from the request is echoed back.
++const closedPage = `<!doctype html>
++<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
++<title>Connecting a new app is closed</title></head>
++<body style="font-family: system-ui, sans-serif; max-width: 36rem; margin: 3rem auto; padding: 0 1rem; line-height: 1.5">
++<h1>Connecting a new app is closed</h1>
++<p>Open a connect window on your computer:</p>
++<pre style="background:#eee; padding: .6rem">mcp-gateway connect open</pre>
++<p>(or press <b>Open a connect window</b> on the Connect page of your hub's website), then connect the app again
++while the window is open (10 minutes unless you chose another length). Apps that are already connected keep working.</p>
++<p>If you did not try to connect an app, you can close this page. Nothing was asked on your computers.</p>
++</body></html>
++`
++
++// refuseClosed answers a closed-window /authorize: the page, or a bare 429.
++func (s *Server) refuseClosed(w http.ResponseWriter, clientID string) {
++	h := w.Header()
++	h.Set("Cache-Control", "no-store")
++	h.Set("X-Content-Type-Options", "nosniff")
++	if s.connect.noteRefused(clientID) {
++		h.Set("Retry-After", "60")
++		h.Set("Content-Type", "text/plain; charset=utf-8")
++		w.WriteHeader(http.StatusTooManyRequests)
++		_, _ = w.Write([]byte("Too many requests.\n"))
++		return
++	}
++	h.Set("Content-Type", "text/html; charset=utf-8")
++	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
++	h.Set("X-Frame-Options", "DENY")
++	h.Set("Referrer-Policy", "no-referrer")
++	w.WriteHeader(http.StatusForbidden)
++	_, _ = w.Write([]byte(closedPage))
++}
+diff --git a/auth/authserver/connectwindow_test.go b/auth/authserver/connectwindow_test.go
+new file mode 100644
+index 0000000..360530e
+--- /dev/null
++++ b/auth/authserver/connectwindow_test.go
+@@ -0,0 +1,327 @@
++package authserver
++
++// Local patch tests (2026-12-23, audit D5): the connect window in front of
++// /authorize. See connectwindow.go.
++
++import (
++	"bytes"
++	"context"
++	"io"
++	"log/slog"
++	"net/http"
++	"net/url"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++// fakeClock is a settable clock for the window.
++type fakeClock struct {
++	mu sync.Mutex
++	t  time.Time
++}
++
++func (c *fakeClock) now() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.t }
++func (c *fakeClock) add(d time.Duration) {
++	c.mu.Lock()
++	c.t = c.t.Add(d)
++	c.mu.Unlock()
++}
++
++type syncBuf struct {
++	mu sync.Mutex
++	b  bytes.Buffer
++}
++
++func (s *syncBuf) Write(p []byte) (int, error) { s.mu.Lock(); defer s.mu.Unlock(); return s.b.Write(p) }
++func (s *syncBuf) String() string              { s.mu.Lock(); defer s.mu.Unlock(); return s.b.String() }
++
++// gatedHarness is the usual harness with a counting consent hook (the popup)
++// and a closed connect window on a fake clock.
++type gatedHarness struct {
++	*testHarness
++	popups *atomic.Int32
++	cw     *ConnectWindow
++	clock  *fakeClock
++	logs   *syncBuf
++}
++
++func newGatedHarness(t *testing.T) *gatedHarness {
++	t.Helper()
++	h := newHarness(t, nil)
++	popups := &atomic.Int32{}
++	h.srv.SetConsent(func(context.Context, ConsentRequest) (bool, error) {
++		popups.Add(1)
++		return true, nil
++	})
++	logs := &syncBuf{}
++	cw := NewConnectWindow(slog.New(slog.NewTextHandler(logs, nil)))
++	clock := &fakeClock{t: time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)}
++	cw.now = clock.now
++	h.srv.SetConnectWindow(cw)
++	return &gatedHarness{testHarness: h, popups: popups, cw: cw, clock: clock, logs: logs}
++}
++
++const gatedRedirect = "http://127.0.0.1:7777/callback"
++
++func (g *gatedHarness) authorizeParams(clientID string) url.Values {
++	_, challenge := pkce(testVerifier)
++	return url.Values{"response_type": {"code"}, "client_id": {clientID}, "redirect_uri": {gatedRedirect},
++		"state": {"st"}, "code_challenge": {challenge}, "code_challenge_method": {"S256"}, "scope": {"mcp"}}
++}
++
++// mustRefuse asserts the closed-window answer: 403, the page, no redirect,
++// and no popup.
++func (g *gatedHarness) mustRefuse(t *testing.T, clientID string) {
++	t.Helper()
++	before := g.popups.Load()
++	resp := g.get("/authorize?" + g.authorizeParams(clientID).Encode())
++	body, _ := io.ReadAll(resp.Body)
++	if resp.StatusCode != http.StatusForbidden {
++		t.Fatalf("closed window: status %d, want 403; body %s", resp.StatusCode, body)
++	}
++	if loc := resp.Header.Get("Location"); loc != "" {
++		t.Fatalf("closed window redirected to %q; it must answer the page itself", loc)
++	}
++	if !strings.Contains(string(body), "Connecting a new app is closed") || !strings.Contains(string(body), "mcp-gateway connect open") {
++		t.Fatalf("closed window page does not say how to open one: %s", body)
++	}
++	if strings.Contains(string(body), clientID) && clientID != "" {
++		t.Fatalf("closed window page echoes the client id back")
++	}
++	if g.popups.Load() != before {
++		t.Fatal("a closed connect window raised the popup")
++	}
++}
++
++func (g *gatedHarness) mustCode(t *testing.T, clientID string) string {
++	t.Helper()
++	loc := g.authorize(g.authorizeParams(clientID))
++	code := loc.Query().Get("code")
++	if code == "" {
++		t.Fatalf("no code in %s", loc)
++	}
++	return code
++}
++
++func (g *gatedHarness) exchange(t *testing.T, clientID, code string) tokenResponse {
++	t.Helper()
++	resp := g.postForm("/token", url.Values{"grant_type": {"authorization_code"}, "code": {code},
++		"client_id": {clientID}, "redirect_uri": {gatedRedirect}, "code_verifier": {testVerifier}})
++	if resp.StatusCode != http.StatusOK {
++		body, _ := io.ReadAll(resp.Body)
++		t.Fatalf("token: %d %s", resp.StatusCode, body)
++	}
++	return decode[tokenResponse](t, resp)
++}
++
++func TestConnectWindowClosedRefusesWithoutPopup(t *testing.T) {
++	g := newGatedHarness(t)
++	cid := g.register(gatedRedirect)
++	g.mustRefuse(t, cid)
++	// An unknown client and a CIMD-style URL id get the same page: the gate
++	// comes before any client lookup or metadata fetch.
++	g.mustRefuse(t, "no-such-client")
++	g.mustRefuse(t, "https://claude.ai/oauth/mcp-oauth-client-metadata")
++	if st := g.cw.Status(); st.Open || st.Refused != 3 || st.LastRefused == "" {
++		t.Fatalf("status after 3 refusals = %+v", st)
++	}
++	// The closed page asks browsers not to cache, frame or sniff it.
++	resp := g.get("/authorize?" + g.authorizeParams(cid).Encode())
++	for k, want := range map[string]string{"Cache-Control": "no-store", "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff"} {
++		if got := resp.Header.Get(k); got != want {
++			t.Errorf("%s = %q, want %q", k, got, want)
++		}
++	}
++	if !strings.Contains(resp.Header.Get("Content-Security-Policy"), "default-src 'none'") {
++		t.Errorf("CSP = %q", resp.Header.Get("Content-Security-Policy"))
++	}
++}
++
++func TestConnectWindowOpenAllowsThenExpires(t *testing.T) {
++	g := newGatedHarness(t)
++	cid := g.register(gatedRedirect)
++	if _, err := g.cw.Open(DefaultConnectWindow, "test"); err != nil {
++		t.Fatal(err)
++	}
++	st := g.cw.Status()
++	if !st.Open || st.RemainingSeconds != 600 || st.OpenedBy != "test" {
++		t.Fatalf("status after open = %+v", st)
++	}
++	g.exchange(t, cid, g.mustCode(t, cid))
++	if g.popups.Load() != 1 {
++		t.Fatalf("popups = %d, want 1 (the window lets /authorize reach the popup)", g.popups.Load())
++	}
++	g.clock.add(DefaultConnectWindow - time.Second)
++	if !g.cw.IsOpen() {
++		t.Fatal("window closed a second early")
++	}
++	g.clock.add(time.Second)
++	if g.cw.IsOpen() {
++		t.Fatal("window still open at its end time")
++	}
++	g.mustRefuse(t, cid)
++}
++
++func TestConnectWindowClose(t *testing.T) {
++	g := newGatedHarness(t)
++	cid := g.register(gatedRedirect)
++	g.cw.Open(5*time.Minute, "test")
++	if st := g.cw.Close("test"); st.Open || st.Until != "" || st.RemainingSeconds != 0 {
++		t.Fatalf("status after close = %+v", st)
++	}
++	g.mustRefuse(t, cid)
++	// Re-opening replaces the end time.
++	g.cw.Open(time.Minute, "a")
++	g.cw.Open(30*time.Minute, "b")
++	if st := g.cw.Status(); st.RemainingSeconds != 1800 || st.OpenedBy != "b" {
++		t.Fatalf("re-open = %+v", st)
++	}
++}
++
++func TestConnectWindowLength(t *testing.T) {
++	cw := NewConnectWindow(nil)
++	for _, d := range []time.Duration{0, 59 * time.Second, 61 * time.Minute, -time.Minute} {
++		if _, err := cw.Open(d, "x"); err == nil {
++			t.Errorf("Open(%s) accepted", d)
++		}
++		if cw.IsOpen() {
++			t.Fatalf("Open(%s) opened the window", d)
++		}
++	}
++	for _, d := range []time.Duration{time.Minute, MaxConnectWindow} {
++		if _, err := cw.Open(d, "x"); err != nil || !cw.IsOpen() {
++			t.Errorf("Open(%s): %v", d, err)
++		}
++	}
++}
++
++// Existing sign-ins need no window: refresh tokens work while closed, and a
++// code approved while the window was open can still be exchanged after it.
++func TestConnectWindowRefreshAndCodeExchangeWorkWhileClosed(t *testing.T) {
++	g := newGatedHarness(t)
++	cid := g.register(gatedRedirect)
++	g.cw.Open(DefaultConnectWindow, "test")
++	tok := g.exchange(t, cid, g.mustCode(t, cid))
++	code2 := g.mustCode(t, cid)
++	g.cw.Close("test")
++
++	// The code from the open window is exchanged after it closed.
++	g.exchange(t, cid, code2)
++
++	popups := g.popups.Load()
++	rt := tok.RefreshToken
++	for i := 0; i < 3; i++ {
++		resp := g.postForm("/token", url.Values{"grant_type": {"refresh_token"}, "refresh_token": {rt}, "client_id": {cid}})
++		if resp.StatusCode != http.StatusOK {
++			body, _ := io.ReadAll(resp.Body)
++			t.Fatalf("refresh %d with the window closed: %d %s", i, resp.StatusCode, body)
++		}
++		rt = decode[tokenResponse](t, resp).RefreshToken
++	}
++	if g.popups.Load() != popups {
++		t.Fatal("a refresh raised a popup")
++	}
++	// The access token still validates (an existing chat keeps working).
++	if _, err := g.srv.ValidateToken(context.Background(), tok.AccessToken); err != nil {
++		t.Fatalf("existing access token: %v", err)
++	}
++}
++
++// A client that was approved before is not special: when it has to sign in
++// again (/authorize), that raises the popup, so it needs a window like a new
++// app. (Its refresh token needs none, above.)
++func TestConnectWindowReconsentOfApprovedClient(t *testing.T) {
++	g := newGatedHarness(t)
++	cid := g.register(gatedRedirect)
++	g.cw.Open(DefaultConnectWindow, "test")
++	g.exchange(t, cid, g.mustCode(t, cid))
++	g.cw.Close("test")
++	g.mustRefuse(t, cid)
++	g.cw.Open(DefaultConnectWindow, "test")
++	g.exchange(t, cid, g.mustCode(t, cid))
++	if g.popups.Load() != 2 {
++		t.Fatalf("popups = %d, want 2 (one per sign-in, each inside a window)", g.popups.Load())
++	}
++}
++
++// No window installed (the off switch, or a gateway that never set one):
++// every /authorize goes to the popup, as before.
++func TestConnectWindowOffMeansPopupAsBefore(t *testing.T) {
++	g := newGatedHarness(t)
++	g.srv.SetConnectWindow(nil)
++	cid := g.register(gatedRedirect)
++	g.exchange(t, cid, g.mustCode(t, cid))
++	if g.popups.Load() != 1 {
++		t.Fatalf("popups = %d, want 1", g.popups.Load())
++	}
++}
++
++// Closed-window attempts: one log line per client per hour, a cap on lines
++// per hour for all clients, a bare 429 past the per-minute limit.
++func TestConnectWindowClosedLogAndRateLimits(t *testing.T) {
++	g := newGatedHarness(t)
++	count := func() int { return strings.Count(g.logs.String(), "refused a new sign-in without a popup") }
++
++	for i := 0; i < 5; i++ {
++		g.mustRefuse(t, "same-client")
++	}
++	if n := count(); n != 1 {
++		t.Fatalf("5 attempts by one client logged %d lines, want 1", n)
++	}
++	g.clock.add(time.Hour)
++	g.mustRefuse(t, "same-client")
++	if n := count(); n != 2 {
++		t.Fatalf("after an hour: %d lines, want 2", n)
++	}
++
++	// Many different (attacker-chosen) client ids: capped per hour.
++	g.clock.add(time.Hour)
++	for i := 0; i < closedLogCap+10; i++ {
++		g.clock.add(3 * time.Second) // stay under the per-minute limit
++		g.mustRefuse(t, "client-"+string(rune('a'+i%26))+strings.Repeat("x", i))
++	}
++	if n := count(); n != 2+closedLogCap {
++		t.Fatalf("lines = %d, want %d (cap %d per hour)", n, 2+closedLogCap, closedLogCap)
++	}
++	if strings.Count(g.logs.String(), "without a log line") != 1 {
++		t.Fatalf("want exactly one 'not logged' notice:\n%s", g.logs.String())
++	}
++
++	// Per-minute limit: past closedPerMinute, 429 with no page.
++	g.clock.add(2 * time.Minute)
++	got429 := false
++	for i := 0; i < closedPerMinute+1; i++ {
++		resp := g.get("/authorize?" + g.authorizeParams("flood").Encode())
++		if resp.StatusCode == http.StatusTooManyRequests {
++			got429 = true
++			if i != closedPerMinute {
++				t.Fatalf("429 after %d requests, want after %d", i, closedPerMinute)
++			}
++			if resp.Header.Get("Retry-After") == "" {
++				t.Error("429 without Retry-After")
++			}
++		}
++	}
++	if !got429 {
++		t.Fatal("no 429 past the per-minute limit")
++	}
++	if g.popups.Load() != 0 {
++		t.Fatal("a refused attempt raised a popup")
++	}
++	// The window itself is not affected by the flood.
++	g.cw.Open(DefaultConnectWindow, "owner")
++	g.mustCode(t, g.register(gatedRedirect))
++}
++
++// Log values are cleaned: no control characters, bounded length.
++func TestConnectWindowCleansLoggedClientID(t *testing.T) {
++	g := newGatedHarness(t)
++	g.mustRefuse(t, "evil\nline\x1b[31m"+strings.Repeat("y", 500))
++	out := g.logs.String()
++	if strings.Contains(out, "\x1b") || strings.Contains(out, strings.Repeat("y", 201)) {
++		t.Fatalf("log line not cleaned: %q", out)
++	}
++}
 diff --git a/auth/authserver/consent.go b/auth/authserver/consent.go
 new file mode 100644
 index 0000000..1823dfd
@@ -1109,16 +1708,20 @@ index df6a43a..9f3e5b3 100644
  	}
  	return key, nil
 diff --git a/auth/authserver/server.go b/auth/authserver/server.go
-index 4d868cc..9291b71 100644
+index 4d868cc..b8854e6 100644
 --- a/auth/authserver/server.go
 +++ b/auth/authserver/server.go
-@@ -64,6 +64,15 @@ type Server struct {
+@@ -64,6 +64,19 @@ type Server struct {
  	store    *store
  	log      *slog.Logger
  
 +	// consent (local patch) decides /authorize when no upstream IdP exists.
 +	// nil means refuse: the server never auto-approves.
 +	consent ConsentFunc
++	// connect (local patch, audit D5) gates /authorize before the consent
++	// hook: closed = a plain page and no popup. nil = no gate. See
++	// connectwindow.go.
++	connect *ConnectWindow
 +
 +	// cimd (local patch) resolves https client_ids; nil = CIMD off.
 +	cimd *cimdFetcher
@@ -1128,7 +1731,7 @@ index 4d868cc..9291b71 100644
  	// now is the clock, swappable in tests.
  	now func() time.Time
  }
-@@ -109,6 +118,26 @@ func New(cfg config.AuthServer, upstream UpstreamFederator) (*Server, error) {
+@@ -109,6 +122,26 @@ func New(cfg config.AuthServer, upstream UpstreamFederator) (*Server, error) {
  		log:      slog.Default().With("component", "authserver"),
  		now:      time.Now,
  	}
@@ -1155,7 +1758,7 @@ index 4d868cc..9291b71 100644
  	if cfg.SigningKeyFile == "" {
  		s.log.Warn("auth server signing key is ephemeral; set signing_key_file to survive restarts")
  	}
-@@ -144,6 +173,9 @@ type metadata struct {
+@@ -144,6 +177,9 @@ type metadata struct {
  	CodeChallengeMethodsSupported     []string `json:"code_challenge_methods_supported"`
  	TokenEndpointAuthMethodsSupported []string `json:"token_endpoint_auth_methods_supported"`
  	IDTokenSigningAlgValuesSupported  []string `json:"id_token_signing_alg_values_supported,omitempty"`
@@ -1165,7 +1768,7 @@ index 4d868cc..9291b71 100644
  }
  
  func (s *Server) handleMetadata(w http.ResponseWriter, _ *http.Request) {
-@@ -162,6 +194,8 @@ func (s *Server) handleMetadata(w http.ResponseWriter, _ *http.Request) {
+@@ -162,6 +198,8 @@ func (s *Server) handleMetadata(w http.ResponseWriter, _ *http.Request) {
  		// "none": these clients are public and authenticate with PKCE.
  		TokenEndpointAuthMethodsSupported: []string{"none"},
  		IDTokenSigningAlgValuesSupported:  []string{"ES256"},
@@ -1174,7 +1777,7 @@ index 4d868cc..9291b71 100644
  	})
  }
  
-@@ -210,6 +244,9 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
+@@ -210,6 +248,9 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
  		}
  	}
  
@@ -1184,7 +1787,7 @@ index 4d868cc..9291b71 100644
  	id, err := randomToken(24)
  	if err != nil {
  		s.log.Error("generate client id", "error", err)
-@@ -224,7 +261,10 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
+@@ -224,7 +265,10 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
  		Name:         req.ClientName,
  		IssuedAt:     now,
  	}
@@ -3813,6 +4416,415 @@ index 0000000..634a4c4
 +	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 +	return out, nil
 +}
+diff --git a/cmd/mcpproxyd/connectwindow.go b/cmd/mcpproxyd/connectwindow.go
+new file mode 100644
+index 0000000..57401fe
+--- /dev/null
++++ b/cmd/mcpproxyd/connectwindow.go
+@@ -0,0 +1,137 @@
++package main
++
++// Local patch (2026-12-23, security audit D5): how the owner opens and closes
++// the connect window (auth/authserver/connectwindow.go explains the window).
++//
++//	GET  /approvals/connect-window                         status
++//	POST /approvals/connect-window {"action":"open","minutes":10}
++//	POST /approvals/connect-window {"action":"close"}
++//
++// It is the same authenticated path the approver already uses, nothing new:
++//   - the bearer must be the approvals API token (gateway.env, mode 600; a
++//     laptop that answers a headless hub's popups holds a copy from
++//     `mcp-gateway approver export`). Whoever holds it can already approve
++//     sign-ins, so opening a window gives nobody anything new;
++//   - on the hub itself the CLI calls 127.0.0.1 (over SSH: `mcp-gateway
++//     connect open`); a paired laptop calls the hub's tailnet URL, which
++//     `tailscale serve` routes under /approvals (tailnet only);
++//   - Funnel never serves /approvals; a request that still carries Tailscale's
++//     Funnel marker is refused anyway.
++//
++// The hub website's Connect page has the same buttons, behind the website's
++// own checks (tailnet login, same origin, form token): see hubweb.go.
++
++import (
++	"crypto/subtle"
++	"encoding/json"
++	"io"
++	"log/slog"
++	"net/http"
++	"strings"
++	"time"
++
++	"github.com/hoophq/mcpproxy/auth/authserver"
++)
++
++// connectWindowAPI serves /approvals/connect-window. cw nil: the window is
++// off (settings "oauth": {"connect_window": false}, an upstream IdP, or no
++// public sign-in at all); why says which.
++type connectWindowAPI struct {
++	cw    *authserver.ConnectWindow
++	why   string
++	token string
++}
++
++type connectWindowAnswer struct {
++	Enabled bool   `json:"enabled"`
++	Reason  string `json:"reason,omitempty"`
++	authserver.ConnectWindowStatus
++}
++
++func (a *connectWindowAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
++	w.Header().Set("Cache-Control", "no-store")
++	if r.Header.Get("Tailscale-Funnel-Request") != "" {
++		http.Error(w, "not available from the public internet", http.StatusForbidden)
++		return
++	}
++	want := []byte("Bearer " + a.token)
++	if a.token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), want) != 1 {
++		http.Error(w, "unauthorized", http.StatusUnauthorized)
++		return
++	}
++	reply := func(status int, ans connectWindowAnswer) {
++		w.Header().Set("Content-Type", "application/json")
++		w.WriteHeader(status)
++		_ = json.NewEncoder(w).Encode(ans)
++	}
++	if a.cw == nil {
++		if r.Method == http.MethodPost {
++			reply(http.StatusConflict, connectWindowAnswer{Reason: a.why})
++			return
++		}
++		reply(http.StatusOK, connectWindowAnswer{Reason: a.why})
++		return
++	}
++	switch r.Method {
++	case http.MethodGet, http.MethodHead:
++		reply(http.StatusOK, connectWindowAnswer{Enabled: true, ConnectWindowStatus: a.cw.Status()})
++	case http.MethodPost:
++		var req struct {
++			Action  string `json:"action"`
++			Minutes int    `json:"minutes"`
++		}
++		if err := json.NewDecoder(io.LimitReader(r.Body, 1024)).Decode(&req); err != nil {
++			http.Error(w, "bad request: want JSON {\"action\": \"open\"|\"close\", \"minutes\": N}", http.StatusBadRequest)
++			return
++		}
++		by := callerOf(r)
++		switch req.Action {
++		case "open":
++			m := req.Minutes
++			if m == 0 {
++				m = int(authserver.DefaultConnectWindow / time.Minute)
++			}
++			st, err := a.cw.Open(time.Duration(m)*time.Minute, by)
++			if err != nil {
++				reply(http.StatusBadRequest, connectWindowAnswer{Enabled: true, Reason: err.Error(), ConnectWindowStatus: st})
++				return
++			}
++			reply(http.StatusOK, connectWindowAnswer{Enabled: true, ConnectWindowStatus: st})
++		case "close":
++			reply(http.StatusOK, connectWindowAnswer{Enabled: true, ConnectWindowStatus: a.cw.Close(by)})
++		default:
++			http.Error(w, "bad request: action must be open or close", http.StatusBadRequest)
++		}
++	default:
++		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
++	}
++}
++
++// callerOf names who called, for the log: this computer, or a tailnet login
++// (tailscale serve adds Tailscale-User-Login for tailnet users).
++func callerOf(r *http.Request) string {
++	if l := strings.TrimSpace(r.Header.Get("Tailscale-User-Login")); l != "" {
++		return "tailnet: " + l
++	}
++	if fromThisComputer(r) {
++		return "this computer (CLI)"
++	}
++	return "approvals API"
++}
++
++// connectWindowFor builds the window for this config, or says why there is
++// none. The gate needs the built-in sign-in (auth_server) with no upstream
++// IdP, because only then does /authorize raise the owner's popup.
++func connectWindowFor(as *authserver.Server, hasUpstream bool, setting *bool, log *slog.Logger) (*authserver.ConnectWindow, string) {
++	switch {
++	case as == nil:
++		return nil, "this computer has no public sign-in (no auth_server: run mcp-gateway funnel on the hub)"
++	case hasUpstream:
++		return nil, "sign-ins go to an upstream identity provider; there is no owner popup to protect"
++	case setting != nil && !*setting:
++		return nil, "the connect window is off in settings (\"oauth\": {\"connect_window\": false}); every new sign-in raises the popup"
++	}
++	cw := authserver.NewConnectWindow(log)
++	as.SetConnectWindow(cw)
++	return cw, ""
++}
+diff --git a/cmd/mcpproxyd/connectwindow_test.go b/cmd/mcpproxyd/connectwindow_test.go
+new file mode 100644
+index 0000000..40afc71
+--- /dev/null
++++ b/cmd/mcpproxyd/connectwindow_test.go
+@@ -0,0 +1,260 @@
++package main
++
++// Local patch tests (2026-12-23, audit D5): the connect window as the gateway
++// wires it: the real consent hook (popup = a held approval question), the
++// owner's API under /approvals, the hub website's Connect page, the off switch.
++
++import (
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"net/url"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/hoophq/mcpproxy/approval"
++	"github.com/hoophq/mcpproxy/auth/authserver"
++	"github.com/hoophq/mcpproxy/config"
++	"gopkg.in/yaml.v3"
++)
++
++// gatedAuth is an auth server with the gateway's own consent hook and the
++// connect window as main() builds them.
++func gatedAuth(t *testing.T, setting *bool) (*authserver.Server, *approval.Store, *authserver.ConnectWindow, string) {
++	t.Helper()
++	as, err := authserver.New(config.AuthServer{Issuer: "https://hub.example", SigningKeyFile: t.TempDir() + "/k.pem", CIMD: new(bool)}, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	store := approval.New(time.Minute, nil)
++	as.SetConsent(newConsent(&approverHeartbeat{inner: store})) // window 0: no heartbeat check
++	cw, why := connectWindowFor(as, false, setting, quietLog())
++	return as, store, cw, why
++}
++
++func registerClient(t *testing.T, as *authserver.Server) string {
++	t.Helper()
++	rec := httptest.NewRecorder()
++	as.Routes().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/register",
++		strings.NewReader(`{"redirect_uris":["https://app.example/cb"],"client_name":"app"}`)))
++	var reg struct {
++		ClientID string `json:"client_id"`
++	}
++	if rec.Code != http.StatusCreated || json.Unmarshal(rec.Body.Bytes(), &reg) != nil || reg.ClientID == "" {
++		t.Fatalf("register: %d %s", rec.Code, rec.Body)
++	}
++	return reg.ClientID
++}
++
++func authorizeReq(as *authserver.Server, clientID string) *httptest.ResponseRecorder {
++	q := url.Values{"client_id": {clientID}, "redirect_uri": {"https://app.example/cb"}, "response_type": {"code"},
++		"code_challenge": {"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"}, "code_challenge_method": {"S256"}, "state": {"s"}}
++	rec := httptest.NewRecorder()
++	as.Routes().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/authorize?"+q.Encode(), nil))
++	return rec
++}
++
++// Closed: no question is held (no popup on any computer) and the consent
++// slot and hourly cap stay free; open: the popup appears and its answer counts.
++func TestConnectWindowGatesTheRealPopup(t *testing.T) {
++	as, store, cw, why := gatedAuth(t, nil)
++	if cw == nil {
++		t.Fatalf("default must be on, got off: %s", why)
++	}
++	cid := registerClient(t, as)
++	for i := 0; i < 15; i++ { // more than the consent hook's 10/hour cap
++		if rec := authorizeReq(as, cid); rec.Code != http.StatusForbidden {
++			t.Fatalf("closed: %d %s", rec.Code, rec.Body)
++		}
++	}
++	if n := len(store.List()); n != 0 {
++		t.Fatalf("closed window held %d approval questions (popups), want 0", n)
++	}
++
++	cw.Open(authserver.DefaultConnectWindow, "test")
++	done := make(chan *httptest.ResponseRecorder, 1)
++	go func() { done <- authorizeReq(as, cid) }()
++	var id string
++	for deadline := time.Now().Add(5 * time.Second); id == "" && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
++		for _, v := range store.List() {
++			if v.Tool == "oauth-consent" {
++				id = v.ID
++			}
++		}
++	}
++	if id == "" {
++		t.Fatal("open window: no popup question appeared (was the consent cap used up while closed?)")
++	}
++	if err := store.Resolve(id, true); err != nil {
++		t.Fatal(err)
++	}
++	rec := <-done
++	if rec.Code != http.StatusFound || !strings.Contains(rec.Header().Get("Location"), "code=") {
++		t.Fatalf("approved inside the window: %d %q", rec.Code, rec.Header().Get("Location"))
++	}
++}
++
++func TestConnectWindowSetting(t *testing.T) {
++	off, on := false, true
++	as, store, cw, why := gatedAuth(t, &off)
++	if cw != nil || !strings.Contains(why, "connect_window") {
++		t.Fatalf("connect_window false: window %v, why %q", cw, why)
++	}
++	// Off: /authorize raises the popup at once, as before.
++	cid := registerClient(t, as)
++	done := make(chan *httptest.ResponseRecorder, 1)
++	go func() { done <- authorizeReq(as, cid) }()
++	asked := false
++	for deadline := time.Now().Add(5 * time.Second); !asked && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
++		for _, v := range store.List() {
++			asked = true
++			_ = store.Resolve(v.ID, false)
++		}
++	}
++	if rec := <-done; !asked || rec.Code != http.StatusFound || !strings.Contains(rec.Header().Get("Location"), "access_denied") {
++		t.Fatalf("off: asked=%v, answer %d %q", asked, rec.Code, rec.Header().Get("Location"))
++	}
++	// The YAML key `mcp-gateway render` writes for "oauth": {"connect_window": false}.
++	var parsed config.AuthServer
++	if err := yaml.Unmarshal([]byte("issuer: https://h\nconnect_window: false\n"), &parsed); err != nil ||
++		parsed.ConnectWindow == nil || *parsed.ConnectWindow {
++		t.Fatalf("connect_window: false did not parse: %v %v", err, parsed.ConnectWindow)
++	}
++	if _, _, cw2, _ := gatedAuth(t, &on); cw2 == nil {
++		t.Fatal("connect_window true: no window")
++	}
++	if cw, why := connectWindowFor(nil, false, nil, quietLog()); cw != nil || why == "" {
++		t.Fatal("no auth server: want no window and a reason")
++	}
++	as2, _ := authserver.New(config.AuthServer{Issuer: "https://hub.example", SigningKeyFile: t.TempDir() + "/k.pem"}, nil)
++	if cw, why := connectWindowFor(as2, true, nil, quietLog()); cw != nil || !strings.Contains(why, "identity provider") {
++		t.Fatal("upstream IdP: want no window")
++	}
++}
++
++// The owner's API: same approvals token, never through Funnel.
++func TestConnectWindowAPI(t *testing.T) {
++	cw := authserver.NewConnectWindow(quietLog())
++	api := &connectWindowAPI{cw: cw, token: "tok"}
++	call := func(method, body string, mod func(*http.Request)) (*httptest.ResponseRecorder, connectWindowAnswer) {
++		r := httptest.NewRequest(method, "/approvals/connect-window", strings.NewReader(body))
++		r.RemoteAddr = "127.0.0.1:4000"
++		r.Header.Set("Authorization", "Bearer tok")
++		if mod != nil {
++			mod(r)
++		}
++		rec := httptest.NewRecorder()
++		api.ServeHTTP(rec, r)
++		var a connectWindowAnswer
++		_ = json.Unmarshal(rec.Body.Bytes(), &a)
++		return rec, a
++	}
++	for name, mod := range map[string]func(*http.Request){
++		"no token":    func(r *http.Request) { r.Header.Del("Authorization") },
++		"wrong token": func(r *http.Request) { r.Header.Set("Authorization", "Bearer nope") },
++		"funnel":      func(r *http.Request) { r.Header.Set("Tailscale-Funnel-Request", "?1") },
++	} {
++		if rec, _ := call("POST", `{"action":"open"}`, mod); rec.Code < 400 || cw.IsOpen() {
++			t.Fatalf("%s: %d, open=%v", name, rec.Code, cw.IsOpen())
++		}
++	}
++	if rec, a := call("GET", "", nil); rec.Code != 200 || !a.Enabled || a.Open {
++		t.Fatalf("status: %d %+v", rec.Code, a)
++	}
++	if rec, a := call("POST", `{"action":"open"}`, nil); rec.Code != 200 || !a.Open || a.RemainingSeconds != 600 || a.OpenedBy != "this computer (CLI)" {
++		t.Fatalf("open default: %d %+v", rec.Code, a)
++	}
++	if rec, a := call("POST", `{"action":"open","minutes":5}`, func(r *http.Request) { r.Header.Set("Tailscale-User-Login", "owner@example.com") }); rec.Code != 200 || a.RemainingSeconds != 300 || a.OpenedBy != "tailnet: owner@example.com" {
++		t.Fatalf("open 5 from the tailnet: %d %+v", rec.Code, a)
++	}
++	for _, m := range []string{"61", "-1"} {
++		if rec, a := call("POST", `{"action":"open","minutes":`+m+`}`, nil); rec.Code != 400 || a.Reason == "" || a.RemainingSeconds != 300 {
++			t.Fatalf("open %s: %d %+v (a bad length must change nothing)", m, rec.Code, a)
++		}
++	}
++	for _, b := range []string{`{"action":"bogus"}`, `not json`} {
++		if rec, _ := call("POST", b, nil); rec.Code != 400 {
++			t.Fatalf("%s: %d", b, rec.Code)
++		}
++	}
++	if rec, _ := call("DELETE", "", nil); rec.Code != http.StatusMethodNotAllowed {
++		t.Fatalf("DELETE: %d", rec.Code)
++	}
++	if rec, a := call("POST", `{"action":"close"}`, nil); rec.Code != 200 || a.Open {
++		t.Fatalf("close: %d %+v", rec.Code, a)
++	}
++
++	off := &connectWindowAPI{why: "off in settings", token: "tok"}
++	r := httptest.NewRequest("POST", "/approvals/connect-window", strings.NewReader(`{"action":"open"}`))
++	r.Header.Set("Authorization", "Bearer tok")
++	rec := httptest.NewRecorder()
++	off.ServeHTTP(rec, r)
++	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "off in settings") {
++		t.Fatalf("off: %d %s", rec.Code, rec.Body)
++	}
++}
++
++// The routes as main() registers them: /approvals/connect-window reaches the
++// window API, not the approval API behind /approvals/.
++func TestConnectWindowRoutes(t *testing.T) {
++	store := approval.New(time.Minute, nil)
++	hb := &approverHeartbeat{token: "tok", inner: store}
++	mux := http.NewServeMux()
++	cw := authserver.NewConnectWindow(quietLog())
++	api := &connectWindowAPI{cw: cw, token: "tok"}
++	mux.Handle("GET /approvals/connect-window", api)
++	mux.Handle("POST /approvals/connect-window", api)
++	mux.Handle("POST /approvals/{id}/trust", hb.wrap(newRemoteTrust(store, "tok", t.TempDir()+"/t.json", quietLog())))
++	mux.Handle("/approvals/", hb.wrap(http.StripPrefix("/approvals", approval.NewAPI(store, "tok"))))
++	r := httptest.NewRequest("POST", "/approvals/connect-window", strings.NewReader(`{"action":"open","minutes":2}`))
++	r.Header.Set("Authorization", "Bearer tok")
++	rec := httptest.NewRecorder()
++	mux.ServeHTTP(rec, r)
++	if rec.Code != 200 || !cw.IsOpen() {
++		t.Fatalf("POST through the mux: %d %s", rec.Code, rec.Body)
++	}
++	r = httptest.NewRequest("GET", "/approvals/", nil)
++	r.Header.Set("Authorization", "Bearer tok")
++	rec = httptest.NewRecorder()
++	mux.ServeHTTP(rec, r)
++	if rec.Code != 200 || strings.Contains(rec.Body.String(), "remaining_seconds") {
++		t.Fatalf("GET /approvals/ must still be the approval API: %d %s", rec.Code, rec.Body)
++	}
++}
++
++// The hub website's Connect page: a button behind the website's own checks.
++func TestHubWebConnectWindowButton(t *testing.T) {
++	wt := newWebT(t)
++	cw := authserver.NewConnectWindow(quietLog())
++	wt.w.connect = cw
++	if rec := wt.req("GET", "/hub/connect", nil, nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), "Open a connect window") {
++		t.Fatalf("connect page: %d", rec.Code)
++	}
++	// A forged post (no form token) changes nothing.
++	if rec := wt.req("POST", "/hub/connect", url.Values{"action": {"open"}}, nil); rec.Code != http.StatusForbidden || cw.IsOpen() {
++		t.Fatalf("post without token: %d open=%v", rec.Code, cw.IsOpen())
++	}
++	// From another site, with the token: refused too.
++	if rec := wt.req("POST", "/hub/connect", url.Values{"csrf": {wt.token()}, "action": {"open"}},
++		func(r *http.Request) { r.Header.Set("Origin", "https://evil.example") }); rec.Code != http.StatusForbidden || cw.IsOpen() {
++		t.Fatalf("cross-site post: %d open=%v", rec.Code, cw.IsOpen())
++	}
++	rec := wt.req("POST", "/hub/connect", url.Values{"csrf": {wt.token()}, "action": {"open"}}, nil)
++	if rec.Code != http.StatusSeeOther || !cw.IsOpen() || cw.Status().OpenedBy != "hub website: owner@example.com" {
++		t.Fatalf("open: %d %+v", rec.Code, cw.Status())
++	}
++	if rec := wt.req("GET", "/hub/connect", nil, nil); !strings.Contains(rec.Body.String(), "Close the connect window") {
++		t.Fatal("open window: no Close button")
++	}
++	if rec := wt.req("POST", "/hub/connect", url.Values{"csrf": {wt.token()}, "action": {"close"}}, nil); rec.Code != http.StatusSeeOther || cw.IsOpen() {
++		t.Fatalf("close: %d", rec.Code)
++	}
++	wt.w.connect, wt.w.connectWhy = nil, "off in settings"
++	if rec := wt.req("GET", "/hub/connect", nil, nil); !strings.Contains(rec.Body.String(), "Connect window: off (off in settings)") {
++		t.Fatal("off: the page does not say so")
++	}
++	if rec := wt.req("POST", "/hub/connect", url.Values{"csrf": {wt.token()}, "action": {"open"}}, nil); rec.Code != http.StatusConflict {
++		t.Fatalf("off: open answered %d", rec.Code)
++	}
++}
 diff --git a/cmd/mcpproxyd/consent.go b/cmd/mcpproxyd/consent.go
 new file mode 100644
 index 0000000..193c56c
@@ -4884,10 +5896,10 @@ index 0000000..1e0b686
 +}
 diff --git a/cmd/mcpproxyd/hubweb.go b/cmd/mcpproxyd/hubweb.go
 new file mode 100644
-index 0000000..fa3151e
+index 0000000..d1a8957
 --- /dev/null
 +++ b/cmd/mcpproxyd/hubweb.go
-@@ -0,0 +1,594 @@
+@@ -0,0 +1,631 @@
 +package main
 +
 +// Local patch (2026-12-03, CC-hub-website-and-seamless-devices): the hub's own
@@ -4939,6 +5951,7 @@ index 0000000..fa3151e
 +	"time"
 +
 +	"github.com/hoophq/mcpproxy/approval"
++	"github.com/hoophq/mcpproxy/auth/authserver"
 +	"github.com/hoophq/mcpproxy/checks"
 +	"github.com/hoophq/mcpproxy/config"
 +	"github.com/hoophq/mcpproxy/gateway"
@@ -4964,6 +5977,10 @@ index 0000000..fa3151e
 +	pages   map[string]*template.Template
 +	static  http.Handler
 +	now     func() time.Time
++	// connect (local patch, audit D5) is the connect window that the Connect
++	// page opens and closes; nil = off, connectWhy says why.
++	connect    *authserver.ConnectWindow
++	connectWhy string
 +}
 +
 +// parseOrigin checks web.origin: https://host[:port], nothing else.
@@ -5188,6 +6205,8 @@ index 0000000..fa3151e
 +	"approved": "Approved.", "denied": "Denied.", "trusted": "Approved, and this sign-in is trusted from now on.",
 +	"gone": "That question was already answered or has expired.", "saved": "Saved.",
 +	"allowed": "Computer added to the chat.", "removed": "Computer removed from the chat.",
++	"window-open":   "Connect window open for 10 minutes: connect the app now, then approve it.",
++	"window-closed": "Connect window closed. Apps that are already connected keep working.",
 +}
 +
 +func (w *hubWeb) pendingCount() int {
@@ -5225,7 +6244,13 @@ index 0000000..fa3151e
 +	case p == "/add" && !get:
 +		w.makeCode(rw, r, login)
 +	case p == "/connect" && get:
-+		w.render(rw, r, 200, "connect", login, map[string]any{"URL": w.cfg.ConnectorURL})
++		d := map[string]any{"URL": w.cfg.ConnectorURL, "WindowOff": w.connectWhy}
++		if w.connect != nil {
++			d["Window"] = w.connect.Status()
++		}
++		w.render(rw, r, 200, "connect", login, d)
++	case p == "/connect" && !get:
++		w.connectWindow(rw, r, login)
 +	case p == "/approvals" && get:
 +		w.seen.Store(time.Now().UnixNano())
 +		w.render(rw, r, 200, "approvals", login, map[string]any{"Items": w.items(), "Questions": w.gw.WebQuestions()})
@@ -5459,6 +6484,30 @@ index 0000000..fa3151e
 +	http.Redirect(rw, r, "/hub/chats?ok="+flash, http.StatusSeeOther)
 +}
 +
++// connectWindow opens or closes the connect window from the Connect page
++// (local patch, audit D5). The guard already checked the tailnet login, the
++// origin and the form token.
++func (w *hubWeb) connectWindow(rw http.ResponseWriter, r *http.Request, login string) {
++	if w.connect == nil {
++		w.fail(rw, r, http.StatusConflict, "The connect window is off: "+w.connectWhy+".")
++		return
++	}
++	by := "hub website: " + login
++	switch r.PostForm.Get("action") {
++	case "open":
++		if _, err := w.connect.Open(authserver.DefaultConnectWindow, by); err != nil {
++			w.fail(rw, r, http.StatusBadRequest, "Nothing changed: "+err.Error()+".")
++			return
++		}
++		http.Redirect(rw, r, "/hub/connect?ok=window-open", http.StatusSeeOther)
++	case "close":
++		w.connect.Close(by)
++		http.Redirect(rw, r, "/hub/connect?ok=window-closed", http.StatusSeeOther)
++	default:
++		w.fail(rw, r, http.StatusBadRequest, "Nothing changed: unknown action.")
++	}
++}
++
 +func (w *hubWeb) saveSettings(rw http.ResponseWriter, r *http.Request, login string) {
 +	if _, err := w.gw.WebSetPrefs(r.PostForm.Get("default"), r.PostForm.Get("mode"), login); err != nil {
 +		w.fail(rw, r, http.StatusBadRequest, "Nothing changed: "+err.Error()+".")
@@ -5626,26 +6675,36 @@ index 0000000..1596c9c
 +{{end}}
 diff --git a/cmd/mcpproxyd/hubweb/connect.html b/cmd/mcpproxyd/hubweb/connect.html
 new file mode 100644
-index 0000000..3ed1ec6
+index 0000000..6a6cdf7
 --- /dev/null
 +++ b/cmd/mcpproxyd/hubweb/connect.html
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,31 @@
 +{{define "title"}}Connect apps{{end}}
 +{{define "content"}}
 +<h1>Connect your apps</h1>
 +{{if .D.URL}}
++{{with .D.Window}}<form method="post" action="/hub/connect" class="card">
++<input type="hidden" name="csrf" value="{{$.CSRF}}">
++<h2>Connect window</h2>
++{{if .Open}}<p><b>Open</b> until {{.Until}} ({{.RemainingSeconds}} s left{{with .OpenedBy}}, opened by {{.}}{{end}}). Connect the app now; each new app still needs your approval.</p>
++<button class="big" name="action" value="close">Close the connect window</button>
++{{else}}<p><b>Closed.</b> A new app can connect only while the window is open (10 minutes). Apps that are already connected keep working.</p>
++<button class="big primary" name="action" value="open">Open a connect window</button>
++{{end}}{{if .Refused}}<p class="muted">Sign-in attempts refused while closed since the hub started: {{.Refused}} (last {{.LastRefused}}). If that was not you, someone else knows the URL; nothing was asked on your computers.</p>{{end}}
++<p class="muted">Same as <code>mcp-gateway connect open</code> on the hub or a paired laptop.</p>
++</form>{{else}}{{with .D.WindowOff}}<p class="card muted">Connect window: off ({{.}}).</p>{{end}}{{end}}
 +<p>Every app uses the same connector URL:</p>
 +<div class="copy"><pre id="u">{{.D.URL}}</pre><button type="button" data-copy="u">Copy</button></div>
 +<h2>Claude (claude.ai, phone app, Claude Desktop)</h2>
-+<ol><li>On claude.ai: Settings → Connectors → <b>Add custom connector</b>.</li>
++<ol>{{if .D.Window}}<li>Open the connect window above.</li>{{end}}<li>On claude.ai: Settings → Connectors → <b>Add custom connector</b>.</li>
 +<li>Name it (e.g. "{{.Hub}}"), paste the URL, <b>Add</b>, then <b>Connect</b>.</li>
 +<li>A question "NEW app wants to connect" appears on <a href="/hub/approvals">Approvals</a> (and on your PC's popup). Approve it.</li>
 +<li>The connector then works in the phone app and Claude Desktop on the same account, too.</li></ol>
 +<h2>Claude Code</h2>
 +<div class="copy"><pre id="cc">claude mcp add --transport http {{.Hub}} {{.D.URL}}</pre><button type="button" data-copy="cc">Copy</button></div>
-+<p>Then run <code>/mcp</code> in Claude Code, pick it, sign in, and approve the question here.</p>
++<p>Then open the connect window, run <code>/mcp</code> in Claude Code, pick it, sign in, and approve the question here.</p>
 +<h2>Gemini CLI</h2>
-+<p>Add to <code>~/.gemini/settings.json</code>, then start <code>gemini</code> and run <code>/mcp auth {{.Hub}}</code>; approve the question here.</p>
++<p>Add to <code>~/.gemini/settings.json</code>, then open the connect window, start <code>gemini</code> and run <code>/mcp auth {{.Hub}}</code>; approve the question here.</p>
 +<div class="copy"><pre id="gm">"mcpServers": { "{{.Hub}}": { "httpUrl": "{{.D.URL}}" } }</pre><button type="button" data-copy="gm">Copy</button></div>
 +<p class="muted">Which computer a chat uses: a chat on a computer with Claude Desktop reports it by itself (device_whoami); phone and web chats use your <a href="/hub/settings">default computer</a>. Say "use the old laptop" in a chat to switch.</p>
 +{{else}}<p class="card">This hub has no public connector URL yet. On the hub run <code>mcp-gateway funnel</code>.</p>{{end}}
@@ -6271,7 +7330,7 @@ index 0000000..5e828b8
 +	mux.HandleFunc("/favicon.ico", h)
 +}
 diff --git a/cmd/mcpproxyd/main.go b/cmd/mcpproxyd/main.go
-index 75f897e..7c86378 100644
+index 75f897e..a5ba126 100644
 --- a/cmd/mcpproxyd/main.go
 +++ b/cmd/mcpproxyd/main.go
 @@ -9,6 +9,7 @@ package main
@@ -6400,7 +7459,7 @@ index 75f897e..7c86378 100644
  		ts, err := outbound.Resolve(ctx, name, bcfg, tokenDeps)
  		if err != nil {
  			return fmt.Errorf("backend %s auth: %w", name, err)
-@@ -132,8 +177,14 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -132,8 +177,27 @@ func run(cfgPath string, log *slog.Logger) error {
  
  	// ---- approvals -------------------------------------------------------
  	heldStore := approval.New(cfg.Approvals.Timeout, sink)
@@ -6412,10 +7471,23 @@ index 75f897e..7c86378 100644
 +	if authSrv != nil {
 +		authSrv.SetConsent(newConsent(hb))
 +	}
++	// Local patch (audit D5): new sign-ins only while the owner opened a
++	// connect window (connectwindow.go). Default on.
++	var cwSetting *bool
++	hasUpstream := false
++	if cfg.AuthServer != nil {
++		cwSetting, hasUpstream = cfg.AuthServer.ConnectWindow, cfg.AuthServer.Upstream != nil
++	}
++	connectWin, connectWhy := connectWindowFor(authSrv, hasUpstream, cwSetting, log)
++	if connectWin != nil {
++		log.Info("connect window on: new apps can sign in only after `mcp-gateway connect open` (closed now)")
++	} else if authSrv != nil {
++		log.Warn("connect window off: every new sign-in raises the approval popup", "why", connectWhy)
++	}
  	hooks := inspect.Hooks{} // standalone: guardrails/redaction via future plugins
  	pipeline := checks.Assemble(cfg.Policy, hooks, sink, true)
  	if cfg.Optimizer != nil && cfg.Optimizer.TopK > 0 {
-@@ -141,26 +192,117 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -141,26 +205,123 @@ func run(cfgPath string, log *slog.Logger) error {
  	}
  
  	// ---- gateway ----------------------------------------------------------
@@ -6484,6 +7556,11 @@ index 75f897e..7c86378 100644
 +		mux.HandleFunc("POST /device/report", handleDeviceReport(cfg, gw, log))
 +	}
 +	registerIcon(mux)
++	// Local patch (audit D5): open / close / status of the connect window,
++	// same approvals token, see connectwindow.go.
++	cwAPI := &connectWindowAPI{cw: connectWin, why: connectWhy, token: cfg.Approvals.APIToken}
++	mux.Handle("GET /approvals/connect-window", cwAPI)
++	mux.Handle("POST /approvals/connect-window", cwAPI)
 +	// Local patch: "Approve & trust" from an approver on another computer
 +	// (a headless hub approved from the owner's PC), see remotetrust.go.
 +	mux.Handle("POST /approvals/{id}/trust", hb.wrap(newRemoteTrust(heldStore,
@@ -6513,6 +7590,7 @@ index 75f897e..7c86378 100644
 +			// Fail closed for the website only: the hub keeps serving.
 +			log.Error("hub website off: bad web settings", "err", err)
 +		} else {
++			hw.connect, hw.connectWhy = connectWin, connectWhy
 +			hw.routes(mux)
 +			webRef.Store(hw)
 +			if pair != nil && cfg.Web.RestartOnJoin {
@@ -6536,7 +7614,7 @@ index 75f897e..7c86378 100644
  		w.WriteHeader(http.StatusOK)
  		_, _ = w.Write([]byte("ok"))
  	})
-@@ -173,6 +315,24 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -173,6 +334,24 @@ func run(cfgPath string, log *slog.Logger) error {
  		mux.Handle("/token", authSrv.Routes())
  		mux.Handle("/register", authSrv.Routes())
  		mux.Handle("/callback", authSrv.Routes())
@@ -6561,7 +7639,7 @@ index 75f897e..7c86378 100644
  	} else if cfg.Inbound.Mode == "oidc" {
  		// Serve RFC 9728 protected-resource metadata pointing at the
  		// external issuer, so MCP clients can discover where to
-@@ -188,7 +348,7 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -188,7 +367,7 @@ func run(cfgPath string, log *slog.Logger) error {
  	}
  	errCh := make(chan error, 1)
  	go func() { errCh <- srv.ListenAndServe() }()
@@ -6570,7 +7648,7 @@ index 75f897e..7c86378 100644
  
  	select {
  	case <-ctx.Done():
-@@ -205,15 +365,42 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -205,15 +384,42 @@ func run(cfgPath string, log *slog.Logger) error {
  	}
  }
  
@@ -6613,7 +7691,7 @@ index 75f897e..7c86378 100644
  			return authSrv.ValidateToken(r.Context(), tok)
  		}, nil
  	}
-@@ -252,7 +439,22 @@ func buildOutboundDeps(cfg *config.Config, authSrv *authserver.Server, log *slog
+@@ -252,7 +458,22 @@ func buildOutboundDeps(cfg *config.Config, authSrv *authserver.Server, log *slog
  	}
  	store, err := outbound.NewFileStore(stateDir+"/tokens.enc", stateDir+"/tokens.key")
  	if err != nil {
@@ -6637,7 +7715,7 @@ index 75f897e..7c86378 100644
  	}
  	deps := outbound.Deps{
  		Store:      store,
-@@ -300,3 +502,22 @@ func (s *logSink) Emit(_ context.Context, ev audit.Event) {
+@@ -300,3 +521,22 @@ func (s *logSink) Emit(_ context.Context, ev audit.Event) {
  	}
  	s.log.Info(string(ev.Type), attrs...)
  }
@@ -8368,7 +9446,7 @@ index 0000000..de0133a
 +	}
 +}
 diff --git a/config/config.go b/config/config.go
-index 421ef69..b417a70 100644
+index 421ef69..cec2db5 100644
 --- a/config/config.go
 +++ b/config/config.go
 @@ -4,8 +4,11 @@
@@ -8708,7 +9786,7 @@ index 421ef69..b417a70 100644
  	// BlockSampling / BlockElicitation gate server-initiated requests.
  	// Default true (deny). nil means unset and resolves to true.
  	BlockSampling    *bool `yaml:"block_sampling,omitempty"`
-@@ -156,6 +442,24 @@ type AuthServer struct {
+@@ -156,6 +442,29 @@ type AuthServer struct {
  	SigningKeyFile string `yaml:"signing_key_file,omitempty"`
  	// AccessTokenTTL default 1h.
  	AccessTokenTTL time.Duration `yaml:"access_token_ttl,omitempty"`
@@ -8730,10 +9808,15 @@ index 421ef69..b417a70 100644
 +	// many days (checked at start and before each registration). nil = 30,
 +	// 0 = never.
 +	DCRPruneDays *int `yaml:"dcr_prune_days,omitempty"`
++	// ConnectWindow (local patch, audit D5): with no upstream IdP, new
++	// sign-ins (/authorize, which raises the owner's popup) are accepted only
++	// while the owner has opened a connect window. nil = on; false = off
++	// (every /authorize raises the popup, as before 0.1.5).
++	ConnectWindow *bool `yaml:"connect_window,omitempty"`
  }
  
  // Optimizer configures semantic tool filtering.
-@@ -168,14 +472,28 @@ type Optimizer struct {
+@@ -168,14 +477,28 @@ type Optimizer struct {
  	Purpose string `yaml:"purpose,omitempty"`
  }
  
@@ -8763,7 +9846,7 @@ index 421ef69..b417a70 100644
  	var c Config
  	if err := yaml.Unmarshal([]byte(expanded), &c); err != nil {
  		return nil, fmt.Errorf("parsing %s: %w", path, err)
-@@ -191,7 +509,8 @@ func (c *Config) Validate() error {
+@@ -191,7 +514,8 @@ func (c *Config) Validate() error {
  	if c.Listen == "" {
  		c.Listen = "127.0.0.1:8000"
  	}
@@ -8773,7 +9856,7 @@ index 421ef69..b417a70 100644
  		return fmt.Errorf("at least one backend is required")
  	}
  	for name, b := range c.Backends {
-@@ -207,6 +526,17 @@ func (c *Config) Validate() error {
+@@ -207,6 +531,17 @@ func (c *Config) Validate() error {
  		default:
  			return fmt.Errorf("backend %q: unknown transport %q", name, b.Transport)
  		}
@@ -8791,7 +9874,7 @@ index 421ef69..b417a70 100644
  	}
  	switch c.Inbound.Mode {
  	case "", "anonymous", "local", "static", "oidc", "github", "awssts":
-@@ -216,7 +546,7 @@ func (c *Config) Validate() error {
+@@ -216,7 +551,7 @@ func (c *Config) Validate() error {
  	if c.Inbound.Mode == "oidc" && c.Inbound.Issuer == "" {
  		return fmt.Errorf("inbound oidc requires issuer")
  	}

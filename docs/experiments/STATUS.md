@@ -1,4 +1,4 @@
-# Status (newest record: 2026-12-23_1830_android-app-0.4.0.md)
+# Status (newest record: 2026-12-23_2020_connect-window.md)
 
 ## Done
 - [x] Website on the hub, default computer, relaxed mode, devices_probe, approvals from the website.
@@ -28,8 +28,13 @@
 - [x] On branch `feat/app-0.4` (from `feat/per-chat-sudo`; not merged, not released, not on the phone): app 0.4.0:
       one fingerprint prompt for bypass, boot start + unlock re-send, GitHub self-update, per-chat approval UI,
       optional wireless-debugging onboarding step, schema 3, 24 unit tests (2026-12-23, Main laptop).
+- [x] On branch `feat/connect-window` (from v0.1.4; not merged, not released, not deployed): audit D5 connect
+      window. New OAuth sign-ins only while the owner opened a window (`mcp-gateway connect open`, hub website button);
+      refresh and connected chats unaffected; `"oauth": {"connect_window": false}` turns it off (2026-12-23, Main laptop).
 
 ## To do
+- [ ] Connect window: release it as 0.1.5; first time after the hub updates, open a window before connecting or
+      reconnecting an app (record 2026-12-23_2020).
 - [ ] Per-chat sudo: Harsh to pick (a) keep grants tied to the 15-min password window, (b) hold the password while a
       grant is live, or (c) a longer window in the app (record 2026-12-23_1723).
 - [ ] App 0.4.0: install on the phone over 0.3.1 and test the untested list in record 2026-12-23_1830.
