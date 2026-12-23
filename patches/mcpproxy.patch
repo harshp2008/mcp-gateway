@@ -9099,10 +9099,10 @@ index 0000000..450f8b2
 +}
 diff --git a/gateway/chattag.go b/gateway/chattag.go
 new file mode 100644
-index 0000000..0cfae5a
+index 0000000..7a27766
 --- /dev/null
 +++ b/gateway/chattag.go
-@@ -0,0 +1,211 @@
+@@ -0,0 +1,213 @@
 +package gateway
 +
 +// Local patch (2026-12-23, per-chat sudo approval): a per-chat tag on every
@@ -9204,7 +9204,9 @@ index 0000000..0cfae5a
 +// characters of a hash of the tag (never of the tag itself).
 +func chatLabel(client, tag string) string {
 +	sum := sha256.Sum256([]byte("mcpgw-chat-label\x00" + tag))
-+	name := cleanLabel(client)
++	// No '#' in the name: the part after it is ours, so a chat cannot name
++	// itself "claude-code #3f9a1c" to look like another chat on the phone.
++	name := strings.TrimSpace(strings.ReplaceAll(cleanLabel(client), "#", ""))
 +	if name == "" {
 +		name = "chat"
 +	}
@@ -9316,10 +9318,10 @@ index 0000000..0cfae5a
 +}
 diff --git a/gateway/chattag_internal_test.go b/gateway/chattag_internal_test.go
 new file mode 100644
-index 0000000..f4d9dee
+index 0000000..9611a38
 --- /dev/null
 +++ b/gateway/chattag_internal_test.go
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,115 @@
 +package gateway
 +
 +import (
@@ -9367,6 +9369,9 @@ index 0000000..f4d9dee
 +	}
 +	if l := chatLabel("a\nb\u0007c", tag); strings.ContainsAny(l, "\n\u0007") {
 +		t.Fatalf("control characters must go: %q", l)
++	}
++	if l := chatLabel("claude-code #3f9a1c", tag); strings.Count(l, "#") != 1 || !strings.HasPrefix(l, "claude-code 3f9a1c #") {
++		t.Fatalf("a client name must not fake the hash part: %q", l)
 +	}
 +}
 +
