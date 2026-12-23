@@ -14,7 +14,7 @@ if [ "$pw" != "testpw" ]; then echo "sudo: 1 incorrect password attempt" >&2; ex
 exec "$@"
 EOF
 chmod +x "$T/bin/sudo"
-export PATH="$T/bin:$PATH" MCPGW_HOME="$T/home" MCPGW_SUDO_BIND=127.0.0.1 MCPGW_SUDO_PORT=18768
+export PATH="$T/bin:$PATH" MCPGW_HOME="$T/home" MCPGW_SUDO_BIND=127.0.0.1 MCPGW_SUDO_PORT=18768 MCPGW_SUDO_TEST_OWNER_OK=1
 B(){ python3 -I "$REPO/gateway/sudo_broker.py" "$@"; }
 fails=0; ok(){ echo "PASS $1"; }; bad(){ echo "FAIL $1"; fails=$((fails+1)); }
 TOK=$(B pair testphone | sed -n 's/.*token=//p')
@@ -62,6 +62,18 @@ api -X POST -d '{"action":"off"}' $U/v1/bypass >/dev/null
 api -X POST $U/v1/forget | grep -q true && api $U/v1/info | grep -q '"cached": false' && ok "forget drops the cache" || bad "forget"
 api "$U/v1/log?limit=10" | grep -q '"how": "denied"' && ok "log has entries" || bad "log"
 [ "$(stat -c %a $T/home/sudo.sock)" = 600 ] && ok "socket mode 600" || bad "socket mode"
+
+# 5: pairing by password (no token)
+curl -s $U/v1/hello | grep -q mcpgw-sudo && ok "hello answers without a token" || bad "hello"
+R=$(curl -s -X POST -d '{"password":"nope","phone":"p2"}' $U/v1/pair)
+echo "$R" | grep -q '"tries_left": 4' && ok "pair: wrong password refused, 4 tries left" || bad "pair wrong ($R)"
+R=$(curl -s -X POST -d '{"password":"testpw","phone":"p2"}' $U/v1/pair)
+T2=$(echo "$R" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("token",""))')
+[ -n "$T2" ] && [ "$(curl -s -o /dev/null -w %{http_code} -H "Authorization: Bearer $T2" $U/v1/info)" = 200 ] && ok "pair: right password gives a working token" || bad "pair right ($R)"
+for i in 1 2 3 4 5; do curl -s -o /dev/null -X POST -d '{"password":"x"}' $U/v1/pair; done
+R=$(curl -s -X POST -d '{"password":"testpw","phone":"p3"}' $U/v1/pair)
+echo "$R" | grep -q locked && ok "pair: locked after 5 wrong passwords, even the right one" || bad "pair lockout ($R)"
+grep -q testpw "$T/home/logs/sudo.jsonl" "$T/serve.log" "$T/home/sudo-broker.json" && bad "password leaked" || ok "pairing password in no file"
 kill $SP 2>/dev/null; wait $SP 2>/dev/null
 [ "$fails" = 0 ] && rm -rf -- "$T" || { echo "kept $T"; cat "$T/serve.log"; }
 echo "fails=$fails"; exit $fails

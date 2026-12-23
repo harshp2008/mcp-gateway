@@ -276,6 +276,67 @@ class Broker:
 
 BROKER = None
 
+# ---------------------------------------------------------------- pairing by password (over Tailscale)
+# Harsh's rule (2026-12-23): over Tailscale no code is needed: the phone sends this computer's sudo password
+# once; if sudo accepts it, the phone is paired. The tailnet proves the computer is his (only his signed-in
+# nodes can be reached), the password proves the phone's owner owns the computer. A caller must be a node of
+# the SAME Tailscale user as this computer (tailscale whois), never just any tailnet address.
+PAIR_MAX_FAILS, PAIR_WINDOW, PAIR_LOCK = 5, 600, 600
+_pair_fails, _pair_locked_until = [], 0.0
+_pair_lock = threading.Lock()
+
+
+def _ts_json(args):
+    out = subprocess.run(["tailscale"] + args + ["--json"], capture_output=True, text=True, timeout=10)
+    return json.loads(out.stdout) if out.returncode == 0 and out.stdout.strip() else None
+
+
+def same_tailnet_owner(ip):
+    """True when `ip` is a node signed in as the same Tailscale user as this computer."""
+    if os.environ.get("MCPGW_SUDO_TEST_OWNER_OK") == "1":      # tests only (sandbox on 127.0.0.1)
+        return True
+    try:
+        me = _ts_json(["status", "--self"])
+        who = _ts_json(["whois", ip])
+        mine = str(me["Self"]["UserID"])
+        theirs = str(who["UserProfile"]["ID"])
+        return bool(mine) and mine == theirs
+    except Exception:
+        return False
+
+
+def pair_by_password(ip, password, phone):
+    global _pair_locked_until
+    t = now()
+    with _pair_lock:
+        if t < _pair_locked_until:
+            return 429, {"ok": False, "error": "locked", "retry_after": int(_pair_locked_until - t)}
+    if not same_tailnet_owner(ip):
+        return 403, {"ok": False, "error": "not_your_tailnet"}
+    if not password:
+        return 400, {"ok": False, "error": "password_needed"}
+    ok, _ = BROKER.check_password(password)
+    with _pair_lock:
+        if not ok:
+            _pair_fails[:] = [f for f in _pair_fails if t - f < PAIR_WINDOW] + [t]
+            left = PAIR_MAX_FAILS - len(_pair_fails)
+            if left <= 0:
+                _pair_locked_until = t + PAIR_LOCK
+                _pair_fails.clear()
+            log_event({"time": t, "cmd": f"[pairing refused: wrong password, from {ip}]", "how": "denied",
+                       "exit_code": None})
+            return 401, {"ok": False, "error": "wrong_password", "tries_left": max(left, 0)}
+        _pair_fails.clear()
+    name = (phone or "phone")[:40]
+    tok = secrets.token_urlsafe(32)
+    conf = load_conf()
+    conf["phones"] = [p for p in conf["phones"] if p.get("name") != name]
+    conf["phones"].append({"name": name, "token_sha256": hashlib.sha256(tok.encode()).hexdigest(),
+                           "added": int(t), "how": "password", "from": ip})
+    save_conf(conf)
+    log_event({"time": t, "cmd": f"[phone paired: {name}]", "how": "phone", "exit_code": None})
+    return 200, {"ok": True, "token": tok, "device": device_name()}
+
 
 # ---------------------------------------------------------------- local callers
 class LocalHandler(socketserver.StreamRequestHandler):
@@ -358,6 +419,10 @@ class PhoneHandler(BaseHTTPRequestHandler):
         return True
 
     def do_GET(self):
+        if urlparse(self.path).path == "/v1/hello":
+            if not self._peer_ok():
+                return self._reply(403, {"ok": False, "error": "not_tailnet"})
+            return self._reply(200, {"service": "mcpgw-sudo", "device": device_name(), "version": VERSION})
         if not self._auth():
             return
         u = urlparse(self.path); q = parse_qs(u.query)
@@ -373,6 +438,25 @@ class PhoneHandler(BaseHTTPRequestHandler):
         self._reply(404, {"ok": False, "error": "not_found"})
 
     def do_POST(self):
+        p0 = urlparse(self.path).path
+        if p0 == "/v1/pair":                    # the one call without a token: see pair_by_password
+            if not self._peer_ok():
+                return self._reply(403, {"ok": False, "error": "not_tailnet"})
+            n = int(self.headers.get("Content-Length") or 0)
+            if n > 4096:
+                return self._reply(413, {"ok": False, "error": "too_big"})
+            try:
+                body = json.loads(self.rfile.read(n) or b"{}")
+            except ValueError:
+                return self._reply(400, {"ok": False, "error": "bad_json"})
+            code, r = pair_by_password(self.client_address[0], str(body.get("password") or ""),
+                                       str(body.get("phone") or "phone"))
+            body.clear()
+            return self._reply(code, r)
+        if p0 == "/v1/hello":                   # discovery: no secrets, tells the app this is a gateway computer
+            if not self._peer_ok():
+                return self._reply(403, {"ok": False, "error": "not_tailnet"})
+            return self._reply(200, {"service": "mcpgw-sudo", "device": device_name(), "version": VERSION})
         if not self._auth():
             return
         n = int(self.headers.get("Content-Length") or 0)
