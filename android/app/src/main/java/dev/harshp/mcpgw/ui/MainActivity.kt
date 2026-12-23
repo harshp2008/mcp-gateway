@@ -16,7 +16,7 @@ import dev.harshp.mcpgw.core.DeviceStore
 import dev.harshp.mcpgw.core.Discovery
 import dev.harshp.mcpgw.core.Pairing
 import dev.harshp.mcpgw.features.sudo.ComputerScreen
-import dev.harshp.mcpgw.features.sudo.LogScreen
+import dev.harshp.mcpgw.features.sudo.HistoryScreen
 import dev.harshp.mcpgw.features.sudo.WatchService
 import dev.harshp.mcpgw.features.sudo.Watchdog
 
@@ -26,7 +26,8 @@ sealed interface Route {
     data object Onboarding : Route
     data class Add(val code: String? = null) : Route
     data class Computer(val name: String) : Route
-    data class Log(val name: String) : Route
+    /** v0.3.1: History of every computer; [name] preselects one computer's filter chip. */
+    data class History(val name: String? = null) : Route
 }
 
 class Nav(private val stack: MutableList<Route>) {
@@ -72,7 +73,7 @@ class MainActivity : ComponentActivity() {
                         })
                         is Route.Add -> AddComputerScreen(nav, r.code)
                         is Route.Computer -> ComputerScreen(nav, r.name)
-                        is Route.Log -> LogScreen(nav, r.name)
+                        is Route.History -> HistoryScreen(nav, r.name)
                     }
                 }
             }
@@ -91,7 +92,8 @@ class MainActivity : ComponentActivity() {
 
     /** Links only prefill: nothing is paired until the user confirms. */
     private fun handleLink(i: Intent?) {
-        i?.getStringExtra(EXTRA_LOG)?.let { if (DeviceStore.get(this, it) != null) nav.push(Route.Log(it)); return }
+        i?.getStringExtra(EXTRA_LOG)?.let { if (DeviceStore.get(this, it) != null) nav.push(Route.History(it)); return }
+        i?.getStringExtra(EXTRA_COMPUTER)?.let { if (DeviceStore.get(this, it) != null && nav.top != Route.Computer(it)) nav.push(Route.Computer(it)); return }
         val data = i?.data ?: return
         when (data.scheme) {
             Pairing.SCHEME -> nav.push(Route.Add(code = data.toString()))
@@ -101,6 +103,13 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         private const val EXTRA_LOG = "log"
+        private const val EXTRA_COMPUTER = "computer"
+
+        fun computerIntent(ctx: Context, device: String): Intent =
+            Intent(ctx, MainActivity::class.java)
+                .setAction("dev.harshp.mcpgw.COMPUTER:$device")
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .putExtra(EXTRA_COMPUTER, device)
 
         fun logIntent(ctx: Context, device: String): Intent =
             Intent(ctx, MainActivity::class.java)

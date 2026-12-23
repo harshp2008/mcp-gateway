@@ -50,11 +50,111 @@ object PasswordVault {
     fun canRemember(ctx: Context): Boolean =
         ctx.getSystemService(KeyguardManager::class.java)?.isDeviceSecure == true
 
-    fun has(ctx: Context, device: String): Boolean = prefs(ctx).contains("pw:$device")
+    /** Any saved copy (fingerprint-locked or the bypass copy). */
+    fun has(ctx: Context, device: String): Boolean = hasLocked(ctx, device) || hasBypass(ctx, device)
+
+    /** The fingerprint / screen-lock copy (auth per use). */
+    fun hasLocked(ctx: Context, device: String): Boolean = prefs(ctx).contains("pw:$device")
 
     fun forget(ctx: Context, device: String) {
+        prefs(ctx).edit().remove("pw:$device").remove("remember:$device").apply()
+        runCatching { keyStore().deleteEntry(alias(device)) }
+        forgetBypass(ctx, device)
+    }
+
+    /** Drops only the fingerprint copy. */
+    fun forgetLocked(ctx: Context, device: String) {
         prefs(ctx).edit().remove("pw:$device").apply()
         runCatching { keyStore().deleteEntry(alias(device)) }
+    }
+
+    /** Whether the user wants a fingerprint copy kept once bypass goes off ("Remember for this computer"). */
+    fun wantsRemember(ctx: Context, device: String): Boolean = prefs(ctx).getBoolean("remember:$device", true)
+    fun setWantsRemember(ctx: Context, device: String, v: Boolean) = prefs(ctx).edit().putBoolean("remember:$device", v).apply()
+
+    // ------------------------------------------------------------------ v0.3.1 bypass copy
+    // While bypass is on for a computer, a second copy of its password is kept under a separate
+    // hardware-backed AES-GCM key WITHOUT per-use authentication, so the watcher can hand it back to
+    // the broker after a broker restart without asking (POST /v1/resupply). The key has
+    // setUnlockedDeviceRequired(true): it only decrypts while the phone is unlocked, so a locked
+    // phone can't be used to feed the password; the watcher retries when the phone is next unlocked.
+    // Turning bypass off deletes this copy (the fingerprint copy is kept, or created, if "remember").
+
+    sealed interface Read {
+        data class Ok(val password: String) : Read
+        data object None : Read
+        /** Phone is locked right now: try again after unlock. */
+        data object Locked : Read
+        data object Broken : Read
+    }
+
+    private fun bypassAlias(device: String) = alias(device) + "_b"
+
+    /** Set when the broker rejected the bypass copy: the watcher stops re-sending it (lockout!) until a new password is saved. */
+    fun isRejected(ctx: Context, device: String): Boolean = prefs(ctx).getBoolean("rejected:$device", false)
+    fun setRejected(ctx: Context, device: String, v: Boolean) = prefs(ctx).edit().putBoolean("rejected:$device", v).apply()
+
+    fun hasBypass(ctx: Context, device: String): Boolean = prefs(ctx).contains("bpw:$device")
+
+    fun forgetBypass(ctx: Context, device: String) {
+        prefs(ctx).edit().remove("bpw:$device").apply()
+        runCatching { keyStore().deleteEntry(bypassAlias(device)) }
+    }
+
+    private fun bypassKey(device: String, create: Boolean): SecretKey? {
+        val ks = keyStore()
+        (ks.getKey(bypassAlias(device), null) as? SecretKey)?.let { return it }
+        if (!create) return null
+        val b = KeyGenParameterSpec.Builder(bypassAlias(device), KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .setUnlockedDeviceRequired(true)
+        val g = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, STORE)
+        g.init(b.build())
+        return g.generateKey()
+    }
+
+    /** No prompt. Returns false if the keystore refused. */
+    fun saveBypass(ctx: Context, device: String, password: String): Boolean {
+        val plain = password.toByteArray(Charsets.UTF_8)
+        return try {
+            val k = bypassKey(device, create = true) ?: return false
+            val c = Cipher.getInstance("AES/GCM/NoPadding")
+            c.init(Cipher.ENCRYPT_MODE, k)
+            val ct = c.doFinal(plain)
+            val v = Base64.encodeToString(c.iv, Base64.NO_WRAP) + "." + Base64.encodeToString(ct, Base64.NO_WRAP)
+            prefs(ctx).edit().putString("bpw:$device", v).putBoolean("rejected:$device", false).apply()
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "vault: bypass save failed (${e.javaClass.simpleName})")
+            false
+        } finally {
+            plain.fill(0)
+        }
+    }
+
+    /** No prompt. Never drops the copy just because the phone is locked. */
+    fun readBypass(ctx: Context, device: String): Read {
+        val stored = prefs(ctx).getString("bpw:$device", null) ?: return Read.None
+        if (ctx.getSystemService(KeyguardManager::class.java)?.isDeviceLocked == true) return Read.Locked
+        val parts = stored.split('.')
+        if (parts.size != 2) { forgetBypass(ctx, device); return Read.Broken }
+        return try {
+            val k = bypassKey(device, create = false) ?: run { forgetBypass(ctx, device); return Read.Broken }
+            val c = Cipher.getInstance("AES/GCM/NoPadding")
+            c.init(Cipher.DECRYPT_MODE, k, GCMParameterSpec(128, Base64.decode(parts[0], Base64.NO_WRAP)))
+            val plain = c.doFinal(Base64.decode(parts[1], Base64.NO_WRAP))
+            val s = String(plain, Charsets.UTF_8)
+            plain.fill(0)
+            Read.Ok(s)
+        } catch (e: KeyPermanentlyInvalidatedException) {
+            forgetBypass(ctx, device); Read.Broken
+        } catch (e: Exception) {
+            // Most likely locked between the check and the call (UserNotAuthenticated / KeyStore error).
+            Log.w(TAG, "vault: bypass read failed (${e.javaClass.simpleName})")
+            Read.Locked
+        }
     }
 
     private fun keyStore() = KeyStore.getInstance(STORE).apply { load(null) }
@@ -104,7 +204,7 @@ object PasswordVault {
     fun unlock(act: Activity, device: String, onPassword: (String) -> Unit, onFail: (String) -> Unit) {
         val stored = prefs(act).getString("pw:$device", null) ?: return onFail("No saved password")
         val parts = stored.split('.')
-        if (parts.size != 2) { forget(act, device); return onFail("Saved password was unreadable; type it again") }
+        if (parts.size != 2) { forgetLocked(act, device); return onFail("Saved password was unreadable; type it again") }
         val iv = Base64.decode(parts[0], Base64.NO_WRAP)
         val ct = Base64.decode(parts[1], Base64.NO_WRAP)
         withCipher(act, device, encrypt = false, iv = iv,
@@ -112,7 +212,7 @@ object PasswordVault {
             onReady = { c ->
                 val plain = try { c.doFinal(ct) } catch (e: Exception) { null }
                 if (plain == null) {
-                    forget(act, device); onFail("Saved password could not be unlocked; type it again")
+                    forgetLocked(act, device); onFail("Saved password could not be unlocked; type it again")
                 } else {
                     val s = String(plain, Charsets.UTF_8)
                     plain.fill(0)
@@ -153,7 +253,7 @@ object PasswordVault {
             }
             fun invalidated(e: Exception) {
                 if (e is KeyPermanentlyInvalidatedException) {
-                    forget(act, device)
+                    forgetLocked(act, device)
                     onFail("The screen lock or fingerprints changed, so the saved password was dropped. Type it again.")
                 } else {
                     Log.w(TAG, "vault: key error (${e.javaClass.simpleName})")

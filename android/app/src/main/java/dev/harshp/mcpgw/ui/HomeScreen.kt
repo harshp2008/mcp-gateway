@@ -9,7 +9,9 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.PowerManager
 import android.widget.Toast
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -25,6 +27,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
@@ -38,6 +41,9 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -107,43 +113,50 @@ fun HomeScreen(nav: Nav) {
         },
     ) { pad ->
         LazyColumn(
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = pad.calculateTopPadding(), bottom = pad.calculateBottomPadding() + 24.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            contentPadding = PaddingValues(top = pad.calculateTopPadding(), bottom = pad.calculateBottomPadding() + 24.dp),
             modifier = Modifier.fillMaxSize(),
         ) {
-            item { Row(verticalAlignment = Alignment.CenterVertically) { TailnetChip() } }
+            item { Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) { TailnetChip() } }
             item { SetupCard(nav) }
-            item { SectionTitle("Waiting for you") }
+            item { SectionTitle("Waiting for you", Modifier.padding(start = 12.dp)) }
             if (pending.isEmpty()) item {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-                    shape = MaterialTheme.shapes.large, modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Row(Modifier.padding(20.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Filled.Check, null, tint = MaterialTheme.colorScheme.primary)
-                        Spacer(Modifier.width(12.dp))
-                        Text("Nothing waiting. Requests pop up here and as a notification.", style = MaterialTheme.typography.bodyMedium)
-                    }
-                }
+                ListItem(
+                    leadingContent = { Icon(Icons.Filled.Check, null, tint = MaterialTheme.colorScheme.primary) },
+                    headlineContent = { Text("Nothing waiting") },
+                    supportingContent = { Text("Requests show up here and as a notification.") },
+                )
             }
-            items(pending, key = { "${it.first}/${it.second.id}" }) { (device, r) -> RequestCard(device, r) }
-            item { SectionTitle("Computers") }
+            items(pending, key = { "${it.first}/${it.second.id}" }) { (device, r) ->
+                Box(Modifier.padding(horizontal = 16.dp, vertical = 5.dp)) { RequestCard(device, r) }
+            }
+            item { SectionTitle("Computers", Modifier.padding(start = 12.dp)) }
             if (devices.isEmpty()) item {
                 Text("No computers paired yet.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(start = 4.dp))
+                    modifier = Modifier.padding(horizontal = 16.dp))
             }
-            items(devices, key = { it.name }) { d -> ComputerCard(d) { nav.push(Route.Computer(d.name)) } }
+            items(devices, key = { it.name }) { d -> ComputerRow(d) { nav.push(Route.Computer(d.name)) }; HorizontalDivider() }
             item {
-                FilledTonalButton(onClick = { nav.push(Route.Add()) }, modifier = Modifier.fillMaxWidth().height(52.dp)) {
-                    Icon(Icons.Filled.Add, null); Spacer(Modifier.width(8.dp)); Text("Add a computer")
-                }
+                ListItem(
+                    leadingContent = { Icon(Icons.Filled.Add, null) },
+                    headlineContent = { Text("Add a computer") },
+                    modifier = Modifier.clickable { nav.push(Route.Add()) },
+                )
             }
-            item { SectionTitle("Coming later") }
+            item { SectionTitle("History", Modifier.padding(start = 12.dp)) }
+            item {
+                ListItem(
+                    leadingContent = { Icon(Icons.Filled.DateRange, null) },
+                    headlineContent = { Text("Recent sudo uses") },
+                    supportingContent = { Text("Every computer, newest first") },
+                    trailingContent = { Icon(Icons.Filled.KeyboardArrowRight, null) },
+                    modifier = Modifier.clickable { nav.push(Route.History()) },
+                )
+            }
             item {
                 Text(
-                    "See a computer's screen, run gateway tools and browse storage from the phone.",
+                    "Coming later: see a computer's screen, run gateway tools and browse storage from the phone.",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(start = 4.dp),
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 20.dp),
                 )
             }
         }
@@ -164,18 +177,13 @@ private fun SetupCard(nav: Nav) {
         }
     }
     if (missing.isEmpty()) return
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer),
-        shape = MaterialTheme.shapes.large, modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-    ) {
-        Column(Modifier.padding(18.dp)) {
-            Text("Finish setup", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onTertiaryContainer)
-            Spacer(Modifier.height(6.dp))
-            missing.forEach { Text("• $it", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onTertiaryContainer) }
-            Spacer(Modifier.height(10.dp))
-            Button(onClick = { nav.push(Route.Onboarding) }) { Text("Fix it") }
-        }
-    }
+    ListItem(
+        leadingContent = { Icon(Icons.Filled.Warning, null, tint = MaterialTheme.colorScheme.tertiary) },
+        headlineContent = { Text("Finish setup") },
+        supportingContent = { Text(missing.joinToString("\n")) },
+        trailingContent = { TextButton(onClick = { nav.push(Route.Onboarding) }) { Text("Fix it") } },
+    )
+    HorizontalDivider()
 }
 
 @Composable
@@ -228,6 +236,7 @@ private fun RequestCard(device: String, r: PendingRequest) {
                     enabled = !busy,
                     onClick = {
                         when {
+                            r.isReboot -> act.startActivity(ApprovalActivity.intent(act, device, r))
                             !r.needsPassword -> { busy = true; Approver.send(act, device, r.id, true, null) { done(it, true) } }
                             saved -> { busy = true; Approver.approveWithSaved(act, device, r.id, onStatus = {}) { done(it, true) } }
                             else -> act.startActivity(ApprovalActivity.intent(act, device, r))
@@ -244,39 +253,31 @@ private fun RequestCard(device: String, r: PendingRequest) {
 }
 
 @Composable
-private fun ComputerCard(d: Device, onClick: () -> Unit) {
+private fun ComputerRow(d: Device, onClick: () -> Unit) {
     val ctx = LocalContext.current
     val online = Infos.online(d.name)
     val info = Infos.map[d.name]?.getOrNull()
-    Card(
-        onClick = onClick, shape = MaterialTheme.shapes.large,
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Row(Modifier.padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
-            StatusDot(when (online) { true -> StatusColors.online; false -> StatusColors.offline; null -> StatusColors.unknown }, 12)
-            Spacer(Modifier.width(14.dp))
-            Column(Modifier.weight(1f)) {
-                Text(Discovery.friendly(d.name), style = MaterialTheme.typography.titleMedium)
-                val line = when {
-                    info?.bypassOn == true -> "BYPASS ON: sudo runs without asking"
-                    info != null -> "Approval window ${windowLabel(info.cacheMinutes)}" +
-                        if (info.cached) " · open" + (if (info.cacheExpiresIn >= 0) ", ${fmtDuration(info.cacheExpiresIn)} left" else "") else ""
-                    online == false -> "Offline: ${Infos.error(d.name) ?: "?"}"
-                    else -> "Checking..."
-                }
-                Text(line, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                    color = if (info?.bypassOn == true || online == false) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
-                if (PasswordVault.has(ctx, d.name)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 2.dp)) {
-                        Icon(Icons.Filled.Lock, null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
-                        Spacer(Modifier.width(4.dp))
-                        Text("Password saved on this phone", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
-                    }
-                }
+    val bad = info?.bypassOn == true || online == false
+    ListItem(
+        leadingContent = { StatusDot(when (online) { true -> StatusColors.online; false -> StatusColors.offline; null -> StatusColors.unknown }, 12) },
+        headlineContent = { Text(Discovery.friendly(d.name)) },
+        supportingContent = {
+            val line = when {
+                info?.bypassOn == true && !info.bypassReady -> "Bypass on, needs the password again"
+                info?.bypassOn == true -> "Bypass on: sudo runs without asking"
+                info != null -> "Approval window ${windowLabel(info.cacheMinutes)}" +
+                    if (info.cached) " · open" + (if (info.cacheExpiresIn >= 0) ", ${fmtDuration(info.cacheExpiresIn)} left" else "") else ""
+                online == false -> "Offline: ${Infos.error(d.name) ?: "?"}"
+                else -> "Checking..."
             }
+            val pw = if (PasswordVault.has(ctx, d.name)) "Password saved on this phone" else "Password not saved"
+            Text("$line\n$pw", maxLines = 3, overflow = TextOverflow.Ellipsis,
+                color = if (bad) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+        },
+        trailingContent = {
             if (info?.bypassOn == true) Icon(Icons.Filled.Warning, null, tint = MaterialTheme.colorScheme.error)
             else Icon(Icons.Filled.KeyboardArrowRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-    }
+        },
+        modifier = Modifier.clickable(onClick = onClick),
+    )
 }

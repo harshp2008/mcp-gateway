@@ -1,10 +1,54 @@
-# Gateway (Android companion app) v0.3
+# Gateway (Android companion app) v0.3.1
 
 Phone app for the MCP gateway: **approve or deny `sudo` on your computers from your phone.** Each
 laptop runs a small "sudo broker" HTTP API on its Tailscale address; the app watches every paired
 laptop and pops a heads-up notification when one wants sudo.
 
-Package `dev.harshp.mcpgw`, minSdk 29, targetSdk 34, version 0.3.0 (code 6).
+Package `dev.harshp.mcpgw`, minSdk 29, targetSdk 34, version 0.3.1 (code 7).
+
+> **Updating: always `adb install -r`, never uninstall.** Uninstalling wipes the pairings, the
+> saved passwords and the built-in Tailscale node. Every build is signed with the same key (below),
+> so `install -r` always works. If it ever says `INSTALL_FAILED_UPDATE_INCOMPATIBLE`, the APK was
+> signed with another key: fix the keystore, don't uninstall.
+
+**v0.3.1 (2026-12-23)**:
+- **One signing key, forever.** `app/build.gradle.kts` signs debug and release builds with
+  `~/.config/mcpgw-android/signing.keystore` (a copy of the debug key the 0.2/0.3 installs used,
+  alias `androiddebugkey`, store/key password `android`; cert SHA-256
+  `61c2d6f57e8da73418ed6f11b1c79591677a83fe93810511b50c96fabc2b63fa`). Backup:
+  `~/mcp-gateway-backups/mcpgw-android-signing.keystore` on Main laptop. To build on another laptop,
+  copy that file to the same path there. Missing file: the build falls back to that machine's
+  default debug key and prints a warning (that APK won't update the installed app).
+- **Saved-data schema version** (`core/Migrations.kt`, prefs `app` key `schema`, now 2). The one
+  place to convert saved data in a later version; 1 -> 2 is a no-op.
+- **Bypass is a pop-up.** Turning the switch on opens a red warning dialog with a 25 s countdown
+  (the broker's `confirm_after`). Leaving the screen (other app, recents, screen off) or Back
+  cancels it, so it has to be watched in one go. At 0 it asks for the sudo password (prefilled from
+  this phone, with fingerprint, if saved) and "Turn on bypass" sends it with `confirm`. The switch
+  only shows ON when the computer says bypass is on. Status: "Bypass on: sudo runs without asking"
+  or "Bypass on, but the computer needs the password again (tap to fix)".
+- **Set / change password** per computer (Computer screen, "Password" row): checked with
+  `/v1/check` (wrong tries count toward the broker's lockout), then saved.
+- **Automatic re-supply.** While bypass is on, the password is also kept under a second Keystore
+  key with no per-use prompt but `setUnlockedDeviceRequired(true)`. When the watcher sees
+  `bypass.on && !ready` (broker restarted) or a non-reboot request that still needs the password,
+  it sends it back (`/v1/resupply`, or `/v1/answer` approve with it) and posts a quiet
+  "Password re-sent to <computer>". It only works while the phone is unlocked; it retries every
+  30 s and right after unlock. A rejected password is never re-sent (lockout) until you set it
+  again. Reboot requests are never answered automatically. Turning bypass off deletes that copy
+  (the fingerprint copy stays, or is created with one prompt, if "Remember" is on).
+  Passwords saved by 0.3.0 are fingerprint-only: tap **Change** once on a computer with bypass on
+  to create the no-prompt copy.
+- **Notification buttons: Deny, Approve.** Approve needs the phone unlocked
+  (`setAuthenticationRequired`, API 31+) and opens the approval screen in "answer now" mode: it
+  approves at once in the approval window or with the bypass copy, goes straight to the
+  fingerprint prompt with a saved password, else shows the password field. Tapping the body opens
+  the full command. Reboot requests always show the full screen.
+- **History**: all computers' `/v1/log` merged, newest first, filter chip per computer; rows show
+  computer, command (tap to expand), "2 min ago", how (Asked you / One tap / Bypass / Denied /
+  Expired), exit code. Linked from Home and from each computer.
+- **Flatter layout**: computers, settings and history are plain list rows with dividers; cards only
+  for requests waiting for an answer.
 
 **v0.3 (2026-12-23)**: new Jetpack Compose + Material 3 UI (Material You colours, edge-to-edge,
 big rounded cards), first-run onboarding, background reliability (battery exemption + watchdog
@@ -148,8 +192,11 @@ Gradle 8.11.1 can't run on Java 25 (the laptop's default `java`), so point it at
 ```
 cd android
 JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 ./gradlew assembleDebug --offline
-adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb install -r app/build/outputs/apk/debug/app-debug.apk     # -r ALWAYS; never uninstall
 ```
+
+Check the signature before installing (must print the cert above):
+`~/Android/Sdk/build-tools/35.0.0/apksigner verify --print-certs app/build/outputs/apk/debug/app-debug.apk`
 
 `local.properties` (`sdk.dir=/home/harsh/Android/Sdk`) is git-ignored. AGP 8.9.3, Kotlin 2.1.20
 and the Kotlin Compose plugin 2.1.20, same as UScreen, so it builds from the local Gradle cache
@@ -162,15 +209,20 @@ token was rejected.
 
 | Call | Reply |
 |---|---|
-| `GET /v1/info` | `{"device","version","bypass":{"on","confirm_after"\|null,"arm_expires"\|null},"cache":{"minutes","cached","expires_in"}}` |
+| `GET /v1/info` | `{"device","version","bypass":{"on","ready","confirm_after"\|null,"arm_expires"\|null},"cache":{"minutes","cached","expires_in"}}`; `ready` = bypass on AND the broker holds the password |
 | `GET /v1/pending?wait=25` (long-poll) | `{"requests":[{"id","cmd","cwd","requested_at","expires_at","needs_password"}]}` |
 | `POST /v1/answer {"id","action":"approve"\|"deny","password"?}` | `{"ok", "error"?}`; `error:"wrong_password"` re-prompts |
 | `POST /v1/bypass {"action":"arm"}` | `{"confirm_after","arm_expires"}` |
-| `POST /v1/bypass {"action":"confirm"}` | `{"ok":true}` (only after `confirm_after`) |
+| `POST /v1/bypass {"action":"confirm","password"}` | `{"ok":true}` (only after `confirm_after`); errors `not_armed_or_too_early`, `password_needed`, `wrong_password` |
+| `POST /v1/check {"password"}` | `{"ok":true}` or `{"ok":false,"error":"wrong_password","tries_left"}` / `"locked"` |
+| `POST /v1/resupply {"password"}` | same answers as check; on success the broker holds the password again (bypass ready) |
 | `POST /v1/bypass {"action":"off"}` | `{"ok":true}` |
 | `POST /v1/forget` | `{"ok":true}` (drop cached password = close the approval window) |
 | `POST /v1/settings {"cache_minutes"}` | `{"ok", "cache_minutes"}`; 0..1440, 0 = until turned off |
-| `GET /v1/log?limit=50` | `{"entries":[{"time","cmd","how","exit_code"\|null}]}` |
+| `GET /v1/log?limit=100` | `{"entries":[{"time","cmd","how","exit_code"\|null}]}`; `how`: phone, cached, bypass, denied, expired |
+
+A request whose `cmd` is `[reboot and log in once]` (or `action` is `reboot-once`) always needs a
+person on the phone, even with bypass on: the app never answers it automatically.
 
 Notes for the broker side:
 - A non-2xx reply with a JSON body that has `"error"` is passed to the app as `{"ok":false,"error":...}`.
@@ -226,7 +278,7 @@ app/src/main/java/dev/harshp/mcpgw/
   ui/HomeScreen.kt            Home (requests, computers, setup card)
   ui/OnboardingScreen.kt      onboarding steps, ComputerFinder, Add a computer
   features/sudo/              SudoApi, WatchService, Watchdog(+Receiver), ApprovalActivity,
-                              Approver, ComputerScreen, LogScreen, SudoState (Infos),
+                              Approver, ComputerScreen, HistoryScreen, SudoState (Infos),
                               DenyReceiver, PendingStore
   features/screen/            PLANNED: view a computer's screen remotely over Tailscale
   features/tools/             PLANNED: call gateway functions from the phone
@@ -235,6 +287,14 @@ app/src/main/java/dev/harshp/mcpgw/
 
 A new feature gets its own package under `features/`, its own API class on top of
 `GatewayClient`, a `Route` in `ui/MainActivity.kt` and an entry on Home.
+
+## Known limits / untested in v0.3.1
+
+- Tested on the phone: install -r over 0.3.0 (same cert), launch, no crash, both computers still
+  paired, Home / Computer / History render. **Not tested on the phone**: the bypass pop-up (both
+  computers had bypass on, so opening it would have meant turning bypass off first), Set/Change
+  password, automatic re-supply after a broker restart (needs `/v1/resupply` live and a
+  bypass copy), the Approve notification button, the "Password re-sent" notification.
 
 ## Known limits / untested in v0.3
 

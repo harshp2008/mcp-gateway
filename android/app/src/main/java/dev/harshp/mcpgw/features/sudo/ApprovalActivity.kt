@@ -82,10 +82,12 @@ class ApprovalActivity : ComponentActivity() {
         val requestedAt = intent.getDoubleExtra(EXTRA_REQUESTED, 0.0)
         val expiresAt = intent.getDoubleExtra(EXTRA_EXPIRES, 0.0)
         val needsPw = intent.getBooleanExtra(EXTRA_NEEDS_PW, false)
+        val answerNow = intent.getBooleanExtra(EXTRA_NOW, false)
+        val reboot = intent.getBooleanExtra(EXTRA_REBOOT, false) || cmd.startsWith(PendingRequest.REBOOT_CMD)
         setContent {
             GatewayTheme {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
-                    ApprovalScreen(device, id, cmd, cwd, requestedAt, expiresAt, needsPw)
+                    ApprovalScreen(device, id, cmd, cwd, requestedAt, expiresAt, needsPw, answerNow && !reboot, reboot)
                 }
             }
         }
@@ -104,7 +106,7 @@ class ApprovalActivity : ComponentActivity() {
     @Composable
     private fun ApprovalScreen(
         device: String, id: String, cmd: String, cwd: String,
-        requestedAt: Double, expiresAt: Double, needsPw: Boolean,
+        requestedAt: Double, expiresAt: Double, needsPw: Boolean, answerNow: Boolean, reboot: Boolean,
     ) {
         var now by remember { mutableDoubleStateOf(nowSec()) }
         var busy by remember { mutableStateOf(false) }
@@ -168,12 +170,21 @@ class ApprovalActivity : ComponentActivity() {
             Approver.send(this, device, id, false, null) { handle(false, it, false) }
         }
 
+        // Notification "Approve": answer at once when no typing is needed (never for a reboot).
+        LaunchedEffect(Unit) { if (answerNow && (!needsPw || hasSaved)) approve() }
+
         Column(
             Modifier.fillMaxSize().safeDrawingPadding().imePadding().verticalScroll(rememberScrollState()).padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            Text("sudo request", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+            Text(if (reboot) "Reboot request" else "sudo request", style = MaterialTheme.typography.labelLarge,
+                color = if (reboot) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
             Text(Discovery.friendly(device), style = MaterialTheme.typography.headlineMedium)
+            if (reboot) Text(
+                "Approving restarts ${Discovery.friendly(device)} and logs it in once without the password. " +
+                    "Anything unsaved there is lost. This always needs you, even with bypass on.",
+                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error,
+            )
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHighest),
                 shape = MaterialTheme.shapes.large,
@@ -267,10 +278,15 @@ class ApprovalActivity : ComponentActivity() {
         private const val EXTRA_REQUESTED = "requested_at"
         private const val EXTRA_EXPIRES = "expires_at"
         private const val EXTRA_NEEDS_PW = "needs_password"
+        private const val EXTRA_NOW = "answer_now"
+        private const val EXTRA_REBOOT = "reboot"
 
-        fun intent(ctx: Context, device: String, r: PendingRequest): Intent =
+        fun intent(ctx: Context, device: String, r: PendingRequest, answerNow: Boolean = false): Intent =
             Intent(ctx, ApprovalActivity::class.java)
-                .setAction("dev.harshp.mcpgw.APPROVE:$device:${r.id}") // unique per request
+                // unique per request (and per button: PendingIntents ignore extras)
+                .setAction((if (answerNow) "dev.harshp.mcpgw.APPROVE_NOW:" else "dev.harshp.mcpgw.APPROVE:") + "$device:${r.id}")
+                .putExtra(EXTRA_NOW, answerNow)
+                .putExtra(EXTRA_REBOOT, r.isReboot)
                 .putExtra(EXTRA_DEVICE, device)
                 .putExtra(EXTRA_ID, r.id)
                 .putExtra(EXTRA_CMD, r.cmd)

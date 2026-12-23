@@ -9,6 +9,8 @@ import dev.harshp.mcpgw.ui.Live
 class App : Application() {
     override fun onCreate() {
         super.onCreate()
+        // Before anything reads saved data (pairings, passwords).
+        dev.harshp.mcpgw.core.Migrations.run(this)
         Notifications.createChannels(this)
         // The built-in Tailscale node starts with the process: app open, watcher service, boot.
         EmbeddedTailnet.init(this)

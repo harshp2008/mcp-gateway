@@ -101,6 +101,17 @@ fun nowSec(): Double = System.currentTimeMillis() / 1000.0
 fun fmtTime(epochSec: Double): String =
     SimpleDateFormat("d MMM HH:mm:ss", Locale.getDefault()).format(Date((epochSec * 1000).toLong()))
 
+/** "just now", "2 min ago", "3 h ago", then "20 Dec 09:12". */
+fun fmtAgo(epochSec: Double): String {
+    val d = (nowSec() - epochSec).toLong()
+    return when {
+        d < 45 -> "just now"
+        d < 3600 -> "${(d + 30) / 60} min ago"
+        d < 6 * 3600 -> "${d / 3600} h ago"
+        else -> SimpleDateFormat("d MMM HH:mm", Locale.getDefault()).format(Date((epochSec * 1000).toLong()))
+    }
+}
+
 /** "12 min", "1 h 5 min", "40 s". */
 fun fmtDuration(sec: Int): String = when {
     sec < 60 -> "$sec s"

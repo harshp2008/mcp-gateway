@@ -4,8 +4,10 @@ import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.drawable.Icon
 import android.os.Build
@@ -16,17 +18,35 @@ import dev.harshp.mcpgw.core.Device
 import dev.harshp.mcpgw.core.DeviceStore
 import dev.harshp.mcpgw.core.EmbeddedTailnet
 import dev.harshp.mcpgw.core.Notifications
+import dev.harshp.mcpgw.core.PasswordVault
 import dev.harshp.mcpgw.ui.MainActivity
 
 /**
  * Foreground service (type dataSync) that watches every paired computer:
  * - one long-poll loop on /v1/pending per computer -> heads-up notification per new request
  * - one /v1/log poll every 30 s per computer -> silent notification for each new "bypass" entry
+ * - v0.3.1: with bypass on, if the broker lost the password (restart: info.bypass.ready false) or a
+ *   non-reboot request still needs it, the saved bypass copy is re-sent without asking (only while
+ *   the phone is unlocked; retried on unlock). Reboot requests are never answered automatically.
  * Call [start] again after pairing/removing a computer; it re-syncs the loops.
  */
 class WatchService : Service() {
 
     private val workers = HashMap<String, Worker>()
+
+    /** Phone unlocked: the bypass key can decrypt again, so retry any re-supply that waited. */
+    private val unlocked = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            synchronized(workers) { workers.values.forEach { it.kick() } }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        val f = IntentFilter(Intent.ACTION_USER_PRESENT)
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(unlocked, f, Context.RECEIVER_NOT_EXPORTED)
+        else registerReceiver(unlocked, f)
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -46,6 +66,7 @@ class WatchService : Service() {
     }
 
     override fun onDestroy() {
+        runCatching { unregisterReceiver(unlocked) }
         synchronized(workers) {
             workers.values.forEach { it.stop() }
             workers.clear()
@@ -124,9 +145,78 @@ class WatchService : Service() {
             false
         }
 
+        private val resupplyLock = Any()
+
+        /** Re-check now (phone just unlocked). */
+        fun kick() {
+            if (!running || !PasswordVault.hasBypass(ctx, device.name)) return
+            Thread({ runCatching { checkBypass(api.info()) } }, "kick-${device.name}").start()
+        }
+
+        /** Bypass on but the broker has no password: hand the saved bypass copy back. */
+        private fun checkBypass(info: SudoInfo) {
+            val name = device.name
+            if (!info.bypassOn) {
+                // Bypass went off elsewhere: drop the no-prompt copy if a fingerprint copy exists.
+                if (PasswordVault.hasBypass(ctx, name) && PasswordVault.hasLocked(ctx, name)) PasswordVault.forgetBypass(ctx, name)
+                return
+            }
+            if (!info.bypassReady) resupply()
+        }
+
+        /** true = the broker took the password. Never retries a rejected password (shared lockout). */
+        private fun resupply(): Boolean = synchronized(resupplyLock) {
+            val name = device.name
+            if (!PasswordVault.hasBypass(ctx, name) || PasswordVault.isRejected(ctx, name)) return false
+            val pw = (PasswordVault.readBypass(ctx, name) as? PasswordVault.Read.Ok)?.password ?: return false
+            val r = try { api.resupply(pw) } catch (e: Exception) {
+                Log.w(TAG, "resupply $name: ${e.javaClass.simpleName}: ${e.message}"); return false
+            }
+            when {
+                r.ok -> { quiet("Password re-sent to $name", "Bypass works again on $name."); true }
+                r.error == "wrong_password" || r.error == "locked" -> {
+                    PasswordVault.setRejected(ctx, name, true)
+                    quiet("$name didn't take the saved password", "Open the app and set the password again.")
+                    false
+                }
+                else -> { Log.w(TAG, "resupply $name: ${r.error}"); false }
+            }
+        }
+
+        /** A non-reboot request that needs the password while bypass is on: answer it with the bypass copy. */
+        private fun autoAnswer(r: PendingRequest): Boolean {
+            val name = device.name
+            if (r.isReboot || !r.needsPassword) return false
+            if (!PasswordVault.hasBypass(ctx, name) || PasswordVault.isRejected(ctx, name)) return false
+            val info = try { api.info() } catch (e: Exception) { return false }
+            if (!info.bypassOn) return false
+            if (!info.bypassReady) resupply()
+            val pw = (PasswordVault.readBypass(ctx, name) as? PasswordVault.Read.Ok)?.password ?: return false
+            val a = try { api.answer(r.id, true, pw) } catch (e: Exception) { return false }
+            if (a.error == "wrong_password") {
+                PasswordVault.setRejected(ctx, name, true)
+                return false
+            }
+            return a.ok || a.error == "expired" || a.error == "not_found"
+        }
+
+        private fun quiet(title: String, text: String) {
+            val nid = ("quiet:${device.name}:$title").hashCode()
+            val open = PendingIntent.getActivity(
+                ctx, nid, MainActivity.computerIntent(ctx, device.name),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            nm.notify(nid, Notification.Builder(ctx, Notifications.CH_QUIET)
+                .setSmallIcon(R.drawable.ic_stat_gateway)
+                .setContentTitle(title).setContentText(text)
+                .setContentIntent(open).setAutoCancel(true).setOnlyAlertOnce(true)
+                .build())
+        }
+
         private fun pendingLoop() {
             var backoff = 1_000L
             val seen = HashSet<String>()
+            val auto = HashSet<String>()
             while (running) {
                 try {
                     val reqs = api.pending(25)
@@ -134,7 +224,10 @@ class WatchService : Service() {
                     PendingStore.setStatus(device.name, true)
                     backoff = 1_000L
                     val ids = reqs.map { it.id }.toSet()
-                    reqs.filter { it.id !in seen }.forEach { notifyRequest(it) }
+                    reqs.filter { it.id !in seen }.forEach { r ->
+                        if (r.id !in auto && autoAnswer(r)) auto.add(r.id) else notifyRequest(r)
+                    }
+                    auto.retainAll(ids)
                     (seen - ids).forEach { nm.cancel(Notifications.requestNotifId(device.name, it)) }
                     seen.clear(); seen.addAll(ids)
                     PendingStore.set(device.name, reqs)
@@ -164,6 +257,7 @@ class WatchService : Service() {
                     // First poll ever (mark < 0) only sets the baseline: no flood of old entries.
                     if (newest > mark) DeviceStore.setLogMark(ctx, device.name, newest)
                     else if (mark < 0) DeviceStore.setLogMark(ctx, device.name, 0.0)
+                    checkBypass(api.info())
                 } catch (e: Exception) {
                     if (!running) break
                     Log.w(TAG, "log ${device.name}: ${e.javaClass.simpleName}: ${e.message}")
@@ -182,13 +276,22 @@ class WatchService : Service() {
                 ctx, nid, DenyReceiver.intent(ctx, device.name, r.id),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
+            // Approve opens the approval screen in "answer now" mode: one tap (approval window), the
+            // bypass copy, or straight into the fingerprint prompt; else it shows the password field.
+            // An activity (not a broadcast) because Android 12+ blocks starting screens from a receiver.
+            val approve = PendingIntent.getActivity(
+                ctx, nid, ApprovalActivity.intent(ctx, device.name, r, answerNow = true),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val approveAction = Notification.Action.Builder(null as Icon?, "Approve", approve)
+            if (Build.VERSION.SDK_INT >= 31) approveAction.setAuthenticationRequired(true)
             val public = Notification.Builder(ctx, Notifications.CH_REQUESTS)
                 .setSmallIcon(R.drawable.ic_stat_gateway)
                 .setContentTitle("sudo request on ${device.name}")
                 .build()
             val b = Notification.Builder(ctx, Notifications.CH_REQUESTS)
                 .setSmallIcon(R.drawable.ic_stat_gateway)
-                .setContentTitle("sudo on ${device.name}: ${r.cmd}")
+                .setContentTitle(if (r.isReboot) "Reboot ${device.name} and log in once?" else "sudo on ${device.name}: ${r.cmd}")
                 .setContentText(r.cmd)
                 .setStyle(Notification.BigTextStyle().bigText("${r.cmd}\nin ${r.cwd}"))
                 .setContentIntent(open)
@@ -197,7 +300,7 @@ class WatchService : Service() {
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
                 .setPublicVersion(public)
                 .addAction(Notification.Action.Builder(null as Icon?, "Deny", deny).build())
-                .addAction(Notification.Action.Builder(null as Icon?, "Open", open).build())
+                .addAction(approveAction.build())
             val left = (r.expiresAt * 1000).toLong() - System.currentTimeMillis()
             if (r.expiresAt > 0 && left > 0) b.setTimeoutAfter(left)
             nm.notify(nid, b.build())

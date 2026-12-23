@@ -7,6 +7,18 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// v0.3.1: one signing key for every build, on either laptop, so `adb install -r` always works and
+// an update never wipes saved passwords or pairings. The key is a copy of the debug key the 0.2/0.3
+// installs were signed with (cert SHA-256 61c2d6f5...2b63fa), kept OUTSIDE the repo at
+// ~/.config/mcpgw-android/signing.keystore (backup: ~/mcp-gateway-backups/mcpgw-android-signing.keystore).
+// Missing file -> falls back to the default debug key with a warning (that APK may not install over
+// the existing app; never uninstall to "fix" it, copy the keystore instead).
+val mcpgwKeystore = file(System.getProperty("user.home") + "/.config/mcpgw-android/signing.keystore")
+if (!mcpgwKeystore.exists()) {
+    logger.warn("WARNING: ${mcpgwKeystore} not found; signing with the default debug key. " +
+        "Copy the keystore from ~/mcp-gateway-backups/mcpgw-android-signing.keystore or this APK won't update the installed app.")
+}
+
 android {
     namespace = "dev.harshp.mcpgw"
     compileSdk = 36
@@ -16,13 +28,26 @@ android {
         // 29: the built-in Tailscale library (tsbridge.aar) is built for API 29+.
         minSdk = 29
         targetSdk = 34
-        versionCode = 6
-        versionName = "0.3.0"
+        versionCode = 7
+        versionName = "0.3.1"
+    }
+
+    signingConfigs {
+        create("mcpgw") {
+            storeFile = mcpgwKeystore
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
     }
 
     buildTypes {
+        debug {
+            if (mcpgwKeystore.exists()) signingConfig = signingConfigs.getByName("mcpgw")
+        }
         release {
             isMinifyEnabled = false
+            if (mcpgwKeystore.exists()) signingConfig = signingConfigs.getByName("mcpgw")
         }
     }
 

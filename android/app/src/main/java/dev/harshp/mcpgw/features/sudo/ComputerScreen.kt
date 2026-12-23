@@ -2,10 +2,14 @@
 
 package dev.harshp.mcpgw.features.sudo
 
+import android.app.Activity
+import android.os.Handler
+import android.os.Looper
 import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
@@ -15,21 +19,25 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -37,6 +45,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
@@ -47,13 +56,22 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import dev.harshp.mcpgw.core.DeviceStore
 import dev.harshp.mcpgw.core.Discovery
 import dev.harshp.mcpgw.core.PasswordVault
 import dev.harshp.mcpgw.ui.Live
 import dev.harshp.mcpgw.ui.Nav
+import dev.harshp.mcpgw.ui.PasswordDialog
+import dev.harshp.mcpgw.ui.RememberRow
 import dev.harshp.mcpgw.ui.Route
+import dev.harshp.mcpgw.ui.SectionTitle
 import dev.harshp.mcpgw.ui.StatusColors
 import dev.harshp.mcpgw.ui.StatusDot
 import dev.harshp.mcpgw.ui.fmtDuration
@@ -62,130 +80,225 @@ import dev.harshp.mcpgw.ui.windowLabel
 import kotlinx.coroutines.delay
 
 private val WINDOW_CHOICES = listOf(5 to "5 min", 15 to "15 min", 60 to "1 hour", 0 to "Until I turn it off")
+private val mainHandler = Handler(Looper.getMainLooper())
 
-/** Per computer: approval window, saved password, bypass (arm -> countdown -> confirm), log, remove. */
+/** Which password dialog is open on the computer screen. */
+private enum class PwMode { SET, RESUPPLY }
+
+/** Per computer: approval window, password on this phone, bypass (pop-up), history, remove. Flat list. */
 @Composable
 fun ComputerScreen(nav: Nav, name: String) {
     val ctx = LocalContext.current
+    val act = ctx as Activity
     @Suppress("UNUSED_VARIABLE") val t = Live.tick
     val device = DeviceStore.get(ctx, name)
     if (device == null) { LaunchedEffect(Unit) { nav.pop() }; return }
     val info = Infos.map[name]?.getOrNull()
     val online = Infos.online(name)
+    val friendly = Discovery.friendly(name)
     var status by remember { mutableStateOf<String?>(null) }
     var confirmRemove by remember { mutableStateOf(false) }
-    // Bypass arming (server times, Unix seconds).
-    var confirmAfter by remember { mutableDoubleStateOf(0.0) }
-    var armExpires by remember { mutableDoubleStateOf(0.0) }
-    var now by remember { mutableDoubleStateOf(nowSec()) }
-    val armed = armExpires > now && info?.bypassOn != true
+    var bypassDialog by remember { mutableStateOf(false) }
+    var pwMode by remember { mutableStateOf<PwMode?>(null) }
+    var pwBusy by remember { mutableStateOf(false) }
+    var pwError by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(Unit) { Infos.refresh(ctx, name) }
-    LaunchedEffect(info) {
-        // Armed earlier and not confirmed yet: pick the countdown up again.
-        if (info != null && !info.bypassOn && info.confirmAfter != null && info.armExpires != null && info.armExpires > nowSec()) {
-            confirmAfter = info.confirmAfter; armExpires = info.armExpires
-        }
-    }
-    LaunchedEffect(armed) { while (armed) { now = nowSec(); delay(250) } }
 
     fun bg(work: (SudoApi) -> String?) {
         val api = SudoApi(device.client())
         Thread {
             val msg = try { work(api) } catch (e: Exception) { "Failed: ${e.message ?: "network error"}" }
-            android.os.Handler(android.os.Looper.getMainLooper()).post { status = msg; Infos.refresh(ctx, name) }
+            mainHandler.post { if (msg != null) status = msg; Infos.refresh(ctx, name); Live.bump() }
         }.start()
     }
 
+    /** Bypass on, broker lost the password: re-send the saved copy, or ask for it. */
+    fun fixBypass() {
+        val r = PasswordVault.readBypass(ctx, name)
+        if (r is PasswordVault.Read.Ok && !PasswordVault.isRejected(ctx, name)) {
+            bg { a ->
+                val res = a.resupply(r.password)
+                if (res.ok) "Password re-sent to $friendly." else {
+                    if (res.error == "wrong_password") PasswordVault.setRejected(ctx, name, true)
+                    "Not accepted: ${Approver.errorText(res.error, res.triesLeft)}"
+                }
+            }
+        } else { pwError = null; pwMode = PwMode.RESUPPLY }
+    }
+
+    /** Bypass off: drop the no-prompt copy; keep (or create, one prompt) the fingerprint copy if "remember". */
+    fun afterBypassOff() {
+        if (!PasswordVault.hasBypass(ctx, name)) return
+        val keep = PasswordVault.wantsRemember(ctx, name) && !PasswordVault.hasLocked(ctx, name)
+        val r = PasswordVault.readBypass(ctx, name)
+        if (keep && r is PasswordVault.Read.Ok) {
+            PasswordVault.save(act, name, r.password) { _, _ -> PasswordVault.forgetBypass(ctx, name); Live.bump() }
+        } else {
+            PasswordVault.forgetBypass(ctx, name); Live.bump()
+        }
+    }
+
     Scaffold(topBar = {
-        TopAppBar(title = { Text(Discovery.friendly(name)) }, navigationIcon = {
+        TopAppBar(title = { Text(friendly) }, navigationIcon = {
             IconButton(onClick = { nav.pop() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
         })
     }) { pad ->
-        Column(
-            Modifier.padding(pad).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                StatusDot(when (online) { true -> StatusColors.online; false -> StatusColors.offline; null -> StatusColors.unknown }, 12)
-                Spacer(Modifier.width(10.dp))
-                Text(
-                    when (online) { true -> "Online" + (info?.version?.takeIf { it.isNotEmpty() }?.let { " · broker $it" } ?: ""); false -> "Offline: ${Infos.error(name) ?: "?"}"; null -> "Checking..." },
-                    style = MaterialTheme.typography.bodyMedium,
-                )
+        Column(Modifier.padding(pad).verticalScroll(rememberScrollState())) {
+            ListItem(
+                leadingContent = { StatusDot(when (online) { true -> StatusColors.online; false -> StatusColors.offline; null -> StatusColors.unknown }, 12) },
+                headlineContent = {
+                    Text(when (online) {
+                        true -> "Online" + (info?.version?.takeIf { it.isNotEmpty() }?.let { " · broker $it" } ?: "")
+                        false -> "Offline: ${Infos.error(name) ?: "?"}"
+                        null -> "Checking..."
+                    })
+                },
+            )
+            status?.let {
+                Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
             }
-            status?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary) }
+            HorizontalDivider()
 
-            Section("Approval window") {
-                Text(
-                    "After you approve once with the password, $name keeps it for this long. sudo still asks this phone " +
-                        "for every command, but inside the window it's a one-tap Approve with no password.",
-                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(Modifier.height(10.dp))
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    WINDOW_CHOICES.forEach { (m, label) ->
-                        FilterChip(
-                            selected = info?.cacheMinutes == m, enabled = info != null,
-                            onClick = { bg { a -> val r = a.setWindow(m); if (r.ok) "Approval window: ${windowLabel(m)}" else "Not changed: ${r.error}" } },
-                            label = { Text(label) },
-                        )
-                    }
-                }
-                if (info != null) {
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        if (info.cached) "Window open" + (if (info.cacheExpiresIn >= 0) ", ${fmtDuration(info.cacheExpiresIn)} left" else " until you turn it off")
-                        else "Window closed: the next sudo needs the password.",
-                        style = MaterialTheme.typography.bodySmall,
+            // ---- Approval window
+            SectionTitle("Approval window", Modifier.padding(start = 12.dp))
+            Text(
+                "After you approve once with the password, $friendly keeps it this long. sudo still asks this phone " +
+                    "for every command, but inside the window it's one tap, no password.",
+                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 16.dp),
+            )
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+                WINDOW_CHOICES.forEach { (m, label) ->
+                    FilterChip(
+                        selected = info?.cacheMinutes == m, enabled = info != null,
+                        onClick = { bg { a -> val r = a.setWindow(m); if (r.ok) "Approval window: ${windowLabel(m)}" else "Not changed: ${r.error}" } },
+                        label = { Text(label) },
                     )
-                    if (info.cached) TextButton(onClick = { bg { a -> if (a.forget()) "Window closed." else "Server didn't confirm." } }) {
-                        Text("Close the window now")
-                    }
                 }
             }
-
-            Section("Password on this phone") {
-                val saved = PasswordVault.has(ctx, name)
-                Text(
-                    if (saved) "Saved, encrypted in the phone's keystore. Approve unlocks it with fingerprint or screen lock."
-                    else "Not saved. Turn on \"Remember for this computer\" when you approve or pair.",
-                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            if (info != null) {
+                ListItem(
+                    headlineContent = {
+                        Text(if (info.cached) "Window open" + (if (info.cacheExpiresIn >= 0) ", ${fmtDuration(info.cacheExpiresIn)} left" else " until you turn it off")
+                            else "Window closed: the next sudo needs the password.", style = MaterialTheme.typography.bodyMedium)
+                    },
+                    trailingContent = if (info.cached && !info.bypassOn) {
+                        { TextButton(onClick = { bg { a -> if (a.forget()) "Window closed." else "Server didn't confirm." } }) { Text("Close now") } }
+                    } else null,
                 )
-                if (saved) TextButton(onClick = { PasswordVault.forget(ctx, name); Live.bump(); status = "Saved password forgotten." }) {
-                    Text("Forget saved password")
-                }
             }
+            HorizontalDivider()
 
-            BypassCard(
-                name = name, on = info?.bypassOn == true, enabled = info != null, armed = armed,
-                waitLeft = confirmAfter - now, confirmLeft = armExpires - now,
-                onArm = {
-                    bg { a ->
-                        val r = a.arm()
-                        android.os.Handler(android.os.Looper.getMainLooper()).post {
-                            confirmAfter = r.confirmAfter; armExpires = r.armExpires; now = nowSec()
-                        }
-                        null
+            // ---- Password on this phone
+            val saved = PasswordVault.has(ctx, name)
+            val rejected = PasswordVault.isRejected(ctx, name)
+            ListItem(
+                headlineContent = { Text("Password") },
+                supportingContent = {
+                    Text(
+                        when {
+                            rejected -> "$friendly rejected the saved password. Change it."
+                            // Saved by 0.3.0 (fingerprint copy only) while bypass is on: no silent re-send yet.
+                            saved && info?.bypassOn == true && !PasswordVault.hasBypass(ctx, name) ->
+                                "Saved on this phone. Tap Change once so a broker restart can be fixed without asking you."
+                            saved -> "Saved on this phone"
+                            else -> "Not saved"
+                        },
+                        color = if (rejected) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                },
+                trailingContent = {
+                    Row {
+                        if (saved) TextButton(onClick = { PasswordVault.forget(ctx, name); Live.bump(); status = "Saved password forgotten." }) { Text("Forget") }
+                        TextButton(enabled = info != null, onClick = { pwError = null; pwMode = PwMode.SET }) { Text(if (saved) "Change" else "Set") }
                     }
                 },
-                onCancelArm = { armExpires = 0.0 },
-                onConfirm = { bg { a -> val r = a.confirm(); if (r.ok) { armExpires = 0.0; "Bypass is ON." } else "Not accepted: ${r.error ?: "try again in a moment"}" } },
-                onOff = { bg { a -> if (a.off()) "Bypass is off." else "Server didn't confirm; refresh to check." } },
             )
+            HorizontalDivider()
 
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedButton(onClick = { nav.push(Route.Log(name)) }) { Text("View log") }
-                TextButton(onClick = { confirmRemove = true }, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
-                    Text("Remove this computer")
-                }
-            }
+            // ---- Bypass
+            val on = info?.bypassOn == true
+            val ready = info?.bypassReady == true
+            val danger = MaterialTheme.colorScheme.error
+            ListItem(
+                leadingContent = if (on) { { Icon(Icons.Filled.Warning, null, tint = danger) } } else null,
+                headlineContent = { Text("Bypass all permissions") },
+                supportingContent = {
+                    Text(
+                        when {
+                            !on -> "Off"
+                            ready -> "Bypass on: sudo runs without asking"
+                            else -> "Bypass on, but the computer needs the password again (tap to fix)"
+                        },
+                        color = if (on) danger else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                },
+                trailingContent = {
+                    Switch(
+                        checked = on, enabled = info != null,
+                        onCheckedChange = { want ->
+                            if (want) bypassDialog = true
+                            else bg { a -> if (a.off()) { mainHandler.post { afterBypassOff() }; "Bypass is off." } else "Server didn't confirm; refresh to check." }
+                        },
+                        colors = SwitchDefaults.colors(checkedTrackColor = danger, checkedThumbColor = Color.White),
+                    )
+                },
+                modifier = if (on && !ready) Modifier.clickable { fixBypass() } else Modifier,
+            )
+            HorizontalDivider()
+
+            ListItem(
+                headlineContent = { Text("History") },
+                supportingContent = { Text("Recent sudo uses on $friendly") },
+                trailingContent = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null) },
+                modifier = Modifier.clickable { nav.push(Route.History(name)) },
+            )
+            HorizontalDivider()
+            ListItem(
+                headlineContent = { Text("Remove this computer", color = MaterialTheme.colorScheme.error) },
+                modifier = Modifier.clickable { confirmRemove = true },
+            )
             Spacer(Modifier.height(24.dp))
         }
     }
 
+    if (bypassDialog && info != null) BypassDialog(
+        act = act as ComponentActivity, name = name, friendly = friendly, api = SudoApi(device.client()),
+        onClose = { msg -> bypassDialog = false; if (msg != null) status = msg; Infos.refresh(ctx, name); Live.bump() },
+    )
+
+    pwMode?.let { mode ->
+        PasswordDialog(
+            title = if (mode == PwMode.SET) "Password for $friendly" else "$friendly needs the password",
+            message = if (mode == PwMode.SET) "Checked with $friendly before it's saved on this phone."
+                else "The broker restarted and forgot it, so bypass can't run sudo. It's checked, handed back and saved.",
+            busy = pwBusy, error = pwError, confirmLabel = "Save",
+            onSubmit = { _, pw, remember ->
+                pwBusy = true; pwError = null
+                val api = SudoApi(device.client())
+                val bypassOn = info?.bypassOn == true
+                Thread {
+                    val r = try {
+                        if (mode == PwMode.RESUPPLY || (bypassOn && info?.bypassReady == false)) api.resupply(pw) else api.check(pw)
+                    } catch (e: Exception) { AnswerResult(false, e.message ?: "network error") }
+                    mainHandler.post {
+                        if (!r.ok) { pwBusy = false; pwError = Approver.errorText(r.error, r.triesLeft); return@post }
+                        Approver.savePassword(act, name, pw, remember, bypassOn) { why ->
+                            pwBusy = false; pwMode = null
+                            status = why ?: if (remember || bypassOn) "Password saved on this phone." else "Password is correct (not saved)."
+                            Infos.refresh(ctx, name); Live.bump()
+                        }
+                    }
+                }.start()
+            },
+            onDismiss = { if (!pwBusy) pwMode = null },
+        )
+    }
+
     if (confirmRemove) AlertDialog(
         onDismissRequest = { confirmRemove = false },
-        title = { Text("Remove ${Discovery.friendly(name)}?") },
+        title = { Text("Remove $friendly?") },
         text = { Text("The phone forgets this computer, its token and any saved password. Pair again to add it back.") },
         confirmButton = {
             TextButton(onClick = {
@@ -199,70 +312,141 @@ fun ComputerScreen(nav: Nav, name: String) {
     )
 }
 
-@Composable
-private fun Section(title: String, content: @Composable ColumnScope.() -> Unit) {
-    Card(
-        shape = MaterialTheme.shapes.large,
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(Modifier.padding(18.dp)) {
-            Text(title, style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(6.dp))
-            content()
-        }
-    }
-}
+private enum class Phase { ARMING, COUNTDOWN, PASSWORD, SENDING }
 
+/**
+ * v0.3.1 bypass pop-up. Arm -> 25 s countdown (server's confirm_after) that must be watched in one
+ * go: leaving the screen (pause / stop / screen off) or dismissing the dialog cancels it. Then the
+ * sudo password (prefilled from this phone with fingerprint if saved) -> confirm -> bypass on, and
+ * the password is kept in the no-prompt bypass copy so a broker restart can be healed silently.
+ * [onClose] gets a status line (or null).
+ */
 @Composable
-private fun BypassCard(
-    name: String, on: Boolean, enabled: Boolean, armed: Boolean, waitLeft: Double, confirmLeft: Double,
-    onArm: () -> Unit, onCancelArm: () -> Unit, onConfirm: () -> Unit, onOff: () -> Unit,
-) {
-    val danger = MaterialTheme.colorScheme.error
-    Card(
-        shape = MaterialTheme.shapes.large,
-        colors = CardDefaults.cardColors(
-            containerColor = if (on || armed) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surfaceContainerHigh
-        ),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(Modifier.padding(18.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("Bypass all permissions", style = MaterialTheme.typography.titleMedium)
-                    Text(if (on) "ON: sudo runs without asking" else "Off", style = MaterialTheme.typography.bodyMedium,
-                        color = if (on) danger else MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                Switch(
-                    checked = on || armed, enabled = enabled,
-                    onCheckedChange = { want -> if (want) onArm() else if (on) onOff() else onCancelArm() },
-                    colors = SwitchDefaults.colors(checkedTrackColor = danger, checkedThumbColor = Color.White),
-                )
+private fun BypassDialog(act: ComponentActivity, name: String, friendly: String, api: SudoApi, onClose: (String?) -> Unit) {
+    var phase by remember { mutableStateOf(Phase.ARMING) }
+    var confirmAfter by remember { mutableDoubleStateOf(0.0) }
+    var armExpires by remember { mutableDoubleStateOf(0.0) }
+    var now by remember { mutableDoubleStateOf(nowSec()) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var pw by remember { mutableStateOf("") }
+    val canRemember = remember { PasswordVault.canRemember(act) }
+    var rememberIt by remember { mutableStateOf(canRemember && PasswordVault.wantsRemember(act, name)) }
+    var armTry by remember { mutableStateOf(0) }
+    var triedUnlock by remember { mutableStateOf(false) }
+
+    fun close(msg: String?) { pw = ""; onClose(msg) }
+
+    LaunchedEffect(armTry) {
+        phase = Phase.ARMING; error = null
+        Thread {
+            val r = runCatching { api.arm() }
+            mainHandler.post {
+                r.onSuccess { confirmAfter = it.confirmAfter; armExpires = it.armExpires; now = nowSec(); phase = Phase.COUNTDOWN }
+                    .onFailure { error = "Couldn't start: ${it.message ?: "network error"}" }
             }
-            if (armed || on) {
-                Spacer(Modifier.height(10.dp))
-                Row(verticalAlignment = Alignment.Top) {
-                    Icon(Icons.Filled.Warning, null, tint = danger)
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        "Bypass lets EVERY sudo command on $name run with no prompt at all, until you turn it off. " +
-                            "Anything (or anyone) with a shell on that computer gets root. You only get a quiet notification afterwards.",
-                        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onErrorContainer,
-                    )
-                }
-            }
-            if (armed) {
-                Spacer(Modifier.height(12.dp))
-                val wait = kotlin.math.ceil(waitLeft).toInt()
-                Button(
-                    onClick = onConfirm, enabled = wait <= 0,
-                    colors = ButtonDefaults.buttonColors(containerColor = danger, contentColor = MaterialTheme.colorScheme.onError),
-                    modifier = Modifier.fillMaxWidth().height(52.dp),
-                ) {
-                    Text(if (wait > 0) "Turn on bypass (wait $wait s)" else "Turn on bypass (${confirmLeft.toInt()} s to confirm)")
-                }
-            }
+        }.start()
+    }
+    LaunchedEffect(phase) {
+        while (phase == Phase.COUNTDOWN || phase == Phase.PASSWORD) {
+            now = nowSec()
+            if (phase == Phase.COUNTDOWN && now >= confirmAfter) phase = Phase.PASSWORD
+            delay(200)
         }
     }
+    // The countdown has to be watched in one go: any pause/stop (other app, recents, screen off) cancels it.
+    val watching = phase == Phase.ARMING || phase == Phase.COUNTDOWN
+    DisposableEffect(watching) {
+        val obs = LifecycleEventObserver { _, e ->
+            if (watching && (e == Lifecycle.Event.ON_PAUSE || e == Lifecycle.Event.ON_STOP)) close("Bypass not turned on: you left the countdown.")
+        }
+        act.lifecycle.addObserver(obs)
+        onDispose { act.lifecycle.removeObserver(obs) }
+    }
+    // Prefill from this phone once the password step shows.
+    LaunchedEffect(phase) {
+        if (phase != Phase.PASSWORD || triedUnlock || pw.isNotEmpty()) return@LaunchedEffect
+        triedUnlock = true
+        val b = PasswordVault.readBypass(act, name)
+        if (b is PasswordVault.Read.Ok) { pw = b.password; return@LaunchedEffect }
+        if (PasswordVault.hasLocked(act, name)) PasswordVault.unlock(act, name, onPassword = { pw = it }, onFail = { })
+    }
+
+    fun confirm() {
+        val p = pw
+        if (p.isEmpty()) { error = "Type the password first."; return }
+        phase = Phase.SENDING; error = null
+        Thread {
+            val r = try { api.confirm(p) } catch (e: Exception) { AnswerResult(false, e.message ?: "network error") }
+            mainHandler.post {
+                if (r.ok) {
+                    pw = ""
+                    Approver.savePassword(act, name, p, rememberIt && canRemember, bypassOn = true) { why ->
+                        close(if (why == null) "Bypass is ON." else "Bypass is ON. $why")
+                    }
+                } else {
+                    error = Approver.errorText(r.error, r.triesLeft)
+                    phase = if (r.error == "not_armed_or_too_early") Phase.COUNTDOWN.also { armTry++ } else Phase.PASSWORD
+                }
+            }
+        }.start()
+    }
+
+    val danger = MaterialTheme.colorScheme.error
+    AlertDialog(
+        onDismissRequest = { if (phase != Phase.SENDING) close(if (phase == Phase.PASSWORD) null else "Bypass not turned on.") },
+        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn, dismissOnClickOutside = false),
+        icon = { Icon(Icons.Filled.Warning, null, tint = danger) },
+        title = { Text("Turn on bypass for $friendly?", color = danger) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "Every sudo command on $friendly will run with no prompt at all until you turn it off. " +
+                        "Anything (or anyone) with a shell there gets root. You only get a quiet notification afterwards.",
+                    color = danger, style = MaterialTheme.typography.bodyMedium,
+                )
+                when (phase) {
+                    Phase.ARMING -> Text(error ?: "Starting...", style = MaterialTheme.typography.bodyMedium)
+                    Phase.COUNTDOWN -> {
+                        val left = kotlin.math.ceil(confirmAfter - now).toInt().coerceAtLeast(0)
+                        val total = 25.0
+                        Text("Read the warning. Wait $left s", style = MaterialTheme.typography.titleMedium)
+                        LinearProgressIndicator(
+                            progress = { (1 - (confirmAfter - now) / total).toFloat().coerceIn(0f, 1f) },
+                            color = danger, modifier = Modifier.fillMaxWidth(),
+                        )
+                        Text("Leaving this screen cancels it.", style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Phase.PASSWORD, Phase.SENDING -> {
+                        val left = (armExpires - now).toInt()
+                        OutlinedTextField(
+                            value = pw, onValueChange = { pw = it }, singleLine = true,
+                            label = { Text("sudo password for $friendly") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
+                            enabled = phase == Phase.PASSWORD, isError = error != null,
+                            supportingText = { Text(error ?: if (left > 0) "$left s to confirm" else "Time ran out: start again") },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        RememberRow(rememberIt, canRemember) { rememberIt = it }
+                    }
+                }
+                if (phase == Phase.COUNTDOWN && error != null) Text(error!!, color = danger, style = MaterialTheme.typography.bodySmall)
+            }
+        },
+        confirmButton = {
+            val left = armExpires - now
+            when {
+                phase == Phase.PASSWORD && left <= 0 -> TextButton(onClick = { armTry++ }) { Text("Start again") }
+                else -> Button(
+                    onClick = { confirm() },
+                    enabled = phase == Phase.PASSWORD && pw.isNotEmpty(),
+                    colors = ButtonDefaults.buttonColors(containerColor = danger, contentColor = MaterialTheme.colorScheme.onError),
+                ) { Text(if (phase == Phase.SENDING) "Checking..." else "Turn on bypass") }
+            }
+        },
+        dismissButton = {
+            TextButton(enabled = phase != Phase.SENDING, onClick = { close(null) }) { Text("Cancel") }
+        },
+    )
 }
