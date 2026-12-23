@@ -1,0 +1,17 @@
+[Unit]
+Description=MCP gateway sudo broker (runs a root command only after the owner approves it on the phone; docs/SUDO.md)
+After=network-online.target mcp-gateway.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=MCPGW_HOME=%h/.mcp-gateway
+ExecStart=/usr/bin/python3 -I %h/.local/lib/mcpgw-sudo/sudo_broker.py serve
+Restart=always
+RestartSec=10
+# Deliberately NO NoNewPrivileges=yes: sudo must be able to gain root here. The gateway keeps it.
+UMask=0077
+
+[Install]
+WantedBy=default.target
