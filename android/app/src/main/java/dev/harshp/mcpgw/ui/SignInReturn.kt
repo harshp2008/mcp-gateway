@@ -90,11 +90,20 @@ object SignInReturn {
      * later, acts as if the node had reported [outcome]. The real node is not touched and its
      * events are ignored meanwhile.
      */
-    fun selfTest(forceBrowser: Boolean, delayMs: Long, outcome: Outcome): String {
+    fun selfTest(forceBrowser: Boolean, delayMs: Long, outcome: Outcome, notifyOnly: Boolean = false): String {
         val act = activity.get()
         if (act == null || !inFront) return "app-not-in-front"
         simulated = true
         if (!openPage(act, TEST_URL, forceBrowser)) { simulated = false; return "no-browser" }
+        if (notifyOnly) {
+            // The fallback alone, as when Android blocks the start: only the notification.
+            main.postDelayed({
+                Log.i(TAG, "signin-return: self-test posts the notification only")
+                watch.cancel(); simulated = false; main.removeCallbacks(poke)
+                notifyBack(outcome)
+            }, delayMs)
+            return "started"
+        }
         main.postDelayed({
             if (simulated) {
                 Log.i(TAG, "signin-return: self-test reports $outcome")
