@@ -91,11 +91,18 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        SignInReturn.foreground(this, true)
         Live.bump() // permissions / battery exemption may have changed in Settings
+    }
+
+    override fun onPause() {
+        SignInReturn.foreground(this, false)
+        super.onPause()
     }
 
     /** Links only prefill: nothing is paired until the user confirms. */
     private fun handleLink(i: Intent?) {
+        if (i?.hasExtra(SignInReturn.EXTRA_RETURN) == true) { SignInReturn.toastFor(i, this); return }
         if (i?.getBooleanExtra(EXTRA_UPDATES, false) == true) { if (nav.top != Route.Updates) nav.push(Route.Updates); return }
         i?.getStringExtra(EXTRA_LOG)?.let { if (DeviceStore.get(this, it) != null) nav.push(Route.History(it)); return }
         i?.getStringExtra(EXTRA_COMPUTER)?.let { if (DeviceStore.get(this, it) != null && nav.top != Route.Computer(it)) nav.push(Route.Computer(it)); return }

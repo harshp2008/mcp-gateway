@@ -17,6 +17,8 @@ class App : Application() {
         // Screens redraw when the watcher or the Tailscale node changes something.
         PendingStore.addListener { Live.bump() }
         EmbeddedTailnet.addListener { Live.bump() }
+        // 0.5.2: come back from the browser by itself when the Tailscale sign-in is done.
+        dev.harshp.mcpgw.ui.SignInReturn.init(this)
         // v0.4: daily update check (keeps an existing schedule; off in App updates).
         dev.harshp.mcpgw.core.Updater.schedule(this)
     }

@@ -96,6 +96,8 @@ private const val STEPS = 7
 fun OnboardingScreen(nav: Nav, onDone: () -> Unit) {
     var step by rememberSaveable { mutableIntStateOf(0) }
     @Suppress("UNUSED_VARIABLE") val t = Live.tick
+    // 0.5.2: back from a finished Tailscale sign-in on the Tailscale step: go on to pairing.
+    LaunchedEffect(t) { if (step == 3 && SignInReturn.takeAdvance()) step = 4 }
     Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding().padding(horizontal = 20.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 8.dp)) {
             if (step > 0) IconButton(onClick = { step-- }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
@@ -264,7 +266,7 @@ private fun TailscaleStep() {
             EmbeddedTailnet.Phase.CONNECTED -> Text("Tip: in the Tailscale admin page (Machines), turn off key expiry for this phone.",
                 style = MaterialTheme.typography.bodySmall)
             EmbeddedTailnet.Phase.NEEDS_APPROVAL -> Text(
-                "Your tailnet asks for new devices to be approved: open the Tailscale admin page (Machines) on any device and approve this phone. This screen updates by itself.",
+                "Signed in. Your tailnet asks for new devices to be approved: open the Tailscale admin page (Machines) on any device and approve this device. This screen turns green by itself once it is approved.",
                 style = MaterialTheme.typography.bodyMedium)
             EmbeddedTailnet.Phase.STARTING -> Row(verticalAlignment = Alignment.CenterVertically) {
                 CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp); Spacer(Modifier.width(10.dp)); Text("Starting...")
@@ -274,7 +276,7 @@ private fun TailscaleStep() {
             else -> {
                 TailnetSignInButton(act)
                 Spacer(Modifier.height(6.dp))
-                Text("Come back here after signing in; it turns green when connected.", style = MaterialTheme.typography.bodySmall)
+                Text("After you sign in, the app comes back here by itself and goes on to pairing.", style = MaterialTheme.typography.bodySmall)
             }
         }
     }

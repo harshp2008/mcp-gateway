@@ -87,3 +87,25 @@ class StatusReceiver : BroadcastReceiver() {
             Updater.currentVersionCode(context), Migrations.CURRENT)
     }
 }
+
+/**
+ * 0.5.2: self-test of the "come back after the Tailscale sign-in" path (ui/SignInReturn.kt) without signing out:
+ * opens a fixed Tailscale page (no sign-in token) like a sign-in page and, `delay` seconds later, acts as if the node
+ * had reported the outcome. The real node is not touched. DUMP-guarded like the receivers above (adb shell only).
+ *   adb shell am broadcast -n dev.harshp.mcpgw/.features.adb.SignInTestReceiver \
+ *       [--es mode tab|browser] [--ei delay 6] [--es outcome connected|approval]
+ * Result: `started`, `app-not-in-front` (open the app first) or `no-browser`.
+ */
+class SignInTestReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val outcome = if (intent.getStringExtra("outcome") == "approval") dev.harshp.mcpgw.core.SignInWatchLogic.Outcome.APPROVAL
+            else dev.harshp.mcpgw.core.SignInWatchLogic.Outcome.CONNECTED
+        val delay = intent.getIntExtra("delay", 6).coerceIn(1, 120) * 1000L
+        val r = dev.harshp.mcpgw.ui.SignInReturn.selfTest(intent.getStringExtra("mode") == "browser", delay, outcome)
+        android.util.Log.i("mcpgw", "signin-return: self-test $r")
+        if (isOrderedBroadcast) {
+            resultCode = if (r == "started") Activity.RESULT_OK else Activity.RESULT_CANCELED
+            resultData = r
+        }
+    }
+}

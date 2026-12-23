@@ -11,6 +11,8 @@ object Notifications {
     /** v0.4: "a new app version is available" and the install confirmation fallback. */
     const val CH_UPDATES = "app_updates"
     const val WATCH_ID = 1
+    /** 0.5.2: "Signed in to Tailscale, tap to go back" when Android would not let the app come back by itself. */
+    const val CH_SIGNIN = "tailscale_signin"
 
     fun createChannels(ctx: Context) {
         val nm = ctx.getSystemService(NotificationManager::class.java)
@@ -35,6 +37,16 @@ object Notifications {
             }
         )
         createUpdateChannel(nm)
+        createSignInChannel(nm)
+    }
+
+    fun createSignInChannel(nm: NotificationManager) {
+        nm.createNotificationChannel(
+            NotificationChannel(CH_SIGNIN, "Tailscale sign-in", NotificationManager.IMPORTANCE_HIGH).apply {
+                description = "The built-in Tailscale finished signing in while the browser was in front"
+                setShowBadge(false)
+            }
+        )
     }
 
     fun createUpdateChannel(nm: NotificationManager) {

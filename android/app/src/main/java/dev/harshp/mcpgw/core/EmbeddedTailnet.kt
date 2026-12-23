@@ -138,6 +138,9 @@ object EmbeddedTailnet {
 
     fun start() = executor.execute { if (enabled) run() }
 
+    /** 0.5.2: read the node's state again now (SignInReturn's safety net while a sign-in is pending). */
+    fun poke() = executor.execute { refresh() }
+
     /**
      * Loopback port for [target] ("host:port", IPv6 in brackets) while the node is connected,
      * else null. Safe from any thread.
