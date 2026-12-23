@@ -74,6 +74,18 @@
             android:name=".features.update.InstallReceiver"
             android:exported="false" />
 
+        <!-- 0.5.0: asked by a laptop over adb (`mcp-gateway app identify`, and "may I update now?" before an update).
+             Exported for `adb shell am broadcast`, but only senders holding DUMP (the shell, the system) may call them. -->
+        <receiver
+            android:name=".features.adb.IdentifyReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP" />
+
+        <receiver
+            android:name=".features.adb.StatusReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP" />
+
         <receiver
             android:name=".BootReceiver"
             android:exported="true">

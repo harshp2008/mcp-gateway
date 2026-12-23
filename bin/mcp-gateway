@@ -16,6 +16,13 @@ Versions and updates (docs/UPDATES.md)
   mcp-gateway update pin VERSION | unpin   (hub) hold every computer on VERSION (the way back to an older release)
   mcp-gateway update rollback      back to the previous version on THIS computer now
   mcp-gateway update log           the updater's log
+Phone app (Gateway, Android; installed and updated from this computer over adb; docs/UPDATES.md)
+  mcp-gateway app list [--offline] [--json]   phones on adb: serial, model, USB or Wi-Fi, Android, app version, update
+  mcp-gateway app identify [PHONE]           the phone shows a notification naming it and buzzes
+  mcp-gateway app install [PHONE] [--yes]    first install (asks y/N unless --yes) or update; always `adb install -r`
+  mcp-gateway app update [PHONE | --all]     update phones that already have the app (never downgrades)
+  mcp-gateway app pair [--code [HOST:PORT CODE]]   Wireless debugging pairing (QR in the terminal, or a code)
+  mcp-gateway app forget PHONE               disconnect + remove this computer's pairing record (never uninstalls)
 Backends (MCP servers behind the gateway)
   mcp-gateway backend list | add NAME [--optional] [--cwd DIR] [--hint TEXT] [--precheck CMD] [-- command args]
   mcp-gateway backend remove NAME
@@ -2482,6 +2489,11 @@ def load_module(name):
     die(f"{name}.py is missing; re-run ./install.sh")
 
 
+def cmd_app(a):
+    """The phone app over adb: list | identify | install | update | pair | forget | watch (gateway/app_install.py)"""
+    sys.exit(load_module("app_install").cli(a, print_qr=print_qr))
+
+
 def devwatch_hosts(s):
     extra = [h for h in ((s.get("devwatch") or {}).get("ai_hosts_extra") or [])
              if isinstance(h, str) and re.fullmatch(r"[A-Za-z0-9.-]{3,100}", h)]
@@ -3194,7 +3206,7 @@ def main():
         fn = {"pair": cmd_pair, "join": cmd_join, "devices": cmd_devices, "role": cmd_role, "desktop": cmd_desktop,
               "connect": cmd_connect, "doctor": cmd_doctor, "debug": cmd_debug, "devwatch": cmd_devwatch,
               "approver": cmd_approver, "uninstall": cmd_uninstall, "whoami-config": cmd_whoami_config,
-              "update": cmd_update, "version": cmd_version}.get(c)
+              "update": cmd_update, "version": cmd_version, "app": cmd_app}.get(c)
         doc = (fn.__doc__ or "").strip() if fn else ""
         print(f"mcp-gateway {c}: {doc}" if doc else f"mcp-gateway {c}: no help for this command; see: mcp-gateway help")
         return
@@ -3203,7 +3215,7 @@ def main():
              "doctor": cmd_doctor, "pair": cmd_pair, "join": cmd_join, "devices": cmd_devices, "role": cmd_role,
              "debug": cmd_debug, "whoami-server": cmd_whoami_server, "whoami-config": cmd_whoami_config,
              "devwatch": cmd_devwatch, "win-setup": cmd_win_setup, "approver": cmd_approver,
-             "version": cmd_version, "update": cmd_update}
+             "version": cmd_version, "update": cmd_update, "app": cmd_app}
     if c in table:
         table[c](rest)
     elif c == "render":
