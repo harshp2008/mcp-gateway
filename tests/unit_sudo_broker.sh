@@ -193,6 +193,38 @@ for i in 1 2 3 4 5; do curl -s -o /dev/null -X POST -d '{"password":"x"}' $U/v1/
 R=$(curl -s -X POST -d '{"password":"testpw","phone":"p3"}' $U/v1/pair)
 echo "$R" | grep -q locked && ok "pair: locked after 5 wrong passwords, even the right one" || bad "pair lockout ($R)"
 grep -q testpw "$T/home/logs/sudo.jsonl" "$T/serve.log" "$T/home/sudo-broker.json" && bad "password leaked" || ok "pairing password in no file"
+
+# 7: security audit 2026-12-23
+restart                                            # also clears the lockout above
+cat /proc/$SP/environ >/dev/null 2>&1 && bad "broker memory readable by the same user (dumpable)" || ok "broker is non-dumpable (/proc/PID/environ refused)"
+cat > "$T/rawlen.py" <<'EOF'
+import socket, sys
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=3)
+s.sendall(b"POST /v1/pair HTTP/1.1\r\nHost: x\r\nContent-Length: -1\r\n\r\n{}")   # no EOF sent
+try:
+    print(s.recv(200).decode(errors="replace").splitlines()[0])
+except socket.timeout:
+    print("TIMEOUT")
+EOF
+python3 -I "$T/rawlen.py" 18768 | grep -q " 400 " && ok "negative Content-Length refused at once (no read-to-EOF)" || bad "negative Content-Length"
+api -X POST -d '{"password":"testpw"}' $U/v1/resupply | grep -q '"ok": true' && ok "audit: password supplied by the paired phone" || bad "audit resupply"
+TE=$(B pair evil | sed -n 's/.*token=//p'); HE="Authorization: Bearer $TE"
+api "$U/v1/log?limit=5" | grep -q 'paired from the command line: evil' && ok "CLI pairing shows in the phone's history" || bad "CLI pair not logged"
+( B run -- 'echo forged-should-not-run' > "$T/forge.out" 2>&1 ) & BG=$!
+P=$(curl -s -H "$HE" "$U/v1/pending?wait=5"); ID=$(echo "$P" | pid_of)
+echo "$P" | grep -q '"needs_password": true' && ok "phone paired after the password was supplied: pending says password needed" || bad "new token needs_password ($P)"
+R=$(curl -s -H "$HE" -X POST -d "{\"id\":\"$ID\",\"action\":\"approve\"}" $U/v1/answer)
+echo "$R" | grep -q password_needed && ok "a token minted later cannot approve with the cached password" || bad "forged cached approval ($R)"
+api "$U/v1/pending?wait=0" | grep -q '"needs_password": false' && ok "the original phone still approves in one tap" || bad "old phone needs_password"
+answer "$ID" approve >/dev/null; wait $BG
+grep -q forged-should-not-run "$T/forge.out" && ok "original phone's cached approval runs it" || bad "old phone cached approve ($(cat $T/forge.out))"
+for i in 1 2 3 4 5; do api -X POST -d '{"password":"guess'$i'"}' $U/v1/resupply >/dev/null; done
+R=$(api -X POST -d '{"password":"testpw"}' $U/v1/resupply)
+echo "$R" | grep -q '"locked"' && ok "resupply: 5 wrong guesses lock it, even the right one" || bad "resupply lockout ($R)"
+api -X POST -d '{"password":"testpw"}' $U/v1/check | grep -q locked && ok "lockout shared with check" || bad "shared lockout"
+api -X POST -d '{"action":"arm"}' $U/v1/bypass >/dev/null; sleep 2.2
+api -X POST -d '{"action":"confirm","password":"testpw"}' $U/v1/bypass | grep -q locked && ok "bypass confirm refused while locked" || bad "bypass while locked"
+grep -q -e testpw -e guess1 "$T/home/logs/sudo.jsonl" "$T/serve.log" "$T/home/sudo-broker.json" && bad "password leaked (audit)" || ok "audit: no password in any file"
 kill $SP 2>/dev/null; wait $SP 2>/dev/null
 [ "$fails" = 0 ] && rm -rf -- "$T" || { echo "kept $T"; cat "$T/serve.log"; }
 echo "fails=$fails"; exit $fails

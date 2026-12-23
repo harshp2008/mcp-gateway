@@ -27,8 +27,16 @@ Security rules (docs/SUDO.md has the full list):
     phone with the exact command. Same-user malware can still ASK; only the phone can say yes
     (unless bypass is on, which the owner turns on deliberately with a 25 s countdown).
   - Phone: bearer token (32 random bytes, only its SHA-256 kept), HTTP bound to the Tailscale
-    address only, requests from outside 100.64.0.0/10 refused. Bypass lives in memory: a
-    restart or reboot turns it off.
+    address only, requests from outside 100.64.0.0/10 refused. Bypass ON/OFF is kept in
+    sudo-broker.json ("bypass_on"), the password never is: after a restart nothing runs on its
+    own until the phone re-sends the password (POST /v1/resupply).
+  - Security audit 2026-12-23: the serving process is made non-dumpable (prctl PR_SET_DUMPABLE 0,
+    core limit 0), so another process of the same user (a chat's shell) cannot read the password
+    out of its memory with ptrace or /proc/PID/mem, and no core dump can hold it. Every password
+    guess (answer, bypass confirm, resupply, check, pair) counts toward one lockout (5 wrong in
+    10 min = 10 min locked). An approval WITHOUT a typed password ("cached") is accepted only
+    from a phone that was already paired when the password was last supplied, so a token minted
+    later (e.g. `mcp-gateway-sudo pair` run by a chat's shell) cannot ride on the cached password.
   - Per-chat approval (2026-12-23): a request may carry a chat tag that the gateway puts in the
     MCP call's _meta (the chat cannot choose it). When the phone approves a tagged request, later
     requests with the same tag run without asking for `chat_grant_hours` (default 12, 0 = off),
@@ -147,6 +155,7 @@ class Broker:
         self.pending = {}            # id -> request dict
         self._pw = None              # bytearray, memory only
         self._pw_expires = 0.0
+        self._pw_phones = frozenset()   # token hashes of the phones paired when the password was supplied
         self.bypass = bool(load_conf().get("bypass_on", False))   # persisted; the password never is
         self.arm = None              # (confirm_after, arm_expires)
         self.conf = load_conf()
@@ -167,10 +176,12 @@ class Broker:
                 self._pw[i] = 0
         self._pw = None
         self._pw_expires = 0.0
+        self._pw_phones = frozenset()
 
     def remember(self, pw):
         self.forget()
         self._pw = bytearray(pw.encode())
+        self._pw_phones = frozenset(str(p.get("token_sha256", "")) for p in load_conf().get("phones", []))
         m = int(self.conf.get("cache_minutes", 15))
         self._pw_expires = float("inf") if m <= 0 else now() + 60 * m     # 0 = until turned off / restart
 
@@ -320,7 +331,14 @@ class Broker:
     def _shown(req):
         return "[reboot and log in once]" if req["action"] == "reboot-once" else req["cmd"]
 
-    def answer(self, rid, action, password, grant=True):
+    def phone_may_use_cache(self, phone):
+        """A cached-password approval only from a phone paired when the password was supplied.
+        phone=None (internal callers, tests of old API) keeps the old rule. Caller holds self.lock."""
+        if phone is None:
+            return True
+        return any(hmac.compare_digest(phone, h) for h in self._pw_phones)
+
+    def answer(self, rid, action, password, grant=True, phone=None):
         checked = None
         if action == "approve" and password:
             checked, _ = self.check_password(password)     # outside the lock (takes ~1 s)
@@ -341,7 +359,7 @@ class Broker:
                     return {"ok": False, "error": "wrong_password"}
                 self.remember(password)
                 how = "phone"
-            elif not self.cached():
+            elif not self.cached() or not self.phone_may_use_cache(phone):
                 return {"ok": False, "error": "password_needed"}
             req["answer"] = how
             out = {"ok": True}
@@ -354,9 +372,9 @@ class Broker:
             self.lock.notify_all()
             return out
 
-    def pending_view(self):
+    def pending_view(self, phone=None):
         with self.lock:
-            c = self.cached()
+            c = self.cached() and self.phone_may_use_cache(phone)
             hours = self.grant_hours()
             return [{"id": r["id"], "cmd": self._shown(r), "cwd": r["cwd"],
                      "requested_at": r["requested_at"], "expires_at": r["expires_at"],
@@ -364,12 +382,12 @@ class Broker:
                      "grant_hours": hours if (r.get("chat") and r["action"] != "reboot-once") else 0}
                     for r in self.pending.values() if now() < r["expires_at"]]
 
-    def wait_pending(self, wait):
+    def wait_pending(self, wait, phone=None):
         end = now() + max(0, min(wait, 30))
         with self.lock:
             while not any(now() < r["expires_at"] for r in self.pending.values()) and now() < end:
                 self.lock.wait(timeout=min(1.0, max(0.05, end - now())))
-        return self.pending_view()
+        return self.pending_view(phone)
 
     def info(self):
         with self.lock:
@@ -504,6 +522,56 @@ def gateway_computers():
     return found
 
 
+def lockout_left():
+    """Seconds left of the shared password lockout (0 = not locked)."""
+    with _pair_lock:
+        return max(0, int(_pair_locked_until - now() + 0.999)) if now() < _pair_locked_until else 0
+
+
+def note_password_result(ok):
+    """Count one password guess made through any endpoint toward the shared lockout."""
+    global _pair_locked_until
+    t = now()
+    with _pair_lock:
+        if ok:
+            _pair_fails.clear()
+            return
+        _pair_fails[:] = [f for f in _pair_fails if t - f < PAIR_WINDOW] + [t]
+        if len(_pair_fails) >= PAIR_MAX_FAILS:
+            _pair_locked_until = t + PAIR_LOCK
+            _pair_fails.clear()
+
+
+def guarded_password_call(password, fn):
+    """Run fn() (which checks `password` with sudo) under the shared lockout.
+    No password = nothing is guessed, so fn() runs as before."""
+    if not password:
+        return fn()
+    left = lockout_left()
+    if left:
+        return {"ok": False, "error": "locked", "retry_after": left}
+    r = fn()
+    if isinstance(r, dict):
+        if r.get("error") == "wrong_password":
+            note_password_result(False)
+        elif r.get("ok"):
+            note_password_result(True)
+    return r
+
+
+def body_length(headers, cap):
+    """Content-Length as an int in 0..cap, or None (missing counts as 0; negative or junk = None,
+    so rfile.read(-1) can never wait for the end of the stream)."""
+    raw = headers.get("Content-Length")
+    if raw is None or raw == "":
+        return 0
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return n if 0 <= n <= cap else None
+
+
 def check_with_lockout(ip, password):
     """(ok, reply). Shares the pairing lockout: 5 wrong in 10 min locks both for 10 min."""
     global _pair_locked_until
@@ -605,12 +673,20 @@ class LocalServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 
 
 # ---------------------------------------------------------------- phone API
-def token_ok(header):
+def token_hash(header):
+    """The paired phone's token hash for this Authorization header, or None."""
     if not header or not header.startswith("Bearer "):
-        return False
+        return None
     h = hashlib.sha256(header[7:].strip().encode()).hexdigest()
     conf = load_conf()
-    return any(hmac.compare_digest(h, p.get("token_sha256", "")) for p in conf["phones"])
+    ok = False
+    for p in conf["phones"]:
+        ok |= hmac.compare_digest(h, str(p.get("token_sha256", "")))
+    return h if ok else None
+
+
+def token_ok(header):
+    return token_hash(header) is not None
 
 
 class PhoneHandler(BaseHTTPRequestHandler):
@@ -638,7 +714,8 @@ class PhoneHandler(BaseHTTPRequestHandler):
     def _auth(self):
         if not self._peer_ok():
             self._reply(403, {"ok": False, "error": "not_tailnet"}); return False
-        if not token_ok(self.headers.get("Authorization")):
+        self.phone = token_hash(self.headers.get("Authorization"))
+        if self.phone is None:
             self._reply(401, {"ok": False, "error": "unauthorized"}); return False
         return True
 
@@ -657,7 +734,7 @@ class PhoneHandler(BaseHTTPRequestHandler):
             return self._reply(200, BROKER.info())
         if u.path == "/v1/pending":
             wait = float(q.get("wait", ["0"])[0] or 0)
-            return self._reply(200, {"requests": BROKER.wait_pending(wait)})
+            return self._reply(200, {"requests": BROKER.wait_pending(wait, self.phone)})
         if u.path == "/v1/log":
             limit = max(1, min(int(q.get("limit", ["50"])[0] or 50), 500))
             entries = [{k: e.get(k) for k in ("time", "cmd", "how", "exit_code", "chat")} for e in read_log(limit)]
@@ -671,9 +748,9 @@ class PhoneHandler(BaseHTTPRequestHandler):
         if p0 == "/v1/pair":                    # the one call without a token: see pair_by_password
             if not self._peer_ok():
                 return self._reply(403, {"ok": False, "error": "not_tailnet"})
-            n = int(self.headers.get("Content-Length") or 0)
-            if n > 4096:
-                return self._reply(413, {"ok": False, "error": "too_big"})
+            n = body_length(self.headers, 4096)
+            if n is None:
+                return self._reply(400, {"ok": False, "error": "bad_length"})
             try:
                 body = json.loads(self.rfile.read(n) or b"{}")
             except ValueError:
@@ -688,29 +765,35 @@ class PhoneHandler(BaseHTTPRequestHandler):
             return self._reply(200, {"service": "mcpgw-sudo", "device": device_name(), "version": VERSION})
         if not self._auth():
             return
-        n = int(self.headers.get("Content-Length") or 0)
-        if n > 65536:
-            return self._reply(413, {"ok": False, "error": "too_big"})
+        n = body_length(self.headers, 65536)
+        if n is None:
+            return self._reply(400, {"ok": False, "error": "bad_length"})
         try:
             body = json.loads(self.rfile.read(n) or b"{}")
         except ValueError:
             return self._reply(400, {"ok": False, "error": "bad_json"})
         p = urlparse(self.path).path
         if p == "/v1/answer":
-            r = BROKER.answer(str(body.get("id", "")), body.get("action"), body.get("password") or "",
-                              grant=body.get("grant", True) is not False)
+            pw = body.get("password") or ""
+            pw = pw if (isinstance(pw, str) and body.get("action") == "approve") else ""
+            r = guarded_password_call(pw, lambda: BROKER.answer(
+                str(body.get("id", "")), body.get("action"), pw,
+                grant=body.get("grant", True) is not False, phone=self.phone))
+            pw = None
             body.pop("password", None)
             return self._reply(200, r)
         if p == "/v1/bypass":
-            r = BROKER.bypass_action(body.get("action"), str(body.get("password") or ""))
+            pw = str(body.get("password") or "") if body.get("action") == "confirm" else ""
+            r = guarded_password_call(pw, lambda: BROKER.bypass_action(body.get("action"), pw))
+            pw = None
             body.pop("password", None)
             return self._reply(200, r)
         if p == "/v1/resupply":
-            with _pair_lock:
-                locked = now() < _pair_locked_until
-            if locked:
-                return self._reply(200, {"ok": False, "error": "locked"})
-            r = BROKER.resupply(str(body.get("password") or ""))
+            pw = str(body.get("password") or "")
+            if not pw:
+                return self._reply(200, {"ok": False, "error": "password_needed"})
+            r = guarded_password_call(pw, lambda: BROKER.resupply(pw))
+            pw = None
             body.pop("password", None)
             return self._reply(200, r)
         if p == "/v1/check":
@@ -789,8 +872,37 @@ def tailscale_name():
 
 
 # ---------------------------------------------------------------- commands
+PR_SET_DUMPABLE = 4
+
+
+def harden_process():
+    """Make this process non-dumpable and turn core dumps off.
+
+    The sudo password lives in this process's memory. On a computer where
+    kernel.yama.ptrace_scope is 0, any other process of the same user (for example a chat's shell
+    started by the gateway) could attach with ptrace or read /proc/PID/mem and take it; and a
+    crash (or a signal sent on purpose) could write it into a core dump / apport report.
+    PR_SET_DUMPABLE 0 makes /proc/PID/mem, /proc/PID/environ and ptrace need CAP_SYS_PTRACE, and
+    disables core dumps. Returns True when prctl succeeded (best effort elsewhere)."""
+    try:
+        import resource
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except (ImportError, ValueError, OSError):
+        pass
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        return libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) == 0
+    except (OSError, AttributeError):
+        return False
+
+
 def cmd_serve():
     global BROKER
+    if not harden_process():
+        print("mcpgw-sudo: warning: could not make the process non-dumpable", file=sys.stderr, flush=True)
     BROKER = Broker()
     os.makedirs(STATE, exist_ok=True)
     if os.path.exists(SOCK):
@@ -878,6 +990,9 @@ def cmd_pair(args):
                         "added": int(now())})
     c["chat_grants"] = []          # pairing changed (the running broker also checks the phones' fingerprint)
     save_conf(c)
+    # Shown in the phone's history: a phone paired from a shell (by anyone running as this user) is visible.
+    log_event({"time": now(), "cmd": f"[phone paired from the command line: {name[:40]}]", "how": "cli",
+               "exit_code": None})
     dev = device_name().replace(" ", "%20")
     print("Paste this into the Gateway app (Add computer). It is shown once; it works until "
           f"`mcp-gateway-sudo unpair {name}`:")
@@ -904,7 +1019,10 @@ def main():
         conf = load_conf()
         conf["phones"] = [p for p in conf["phones"] if p.get("name") != (rest[0] if rest else "")]
         conf["chat_grants"] = []
-        save_conf(conf); print("removed; restart not needed")
+        save_conf(conf)
+        log_event({"time": now(), "cmd": f"[phone unpaired from the command line: {(rest[0] if rest else '')[:40]}]",
+                   "how": "cli", "exit_code": None})
+        print("removed; restart not needed")
     elif c == "status":
         print(json.dumps(_ask({"op": "status"}, 10), indent=2))
     elif c == "--version":

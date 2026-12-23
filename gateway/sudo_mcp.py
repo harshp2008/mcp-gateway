@@ -101,7 +101,20 @@ def call(name, args, meta=None):
     return text, r.get("exit_code") not in (0, None)
 
 
+def harden_process():
+    """Non-dumpable (prctl PR_SET_DUMPABLE 0): the per-chat tags pass through this process, so another
+    process of the same user must not read them with ptrace or /proc/PID/mem (ptrace_scope 0)."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        import ctypes
+        return ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0) == 0
+    except (OSError, AttributeError):
+        return False
+
+
 def main():
+    harden_process()
     for line in sys.stdin:
         try:
             m = json.loads(line)
