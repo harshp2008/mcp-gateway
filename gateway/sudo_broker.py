@@ -73,7 +73,7 @@ def load_conf():
     except FileNotFoundError:
         c = {}
     c.setdefault("phones", [])
-    c.setdefault("cache_minutes", 10)
+    c.setdefault("cache_minutes", 15)
     return c
 
 
@@ -135,7 +135,8 @@ class Broker:
     def remember(self, pw):
         self.forget()
         self._pw = bytearray(pw.encode())
-        self._pw_expires = now() + 60 * int(self.conf.get("cache_minutes", 10))
+        m = int(self.conf.get("cache_minutes", 15))
+        self._pw_expires = float("inf") if m <= 0 else now() + 60 * m     # 0 = until turned off / restart
 
     # ---- sudo -------------------------------------------------------------
     def _sudo(self, argv, pw, cwd=None, timeout=600):
@@ -251,8 +252,9 @@ class Broker:
                     "bypass": {"on": self.bypass,
                                "confirm_after": self.arm[0] if self.arm else None,
                                "arm_expires": self.arm[1] if self.arm else None},
-                    "cache": {"minutes": int(self.conf.get("cache_minutes", 10)), "cached": c,
-                              "expires_in": int(max(0, self._pw_expires - now())) if c else 0},
+                    "cache": {"minutes": int(self.conf.get("cache_minutes", 15)), "cached": c,
+                              "expires_in": (-1 if self._pw_expires == float("inf") else
+                                             int(max(0, self._pw_expires - now()))) if c else 0},
                     "reboot_once_installed": os.path.exists(REBOOT_HELPER)}
 
     def bypass_action(self, action):
@@ -510,6 +512,18 @@ class PhoneHandler(BaseHTTPRequestHandler):
             return self._reply(200, r)
         if p == "/v1/bypass":
             return self._reply(200, BROKER.bypass_action(body.get("action")))
+        if p == "/v1/settings":
+            # approval window: minutes the password stays cached after an approval (0 = until turned off)
+            m = body.get("cache_minutes")
+            if not isinstance(m, int) or m < 0 or m > 24 * 60:
+                return self._reply(200, {"ok": False, "error": "cache_minutes must be 0..1440"})
+            with BROKER.lock:
+                conf = load_conf(); conf["cache_minutes"] = m; save_conf(conf); BROKER.conf = conf
+                if BROKER._pw is not None:
+                    BROKER._pw_expires = float("inf") if m <= 0 else now() + 60 * m
+            log_event({"time": now(), "cmd": f"[approval window set to {m or 'until off'} min]", "how": "phone",
+                       "exit_code": None})
+            return self._reply(200, {"ok": True, "cache_minutes": m})
         if p == "/v1/forget":
             with BROKER.lock:
                 BROKER.forget()

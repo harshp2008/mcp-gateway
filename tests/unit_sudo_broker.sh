@@ -20,7 +20,7 @@ fails=0; ok(){ echo "PASS $1"; }; bad(){ echo "FAIL $1"; fails=$((fails+1)); }
 TOK=$(B pair testphone | sed -n 's/.*token=//p')
 [ -n "$TOK" ] && ok "pair prints a token" || bad "pair"
 grep -q "$TOK" "$T/home/sudo-broker.json" && bad "token stored in plain text" || ok "only the hash is stored"
-B serve > "$T/serve.log" 2>&1 & SP=$!
+python3 -I "$REPO/gateway/sudo_broker.py" serve > "$T/serve.log" 2>&1 & SP=$!
 sleep 1.5
 H="Authorization: Bearer $TOK"; U=http://127.0.0.1:18768
 api(){ curl -s -H "$H" "$@"; }
@@ -64,6 +64,8 @@ api "$U/v1/log?limit=10" | grep -q '"how": "denied"' && ok "log has entries" || 
 [ "$(stat -c %a $T/home/sudo.sock)" = 600 ] && ok "socket mode 600" || bad "socket mode"
 
 # 5: pairing by password (no token)
+api -X POST -d '{"cache_minutes":0}' $U/v1/settings | grep -q '"cache_minutes": 0' && api $U/v1/info | grep -q '"minutes": 0' && ok "approval window: until off" || bad "settings"
+api -X POST -d '{"cache_minutes":-3}' $U/v1/settings | grep -q '"ok": false' && ok "approval window: bad value refused" || bad "settings bad"
 curl -s $U/v1/hello | grep -q mcpgw-sudo && ok "hello answers without a token" || bad "hello"
 R=$(curl -s -X POST -d '{"password":"nope","phone":"p2"}' $U/v1/pair)
 echo "$R" | grep -q '"tries_left": 4' && ok "pair: wrong password refused, 4 tries left" || bad "pair wrong ($R)"
