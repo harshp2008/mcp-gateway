@@ -9,29 +9,61 @@ One MCP endpoint that fronts all your MCP servers (terminal, Figma, WhatsApp, an
 - **Survives reboots and power cuts** without you doing anything.
 - Built on [hoophq/mcpproxy](https://github.com/hoophq/mcpproxy) (MIT) plus a patch set (`patches/mcpproxy.patch`, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)).
 
-## Quick start
+## Install
 
-**One computer (standalone), 3 steps:**
+Three roles, one command each. Every question has a default (Enter takes it), menus work with the arrow keys,
+and you can run a command again at any time: it shows what is already set up and keeps it unless you change it.
+Without a terminal (over `ssh host cmd`, in a script) or with `--yes` it takes the defaults, and any answer can be
+given up front (`--KEY VALUE` or an answers file): [docs/SETUP.md](docs/SETUP.md).
 
-1. `git clone https://github.com/harshp2008/mcp-gateway && cd mcp-gateway && ./install.sh`
-2. `mcp-gateway funnel`: gives the gateway a public HTTPS URL so web apps can reach it (needs [Tailscale](https://tailscale.com/download), logged in).
-3. `mcp-gateway connect`: step-by-step instructions for each app. Each one has exactly one **PASTE THIS** value. Run `mcp-gateway connect open` first (opens the connect window for 10 minutes), paste the value, click Connect, then approve the popup on the computer.
+**1. The hub** (an always-on computer: a TV box, a mini PC, a desktop; over SSH is fine):
 
-**Add a second device, 3 steps** (needs a computer that is always on, for example a desktop or a mini PC, to be the *hub*):
+```bash
+curl -fsSL https://raw.githubusercontent.com/harshp2008/mcp-gateway/main/install.sh | bash -s -- hub
+```
 
-1. On the always-on computer: `./install.sh --role hub` (or, if the gateway is already installed: `mcp-gateway role hub`).
-2. On the hub: `mcp-gateway pair`. It prints a one-time code (valid 10 minutes, single use) and the exact command for the device.
-3. On the device: `./install.sh --role node --hub <URL> --code <CODE>` (or, if already installed: `mcp-gateway join <URL> <CODE>`).
+What you are asked: its name; how web apps reach it (**public URL with Tailscale Funnel**, tailnet only, or your
+own URL); tools of its own (default none: it fronts your laptops); OAuth (Claude's identity or automatic
+registration); the connect window (on); where approval popups show (its own screen, or **your laptop** for a box
+without a screen); automatic updates (on). It installs Tailscale and logs in if you say yes (through `sudo`
+itself), then prints exactly what to do next: open a connect window and paste the connector URL into Claude, and
+a pairing code for your first laptop.
 
-Then add **one** connector for the hub in Claude.ai / Gemini. With one device it shows that device's tools, named like `old-laptop_terminal_run_command`. From the second device on, every tool has one name and each chat picks its computer: see [Using several computers](#using-several-computers).
+**2. Each laptop** (finds your hub on the tailnet by itself):
 
-Check everything at any time: `mcp-gateway doctor`.
+```bash
+curl -fsSL https://raw.githubusercontent.com/harshp2008/mcp-gateway/main/install.sh | bash -s -- laptop
+```
 
-**A hub on a small always-on box without a screen** (for example an old 32-bit ARM TV box running Debian; tested on one, see its notes in [rk3188-tvbox-debian](https://github.com/harshp2008/rk3188-tvbox-debian)):
-1. Build the gateway on your PC for the box (`GOOS=linux GOARCH=arm GOARM=7 CGO_ENABLED=0 go build ./cmd/mcpproxyd` in the patched source) and copy it over.
-2. On the box, as an ordinary user (not root): `MCPGW_PROXYD=/path/to/mcpproxyd ./install.sh --role hub --no-backends --no-desktop --no-funnel --url https://<box>.<tailnet>.ts.net` (no Go, no git, no dcg needed: a hub without its own terminal runs no shell).
-3. As root, once: `tailscale funnel` / `tailscale serve` for the paths `mcp-gateway funnel` would set (or `tailscale set --operator=<user>` and let the CLI do it).
-4. Approvals from your PC: `ssh <box> mcp-gateway approver export --remote | mcp-gateway approver remote add` on the PC. Popups for the hub then appear on the PC; with the PC off, the hub refuses everything that needs a click.
+What you are asked: its name and how chats show it; which hub (a list of the hubs it found, or type one); the
+hub's one-time pairing code (typed, or **fetched from the hub over SSH** for you); its tools (terminal on, gortex
+with its folder, FigCraft, ...); whether it shows the hub's approval popups; optionally the **sudo broker** (sudo
+approved from your phone) and "reboot and log in once" (needs root once: through `sudo` itself or approved on the
+phone; never a password typed into setup); Claude Desktop / Code on it. It ends with `mcp-gateway doctor`.
+
+**3. The phone app** (from a laptop, phone on a USB cable or Wi-Fi):
+
+```bash
+mcp-gateway setup app
+```
+
+It lists the phones on adb (and explains USB debugging when there is none), checks the APK (SHA-256 and this
+project's signing key), installs and opens Gateway, and tells you what to tap on the phone.
+
+Where mcp-gateway is installed already, the same is `mcp-gateway setup hub|laptop|app` (or just `mcp-gateway
+setup`, which asks). Check everything at any time: `mcp-gateway doctor` (a green/red list per role, with the fix
+for each red line).
+
+The installer copes with slow or unstable GitHub: progress bar, stall detection, retries that **resume** where
+they stopped (also on the next run), a plain "GitHub is slow from here right now" when it is, SHA-256 checked
+before anything runs. 64-bit ARM has no prebuilt release yet (it says how to build from source).
+
+**By hand** (still works): `git clone https://github.com/harshp2008/mcp-gateway && cd mcp-gateway && ./install.sh`
+(asks standalone / hub / device), then `mcp-gateway funnel`, `mcp-gateway connect`, `mcp-gateway pair` on a hub and
+`mcp-gateway join URL CODE` on a device. A hub on a box without a screen: `mcp-gateway setup hub --approvals laptop`
+(or by hand: `ssh <box> mcp-gateway approver export --remote | mcp-gateway approver remote add` on the PC). Popups for
+the hub then appear on the PC; with the PC off, the hub refuses everything that needs a click. Notes on the TV-box
+hub: [rk3188-tvbox-debian](https://github.com/harshp2008/rk3188-tvbox-debian).
 
 ## Supported systems
 
@@ -227,12 +259,13 @@ Common cases:
 
 | Command | What it does |
 |---|---|
+| `mcp-gateway setup [hub\|laptop\|app] [--yes] [--answers FILE]` | set up this computer for its role, or check and change it ([docs/SETUP.md](docs/SETUP.md)) |
 | `mcp-gateway connect [app] [--qr] [--json]` | step-by-step setup for each app, one paste value each (alias: `info`) |
 | `mcp-gateway connect open [--minutes N]` / `close` / `status [--json]` | the connect window: new apps can sign in only while it is open (10 min default, 1-60); `--hub NAME` / `--local` pick the gateway |
 | `mcp-gateway funnel` | public HTTPS URL for web apps (Tailscale Funnel, port 443, only the MCP/OAuth paths) |
-| `mcp-gateway doctor [--no-probe] [--json]` | read-only check of everything, with the fix for each problem |
+| `mcp-gateway doctor [--no-probe] [--json]` | read-only check of everything, in sections per role, with the fix for each problem |
 | `mcp-gateway role [standalone\|hub\|node]` | show / change what this computer is |
-| `mcp-gateway pair` / `join URL CODE` | add a device (hub / device side) |
+| `mcp-gateway pair [--no-wait\|--code-only]` / `join URL CODE` | add a device (hub / device side) |
 | `mcp-gateway approver export [--remote]` / `approver remote add\|list\|remove` | a hub without a screen: its popups on your PC (hub side / PC side) |
 | `mcp-gateway devices list\|rename NAME "Name"\|forget NAME --yes\|footer` | the hub's computers, their display names, the result footer |
 | `mcp-gateway connect devices [--qr]` / `whoami-config` | one connector URL per computer / device_whoami snippets |
@@ -305,6 +338,8 @@ Stops and removes the services, turns off only this gateway's Funnel paths, remo
 - `tests/unit_backends.py`: the CLI and installer side of `cwd`, `probe`, the gortex preset and `backend restart`; settings from 0.1.2 render exactly as before.
 - `tests/unit_versioning.py`: the update rule (no downgrade, pin, hub first), HTTPS-only, SHA256SUMS, archive checks, switch and automatic roll back, the per-OS adapter and its honest stubs.
 - `tests/live_versioning.py`: a real hub and two real devices with their real updaters (ports 18821-18823) against a local fake "GitHub Releases" server (port 18820), release files built by `scripts/release.sh`: boot while offline, outage and recovery, peer-triggered checks, bad checksum, roll back, pin, protocol refusal.
+- `tests/unit_setup.py`: `mcp-gateway setup`: answers files, every question without a terminal, the arrow-key menu and checklist through a real pty, hub discovery, hub and laptop setup in a throwaway home run twice.
+- `tests/unit_bootstrap.py`: the one-line installer against a local fake GitHub that is slow, cuts, stalls, refuses ranges, rate-limits or serves a wrong file.
 - `tests/qr_selftest.py`: the built-in QR encoder (needs OpenCV).
 - `tests/oauth-test.py`: OAuth + consent against an already running *test* gateway (`MCPGW_TEST_URL`, `MCPGW_HOME`); it changes trust entries, so never point it at the live one.
 

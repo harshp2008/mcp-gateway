@@ -503,7 +503,7 @@ def setup_hub(ctx):
     updater = ui.confirm("updater", "Keep the hub up to date by itself? (hub first, laptops follow)", upd_on)
     devs = s.get("devices") or {}
     default_dev = None
-    if devs:
+    if len(devs) >= 2:          # with one computer every chat uses it; the question starts to matter at two
         cur_d, _ = cli.md_prefs(s)
         default_dev = ui.choose("default_computer", "Which computer should a chat use when it does not say?",
                                 [(d, spec.get("label") or d.upper(), d) for d, spec in sorted(devs.items())]
@@ -537,7 +537,10 @@ def setup_hub(ctx):
         if not cli.has_role(s, "hub"):
             cli.set_role(s, "hub")
             cli.save(s)
-        ctx.later("make the hub reachable on the tailnet once Tailscale is logged in", "mcp-gateway role hub")
+        if not s.get("tailnet_url"):
+            ctx.later("make the hub reachable on the tailnet once Tailscale is logged in", "mcp-gateway role hub")
+        else:
+            ui.warn(f"until Tailscale runs here, your laptops cannot reach the hub at {s['tailnet_url']}")
 
     ui.step("Settings")
     s = cli.load()
@@ -1010,6 +1013,8 @@ def setup_laptop(ctx):
     ui.ok("tools here: " + (", ".join(sorted(s.get("backends") or {})) or "none"))
 
     ui.step("Approvals")
+    if not has_display():
+        ui.ok("no desktop session in this shell: this computer's own popups show when you are logged in to its desktop")
     if ctx.real and has_display() and s.get("approver") != "remote":
         act, en = ctx.unit_state("mcp-gateway-approver.service")
         if act == "active":
@@ -1392,7 +1397,8 @@ def summary(ctx, nxt, ok=True):
         ui.say("")
         ui.say("  What to do next:")
         for i, n in enumerate(nxt, 1):
-            ui.say(f"    {i}. {n}")
+            lines = [x.strip() for x in n.splitlines()]
+            ui.say(f"    {i}. " + ("\n       ".join(lines)))
     if ctx.log_path:
         ui.say("")
         ui.say(f"  Log of this run: {ctx.log_path}")

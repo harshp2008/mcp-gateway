@@ -25,6 +25,16 @@ over ADB from a laptop never need it. Check that adb works on the TV box hub.
 
 ## 2. Easy setup for all three roles
 
+**Status (2026-12-24): built on branch `feat/easy-setup` (PR, not merged, not released; drafted as 0.6.0).** Done:
+`mcp-gateway setup hub|laptop|app` (gateway/easysetup.py, gateway/tui.py: arrow-key menus and checklists through
+/dev/tty, numbered fallback, `--yes`, flags, answers files, no-terminal defaults, re-runnable), the one-line
+bootstrap in install.sh (progress, stall detection, resumed retries, slow-GitHub messages, SHA-256), doctor in
+sections per role, docs/SETUP.md, tests/unit_setup.py and tests/unit_bootstrap.py (in CI). A fresh setup of a hub
+and a laptop that joins it was timed in two containers on the old laptop (`--yes` and through a pty). Left: a run
+on the real TV box over SSH and with a real phone for `setup app` (nothing real was touched); the bootstrap only
+reaches `setup` once 0.6.0 is published (before that it runs the latest release's installer). Record:
+`docs/experiments/2026-12-24_0150_easy-setup.md`.
+
 One command per role: `mcp-gateway setup hub` (headless, over SSH), `mcp-gateway setup laptop`, and the app. Arrow-key
 menus and proper text inputs (a small TUI if that is simpler), a non-interactive flag for headless installs, clear
 pairing steps, and a `doctor`/check command that says what is wrong and how to fix it. Slow downloads handled the way
