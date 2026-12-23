@@ -1,0 +1,59 @@
+# CI for pull requests into main: the parts of the release gate that need no secrets and no real computers.
+# Go vet + tests on the patched upstream tree, every Python unit test, the sudo broker flow test (fake sudo), and the
+# release build itself (scripts/release.sh) with the same archive checks as release.yml. Publishes nothing.
+# Not here (they need Main laptop): the Android unit tests and the signed APK (docs/RELEASING.md), the live tests.
+name: ci
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0          # unit_backends compares the render with an older release's CLI (git show)
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.2"
+          cache: false
+
+      - name: Patched upstream tree
+        run: |
+          git clone -q https://github.com/hoophq/mcpproxy "$RUNNER_TEMP/src"
+          git -C "$RUNNER_TEMP/src" checkout -q "$(sed -n 's/^UPSTREAM_COMMIT=//p' install.sh)"
+          git -C "$RUNNER_TEMP/src" apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/mcpproxy.patch"
+
+      - name: Go build, vet, test
+        working-directory: ${{ runner.temp }}/src
+        run: |
+          go build ./...
+          go vet ./...
+          go test -count=1 ./...
+
+      - name: Python unit tests
+        run: |
+          fail=0
+          for t in tests/unit_*.py; do echo "== $t"; python3 -I "$t" || { echo "FAILED: $t"; fail=1; }; done
+          exit $fail
+
+      - name: Sudo broker flow test (fake sudo)
+        run: |
+          bash tests/unit_sudo_broker.sh | tee "$RUNNER_TEMP/broker.txt"
+          grep -qx 'fails=0' "$RUNNER_TEMP/broker.txt"
+
+      - name: Release build and archive checks
+        run: |
+          scripts/release.sh --out dist --src "$RUNNER_TEMP/src"
+          (cd dist && sha256sum -c SHA256SUMS)
+          chk=$(mktemp -d)
+          tar -C "$chk" -xzf dist/mcp-gateway-*-linux-amd64.tar.gz
+          "$chk"/mcp-gateway-*-linux-amd64/bin/mcpproxyd -version
+          python3 -I "$chk"/mcp-gateway-*-linux-amd64/gateway/updater.py selftest

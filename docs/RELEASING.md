@@ -25,18 +25,42 @@ cd ~/mcp-gateway-repo && for t in tests/unit_*.py; do python3 -I "$t" || echo "F
 cd ~/mcp-gateway-repo && git checkout main && git pull --ff-only && git tag "v$(tr -d ' \n' < VERSION)" && git push origin "v$(tr -d ' \n' < VERSION)"
 ```
 
-4. `.github/workflows/release.yml` builds and **publishes the GitHub Release itself** (two archives + `SHA256SUMS`).
-   Do not also run `gh release create`. Watch it and check the files:
+4. `.github/workflows/release.yml` builds and creates the GitHub Release itself (two archives + `SHA256SUMS`) **as a
+   draft**. Do not also run `gh release create`. A draft is invisible to every updater (gateway and phone app), so
+   nothing updates yet. Watch it:
 
 ```bash
 gh run list -R harshp2008/mcp-gateway --workflow release.yml --limit 1
 ```
 
+5. **Every release carries the phone app's APK** (owner's rule). CI cannot sign it (the key never leaves Main
+   laptop), so finish the release **on Main laptop** from the repository clone. This builds the release APK from the
+   tagged commit (`JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64`), checks the package, its version and that the
+   signing certificate SHA-256 is `61c2d6f57e8da73418ed6f11b1c79591677a83fe93810511b50c96fabc2b63fa` (`apksigner`),
+   waits for the workflow's draft, uploads `mcp-gateway-android-<appVersion>.apk`, appends its line to `SHA256SUMS`
+   and re-uploads it (`--clobber`), re-downloads everything and runs `sha256sum -c`, then publishes the draft as the
+   latest release. It stops with "RELEASE NOT FINISHED" if any piece is missing; running it again is safe.
+
+```bash
+cd "$HOME/Documents/GITHUB PROJECTS/mcp-gateway" && scripts/release.sh --publish-apk "v$(tr -d ' \n' < VERSION)"
+```
+
+   Before tagging you can build and check the APK alone (uploads nothing): `scripts/release.sh --check-apk HEAD --out /tmp/apk-check`.
+   The app's version is its own (`android/app/build.gradle.kts`, `versionName`/`versionCode`); the asset name uses it.
+   If the app did not change, the same app version is attached again (the app sees no update; that is fine).
+
+6. Check the result:
+
 ```bash
 gh release view -R harshp2008/mcp-gateway --json tagName,isDraft,isPrerelease,assets --jq '{tagName,isDraft,isPrerelease,assets:[.assets[].name]}'
 ```
 
-Do not mark it pre-release or draft: computers follow `releases/latest`.
+Expect `isDraft: false`, `isPrerelease: false` and four assets (two archives, the APK, `SHA256SUMS`). Never mark it
+pre-release: computers follow `releases/latest`.
+
+Checklist: [ ] VERSION + release notes  [ ] gate (Go 5x, Python, broker, Android unit tests)  [ ] PR merged (merge
+commit)  [ ] tag pushed  [ ] workflow green (draft made)  [ ] `--publish-apk` finished  [ ] four assets, not draft
+[ ] after the hub updated: `mcp-gateway-sudo self-update main` on each laptop (the broker is not in the updater).
 
 ## Roll back
 

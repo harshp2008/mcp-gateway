@@ -56,12 +56,13 @@ Package `dev.harshp.mcpgw`, minSdk 29, targetSdk 34, version 0.4.0 (code 8).
 - Release build (`assembleRelease`, not minified, same signing key) is what gets published as
   `mcp-gateway-android-<version>.apk`.
 
-**Publishing an app release (manual for now).** The GitHub workflow can't sign the APK (the key
-stays on the laptop), so after the workflow has published a release:
-`./gradlew assembleRelease`, copy `app/build/outputs/apk/release/app-release.apk` to
-`mcp-gateway-android-<version>.apk`, `gh release upload vX.Y.Z mcp-gateway-android-<version>.apk`,
-then add its line to `SHA256SUMS` (download it, append `sha256sum mcp-gateway-android-<version>.apk`,
-`gh release upload vX.Y.Z SHA256SUMS --clobber`). Without the line the app refuses to install it.
+**Publishing an app release.** Every gateway release carries the APK. The GitHub workflow can't sign
+it (the key stays on the laptop), so it leaves the release a draft, and on Main laptop
+`scripts/release.sh --publish-apk vX.Y.Z` builds the release APK from the tag, checks package,
+version and signing certificate, uploads `mcp-gateway-android-<version>.apk`, adds its line to
+`SHA256SUMS`, re-checks the downloaded files and publishes the release (`docs/RELEASING.md`).
+Without the `SHA256SUMS` line the app refuses to install it. `scripts/release.sh --check-apk` builds
+and checks only.
 
 **v0.3.1 (2026-12-23)**:
 - **One signing key, forever.** `app/build.gradle.kts` signs debug and release builds with

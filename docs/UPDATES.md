@@ -166,12 +166,16 @@ A device newer than its hub gets "update the hub first".
 2. Tag and push the tag: `git tag v0.2.0 && git push origin v0.2.0`.
 3. The workflow `.github/workflows/release.yml` checks that the tag equals `VERSION`, runs the unit tests, builds
    linux amd64 and linux armv7 with `scripts/release.sh`, checks the archives, records build provenance and
-   publishes the GitHub Release with the two archives and `SHA256SUMS`.
-4. Within 6 hours (or at the next boot, or at once with `mcp-gateway update now` on the hub) the hub updates, then
+   creates the GitHub Release with the two archives and `SHA256SUMS` **as a draft** (no updater sees a draft).
+4. On Main laptop, `scripts/release.sh --publish-apk v0.2.0` builds and checks the phone app's APK (CI cannot sign
+   it), attaches it, adds its line to `SHA256SUMS`, re-checks everything and publishes the release
+   ([RELEASING.md](RELEASING.md)). Every release carries the APK.
+5. Within 6 hours (or at the next boot, or at once with `mcp-gateway update now` on the hub) the hub updates, then
    its devices follow.
 
 `scripts/release.sh --out /tmp/<scratch>/dist` builds the same files locally (needs Go, git and network for the
-upstream source, or `--src` with a patched checkout). It never tags, pushes or publishes.
+upstream source, or `--src` with a patched checkout). It never tags, pushes or publishes. `--check-apk [REF]` builds
+and checks the APK only (uploads nothing).
 
 ## First rollout (from an install made before versioning)
 
