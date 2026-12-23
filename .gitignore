@@ -13,3 +13,8 @@ devwatch/
 bin/mcpproxyd
 dist/
 update-state.json
+# Built APKs and signing keys: never commit (the signing key lives in ~/.config/mcpgw-android/).
+*.apk
+*.keystore
+*.jks
+/out/

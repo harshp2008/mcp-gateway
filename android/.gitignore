@@ -8,3 +8,5 @@ app/build/
 *.iml
 keystore.properties
 *.jks
+*.keystore
+*.apk

@@ -8,6 +8,8 @@ object Notifications {
     const val CH_WATCH = "watch"
     const val CH_REQUESTS = "sudo_requests"
     const val CH_QUIET = "sudo_quiet"
+    /** v0.4: "a new app version is available" and the install confirmation fallback. */
+    const val CH_UPDATES = "app_updates"
     const val WATCH_ID = 1
 
     fun createChannels(ctx: Context) {
@@ -25,8 +27,20 @@ object Notifications {
             }
         )
         nm.createNotificationChannel(
-            NotificationChannel(CH_QUIET, "sudo used with bypass", NotificationManager.IMPORTANCE_LOW).apply {
-                description = "Silent record of sudo commands that ran under bypass"
+            NotificationChannel(CH_QUIET, "sudo ran without asking", NotificationManager.IMPORTANCE_LOW).apply {
+                description = "Silent record of sudo commands that ran under bypass or an allowed chat"
+                setSound(null, null)
+                enableVibration(false)
+                setShowBadge(false)
+            }
+        )
+        createUpdateChannel(nm)
+    }
+
+    fun createUpdateChannel(nm: NotificationManager) {
+        nm.createNotificationChannel(
+            NotificationChannel(CH_UPDATES, "App updates", NotificationManager.IMPORTANCE_LOW).apply {
+                description = "A new version of the app is on GitHub"
                 setSound(null, null)
                 enableVibration(false)
                 setShowBadge(false)

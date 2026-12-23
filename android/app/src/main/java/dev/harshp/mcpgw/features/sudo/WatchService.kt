@@ -1,5 +1,6 @@
 package dev.harshp.mcpgw.features.sudo
 
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -34,7 +35,11 @@ class WatchService : Service() {
 
     private val workers = HashMap<String, Worker>()
 
-    /** Phone unlocked: the bypass key can decrypt again, so retry any re-supply that waited. */
+    /**
+     * Phone unlocked: the bypass key can decrypt again, so retry any re-supply that waited.
+     * v0.4: also ACTION_USER_UNLOCKED (first unlock after a boot, when the watcher was started by
+     * BOOT_COMPLETED / the watchdog before anyone unlocked the keyguard).
+     */
     private val unlocked = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             synchronized(workers) { workers.values.forEach { it.kick() } }
@@ -43,7 +48,7 @@ class WatchService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        val f = IntentFilter(Intent.ACTION_USER_PRESENT)
+        val f = IntentFilter(Intent.ACTION_USER_PRESENT).apply { addAction(Intent.ACTION_USER_UNLOCKED) }
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(unlocked, f, Context.RECEIVER_NOT_EXPORTED)
         else registerReceiver(unlocked, f)
     }
@@ -56,6 +61,11 @@ class WatchService : Service() {
         EmbeddedTailnet.start()
         sync()
         Watchdog.schedule(this)
+        // Started at boot or after an update while the phone is already unlocked: USER_PRESENT may
+        // have fired before this receiver existed, so try the waiting re-supply once now.
+        if (getSystemService(KeyguardManager::class.java)?.isDeviceLocked == false) {
+            synchronized(workers) { workers.values.forEach { it.kick() } }
+        }
         return START_STICKY
     }
 
@@ -95,6 +105,7 @@ class WatchService : Service() {
             .setContentIntent(open)
             .setOngoing(true)
             .setShowWhen(false)
+            .setOnlyAlertOnce(true)
             .build()
     }
 
@@ -157,8 +168,11 @@ class WatchService : Service() {
         private fun checkBypass(info: SudoInfo) {
             val name = device.name
             if (!info.bypassOn) {
-                // Bypass went off elsewhere: drop the no-prompt copy if a fingerprint copy exists.
-                if (PasswordVault.hasBypass(ctx, name) && PasswordVault.hasLocked(ctx, name)) PasswordVault.forgetBypass(ctx, name)
+                // Bypass went off elsewhere: drop the no-prompt copy if a fingerprint copy exists, or if
+                // the user doesn't want the password remembered. (v0.4: with "remember" and no
+                // fingerprint copy yet, it stays until the Computer screen turns it into one, one prompt.)
+                if (PasswordVault.hasBypass(ctx, name) &&
+                    (PasswordVault.hasLocked(ctx, name) || !PasswordVault.wantsRemember(ctx, name))) PasswordVault.forgetBypass(ctx, name)
                 return
             }
             if (!info.bypassReady) resupply()
@@ -192,7 +206,8 @@ class WatchService : Service() {
             if (!info.bypassOn) return false
             if (!info.bypassReady) resupply()
             val pw = (PasswordVault.readBypass(ctx, name) as? PasswordVault.Read.Ok)?.password ?: return false
-            val a = try { api.answer(r.id, true, pw) } catch (e: Exception) { return false }
+            // v0.4: never create a per-chat grant without a person: bypass approves, the chat gets nothing.
+            val a = try { api.answer(r.id, true, pw, grant = if (r.grants) false else null) } catch (e: Exception) { return false }
             if (a.error == "wrong_password") {
                 PasswordVault.setRejected(ctx, name, true)
                 return false
@@ -250,7 +265,8 @@ class WatchService : Service() {
                     val mark = DeviceStore.logMark(ctx, device.name)
                     val newest = entries.maxOfOrNull { it.time } ?: mark
                     if (mark >= 0) {
-                        entries.filter { it.time > mark && it.how == "bypass" }
+                        // v0.4: runs allowed by a per-chat grant get the same quiet record as bypass runs.
+                        entries.filter { it.time > mark && (it.how == "bypass" || it.how == "chat") }
                             .sortedBy { it.time }
                             .forEach { notifyBypass(it) }
                     }
@@ -293,7 +309,11 @@ class WatchService : Service() {
                 .setSmallIcon(R.drawable.ic_stat_gateway)
                 .setContentTitle(if (r.isReboot) "Reboot ${device.name} and log in once?" else "sudo on ${device.name}: ${r.cmd}")
                 .setContentText(r.cmd)
-                .setStyle(Notification.BigTextStyle().bigText("${r.cmd}\nin ${r.cwd}"))
+                .setStyle(Notification.BigTextStyle().bigText(buildString {
+                    append(r.cmd).append("\nin ").append(r.cwd)
+                    if (r.chat != null) append("\nAsked by ").append(r.chat)
+                    if (r.grants) append("\nApprove also allows this chat for ").append(r.grantHours).append(" h")
+                }))
                 .setContentIntent(open)
                 .setAutoCancel(true)
                 .setCategory(Notification.CATEGORY_REMINDER)
@@ -303,6 +323,7 @@ class WatchService : Service() {
                 .addAction(approveAction.build())
             val left = (r.expiresAt * 1000).toLong() - System.currentTimeMillis()
             if (r.expiresAt > 0 && left > 0) b.setTimeoutAfter(left)
+            r.chat?.let { b.setSubText(it) }
             nm.notify(nid, b.build())
         }
 
@@ -314,7 +335,8 @@ class WatchService : Service() {
             )
             val n = Notification.Builder(ctx, Notifications.CH_QUIET)
                 .setSmallIcon(R.drawable.ic_stat_gateway)
-                .setContentTitle("sudo used on ${device.name} (bypass)")
+                .setContentTitle(if (e.how == "chat") "sudo used on ${device.name} (${e.chat ?: "chat"} allowed)"
+                    else "sudo used on ${device.name} (bypass)")
                 .setContentText(e.cmd)
                 .setStyle(Notification.BigTextStyle().bigText(e.cmd))
                 .setContentIntent(open)

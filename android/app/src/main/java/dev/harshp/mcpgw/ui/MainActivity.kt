@@ -19,6 +19,7 @@ import dev.harshp.mcpgw.features.sudo.ComputerScreen
 import dev.harshp.mcpgw.features.sudo.HistoryScreen
 import dev.harshp.mcpgw.features.sudo.WatchService
 import dev.harshp.mcpgw.features.sudo.Watchdog
+import dev.harshp.mcpgw.features.update.UpdateScreen
 
 /** Screens of the main window. A tiny back stack instead of a navigation library. */
 sealed interface Route {
@@ -28,6 +29,8 @@ sealed interface Route {
     data class Computer(val name: String) : Route
     /** v0.3.1: History of every computer; [name] preselects one computer's filter chip. */
     data class History(val name: String? = null) : Route
+    /** v0.4: app updates from GitHub Releases. */
+    data object Updates : Route
 }
 
 class Nav(private val stack: MutableList<Route>) {
@@ -74,6 +77,7 @@ class MainActivity : ComponentActivity() {
                         is Route.Add -> AddComputerScreen(nav, r.code)
                         is Route.Computer -> ComputerScreen(nav, r.name)
                         is Route.History -> HistoryScreen(nav, r.name)
+                        Route.Updates -> UpdateScreen(nav)
                     }
                 }
             }
@@ -92,6 +96,7 @@ class MainActivity : ComponentActivity() {
 
     /** Links only prefill: nothing is paired until the user confirms. */
     private fun handleLink(i: Intent?) {
+        if (i?.getBooleanExtra(EXTRA_UPDATES, false) == true) { if (nav.top != Route.Updates) nav.push(Route.Updates); return }
         i?.getStringExtra(EXTRA_LOG)?.let { if (DeviceStore.get(this, it) != null) nav.push(Route.History(it)); return }
         i?.getStringExtra(EXTRA_COMPUTER)?.let { if (DeviceStore.get(this, it) != null && nav.top != Route.Computer(it)) nav.push(Route.Computer(it)); return }
         val data = i?.data ?: return
@@ -104,6 +109,13 @@ class MainActivity : ComponentActivity() {
     companion object {
         private const val EXTRA_LOG = "log"
         private const val EXTRA_COMPUTER = "computer"
+        private const val EXTRA_UPDATES = "updates"
+
+        fun updatesIntent(ctx: Context): Intent =
+            Intent(ctx, MainActivity::class.java)
+                .setAction("dev.harshp.mcpgw.UPDATES")
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .putExtra(EXTRA_UPDATES, true)
 
         fun computerIntent(ctx: Context, device: String): Intent =
             Intent(ctx, MainActivity::class.java)

@@ -28,8 +28,8 @@ android {
         // 29: the built-in Tailscale library (tsbridge.aar) is built for API 29+.
         minSdk = 29
         targetSdk = 34
-        versionCode = 7
-        versionName = "0.3.1"
+        versionCode = 8
+        versionName = "0.4.0"
     }
 
     signingConfigs {
@@ -63,6 +63,12 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+
+    // v0.4: JVM unit tests (app/src/test) for the pure parts: migrations, broker JSON (old and new
+    // brokers), update checks. org.json is a real jar there because android.jar only has stubs.
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
 }
 
 dependencies {
@@ -77,4 +83,7 @@ dependencies {
     // clipsync-lab android/app/libs (source: clipsync-lab android/tsbridge, scripts/build_tsbridge.sh).
     // See android/NOTICE.
     implementation(files("libs/tsbridge.aar"))
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20231013")
 }

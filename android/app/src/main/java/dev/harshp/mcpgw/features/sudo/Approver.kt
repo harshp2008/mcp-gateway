@@ -17,11 +17,12 @@ object Approver {
     private val main = Handler(Looper.getMainLooper())
 
     /** Blocking network call wrapped in a thread; [done] runs on the main thread. */
-    fun send(ctx: Context, device: String, id: String, approve: Boolean, password: String?, done: (AnswerResult) -> Unit) {
+    /** [grant] false = "Approve once" (no per-chat grant); null = broker default (grant if the request has a chat). */
+    fun send(ctx: Context, device: String, id: String, approve: Boolean, password: String?, grant: Boolean? = null, done: (AnswerResult) -> Unit) {
         val d = DeviceStore.get(ctx, device) ?: return done(AnswerResult(false, "This computer is no longer paired"))
         Thread {
             val r = try {
-                SudoApi(d.client()).answer(id, approve, password)
+                SudoApi(d.client()).answer(id, approve, password, grant)
             } catch (e: Exception) {
                 AnswerResult(false, e.message ?: "network error")
             }
@@ -37,11 +38,13 @@ object Approver {
      * Approve with the saved password: the bypass copy needs no prompt (phone already unlocked);
      * otherwise the fingerprint copy is unlocked with fingerprint / screen lock.
      */
-    fun approveWithSaved(act: Activity, device: String, id: String, onStatus: (String) -> Unit, done: (AnswerResult) -> Unit) {
+    fun approveWithSaved(
+        act: Activity, device: String, id: String, onStatus: (String) -> Unit, grant: Boolean? = null, done: (AnswerResult) -> Unit,
+    ) {
         val b = PasswordVault.readBypass(act, device)
         if (b is PasswordVault.Read.Ok) {
             onStatus("Approving...")
-            send(act, device, id, true, b.password) { r ->
+            send(act, device, id, true, b.password, grant) { r ->
                 if (r.error == "wrong_password") PasswordVault.forgetBypass(act, device)
                 done(r)
             }
@@ -51,7 +54,7 @@ object Approver {
         PasswordVault.unlock(act, device,
             onPassword = { pw ->
                 onStatus("Approving...")
-                send(act, device, id, true, pw) { r ->
+                send(act, device, id, true, pw, grant) { r ->
                     // The saved password no longer works (changed on the computer): drop it.
                     if (r.error == "wrong_password") PasswordVault.forgetLocked(act, device)
                     done(r)
@@ -78,6 +81,44 @@ object Approver {
                 !bypassSaved -> "Keystore refused the bypass copy"
                 ok -> null
                 why == "Cancelled" -> if (bypassOn) null else "Not saved (cancelled)"
+                else -> "Not saved: $why"
+            })
+        }
+    }
+
+    /**
+     * v0.4: save after bypass was turned on, with AT MOST the one fingerprint prompt the flow already
+     * had (0.3.1 asked twice within seconds: once to prefill from the fingerprint copy, once more to
+     * re-encrypt the same password into it).
+     *
+     * - The no-prompt bypass copy is always written (no prompt).
+     * - [lockedMatches] = the password the broker just took is the one this phone already had (it
+     *   was prefilled from the fingerprint copy or the bypass copy and not edited). Then an existing
+     *   fingerprint copy is already right: kept as is, no prompt.
+     * - Otherwise (typed, or changed) the fingerprint copy is NOT re-encrypted now: a stale one is
+     *   dropped and "remember" is kept, so turning bypass off later creates it from the bypass copy
+     *   with one prompt (see ComputerScreen.afterBypassOff). While bypass is on, the bypass copy
+     *   serves every approval anyway.
+     * - Only if the keystore refuses the bypass copy does it fall back to the prompted save.
+     * Undo: call [savePassword] with bypassOn = true from BypassDialog.confirm() again.
+     */
+    fun saveForBypass(act: Activity, device: String, pw: String, remember: Boolean, lockedMatches: Boolean, done: (String?) -> Unit) {
+        PasswordVault.setWantsRemember(act, device, remember)
+        PasswordVault.setRejected(act, device, false)
+        val bypassSaved = PasswordVault.saveBypass(act, device, pw)
+        if (!remember) { PasswordVault.forgetLocked(act, device); return done(if (bypassSaved) null else "Keystore refused the bypass copy") }
+        val lockedOk = lockedMatches && PasswordVault.hasLocked(act, device)
+        if (lockedOk) return done(if (bypassSaved) null else "Keystore refused the bypass copy")
+        if (bypassSaved) {
+            // The fingerprint copy (if any) may hold an old password: drop it; it is recreated at bypass off.
+            PasswordVault.forgetLocked(act, device)
+            return done(null)
+        }
+        // No bypass copy: keep the password the usual way (one prompt).
+        PasswordVault.save(act, device, pw) { ok, why ->
+            done(when {
+                ok -> "Keystore refused the bypass copy; saved with fingerprint instead"
+                why == "Cancelled" -> "Not saved (cancelled)"
                 else -> "Not saved: $why"
             })
         }

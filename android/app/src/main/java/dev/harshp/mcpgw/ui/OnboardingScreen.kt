@@ -31,6 +31,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Done
@@ -69,6 +70,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.activity.compose.LocalActivity
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import dev.harshp.mcpgw.core.DeviceStore
@@ -83,9 +85,9 @@ import dev.harshp.mcpgw.features.sudo.WatchService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-private const val STEPS = 6
+private const val STEPS = 7
 
-/** Welcome -> notifications -> background -> Tailscale -> computers -> done. Re-runnable. */
+/** Welcome -> notifications -> background -> Tailscale -> computers -> (optional) wireless debugging -> done. Re-runnable. */
 @Composable
 fun OnboardingScreen(nav: Nav, onDone: () -> Unit) {
     var step by rememberSaveable { mutableIntStateOf(0) }
@@ -104,6 +106,7 @@ fun OnboardingScreen(nav: Nav, onDone: () -> Unit) {
                 2 -> BackgroundStep()
                 3 -> TailscaleStep()
                 4 -> ComputersStep()
+                5 -> WirelessDebuggingStep()
                 else -> DoneStep()
             }
         }
@@ -113,7 +116,7 @@ fun OnboardingScreen(nav: Nav, onDone: () -> Unit) {
                 modifier = Modifier.height(56.dp),
                 shape = MaterialTheme.shapes.extraLarge,
             ) {
-                Text(when (step) { 0 -> "Get started"; STEPS - 1 -> "Done"; else -> "Next" }, style = MaterialTheme.typography.titleMedium)
+                Text(when (step) { 0 -> "Get started"; 5 -> "Skip / Next"; STEPS - 1 -> "Done"; else -> "Next" }, style = MaterialTheme.typography.titleMedium)
             }
         }
     }
@@ -206,7 +209,7 @@ private fun BackgroundStep() {
 
 @Composable
 private fun TailscaleStep() {
-    val act = LocalContext.current as Activity
+    val act = LocalActivity.current as Activity
     @Suppress("UNUSED_VARIABLE") val t = Live.tick
     val phase = EmbeddedTailnet.phase
     StepHeader(Icons.Filled.Home, "Built-in Tailscale",
@@ -240,6 +243,53 @@ private fun ComputersStep() {
         "Tap a computer and type its sudo password once. The computer checks it and that this phone is on your tailnet. Repeat for each computer.")
     ComputerFinder()
 }
+
+/**
+ * v0.4, optional: install test builds from the laptop without a cable (adb over Wi-Fi). Wording
+ * follows UScreen's pairing guide (PairingGuideScreen.kt, ManualPairDialog.tsx). Not needed for
+ * normal updates: the app updates itself from GitHub Releases.
+ */
+@Composable
+private fun WirelessDebuggingStep() {
+    val ctx = LocalContext.current
+    @Suppress("UNUSED_VARIABLE") val t = Live.tick
+    StepHeader(Icons.Filled.Build, "Install builds without a cable (optional)",
+        "Only for installing builds from your laptop with adb. Normal updates come from GitHub through the app itself, " +
+            "so you can skip this.")
+    val dev = devOptionsOn(ctx)
+    val wifiAdb = wirelessDebuggingOn(ctx)
+    StateCard(wifiAdb, "Wireless debugging is on", if (dev) "Wireless debugging is off" else "Developer options are off") {
+        Spacer(Modifier.height(12.dp))
+        Text(
+            (if (!dev) "0. Settings > About phone > Software information > tap Build number 7 times (turns on Developer options).\n" else "") +
+                "1. Connect the phone to the same Wi-Fi network as the laptop.\n" +
+                "2. Settings > Developer options > Wireless debugging: switch it on.\n" +
+                "3. Tap Pair device with pairing code. On the laptop run: adb pair IP:PORT (the pairing address shown) and type the 6-digit code.\n" +
+                "4. The connect address is different: it is on the main Wireless debugging screen, under IP address & Port. " +
+                "Run: adb connect IP:PORT\n" +
+                "5. Install with adb install -r (never uninstall first: that wipes pairings and saved passwords).",
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        Spacer(Modifier.height(12.dp))
+        FilledTonalButton(onClick = {
+            try {
+                ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+            } catch (e: Exception) {
+                Toast.makeText(ctx, "Turn on Developer options first (tap Build number 7 times)", Toast.LENGTH_LONG).show()
+            }
+        }) { Text("Open Developer options") }
+        Spacer(Modifier.height(6.dp))
+        Text("Wireless debugging turns itself off when the phone changes Wi-Fi network; turn it on again then.",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+private fun devOptionsOn(ctx: android.content.Context): Boolean =
+    runCatching { Settings.Global.getInt(ctx.contentResolver, Settings.Global.DEVELOPMENT_SETTINGS_ENABLED, 0) != 0 }.getOrDefault(false)
+
+/** Same read as UScreen's isWifiAdbEnabled (the "adb_wifi_enabled" global setting, Android 11+). */
+private fun wirelessDebuggingOn(ctx: android.content.Context): Boolean =
+    runCatching { Settings.Global.getInt(ctx.contentResolver, "adb_wifi_enabled", 0) != 0 }.getOrDefault(false)
 
 @Composable
 private fun DoneStep() {

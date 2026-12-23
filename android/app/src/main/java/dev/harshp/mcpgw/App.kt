@@ -17,5 +17,7 @@ class App : Application() {
         // Screens redraw when the watcher or the Tailscale node changes something.
         PendingStore.addListener { Live.bump() }
         EmbeddedTailnet.addListener { Live.bump() }
+        // v0.4: daily update check (keeps an existing schedule; off in App updates).
+        dev.harshp.mcpgw.core.Updater.schedule(this)
     }
 }

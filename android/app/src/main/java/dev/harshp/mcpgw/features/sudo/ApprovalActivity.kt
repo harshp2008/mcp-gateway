@@ -84,10 +84,13 @@ class ApprovalActivity : ComponentActivity() {
         val needsPw = intent.getBooleanExtra(EXTRA_NEEDS_PW, false)
         val answerNow = intent.getBooleanExtra(EXTRA_NOW, false)
         val reboot = intent.getBooleanExtra(EXTRA_REBOOT, false) || cmd.startsWith(PendingRequest.REBOOT_CMD)
+        // v0.4 per-chat approval (absent from older brokers: then nothing about chats is shown).
+        val chat = intent.getStringExtra(EXTRA_CHAT)
+        val grantHours = if (reboot) 0 else intent.getIntExtra(EXTRA_GRANT_HOURS, 0)
         setContent {
             GatewayTheme {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
-                    ApprovalScreen(device, id, cmd, cwd, requestedAt, expiresAt, needsPw, answerNow && !reboot, reboot)
+                    ApprovalScreen(device, id, cmd, cwd, requestedAt, expiresAt, needsPw, answerNow && !reboot, reboot, chat, grantHours)
                 }
             }
         }
@@ -107,6 +110,7 @@ class ApprovalActivity : ComponentActivity() {
     private fun ApprovalScreen(
         device: String, id: String, cmd: String, cwd: String,
         requestedAt: Double, expiresAt: Double, needsPw: Boolean, answerNow: Boolean, reboot: Boolean,
+        chat: String?, grantHours: Int,
     ) {
         var now by remember { mutableDoubleStateOf(nowSec()) }
         var busy by remember { mutableStateOf(false) }
@@ -135,14 +139,15 @@ class ApprovalActivity : ComponentActivity() {
                 "The saved password didn't work (changed on the computer?). Type it again." else Approver.errorText(r.error)
         }
 
-        fun approve() {
+        /** [grant] false = "Approve once": this chat gets no grant (v0.4). null = the broker's default. */
+        fun approve(grant: Boolean? = null) {
             if (!enabled) return
             status = null
             when {
-                !needsPw -> { busy = true; Approver.send(this, device, id, true, null) { handle(true, it, false) } }
+                !needsPw -> { busy = true; Approver.send(this, device, id, true, null, grant) { handle(true, it, false) } }
                 hasSaved -> {
                     busy = true
-                    Approver.approveWithSaved(this, device, id, onStatus = { status = it }) { handle(true, it, true) }
+                    Approver.approveWithSaved(this, device, id, onStatus = { status = it }, grant = grant) { handle(true, it, true) }
                 }
                 else -> {
                     val pw = typed.value
@@ -150,7 +155,7 @@ class ApprovalActivity : ComponentActivity() {
                     typed.value = "" // cleared from the UI before the network call starts
                     busy = true
                     val keep = rememberIt && canRemember
-                    Approver.send(this, device, id, true, pw) { r ->
+                    Approver.send(this, device, id, true, pw, grant) { r ->
                         if (r.ok && keep) {
                             status = "Approved. Confirm to save the password..."
                             PasswordVault.save(this, device, pw) { saved, why ->
@@ -198,6 +203,17 @@ class ApprovalActivity : ComponentActivity() {
                         Spacer(Modifier.height(10.dp))
                         Text("in $cwd", fontFamily = Mono, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
+                }
+            }
+            if (chat != null) {
+                Column {
+                    Text("Asked by", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(chat, fontFamily = Mono, style = MaterialTheme.typography.titleMedium)
+                    if (grantHours > 0) Text(
+                        "Approving also lets this chat run sudo on ${Discovery.friendly(device)} for $grantHours h without asking. " +
+                            "Other chats still ask.",
+                        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
             if (expiresAt > 0) {
@@ -251,6 +267,11 @@ class ApprovalActivity : ComponentActivity() {
                 Text(if (busy) "Working..." else if (needsPw && hasSaved) "Approve with fingerprint" else "Approve",
                     style = MaterialTheme.typography.titleMedium)
             }
+            if (grantHours > 0) {
+                TextButton(onClick = { approve(grant = false) }, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
+                    Text("Approve once (only this command)")
+                }
+            }
             OutlinedButton(
                 onClick = { deny() }, enabled = enabled,
                 modifier = Modifier.fillMaxWidth().height(56.dp),
@@ -280,6 +301,8 @@ class ApprovalActivity : ComponentActivity() {
         private const val EXTRA_NEEDS_PW = "needs_password"
         private const val EXTRA_NOW = "answer_now"
         private const val EXTRA_REBOOT = "reboot"
+        private const val EXTRA_CHAT = "chat"
+        private const val EXTRA_GRANT_HOURS = "grant_hours"
 
         fun intent(ctx: Context, device: String, r: PendingRequest, answerNow: Boolean = false): Intent =
             Intent(ctx, ApprovalActivity::class.java)
@@ -294,5 +317,7 @@ class ApprovalActivity : ComponentActivity() {
                 .putExtra(EXTRA_REQUESTED, r.requestedAt)
                 .putExtra(EXTRA_EXPIRES, r.expiresAt)
                 .putExtra(EXTRA_NEEDS_PW, r.needsPassword)
+                .putExtra(EXTRA_CHAT, r.chat)
+                .putExtra(EXTRA_GRANT_HOURS, if (r.grants) r.grantHours ?: 0 else 0)
     }
 }

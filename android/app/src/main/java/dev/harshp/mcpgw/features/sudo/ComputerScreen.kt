@@ -49,6 +49,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -67,6 +68,7 @@ import dev.harshp.mcpgw.core.DeviceStore
 import dev.harshp.mcpgw.core.Discovery
 import dev.harshp.mcpgw.core.PasswordVault
 import dev.harshp.mcpgw.ui.Live
+import dev.harshp.mcpgw.ui.Mono
 import dev.harshp.mcpgw.ui.Nav
 import dev.harshp.mcpgw.ui.PasswordDialog
 import dev.harshp.mcpgw.ui.RememberRow
@@ -77,9 +79,13 @@ import dev.harshp.mcpgw.ui.StatusDot
 import dev.harshp.mcpgw.ui.fmtDuration
 import dev.harshp.mcpgw.ui.nowSec
 import dev.harshp.mcpgw.ui.windowLabel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 private val WINDOW_CHOICES = listOf(5 to "5 min", 15 to "15 min", 60 to "1 hour", 0 to "Until I turn it off")
+/** v0.4 per-chat approval length (broker range 0..168 h, default 12). */
+private val GRANT_CHOICES = listOf(0 to "Off", 1 to "1 h", 4 to "4 h", 12 to "12 h", 24 to "24 h", 168 to "7 days")
 private val mainHandler = Handler(Looper.getMainLooper())
 
 /** Which password dialog is open on the computer screen. */
@@ -103,6 +109,17 @@ fun ComputerScreen(nav: Nav, name: String) {
     var pwBusy by remember { mutableStateOf(false) }
     var pwError by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(Unit) { Infos.refresh(ctx, name) }
+    // v0.4: live chat grants (null = not loaded yet, or an older broker without /v1/grants).
+    var grants by remember { mutableStateOf<Grants?>(null) }
+    var grantsReload by remember { mutableIntStateOf(0) }
+    val grantsSupported = info?.chatGrantHours != null
+    LaunchedEffect(grantsSupported, info?.chatGrantsActive, info?.chatGrantHours, grantsReload) {
+        if (!grantsSupported) { grants = null; return@LaunchedEffect }
+        grants = withContext(Dispatchers.IO) { runCatching { SudoApi(device.client()).grants() }.getOrNull() }
+    }
+
+    // Guards afterBypassOff against running twice (switch handler + the leftover check below).
+    val converting = remember { mutableStateOf(false) }
 
     fun bg(work: (SudoApi) -> String?) {
         val api = SudoApi(device.client())
@@ -128,14 +145,21 @@ fun ComputerScreen(nav: Nav, name: String) {
 
     /** Bypass off: drop the no-prompt copy; keep (or create, one prompt) the fingerprint copy if "remember". */
     fun afterBypassOff() {
-        if (!PasswordVault.hasBypass(ctx, name)) return
+        if (converting.value || !PasswordVault.hasBypass(ctx, name)) return
         val keep = PasswordVault.wantsRemember(ctx, name) && !PasswordVault.hasLocked(ctx, name)
         val r = PasswordVault.readBypass(ctx, name)
         if (keep && r is PasswordVault.Read.Ok) {
-            PasswordVault.save(act, name, r.password) { _, _ -> PasswordVault.forgetBypass(ctx, name); Live.bump() }
+            converting.value = true
+            PasswordVault.save(act, name, r.password) { _, _ -> converting.value = false; PasswordVault.forgetBypass(ctx, name); Live.bump() }
         } else {
             PasswordVault.forgetBypass(ctx, name); Live.bump()
         }
+    }
+
+    // v0.4: bypass went off elsewhere (CLI, another phone) while a no-prompt copy is still here:
+    // turn it into the fingerprint copy (one prompt) or drop it, as "remember" says.
+    LaunchedEffect(info?.bypassOn) {
+        if (info != null && !info.bypassOn && PasswordVault.hasBypass(ctx, name)) afterBypassOff()
     }
 
     Scaffold(topBar = {
@@ -189,6 +213,72 @@ fun ComputerScreen(nav: Nav, name: String) {
                 )
             }
             HorizontalDivider()
+
+            // ---- v0.4 per-chat approval (hidden for an older broker)
+            if (info?.chatGrantHours != null) {
+                val hours = info.chatGrantHours
+                SectionTitle("Per-chat approval", Modifier.padding(start = 12.dp))
+                Text(
+                    "After you approve a request from an AI chat, that same chat can run sudo on $friendly without asking " +
+                        "for this long. Other chats still ask. Reboots always ask.",
+                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+                    val choices = if (GRANT_CHOICES.any { it.first == hours }) GRANT_CHOICES else GRANT_CHOICES + (hours to "$hours h")
+                    choices.forEach { (h, label) ->
+                        FilterChip(
+                            selected = hours == h,
+                            onClick = {
+                                bg { a ->
+                                    val r = a.setChatGrantHours(h)
+                                    mainHandler.post { grantsReload++ }
+                                    if (r.ok) (if (h == 0) "Per-chat approval off: every chat asks again." else "A chat you approve is allowed for $label.")
+                                    else "Not changed: ${r.error}"
+                                }
+                            },
+                            label = { Text(label) },
+                        )
+                    }
+                }
+                val list = grants?.grants
+                SectionTitle("Chats allowed", Modifier.padding(start = 12.dp))
+                when {
+                    list == null -> Text("Loading...", style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp))
+                    list.isEmpty() -> Text("No chat is allowed right now.", style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp))
+                    else -> {
+                        list.forEach { g ->
+                            val left = (g.expires - nowSec()).toInt().coerceAtLeast(0)
+                            ListItem(
+                                headlineContent = { Text(g.chat, fontFamily = Mono) },
+                                supportingContent = { Text("Allowed for another ${fmtDuration(left)}") },
+                                trailingContent = {
+                                    TextButton(onClick = {
+                                        bg { a ->
+                                            val r = a.revokeGrant(g.id)
+                                            mainHandler.post { grantsReload++ }
+                                            if (r.ok) "${g.chat} has to ask again." else "Not revoked: ${r.error}"
+                                        }
+                                    }) { Text("Revoke") }
+                                },
+                            )
+                        }
+                        ListItem(
+                            headlineContent = { Text("Revoke all chats", color = MaterialTheme.colorScheme.error) },
+                            modifier = Modifier.clickable {
+                                bg { a ->
+                                    val r = a.revokeAllGrants()
+                                    mainHandler.post { grantsReload++ }
+                                    if (r.ok) "Every chat has to ask again." else "Not revoked: ${r.error}"
+                                }
+                            },
+                        )
+                    }
+                }
+                HorizontalDivider()
+            }
 
             // ---- Password on this phone
             val saved = PasswordVault.has(ctx, name)
@@ -333,8 +423,10 @@ private fun BypassDialog(act: ComponentActivity, name: String, friendly: String,
     var rememberIt by remember { mutableStateOf(canRemember && PasswordVault.wantsRemember(act, name)) }
     var armTry by remember { mutableStateOf(0) }
     var triedUnlock by remember { mutableStateOf(false) }
+    // The saved password the prefill unlocked (not saved state, cleared on close).
+    var prefilled by remember { mutableStateOf<String?>(null) }
 
-    fun close(msg: String?) { pw = ""; onClose(msg) }
+    fun close(msg: String?) { pw = ""; prefilled = null; onClose(msg) }
 
     LaunchedEffect(armTry) {
         phase = Phase.ARMING; error = null
@@ -362,13 +454,14 @@ private fun BypassDialog(act: ComponentActivity, name: String, friendly: String,
         act.lifecycle.addObserver(obs)
         onDispose { act.lifecycle.removeObserver(obs) }
     }
-    // Prefill from this phone once the password step shows.
+    // Prefill from this phone once the password step shows. This is the ONLY fingerprint prompt of
+    // the whole flow (v0.4): what it unlocked is remembered, so saving afterwards needs no second one.
     LaunchedEffect(phase) {
         if (phase != Phase.PASSWORD || triedUnlock || pw.isNotEmpty()) return@LaunchedEffect
         triedUnlock = true
         val b = PasswordVault.readBypass(act, name)
-        if (b is PasswordVault.Read.Ok) { pw = b.password; return@LaunchedEffect }
-        if (PasswordVault.hasLocked(act, name)) PasswordVault.unlock(act, name, onPassword = { pw = it }, onFail = { })
+        if (b is PasswordVault.Read.Ok) { pw = b.password; prefilled = b.password; return@LaunchedEffect }
+        if (PasswordVault.hasLocked(act, name)) PasswordVault.unlock(act, name, onPassword = { pw = it; prefilled = it }, onFail = { })
     }
 
     fun confirm() {
@@ -380,7 +473,9 @@ private fun BypassDialog(act: ComponentActivity, name: String, friendly: String,
             mainHandler.post {
                 if (r.ok) {
                     pw = ""
-                    Approver.savePassword(act, name, p, rememberIt && canRemember, bypassOn = true) { why ->
+                    val matches = prefilled != null && prefilled == p
+                    prefilled = null
+                    Approver.saveForBypass(act, name, p, rememberIt && canRemember, lockedMatches = matches) { why ->
                         close(if (why == null) "Bypass is ON." else "Bypass is ON. $why")
                     }
                 } else {

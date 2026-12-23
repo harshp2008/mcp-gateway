@@ -35,6 +35,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.activity.compose.LocalActivity
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -108,7 +109,7 @@ fun startTailnetSignIn(act: Activity) {
 @Composable
 fun TailnetDialog(onClose: () -> Unit) {
     @Suppress("UNUSED_VARIABLE") val t = Live.tick
-    val act = LocalContext.current as Activity
+    val act = LocalActivity.current as Activity
     val phase = EmbeddedTailnet.phase
     var confirmOut by remember { mutableStateOf(false) }
     if (confirmOut) {

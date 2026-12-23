@@ -59,6 +59,7 @@ private fun howLabel(how: String) = when (how) {
     "bypass" -> "Bypass"
     "denied" -> "Denied"
     "expired" -> "Expired"
+    "chat" -> "Chat allowed"
     else -> how
 }
 
@@ -134,7 +135,8 @@ fun HistoryScreen(nav: Nav, only: String?) {
                         },
                         supportingContent = {
                             Text(
-                                fmtAgo(e.time) + " · " + howLabel(e.how) + (e.exitCode?.let { " · exit $it" } ?: ""),
+                                fmtAgo(e.time) + " · " + howLabel(e.how) + (e.exitCode?.let { " · exit $it" } ?: "") +
+                                    (e.chat?.let { "\n$it" } ?: ""),
                                 color = when {
                                     e.how == "bypass" -> MaterialTheme.colorScheme.error
                                     bad -> MaterialTheme.colorScheme.onSurfaceVariant

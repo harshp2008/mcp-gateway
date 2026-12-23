@@ -13,7 +13,6 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.util.Log
 import java.security.KeyStore
-import java.security.MessageDigest
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -34,6 +33,19 @@ import javax.crypto.spec.GCMParameterSpec
  * - Adding a fingerprint or removing the screen lock invalidates the key; the saved password is
  *   then dropped and the app asks for it again.
  */
+/**
+ * Keystore aliases of the saved passwords. NEVER change these: an update that computes another
+ * alias can't find the old keys, so every saved password would be lost (pinned by
+ * `VaultAliasesTest`).
+ */
+object VaultAliases {
+    fun locked(device: String): String {
+        val h = java.security.MessageDigest.getInstance("SHA-256").digest(device.toByteArray(Charsets.UTF_8))
+        return "mcpgw_pw_" + h.take(12).joinToString("") { "%02x".format(it) }
+    }
+    fun bypass(device: String): String = locked(device) + "_b"
+}
+
 object PasswordVault {
     private const val TAG = "mcpgw"
     private const val PREFS = "vault"
@@ -41,10 +53,7 @@ object PasswordVault {
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
-    private fun alias(device: String): String {
-        val h = MessageDigest.getInstance("SHA-256").digest(device.toByteArray(Charsets.UTF_8))
-        return "mcpgw_pw_" + h.take(12).joinToString("") { "%02x".format(it) }
-    }
+    private fun alias(device: String): String = VaultAliases.locked(device)
 
     /** A screen lock is needed for a key that requires the user. */
     fun canRemember(ctx: Context): Boolean =
@@ -88,7 +97,7 @@ object PasswordVault {
         data object Broken : Read
     }
 
-    private fun bypassAlias(device: String) = alias(device) + "_b"
+    private fun bypassAlias(device: String) = VaultAliases.bypass(device)
 
     /** Set when the broker rejected the bypass copy: the watcher stops re-sending it (lockout!) until a new password is saved. */
     fun isRejected(ctx: Context, device: String): Boolean = prefs(ctx).getBoolean("rejected:$device", false)

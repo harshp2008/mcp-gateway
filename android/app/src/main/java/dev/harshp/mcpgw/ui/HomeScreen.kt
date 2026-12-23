@@ -64,6 +64,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.activity.compose.LocalActivity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.harshp.mcpgw.core.Device
@@ -71,6 +72,7 @@ import dev.harshp.mcpgw.core.DeviceStore
 import dev.harshp.mcpgw.core.Discovery
 import dev.harshp.mcpgw.core.EmbeddedTailnet
 import dev.harshp.mcpgw.core.PasswordVault
+import dev.harshp.mcpgw.core.Updater
 import dev.harshp.mcpgw.features.sudo.ApprovalActivity
 import dev.harshp.mcpgw.features.sudo.Approver
 import dev.harshp.mcpgw.features.sudo.Infos
@@ -106,6 +108,7 @@ fun HomeScreen(nav: Nav) {
                     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                         DropdownMenuItem(text = { Text("Run setup again") }, onClick = { menu = false; nav.push(Route.Onboarding) })
                         DropdownMenuItem(text = { Text("Add a computer") }, onClick = { menu = false; nav.push(Route.Add()) })
+                        DropdownMenuItem(text = { Text("Check for updates") }, onClick = { menu = false; nav.push(Route.Updates) })
                     }
                 },
                 scrollBehavior = scroll,
@@ -118,6 +121,15 @@ fun HomeScreen(nav: Nav) {
         ) {
             item { Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) { TailnetChip() } }
             item { SetupCard(nav) }
+            if (Updater.State.phase == Updater.Phase.AVAILABLE) item {
+                ListItem(
+                    leadingContent = { Icon(Icons.Filled.Refresh, null, tint = MaterialTheme.colorScheme.primary) },
+                    headlineContent = { Text("Update available: ${Updater.State.release?.version ?: ""}") },
+                    trailingContent = { Icon(Icons.Filled.KeyboardArrowRight, null) },
+                    modifier = Modifier.clickable { nav.push(Route.Updates) },
+                )
+                HorizontalDivider()
+            }
             item { SectionTitle("Waiting for you", Modifier.padding(start = 12.dp)) }
             if (pending.isEmpty()) item {
                 ListItem(
@@ -188,7 +200,7 @@ private fun SetupCard(nav: Nav) {
 
 @Composable
 private fun RequestCard(device: String, r: PendingRequest) {
-    val act = LocalContext.current as Activity
+    val act = LocalActivity.current as Activity
     var now by remember { mutableDoubleStateOf(nowSec()) }
     var busy by remember { mutableStateOf(false) }
     LaunchedEffect(r.id) { while (true) { now = nowSec(); delay(1000) } }
@@ -217,6 +229,12 @@ private fun RequestCard(device: String, r: PendingRequest) {
                     maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth().padding(12.dp))
             }
             Spacer(Modifier.height(6.dp))
+            r.chat?.let { chat ->
+                Text(
+                    "Asked by $chat" + if (r.grants) ". Approve allows this chat for ${r.grantHours} h." else "",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onPrimaryContainer,
+                )
+            }
             Text(
                 when {
                     !r.needsPassword -> "Inside the approval window: one tap, no password."
@@ -266,7 +284,8 @@ private fun ComputerRow(d: Device, onClick: () -> Unit) {
                 info?.bypassOn == true && !info.bypassReady -> "Bypass on, needs the password again"
                 info?.bypassOn == true -> "Bypass on: sudo runs without asking"
                 info != null -> "Approval window ${windowLabel(info.cacheMinutes)}" +
-                    if (info.cached) " · open" + (if (info.cacheExpiresIn >= 0) ", ${fmtDuration(info.cacheExpiresIn)} left" else "") else ""
+                    (if (info.cached) " · open" + (if (info.cacheExpiresIn >= 0) ", ${fmtDuration(info.cacheExpiresIn)} left" else "") else "") +
+                    ((info.chatGrantsActive ?: 0).takeIf { it > 0 }?.let { " · $it chat" + (if (it == 1) "" else "s") + " allowed" } ?: "")
                 online == false -> "Offline: ${Infos.error(d.name) ?: "?"}"
                 else -> "Checking..."
             }
