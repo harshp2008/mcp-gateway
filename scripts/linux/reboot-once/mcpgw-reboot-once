@@ -1,0 +1,44 @@
+#!/bin/bash
+# Root-only. Turn GDM auto-login on for ONE boot, then reboot. Takes no arguments on purpose.
+# MCPGW_REBOOT_ONCE_DRY=1 does everything except the reboot (for tests), then puts the file back.
+set -euo pipefail
+CONF=/etc/gdm3/custom.conf
+STATE=/var/lib/mcpgw
+U="$(head -n1 /etc/mcpgw/autologin-user)"
+id "$U" >/dev/null 2>&1 || { echo "mcpgw-reboot-once: bad user in /etc/mcpgw/autologin-user" >&2; exit 1; }
+install -d -m 755 "$STATE"
+# keep the owner's real file; never overwrite the saved original with an auto-login copy
+[ -f "$STATE/autologin-once" ] || cp -a "$CONF" "$STATE/custom.conf.orig"
+python3 -I - "$CONF" "$U" <<'PY'
+import sys, configparser, os
+path, user = sys.argv[1], sys.argv[2]
+lines = open(path).read().splitlines()
+out, in_daemon, done = [], False, False
+for ln in lines:
+    s = ln.strip()
+    if s.startswith("[") and s.endswith("]"):
+        if in_daemon and not done:
+            out += ["AutomaticLoginEnable=True", f"AutomaticLogin={user}"]; done = True
+        in_daemon = (s == "[daemon]")
+        out.append(ln); continue
+    if in_daemon and (s.split("=")[0].strip() in ("AutomaticLoginEnable", "AutomaticLogin")):
+        continue
+    out.append(ln)
+if not done:
+    if not in_daemon:
+        out.append("[daemon]")
+    out += ["AutomaticLoginEnable=True", f"AutomaticLogin={user}"]
+tmp = path + ".mcpgw-tmp"
+open(tmp, "w").write("\n".join(out) + "\n")
+os.chmod(tmp, 0o644)
+os.replace(tmp, path)
+PY
+touch "$STATE/autologin-once"
+logger -t mcpgw-reboot-once "auto-login armed for one boot ($U); rebooting"
+sync
+if [ "${MCPGW_REBOOT_ONCE_DRY:-}" = 1 ]; then
+    grep -E "^AutomaticLogin" "$CONF"
+    cp -a "$STATE/custom.conf.orig" "$CONF"; rm -f "$STATE/autologin-once"
+    echo "dry run: restored"; exit 0
+fi
+systemctl reboot || { cp -a "$STATE/custom.conf.orig" "$CONF"; rm -f "$STATE/autologin-once"; exit 1; }
