@@ -1,4 +1,4 @@
-# Status (newest record: 2026-12-23_2243_app-install-update.md)
+# Status (newest record: 2026-12-23_2303_app-onboarding-fix.md)
 
 ## Done
 - [x] Website on the hub, default computer, relaxed mode, devices_probe, approvals from the website.
@@ -35,7 +35,12 @@
       0.5.0 (versionCode 500900), app.json, new private app key via v3 rotation (cert ea386e85...), `mcp-gateway app`
       list/identify/install/update/pair/forget, plug-in watcher, in-app updater on app.json (2026-12-23, Main laptop).
 
+- [x] On branch `fix/app-onboarding` (not merged, not released; on the test tablet only): app 0.5.1 fixes the setup
+      screens: status after Allow (notifications, battery, Finish setup card), offline sign-in, notifications refused
+      twice, invisible button on the last step (record 2026-12-23_2303).
+
 ## To do
+- [ ] 0.5.1: merge the `fix/app-onboarding` PR, tag v0.5.1, `release.sh --publish-apk v0.5.1` (record 2026-12-23_2303).
 - [ ] 0.5.0: before releasing, install the rotated APK on ONE phone with `mcp-gateway app update` (it must say
       "updated" and keep pairings and saved passwords), then merge, tag, `release.sh --publish-apk v0.5.0`
       (record 2026-12-23_2243). Keep a second, off-laptop copy of the key backups.
