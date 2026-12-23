@@ -217,6 +217,11 @@ class MainActivity : Activity() {
         if (prefillHost != null) addSeed(prefillHost)
         val wait = Toast.makeText(this, "Looking for your computers...", Toast.LENGTH_SHORT); wait.show()
         Thread {
+            // Right after the app starts the built-in Tailscale node may still be connecting: wait for it.
+            var w = 0
+            while (EmbeddedTailnet.enabled && EmbeddedTailnet.phase != EmbeddedTailnet.Phase.CONNECTED && w < 30) {
+                Thread.sleep(500); w++
+            }
             val found = LinkedHashMap<String, String>()   // host -> friendly name
             for (h in seeds()) {
                 try {
@@ -227,7 +232,9 @@ class MainActivity : Activity() {
                         found[o.optString("host")] = friendly(o.optString("name"))
                     }
                     if (r.optString("service") == "mcpgw-sudo") found.putIfAbsent(h, friendly(r.optString("device", h)))
-                } catch (e: Exception) { }
+                } catch (e: Exception) {
+                    android.util.Log.w("mcpgw", "hello $h failed: ${e.message}")
+                }
             }
             val paired = DeviceStore.all(this).map { android.net.Uri.parse(it.baseUrl).host }.toSet()
             runOnUiThread {
