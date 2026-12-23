@@ -99,15 +99,9 @@ fun TailnetChip() {
 
 fun startTailnetSignIn(act: Activity) {
     val gate = EmbeddedTailnet.signIn(
-        onUrl = { url ->
-            act.runOnUiThread {
-                try {
-                    act.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                } catch (e: Exception) {
-                    Toast.makeText(act, "No browser found to open the sign-in page", Toast.LENGTH_LONG).show()
-                }
-            }
-        },
+        // 0.5.2: a Custom Tab when the browser offers one, and the app comes back by itself when
+        // the node is signed in (SignInReturn); Tailscale's page has no way back to the app.
+        onUrl = { url -> SignInReturn.open(act, url) },
         onFail = { why -> act.runOnUiThread { Toast.makeText(act, "Sign-in: $why", Toast.LENGTH_LONG).show() } },
     )
     if (gate == SetupLogic.SignInGate.GO) Toast.makeText(act, "Getting the Tailscale sign-in page...", Toast.LENGTH_SHORT).show()

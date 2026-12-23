@@ -1,4 +1,4 @@
-# Status (newest record: 2026-12-23_2303_app-onboarding-fix.md)
+# Status (newest record: 2026-12-23_2346_signin-return.md)
 
 ## Done
 - [x] Website on the hub, default computer, relaxed mode, devices_probe, approvals from the website.
@@ -38,8 +38,14 @@
 - [x] On branch `fix/app-onboarding` (not merged, not released; on the test tablet only): app 0.5.1 fixes the setup
       screens: status after Allow (notifications, battery, Finish setup card), offline sign-in, notifications refused
       twice, invisible button on the last step (record 2026-12-23_2303).
+- [x] On branch `fix/signin-return` (PR, not merged, not released; on the test tablet only): app 0.5.2 comes back by
+      itself after the Tailscale sign-in (Custom Tab + node-state watch + notification fallback), onboarding goes on
+      to pairing (record 2026-12-23_2346).
 
 ## To do
+- [ ] 0.5.2: merge the `fix/signin-return` PR, tag v0.5.2, `release.sh --publish-apk v0.5.2`. Not yet seen on a
+      device: a real sign-in end to end (needs a fresh node) and a phone where Android blocks the return (record
+      2026-12-23_2346).
 - [ ] 0.5.1: merge the `fix/app-onboarding` PR, tag v0.5.1, `release.sh --publish-apk v0.5.1` (record 2026-12-23_2303).
 - [ ] 0.5.0: before releasing, install the rotated APK on ONE phone with `mcp-gateway app update` (it must say
       "updated" and keep pairings and saved passwords), then merge, tag, `release.sh --publish-apk v0.5.0`

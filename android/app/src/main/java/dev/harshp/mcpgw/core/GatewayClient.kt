@@ -24,7 +24,12 @@ import java.net.URL
  *   computer already, e.g. a long-poll or an approve).
  * - Must be called off the main thread.
  */
-class GatewayClient(val baseUrl: String, private val token: String) {
+class GatewayClient(
+    val baseUrl: String,
+    private val token: String,
+    /** 0.5.2: discovery asks computers that may not run the broker, so it waits less. */
+    private val connectTimeoutMs: Int = 8_000,
+) {
 
     class GatewayException(message: String, val http: Int = 0) : IOException(message)
 
@@ -70,7 +75,7 @@ class GatewayClient(val baseUrl: String, private val token: String) {
         val c = url.openConnection() as HttpURLConnection
         try {
             c.requestMethod = method
-            c.connectTimeout = 8_000
+            c.connectTimeout = connectTimeoutMs
             c.readTimeout = readTimeoutMs
             c.useCaches = false
             c.instanceFollowRedirects = false

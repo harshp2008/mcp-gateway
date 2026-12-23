@@ -138,6 +138,9 @@ object EmbeddedTailnet {
 
     fun start() = executor.execute { if (enabled) run() }
 
+    /** 0.5.2: read the node's state again now (SignInReturn's safety net while a sign-in is pending). */
+    fun poke() = executor.execute { refresh() }
+
     /**
      * Loopback port for [target] ("host:port", IPv6 in brackets) while the node is connected,
      * else null. Safe from any thread.
@@ -154,6 +157,22 @@ object EmbeddedTailnet {
                 Log.w(TAG, "tailnet: cannot forward a target")
                 null
             }
+        }
+    }
+
+    /**
+     * 0.5.2: the other nodes this node sees (names, IPs, OS, online, same user), for the computer
+     * list. Blocking (up to 3 s in the node); call off the main thread. Empty while not connected,
+     * and with an older tsbridge.aar that has no peers().
+     */
+    fun peers(): List<TailPeer> {
+        if (phase != Phase.CONNECTED) return emptyList()
+        val n = node ?: return emptyList()
+        return try {
+            TailPeer.parseList(n.peers())
+        } catch (e: Throwable) {
+            Log.w(TAG, "tailnet: no peer list (${e.javaClass.simpleName})")
+            emptyList()
         }
     }
 

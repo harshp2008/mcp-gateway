@@ -14,6 +14,19 @@
     <!-- v0.4: self-update from GitHub Releases through PackageInstaller (Android still asks to confirm). -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
+    <!-- 0.5.2: find browsers that can open the Tailscale sign-in page as a Custom Tab, and the default browser
+         (package visibility, Android 11+). -->
+    <queries>
+        <intent>
+            <action android:name="android.support.customtabs.action.CustomTabsService" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.BROWSABLE" />
+            <data android:scheme="https" />
+        </intent>
+    </queries>
+
     <!-- allowBackup=false: the pairing tokens must not leave the phone in a cloud backup. -->
     <application
         android:name=".App"
@@ -83,6 +96,12 @@
 
         <receiver
             android:name=".features.adb.StatusReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP" />
+
+        <!-- 0.5.2: adb self-test of the sign-in return path (ui/SignInReturn.kt); DUMP-guarded like the two above. -->
+        <receiver
+            android:name=".features.adb.SignInTestReceiver"
             android:exported="true"
             android:permission="android.permission.DUMP" />
 

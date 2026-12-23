@@ -160,12 +160,16 @@ The app runs its **own Tailscale node**, so sudo requests reach the phone even w
 Tailscale app is switched off (it does not start by itself after a reboot). Reused from
 clipsync-lab's built-in Tailscale spike (`feat/embedded-tailscale`):
 
-- `app/libs/tsbridge.aar` is clipsync-lab's prebuilt gomobile library, copied unchanged
-  (sha256 `2ceafc28046871ed3b41fbb2eaf3833684ee98c505d427d55565533d6bbeb136`). It is Tailscale's
+- `app/libs/tsbridge.aar` is a gomobile library built from `android/tsbridge` with
+  `scripts/build_tsbridge.sh` (sha256 `3b8d2ae70479a18e74a0806d202306b321caceb8bade8cf71081f67893ea22d8`). It is Tailscale's
   `tsnet`: userspace networking, **no VpnService**, so it does not take Android's one VPN slot and
-  works next to the Tailscale app. arm64 only, API 29+. Source and build script live in
-  clipsync-lab (`android/tsbridge`, `scripts/build_tsbridge.sh`; needs Go and the NDK). Its Java
-  package is still `app.clipsync.tsnet` (a rebuild would be needed to rename it).
+  works next to the Tailscale app. arm64 only, API 29+. The Go source was copied from clipsync-lab
+  (`android/tsbridge`, b46c3a8; same Go modules, so the same Tailscale version); 0.5.2 added
+  `Node.Peers()` (name, host, IP, OS, online, same Tailscale user of every peer) for the computer
+  list. Build: Go 1.27.4 and NDK 28.2.13676358, e.g. on Main laptop
+  `GO=~/go-toolchains/go1.27.4/bin TSBRIDGE_TOOLS=~/.cache/tsbridge-tools ANDROID_NDK_HOME=~/.cache/tsbridge-tools/sdk/ndk/28.2.13676358 scripts/build_tsbridge.sh`;
+  Go tests: `cd android/tsbridge && go test -tags "$(cat build_tags.txt)" .`. Its Java package is still
+  `app.clipsync.tsnet` (renaming it would change nothing for users and is not worth a migration).
 - `core/EmbeddedTailnet.kt` is the Android glue, adapted from clipsync's `tailnet/Tailnet.kt`:
   starts the node in `App.onCreate` (so with the app, the watcher service and after
   `BOOT_COMPLETED`), hands Go the interface list and the default non-VPN network, and turns the
@@ -264,10 +268,17 @@ untested. Licences: `NOTICE` and `app/src/main/assets/third_party_licenses.txt`.
 
 ## Pair a computer
 
-**By password (normal way).** The app asks every known host's `GET /v1/hello?computers=1` and lists
-the gateway computers it returns. Known hosts are prefs `pairing`/`seeds` plus the paired devices'
-hosts (same storage as 0.2.x); a `mcpgw-pair://HOST` link adds a seed, and when nothing is known yet
-the screen asks for one computer's Tailscale name (MagicDNS, e.g. `laptop.tailXXXX.ts.net`) or IP.
+**By password (normal way).** The app asks `GET /v1/hello?computers=1` of every online
+linux/windows/macOS peer of its built-in Tailscale node that is signed in as the same Tailscale user
+(tsbridge `Node.peers()`, 0.5.2), plus every known host: prefs `pairing`/`seeds` and the paired
+devices' hosts (same storage as 0.2.x; a `mcpgw-pair://HOST` link adds a seed). All at once, 3 s
+connect / 6 s read, 15 s overall; each answer is shown as it comes, and one broker's answer lists the
+other gateway computers too. Logic: `core/PairList.kt` (tests `PairListTest`). The finder searches
+again when the node becomes connected and, while nothing is found, every 15 s for up to 5 minutes.
+An empty list says why (built-in Tailscale off, not signed in / waiting for approval / starting, no
+computers on the tailnet, another Tailscale account, all offline, no `mcp-gateway-sudo` running).
+With built-in Tailscale off there is no peer list, so the screen asks for one computer's Tailscale
+name (MagicDNS, e.g. `laptop.tailXXXX.ts.net`) or IP, as before; "Type a name" is always there.
 Tap a computer, type its sudo password: `POST /v1/pair {"password","phone"}`. The broker checks the
 password with sudo and that the phone is the same Tailscale user, and returns a token. Errors shown:
 wrong password (tries left), locked (retry time), not your tailnet.
@@ -363,9 +374,10 @@ app/src/main/java/dev/harshp/mcpgw/
   App.kt                      notification channels, starts the Tailscale node, UI refresh hooks
   BootReceiver.kt             restart watcher + watchdog after boot / update
   core/GatewayClient.kt       THE http client: bearer auth + tailnet-only check, two routes
-  core/EmbeddedTailnet.kt     built-in Tailscale node (tsbridge.aar from clipsync-lab)
+  core/EmbeddedTailnet.kt     built-in Tailscale node (tsbridge.aar, built from android/tsbridge)
   core/DeviceStore.kt         paired computers (+ Pairing string parser)
-  core/Discovery.kt           seeds, /v1/hello?computers=1 discovery, /v1/pair
+  core/Discovery.kt           peers + seeds, /v1/hello?computers=1 discovery, /v1/pair
+  core/PairList.kt            pure list logic: whom to ask, merging answers, why the list is empty
   core/PasswordVault.kt       Keystore AES-GCM + BiometricPrompt for saved passwords (VaultAliases: never change)
   core/UpdateLogic.kt         v0.4 pure update rules (asset name, SHA256SUMS, versions, hosts, signer match)
   core/Updater.kt             v0.4 GitHub check, download, verification, PackageInstaller session, daily job
