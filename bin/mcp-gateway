@@ -421,7 +421,8 @@ MD_DEFAULTS = {
     "init_code_hours": 12,    # lifetime of the session code in the hub's instructions (single use, kept across hub restarts)
     "sticky_hours": 4,        # name the last computer of the same sign-in as a suggestion in the refusal (0 = off);
                               # never used to choose it
-    "scope_idle_hours": 12,   # forget a chat's computer after this long without use
+    "scope_idle_hours": 336,  # forget a chat's computer after this long without use (14 days; was 12 h until
+                              # 0.1.4, which made chats lose their computer overnight)
     "watchdog": True,         # collect the activity hints of `mcp-gateway devwatch` (shown in gateway_status; never chooses)
     "hint_high": 0.7,         # activity-hint thresholds, kept for old configs: hints never choose a computer
     "hint_low": 0.3,
