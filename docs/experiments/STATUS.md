@@ -1,4 +1,4 @@
-# Status (newest record: 2026-12-23_2346_signin-return.md)
+# Status (newest record: 2026-12-24_0150_easy-setup.md)
 
 ## Done
 - [x] Website on the hub, default computer, relaxed mode, devices_probe, approvals from the website.
@@ -41,8 +41,14 @@
 - [x] On branch `fix/signin-return` (PR, not merged, not released; on the test tablet only): app 0.5.2 comes back by
       itself after the Tailscale sign-in (Custom Tab + node-state watch + notification fallback), onboarding goes on
       to pairing (record 2026-12-23_2346).
+- [x] On branch `feat/easy-setup` (PR #16, not merged, not released; drafted as 0.6.0): roadmap item 2.
+      `mcp-gateway setup hub|laptop|app` with arrow-key menus, answers files and `--yes`; the one-line installer
+      (`curl ... install.sh | bash -s -- ROLE`) with resumed retries and slow-GitHub messages; doctor per role. A fresh
+      hub + laptop timed in two containers on the old laptop (record 2026-12-24_0150).
 
 ## To do
+- [ ] 0.6.0: review and merge PR #16, tag v0.6.0, `release.sh --publish-apk v0.6.0`. Then try `setup hub` on the real
+      TV box over SSH and `setup app` with a real phone (not done: they were not to be touched; record 2026-12-24_0150).
 - [ ] 0.5.2: merge the `fix/signin-return` PR, tag v0.5.2, `release.sh --publish-apk v0.5.2`. Not yet seen on a
       device: a real sign-in end to end (needs a fresh node) and a phone where Android blocks the return (record
       2026-12-23_2346).
@@ -76,6 +82,8 @@
       `/tmp/w11c-sandbox.eTsyKG` and `/tmp/w11c-sandbox.rI9txV` on the box; `claude auth login` on the old laptop.
 
 ## Bugs
+- Fixed on `feat/easy-setup`: doctor crashed on a hub with no tools and no devices; a failed `join` left role "node"
+  with no hub (record 2026-12-24_0150).
 - App: `lintDebug --offline` fails (androidTest dependencies not in the offline cache); online it passes (2026-12-23).
 - A computer never reached since pairing has no tool list: a call to it is refused at once with the "offline" sentence,
   without the retry (noticed 2026-12-05, harmless).
