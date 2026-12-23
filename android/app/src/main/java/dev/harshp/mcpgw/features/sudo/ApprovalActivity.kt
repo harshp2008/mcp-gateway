@@ -1,188 +1,262 @@
 package dev.harshp.mcpgw.features.sudo
 
-import android.app.Activity
-import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
-import android.graphics.Color
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
-import android.text.InputType
-import android.view.View
 import android.view.WindowManager
-import android.widget.Button
-import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.TextView
 import android.widget.Toast
-import dev.harshp.mcpgw.core.DeviceStore
-import dev.harshp.mcpgw.core.Notifications
-import dev.harshp.mcpgw.ui.button
-import dev.harshp.mcpgw.ui.column
-import dev.harshp.mcpgw.ui.dp
-import dev.harshp.mcpgw.ui.label
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableDoubleStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import dev.harshp.mcpgw.core.Discovery
+import dev.harshp.mcpgw.core.PasswordVault
+import dev.harshp.mcpgw.ui.GatewayTheme
+import dev.harshp.mcpgw.ui.Mono
+import dev.harshp.mcpgw.ui.RememberRow
 import dev.harshp.mcpgw.ui.nowSec
-import dev.harshp.mcpgw.ui.scroll
+import kotlinx.coroutines.delay
 
 /**
- * Shows one sudo request: computer, exact command, cwd, countdown; Approve / Deny.
- * FLAG_SECURE: no screenshots or recents thumbnail of this screen.
- * The password field is cleared the moment the answer is sent, and when the screen goes away.
+ * One sudo request: computer, exact command, cwd, countdown; Approve / Deny.
+ * - needs_password false (inside the computer's approval window): one-tap Approve.
+ * - needs_password true + saved password: Approve unlocks it with fingerprint / screen lock.
+ * - needs_password true, nothing saved: password field + "Remember for this computer".
+ * FLAG_SECURE: no screenshots or recents thumbnail. The typed password lives only in Compose
+ * state (not saved instance state) and is cleared when sent and when the screen stops.
  */
-class ApprovalActivity : Activity() {
+class ApprovalActivity : ComponentActivity() {
 
-    private lateinit var deviceName: String
-    private lateinit var reqId: String
-    private var expiresAt = 0.0
-    private var needsPassword = false
-
-    private var password: EditText? = null
-    private lateinit var countdown: TextView
-    private lateinit var status: TextView
-    private lateinit var approve: Button
-    private lateinit var deny: Button
-    private var busy = false
-    private var done = false
-    private val ui = Handler(Looper.getMainLooper())
-    private val tick = object : Runnable {
-        override fun run() { updateCountdown(); if (!done) ui.postDelayed(this, 1000) }
-    }
+    private val typed = mutableStateOf("")
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
-
-        deviceName = intent.getStringExtra(EXTRA_DEVICE) ?: return finish()
-        reqId = intent.getStringExtra(EXTRA_ID) ?: return finish()
+        enableEdgeToEdge()
+        val device = intent.getStringExtra(EXTRA_DEVICE) ?: return finish()
+        val id = intent.getStringExtra(EXTRA_ID) ?: return finish()
         val cmd = intent.getStringExtra(EXTRA_CMD) ?: ""
         val cwd = intent.getStringExtra(EXTRA_CWD) ?: ""
-        expiresAt = intent.getDoubleExtra(EXTRA_EXPIRES, 0.0)
-        needsPassword = intent.getBooleanExtra(EXTRA_NEEDS_PW, false)
-
-        val col = column()
-        col.addView(label("sudo on $deviceName", 20f, bold = true))
-        col.addView(label("Command", 13f))
-        col.addView(label(cmd, 16f, mono = true).apply {
-            setBackgroundColor(0x22888888)
-            setPadding(dp(8), dp(8), dp(8), dp(8))
-            setTextIsSelectable(true)
-        })
-        col.addView(label("in $cwd", 13f, mono = true))
-        countdown = label("", 14f)
-        col.addView(countdown)
-
-        if (needsPassword) {
-            password = EditText(this).apply {
-                hint = "Password for $deviceName"
-                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-                isSaveEnabled = false // never kept in saved instance state
-                importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
-                setSingleLine()
-            }
-            col.addView(password)
-        }
-
-        status = label("", 14f)
-        col.addView(status)
-
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        deny = button("Deny") { send(false) }
-        approve = button("Approve") { send(true) }
-        val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        row.addView(deny, lp)
-        row.addView(approve, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        col.addView(row)
-
-        setContentView(scroll(col))
-        ui.post(tick)
-    }
-
-    private fun updateCountdown() {
-        if (expiresAt <= 0) { countdown.text = ""; return }
-        val left = (expiresAt - nowSec()).toInt()
-        if (left > 0) {
-            countdown.text = "Expires in ${left}s"
-        } else {
-            countdown.text = "Expired"
-            countdown.setTextColor(Color.RED)
-            setButtons(false)
-            done = true
-            clearPassword()
-        }
-    }
-
-    private fun setButtons(on: Boolean) {
-        approve.isEnabled = on; deny.isEnabled = on; password?.isEnabled = on
-    }
-
-    private fun clearPassword() {
-        password?.text?.clear()
-    }
-
-    private fun send(approveIt: Boolean) {
-        if (busy || done) return
-        val d = DeviceStore.get(this, deviceName)
-        if (d == null) { status.text = "This computer is no longer paired."; return }
-        var pw: String? = null
-        if (approveIt && needsPassword) {
-            val field = password!!
-            if (field.text.isEmpty()) { status.text = "Type the password first."; return }
-            pw = field.text.toString()
-        }
-        clearPassword() // cleared from the UI before the network call even starts
-        busy = true
-        setButtons(false)
-        status.setTextColor(countdown.currentTextColor)
-        status.text = if (approveIt) "Approving..." else "Denying..."
-        Thread {
-            val result = try {
-                SudoApi(d.client()).answer(reqId, approveIt, pw)
-            } catch (e: Exception) {
-                AnswerResult(false, e.message ?: "network error")
-            }
-            pw = null
-            runOnUiThread { onAnswered(approveIt, result) }
-        }.start()
-    }
-
-    private fun onAnswered(approveIt: Boolean, r: AnswerResult) {
-        busy = false
-        if (r.ok) {
-            done = true
-            getSystemService(NotificationManager::class.java).cancel(Notifications.requestNotifId(deviceName, reqId))
-            PendingStore.drop(deviceName, reqId)
-            Toast.makeText(this, if (approveIt) "Approved" else "Denied", Toast.LENGTH_SHORT).show()
-            finish()
-            return
-        }
-        status.setTextColor(Color.RED)
-        when (r.error) {
-            "wrong_password" -> {
-                status.text = "Wrong password. Try again."
-                setButtons(true)
-                password?.requestFocus()
-            }
-            "expired", "not_found" -> {
-                status.text = "This request is gone (${r.error})."
-                done = true
-            }
-            else -> {
-                status.text = "Failed: ${r.error ?: "unknown error"}"
-                setButtons(true)
+        val requestedAt = intent.getDoubleExtra(EXTRA_REQUESTED, 0.0)
+        val expiresAt = intent.getDoubleExtra(EXTRA_EXPIRES, 0.0)
+        val needsPw = intent.getBooleanExtra(EXTRA_NEEDS_PW, false)
+        setContent {
+            GatewayTheme {
+                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
+                    ApprovalScreen(device, id, cmd, cwd, requestedAt, expiresAt, needsPw)
+                }
             }
         }
     }
 
     override fun onStop() {
         super.onStop()
-        clearPassword()
+        typed.value = ""
     }
 
     override fun onDestroy() {
-        ui.removeCallbacksAndMessages(null)
-        clearPassword()
+        typed.value = ""
         super.onDestroy()
+    }
+
+    @Composable
+    private fun ApprovalScreen(
+        device: String, id: String, cmd: String, cwd: String,
+        requestedAt: Double, expiresAt: Double, needsPw: Boolean,
+    ) {
+        var now by remember { mutableDoubleStateOf(nowSec()) }
+        var busy by remember { mutableStateOf(false) }
+        var status by remember { mutableStateOf<String?>(null) }
+        var gone by remember { mutableStateOf(false) }
+        var hasSaved by remember { mutableStateOf(needsPw && PasswordVault.has(this, device)) }
+        val canRemember = remember { PasswordVault.canRemember(this) }
+        var rememberIt by remember { mutableStateOf(canRemember) }
+        LaunchedEffect(Unit) { while (true) { now = nowSec(); delay(500) } }
+        val left = if (expiresAt > 0) (expiresAt - now) else Double.MAX_VALUE
+        val expired = expiresAt > 0 && left <= 0
+        val total = if (expiresAt > 0 && requestedAt > 0) (expiresAt - requestedAt).coerceAtLeast(1.0) else 0.0
+        val enabled = !busy && !expired && !gone
+
+        fun finishWith(approved: Boolean) {
+            Toast.makeText(this, if (approved) "Approved" else "Denied", Toast.LENGTH_SHORT).show()
+            finish()
+        }
+
+        fun handle(approve: Boolean, r: AnswerResult, usedSaved: Boolean) {
+            busy = false
+            if (r.ok) return finishWith(approve)
+            if (r.error == "expired" || r.error == "not_found") gone = true
+            if (usedSaved && r.error == "wrong_password") hasSaved = false
+            status = if (usedSaved && r.error == "wrong_password")
+                "The saved password didn't work (changed on the computer?). Type it again." else Approver.errorText(r.error)
+        }
+
+        fun approve() {
+            if (!enabled) return
+            status = null
+            when {
+                !needsPw -> { busy = true; Approver.send(this, device, id, true, null) { handle(true, it, false) } }
+                hasSaved -> {
+                    busy = true
+                    Approver.approveWithSaved(this, device, id, onStatus = { status = it }) { handle(true, it, true) }
+                }
+                else -> {
+                    val pw = typed.value
+                    if (pw.isEmpty()) { status = "Type the password first."; return }
+                    typed.value = "" // cleared from the UI before the network call starts
+                    busy = true
+                    val keep = rememberIt && canRemember
+                    Approver.send(this, device, id, true, pw) { r ->
+                        if (r.ok && keep) {
+                            status = "Approved. Confirm to save the password..."
+                            PasswordVault.save(this, device, pw) { saved, why ->
+                                if (!saved && why != null && why != "Cancelled") Toast.makeText(this, "Not saved: $why", Toast.LENGTH_LONG).show()
+                                finishWith(true)
+                            }
+                        } else handle(true, r, false)
+                    }
+                }
+            }
+        }
+
+        fun deny() {
+            if (!enabled) return
+            busy = true; status = null
+            typed.value = ""
+            Approver.send(this, device, id, false, null) { handle(false, it, false) }
+        }
+
+        Column(
+            Modifier.fillMaxSize().safeDrawingPadding().imePadding().verticalScroll(rememberScrollState()).padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Text("sudo request", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+            Text(Discovery.friendly(device), style = MaterialTheme.typography.headlineMedium)
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHighest),
+                shape = MaterialTheme.shapes.large,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(18.dp)) {
+                    Text("Command", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.height(6.dp))
+                    Text(cmd, fontFamily = Mono, style = MaterialTheme.typography.bodyLarge)
+                    if (cwd.isNotEmpty()) {
+                        Spacer(Modifier.height(10.dp))
+                        Text("in $cwd", fontFamily = Mono, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+            if (expiresAt > 0) {
+                Column {
+                    Text(
+                        if (expired) "Expired" else "Expires in ${left.toInt()} s",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (expired || left < 15) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (total > 0) {
+                        Spacer(Modifier.height(6.dp))
+                        LinearProgressIndicator(
+                            progress = { (left / total).toFloat().coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            }
+            when {
+                !needsPw -> Text(
+                    "Inside this computer's approval window: no password needed, just approve.",
+                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                hasSaved -> Text(
+                    "Your saved password is unlocked with fingerprint or screen lock and sent to $device.",
+                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                else -> {
+                    OutlinedTextField(
+                        value = typed.value, onValueChange = { typed.value = it }, singleLine = true,
+                        label = { Text("Password for $device") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
+                        enabled = enabled,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    RememberRow(rememberIt, canRemember) { rememberIt = it }
+                }
+            }
+            status?.let {
+                Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+            }
+            Spacer(Modifier.height(4.dp))
+            Button(
+                onClick = { approve() }, enabled = enabled,
+                modifier = Modifier.fillMaxWidth().height(64.dp),
+                shape = MaterialTheme.shapes.extraLarge,
+            ) {
+                Icon(if (needsPw && hasSaved) Icons.Filled.Lock else Icons.Filled.Check, null, Modifier.size(22.dp))
+                Spacer(Modifier.width(10.dp))
+                Text(if (busy) "Working..." else if (needsPw && hasSaved) "Approve with fingerprint" else "Approve",
+                    style = MaterialTheme.typography.titleMedium)
+            }
+            OutlinedButton(
+                onClick = { deny() }, enabled = enabled,
+                modifier = Modifier.fillMaxWidth().height(56.dp),
+                shape = MaterialTheme.shapes.extraLarge,
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+            ) {
+                Icon(Icons.Filled.Close, null); Spacer(Modifier.width(8.dp)); Text("Deny")
+            }
+            if (needsPw && hasSaved) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = { hasSaved = false }) { Text("Type the password instead") }
+                }
+            }
+            if (gone || expired) {
+                TextButton(onClick = { finish() }, modifier = Modifier.fillMaxWidth()) { Text("Close") }
+            }
+        }
     }
 
     companion object {
@@ -190,6 +264,7 @@ class ApprovalActivity : Activity() {
         private const val EXTRA_ID = "id"
         private const val EXTRA_CMD = "cmd"
         private const val EXTRA_CWD = "cwd"
+        private const val EXTRA_REQUESTED = "requested_at"
         private const val EXTRA_EXPIRES = "expires_at"
         private const val EXTRA_NEEDS_PW = "needs_password"
 
@@ -200,6 +275,7 @@ class ApprovalActivity : Activity() {
                 .putExtra(EXTRA_ID, r.id)
                 .putExtra(EXTRA_CMD, r.cmd)
                 .putExtra(EXTRA_CWD, r.cwd)
+                .putExtra(EXTRA_REQUESTED, r.requestedAt)
                 .putExtra(EXTRA_EXPIRES, r.expiresAt)
                 .putExtra(EXTRA_NEEDS_PW, r.needsPassword)
     }

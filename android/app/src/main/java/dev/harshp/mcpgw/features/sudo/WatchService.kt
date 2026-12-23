@@ -14,6 +14,7 @@ import android.util.Log
 import dev.harshp.mcpgw.R
 import dev.harshp.mcpgw.core.Device
 import dev.harshp.mcpgw.core.DeviceStore
+import dev.harshp.mcpgw.core.EmbeddedTailnet
 import dev.harshp.mcpgw.core.Notifications
 import dev.harshp.mcpgw.ui.MainActivity
 
@@ -31,8 +32,17 @@ class WatchService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         goForeground(DeviceStore.all(this).size)
+        // Keep the built-in Tailscale node up while the watcher runs (no-op if it already runs).
+        EmbeddedTailnet.start()
         sync()
+        Watchdog.schedule(this)
         return START_STICKY
+    }
+
+    /** Swiped away from recents: some phones then kill the process; come back within a minute. */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        Watchdog.schedule(this, soonMs = 60_000L)
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
@@ -60,7 +70,7 @@ class WatchService : Service() {
         return Notification.Builder(this, Notifications.CH_WATCH)
             .setSmallIcon(R.drawable.ic_stat_gateway)
             .setContentTitle("Watching $count computer" + if (count == 1) "" else "s")
-            .setContentText("Waiting for sudo requests")
+            .setContentText("Ready for sudo requests")
             .setContentIntent(open)
             .setOngoing(true)
             .setShowWhen(false)
@@ -77,7 +87,7 @@ class WatchService : Service() {
             }
             for (d in devices) {
                 val w = workers[d.name]
-                if (w != null && w.device == d) continue
+                if (w != null && w.device == d && w.alive()) continue
                 w?.stop()
                 workers[d.name] = Worker(applicationContext, d).also { it.start() }
             }
@@ -100,6 +110,8 @@ class WatchService : Service() {
         private val logThread = Thread({ logLoop() }, "log-${device.name}")
 
         fun start() { pendingThread.start(); logThread.start() }
+
+        fun alive() = running && pendingThread.isAlive && logThread.isAlive
 
         fun stop() {
             running = false
@@ -194,7 +206,7 @@ class WatchService : Service() {
         private fun notifyBypass(e: LogEntry) {
             val nid = ("bypass:${device.name}:${e.time}:${e.cmd}").hashCode()
             val open = PendingIntent.getActivity(
-                ctx, nid, LogActivity.intent(ctx, device.name),
+                ctx, nid, MainActivity.logIntent(ctx, device.name),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             val n = Notification.Builder(ctx, Notifications.CH_QUIET)

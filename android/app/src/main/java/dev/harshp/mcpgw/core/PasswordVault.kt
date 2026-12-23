@@ -1,0 +1,180 @@
+package dev.harshp.mcpgw.core
+
+import android.app.Activity
+import android.app.KeyguardManager
+import android.content.Context
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
+import android.os.Build
+import android.os.CancellationSignal
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import android.util.Log
+import java.security.KeyStore
+import java.security.MessageDigest
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+/**
+ * v0.3: a computer's sudo password, saved on the phone only if the user ticks
+ * "Remember for this computer".
+ *
+ * - One AES-256-GCM key per computer in the Android Keystore (never leaves the secure hardware).
+ * - The key needs the user every time: on Android 11+ `setUserAuthenticationParameters(0,
+ *   BIOMETRIC_STRONG | DEVICE_CREDENTIAL)` (auth per use, bound to the cipher via CryptoObject);
+ *   on Android 10 a 15 s validity window after the prompt (Android 10 can't bind a screen-lock
+ *   prompt to a cipher).
+ * - Only the ciphertext and IV are kept, in SharedPreferences "vault" (MODE_PRIVATE, no backup).
+ * - Nothing here logs the password. The decrypted bytes are wiped after use (best effort: the
+ *   JSON body still needs a String copy).
+ * - Adding a fingerprint or removing the screen lock invalidates the key; the saved password is
+ *   then dropped and the app asks for it again.
+ */
+object PasswordVault {
+    private const val TAG = "mcpgw"
+    private const val PREFS = "vault"
+    private const val STORE = "AndroidKeyStore"
+
+    private fun prefs(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    private fun alias(device: String): String {
+        val h = MessageDigest.getInstance("SHA-256").digest(device.toByteArray(Charsets.UTF_8))
+        return "mcpgw_pw_" + h.take(12).joinToString("") { "%02x".format(it) }
+    }
+
+    /** A screen lock is needed for a key that requires the user. */
+    fun canRemember(ctx: Context): Boolean =
+        ctx.getSystemService(KeyguardManager::class.java)?.isDeviceSecure == true
+
+    fun has(ctx: Context, device: String): Boolean = prefs(ctx).contains("pw:$device")
+
+    fun forget(ctx: Context, device: String) {
+        prefs(ctx).edit().remove("pw:$device").apply()
+        runCatching { keyStore().deleteEntry(alias(device)) }
+    }
+
+    private fun keyStore() = KeyStore.getInstance(STORE).apply { load(null) }
+
+    private fun key(device: String, create: Boolean): SecretKey? {
+        val ks = keyStore()
+        (ks.getKey(alias(device), null) as? SecretKey)?.let { return it }
+        if (!create) return null
+        val b = KeyGenParameterSpec.Builder(alias(device), KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .setUserAuthenticationRequired(true)
+        if (Build.VERSION.SDK_INT >= 30) {
+            b.setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG or KeyProperties.AUTH_DEVICE_CREDENTIAL)
+        } else {
+            @Suppress("DEPRECATION")
+            b.setUserAuthenticationValidityDurationSeconds(15)
+        }
+        val g = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, STORE)
+        g.init(b.build())
+        return g.generateKey()
+    }
+
+    /** Encrypt [password] for [device] behind a fingerprint / screen-lock prompt. */
+    fun save(act: Activity, device: String, password: String, onDone: (Boolean, String?) -> Unit) {
+        val plain = password.toByteArray(Charsets.UTF_8)
+        withCipher(act, device, encrypt = true, iv = null,
+            title = "Save the password for $device",
+            onReady = { c ->
+                try {
+                    val ct = c.doFinal(plain)
+                    val v = Base64.encodeToString(c.iv, Base64.NO_WRAP) + "." + Base64.encodeToString(ct, Base64.NO_WRAP)
+                    prefs(act).edit().putString("pw:$device", v).apply()
+                    onDone(true, null)
+                } catch (e: Exception) {
+                    Log.w(TAG, "vault: save failed (${e.javaClass.simpleName})")
+                    onDone(false, "Couldn't save the password")
+                } finally {
+                    plain.fill(0)
+                }
+            },
+            onFail = { why -> plain.fill(0); onDone(false, why) })
+    }
+
+    /** Ask for the fingerprint / screen lock, then hand the saved password to [onPassword]. */
+    fun unlock(act: Activity, device: String, onPassword: (String) -> Unit, onFail: (String) -> Unit) {
+        val stored = prefs(act).getString("pw:$device", null) ?: return onFail("No saved password")
+        val parts = stored.split('.')
+        if (parts.size != 2) { forget(act, device); return onFail("Saved password was unreadable; type it again") }
+        val iv = Base64.decode(parts[0], Base64.NO_WRAP)
+        val ct = Base64.decode(parts[1], Base64.NO_WRAP)
+        withCipher(act, device, encrypt = false, iv = iv,
+            title = "Approve sudo on $device",
+            onReady = { c ->
+                val plain = try { c.doFinal(ct) } catch (e: Exception) { null }
+                if (plain == null) {
+                    forget(act, device); onFail("Saved password could not be unlocked; type it again")
+                } else {
+                    val s = String(plain, Charsets.UTF_8)
+                    plain.fill(0)
+                    onPassword(s)
+                }
+            },
+            onFail = onFail)
+    }
+
+    private fun initCipher(device: String, encrypt: Boolean, iv: ByteArray?): Cipher {
+        val k = key(device, create = encrypt) ?: throw IllegalStateException("no key")
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        if (encrypt) c.init(Cipher.ENCRYPT_MODE, k) else c.init(Cipher.DECRYPT_MODE, k, GCMParameterSpec(128, iv))
+        return c
+    }
+
+    private fun withCipher(
+        act: Activity, device: String, encrypt: Boolean, iv: ByteArray?, title: String,
+        onReady: (Cipher) -> Unit, onFail: (String) -> Unit,
+    ) {
+        val main = act.mainExecutor
+        val cancel = CancellationSignal()
+        val builder = BiometricPrompt.Builder(act)
+            .setTitle(title)
+            .setSubtitle("Fingerprint, face or screen lock")
+        val cb = object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                if (Build.VERSION.SDK_INT >= 30) {
+                    val c = result.cryptoObject?.cipher ?: return onFail("No key after unlock")
+                    onReady(c)
+                } else {
+                    try { onReady(initCipher(device, encrypt, iv)) } catch (e: Exception) { invalidated(e) }
+                }
+            }
+            override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                onFail(if (errorCode == BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED ||
+                    errorCode == BiometricPrompt.BIOMETRIC_ERROR_CANCELED) "Cancelled" else errString.toString())
+            }
+            fun invalidated(e: Exception) {
+                if (e is KeyPermanentlyInvalidatedException) {
+                    forget(act, device)
+                    onFail("The screen lock or fingerprints changed, so the saved password was dropped. Type it again.")
+                } else {
+                    Log.w(TAG, "vault: key error (${e.javaClass.simpleName})")
+                    onFail("Keystore error")
+                }
+            }
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= 30) {
+                builder.setAllowedAuthenticators(
+                    BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                )
+                val c = initCipher(device, encrypt, iv)
+                builder.build().authenticate(BiometricPrompt.CryptoObject(c), cancel, main, cb)
+            } else {
+                @Suppress("DEPRECATION")
+                builder.setDeviceCredentialAllowed(true)
+                builder.build().authenticate(cancel, main, cb)
+            }
+        } catch (e: Exception) {
+            cb.invalidated(e)
+        }
+    }
+}

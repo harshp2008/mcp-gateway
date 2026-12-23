@@ -1,12 +1,19 @@
-# Gateway (Android companion app) v0.2
+# Gateway (Android companion app) v0.3
 
-Phone app for the MCP gateway. v0.1 does one thing: **approve or deny `sudo` on your computers
-from your phone.** Each laptop runs a small "sudo broker" HTTP API on its Tailscale address; the
-app watches every paired laptop and pops a heads-up notification when one wants sudo.
+Phone app for the MCP gateway: **approve or deny `sudo` on your computers from your phone.** Each
+laptop runs a small "sudo broker" HTTP API on its Tailscale address; the app watches every paired
+laptop and pops a heads-up notification when one wants sudo.
 
-Package `dev.harshp.mcpgw`, minSdk 29, targetSdk 34. No AndroidX, no Firebase: framework
-`Activity`/`Service`, `HttpURLConnection`, `org.json`. The one library is the built-in Tailscale
-node (`app/libs/tsbridge.aar`, see below), which takes the debug APK from ~0.9 MB to ~21.6 MB.
+Package `dev.harshp.mcpgw`, minSdk 29, targetSdk 34, version 0.3.0 (code 6).
+
+**v0.3 (2026-12-23)**: new Jetpack Compose + Material 3 UI (Material You colours, edge-to-edge,
+big rounded cards), first-run onboarding, background reliability (battery exemption + watchdog
+alarm), password saved in the Android Keystore behind fingerprint / screen lock, and the
+per-computer approval-window setting. Libraries: Compose BOM 2025.09.00 (material3 1.3.2, the
+stable line; same BOM as UScreen and clipsync-lab, so it builds from the local Gradle cache),
+activity-compose 1.10.1, material-icons-core, and the built-in Tailscale node. Still no
+Firebase, no WorkManager, no androidx.biometric (framework `BiometricPrompt`), no OkHttp. The debug
+APK is ~44.7 MB (unminified Compose + the arm64 Tailscale library).
 
 ## Built-in Tailscale (v0.2)
 
@@ -45,10 +52,11 @@ tailnet IP (still in `100.64.0.0/10`, so their peer check passes).
 
 **Sign in once (per phone).**
 
-1. Open **Gateway**. The top row says "Tailscale (built in): Not signed in. Tap to sign in."
-2. Tap it, then **Sign in (opens the browser)**. A Tailscale page opens; sign in with the account
+1. Open **Gateway**. Onboarding's Built-in Tailscale step (or the Tailscale chip on Home) says
+   "Not signed in".
+2. Tap **Sign in (opens the browser)**. A Tailscale page opens; sign in with the account
    that owns the tailnet and approve the device if asked.
-3. Go back to Gateway: the row turns green, "Signed in as gateway-... (100.x.y.z)".
+3. Go back to Gateway: it turns green, "Signed in as gateway-... (100.x.y.z)".
 4. In the Tailscale admin page (Machines), open that machine's menu and **Disable key expiry**,
    otherwise it needs signing in again after about 180 days.
 5. Test: switch the Tailscale app off, run `sudo true` through the gateway on a laptop, and the
@@ -57,7 +65,7 @@ tailnet IP (still in `100.64.0.0/10`, so their peer check passes).
 If your tailnet has access rules narrower than allow-all, the new machine needs access to the
 laptops' port 8768.
 
-**Turn it off.** Tap the row, **Turn off (use only the Tailscale app)**; the app then behaves like
+**Turn it off.** Tap the Tailscale chip on Home, **Turn off (use only the Tailscale app)**; the app then behaves like
 v0.1. **Sign out and forget this phone** (on the same dialog, when connected) removes the node
 from the tailnet and deletes its keys; also delete the machine in the admin page if it is still
 listed. To remove it from the code: drop `implementation(files("libs/tsbridge.aar"))`, delete
@@ -71,44 +79,67 @@ untested. Licences: `NOTICE` and `app/src/main/assets/third_party_licenses.txt`.
 
 ## What it does
 
-- **Main screen**: pending requests ("Waiting for you"), paired computers with an online/offline
-  dot (from `/v1/info`), bypass state and cached-password state. Buttons: Add computer, Log,
-  Refresh, and a shortcut to battery-optimisation settings (so Android doesn't kill the watcher).
-- **Approval screen** (from the notification or the pending list): computer, the exact command in
-  monospace, cwd, countdown to expiry, password field only when `needs_password`, Approve / Deny.
-  `wrong_password` keeps the screen open and asks again.
-- **Computer screen** (tap a computer): "Bypass all permissions" switch, "Forget cached
-  password", Log, Remove this computer.
-  - Turning bypass ON is two steps: the switch calls `arm`, a red warning and a countdown appear
-    (server's `confirm_after - now`, ~25 s). Only at 0 does "Turn on bypass" enable; it calls
-    `confirm`. If the arm window (`arm_expires`) passes, it resets. Turning OFF is instant.
-- **Log screen**: last 50 events per computer (`phone` / `cached` / `bypass` / `denied` /
-  `expired`, exit code).
-- **Background**: a foreground service (type `dataSync`, low-importance "Watching N computers"
-  notification) runs per computer:
-  - a long-poll loop on `GET /v1/pending?wait=25` (backoff 1 s doubling to 60 s on errors);
-    a new request id posts a HIGH importance notification on channel `sudo_requests`
-    ("sudo on <device>: <cmd>"), tap opens the approval screen, plus a "Deny" action that denies
-    without opening the app. Requests that disappear (answered elsewhere, expired) have their
-    notification removed.
-  - `GET /v1/log` every 30 s; each new entry with `how == "bypass"` posts a silent LOW notification
-    on channel `sudo_quiet` ("sudo used on <device> (bypass): <cmd>"). The first poll ever only
-    sets a baseline so old entries don't flood you.
-  - Starts from the main screen and on `BOOT_COMPLETED` / app update.
-- `POST_NOTIFICATIONS` is requested at runtime on Android 13+.
+- **Onboarding** (first run; again from Home > menu > Run setup again): Welcome -> Notifications
+  permission -> Keep running in the background (asks for the battery-optimisation exemption with
+  `ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`, and explains why) -> Built-in Tailscale (live
+  status, Sign in opens the browser, says to approve the phone in the admin page when the tailnet
+  asks for that) -> Pair your computers (found automatically, see below; tap one, type its sudo
+  password, repeat) -> Done. Skip is always there. An upgrade from 0.2.x with a computer already
+  paired goes straight to Home, which shows a **Finish setup** card while notifications, the
+  battery exemption or the Tailscale sign-in are missing.
+- **Home**: Tailscale status chip (tap: sign in / sign out / turn off), "Waiting for you" cards
+  with the command, a countdown and Approve / Deny, the Computers list (online dot, approval window
+  and whether it is open, BYPASS ON in red, "password saved on this phone"), Add a computer.
+- **Approval screen** (from the notification or a card): computer, exact command in a monospace
+  card, cwd, countdown bar, big Approve, Deny.
+  - `needs_password: false` (inside the computer's approval window): one-tap Approve.
+  - `needs_password: true` and a saved password: **Approve with fingerprint** (fingerprint, face or
+    screen lock unlocks the saved password, which is sent in the answer). "Type the password
+    instead" is there too. If the computer says `wrong_password`, the saved copy is dropped.
+  - `needs_password: true`, nothing saved: password field + **Remember for this computer**
+    (default on when the phone has a screen lock). After a successful approve, one more
+    fingerprint / screen-lock prompt saves it.
+- **Computer screen** (tap a computer):
+  - **Approval window**: 5 min / 15 min (broker default) / 1 hour / Until I turn it off
+    (`POST /v1/settings {"cache_minutes": 5|15|60|0}`). Inside the window sudo **still asks the
+    phone for every command**, but `needs_password` is false, so it is a one-tap Approve. "Close the
+    window now" calls `/v1/forget`.
+  - **Password on this phone**: saved or not; Forget saved password.
+  - **Bypass all permissions** (red): switch -> `arm` -> red warning + countdown (server's
+    `confirm_after`, ~25 s) -> "Turn on bypass" -> `confirm`. Bypass means **no prompt at all**; each
+    use shows only a quiet notification (from the log). Off is instant.
+  - View log, Remove this computer (also forgets its saved password).
+- **Log screen**: last 50 events (`phone` / `cached` / `bypass` / `denied` / `expired`, exit code).
+- **Background**:
+  - Foreground service `WatchService` (type `dataSync`, START_STICKY, persistent low-importance
+    "Watching N computers" notification). Per computer: a long-poll loop on
+    `GET /v1/pending?wait=25` (backoff 1 s doubling to 60 s) -> HIGH importance notification with
+    Deny / Open; `GET /v1/log` every 30 s -> quiet notification per new `bypass` entry (the first
+    poll ever only sets a baseline).
+  - It keeps the built-in Tailscale node started while it runs (`EmbeddedTailnet.start()`, a no-op
+    when already up).
+  - Restarted on `BOOT_COMPLETED` and `MY_PACKAGE_REPLACED`, and by a **watchdog alarm**
+    (`AlarmManager.setAndAllowWhileIdle`, every ~15 min, ~1 min after the app is swiped away), which
+    also restarts any poll loop that died. Starting a foreground service from that alarm is allowed
+    once the app is battery-exempt; if Android refuses, the next alarm tries again.
 
 ## Pair a computer
 
-On the laptop, the broker prints a pairing string:
+**By password (normal way).** The app asks every known host's `GET /v1/hello?computers=1` and lists
+the gateway computers it returns. Known hosts are prefs `pairing`/`seeds` plus the paired devices'
+hosts (same storage as 0.2.x); a `mcpgw-pair://HOST` link adds a seed, and when nothing is known yet
+the screen asks for one computer's Tailscale name (MagicDNS, e.g. `laptop.tailXXXX.ts.net`) or IP.
+Tap a computer, type its sudo password: `POST /v1/pair {"password","phone"}`. The broker checks the
+password with sudo and that the phone is the same Tailscale user, and returns a token. Errors shown:
+wrong password (tries left), locked (retry time), not your tailnet.
+
+**By code (older brokers).** Add a computer > "Or paste a pairing code":
 
 ```
 mcpgw-sudo://HOST:8768?device=NAME&token=TOKEN
 ```
 
-In the app: **Add computer**, paste it, **Add**. `HOST` can be the Tailscale IP (100.x.y.z) or
-the MagicDNS name (`host.tailXXXX.ts.net`). Pairing again with the same `device` name replaces
-the old entry (e.g. new token). Tapping an `mcpgw-sudo://` link on the phone opens the same dialog
-prefilled; nothing is saved until you press Add.
+A tapped `mcpgw-sudo://` link opens that screen prefilled; nothing is saved until you press Add.
 
 ## Build and install
 
@@ -120,8 +151,9 @@ JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 ./gradlew assembleDebug --offline
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-`local.properties` (`sdk.dir=/home/harsh/Android/Sdk`) is git-ignored. AGP 8.9.3 and Kotlin
-2.1.20, same as uscreen-pro, so it builds from the offline Gradle cache.
+`local.properties` (`sdk.dir=/home/harsh/Android/Sdk`) is git-ignored. AGP 8.9.3, Kotlin 2.1.20
+and the Kotlin Compose plugin 2.1.20, same as UScreen, so it builds from the local Gradle cache
+(`--offline` works once the Compose BOM 2025.09.00 artifacts are cached, as they are on Main laptop).
 
 ## API the app expects (sudo broker, port 8768, plain HTTP inside the tailnet)
 
@@ -136,7 +168,8 @@ token was rejected.
 | `POST /v1/bypass {"action":"arm"}` | `{"confirm_after","arm_expires"}` |
 | `POST /v1/bypass {"action":"confirm"}` | `{"ok":true}` (only after `confirm_after`) |
 | `POST /v1/bypass {"action":"off"}` | `{"ok":true}` |
-| `POST /v1/forget` | `{"ok":true}` (drop cached password) |
+| `POST /v1/forget` | `{"ok":true}` (drop cached password = close the approval window) |
+| `POST /v1/settings {"cache_minutes"}` | `{"ok", "cache_minutes"}`; 0..1440, 0 = until turned off |
 | `GET /v1/log?limit=50` | `{"entries":[{"time","cmd","how","exit_code"\|null}]}` |
 
 Notes for the broker side:
@@ -148,12 +181,18 @@ Notes for the broker side:
 
 ## Security notes
 
-- **The password is never stored.** It lives only in the approval screen's field; the field is
-  cleared the moment Approve is pressed (before the network call), when the screen goes to the
-  background, and when it closes. The field has `isSaveEnabled=false` (not kept in saved state)
-  and autofill off. It is never logged. Best effort only: Kotlin/Java strings can't be wiped
-  from memory, so a copy lives briefly in the request body.
-- **FLAG_SECURE** on the approval screen: no screenshots, no recents thumbnail.
+- **Typed passwords** live only in Compose state (never saved instance state), are cleared the
+  moment Approve / Pair is pressed and when the approval screen stops, and are never logged. Best
+  effort only: Kotlin/Java strings can't be wiped, so a copy lives briefly in the request body.
+- **Saved passwords (v0.3, opt-in per computer)**: `core/PasswordVault.kt`. One AES-256-GCM key per
+  computer in the Android Keystore (`mcpgw_pw_<sha256(name)[:12]>`), `setUserAuthenticationRequired`
+  with `setUserAuthenticationParameters(0, BIOMETRIC_STRONG | DEVICE_CREDENTIAL)` on Android 11+ (auth
+  per use, the prompt is bound to the cipher through `CryptoObject`), and a 15 s validity window on
+  Android 10. Only IV + ciphertext are stored (prefs `vault`, MODE_PRIVATE, no backup). New
+  fingerprints or a removed screen lock invalidate the key: the saved password is dropped and asked
+  again. Needs a screen lock; without one the Remember switch is disabled.
+- **FLAG_SECURE** on the approval screen (no screenshots, no recents thumbnail) and on every
+  password dialog (`DialogProperties(securePolicy = SecureOn)`).
 - **Cleartext only inside the tailnet.** Android's network security config can't express IP
   ranges, so `base-config` allows cleartext (plus an explicit `ts.net` domain-config). The real
   limit is in `GatewayClient`: through the Tailscale app it resolves the host and refuses unless
@@ -173,30 +212,45 @@ Notes for the broker side:
 
 ```
 app/src/main/java/dev/harshp/mcpgw/
-  App.kt                      notification channels
-  BootReceiver.kt             restart watcher after boot / update
+  App.kt                      notification channels, starts the Tailscale node, UI refresh hooks
+  BootReceiver.kt             restart watcher + watchdog after boot / update
   core/GatewayClient.kt       THE http client: bearer auth + tailnet-only check, two routes
   core/EmbeddedTailnet.kt     built-in Tailscale node (tsbridge.aar from clipsync-lab)
   core/DeviceStore.kt         paired computers (+ Pairing string parser)
+  core/Discovery.kt           seeds, /v1/hello?computers=1 discovery, /v1/pair
+  core/PasswordVault.kt       Keystore AES-GCM + BiometricPrompt for saved passwords
   core/Notifications.kt       channel ids
-  ui/MainActivity.kt          main screen
-  ui/Views.kt                 tiny view helpers (screens are built in code)
-  features/sudo/              v0.1: SudoApi, WatchService, ApprovalActivity,
-                              ComputerSettingsActivity, LogActivity, DenyReceiver, PendingStore
+  ui/Theme.kt                 Material 3 theme (dynamic colour + fallback), Live refresh tick, formatters
+  ui/Components.kt            status dot, Tailscale chip/dialog, secure password dialog
+  ui/MainActivity.kt          Compose host + tiny back stack (Route / Nav)
+  ui/HomeScreen.kt            Home (requests, computers, setup card)
+  ui/OnboardingScreen.kt      onboarding steps, ComputerFinder, Add a computer
+  features/sudo/              SudoApi, WatchService, Watchdog(+Receiver), ApprovalActivity,
+                              Approver, ComputerScreen, LogScreen, SudoState (Infos),
+                              DenyReceiver, PendingStore
   features/screen/            PLANNED: view a computer's screen remotely over Tailscale
   features/tools/             PLANNED: call gateway functions from the phone
   features/storage/           PLANNED: file/storage access
 ```
 
 A new feature gets its own package under `features/`, its own API class on top of
-`GatewayClient`, and an entry on the main screen.
+`GatewayClient`, a `Route` in `ui/MainActivity.kt` and an entry on Home.
 
-## Known limits / untested in v0.1
+## Known limits / untested in v0.3
 
-- Not yet run against a real broker (built before the broker was running).
-- Doze can still delay the long-poll when the phone is idle; use the battery-settings button to
-  exempt the app.
+- Tested on the phone (SM-A556E): install over 0.2.3, launch, no crash, watcher in the foreground,
+  both paired computers kept, Home and Computer screens render. **Not tested on the phone**: the
+  onboarding screens, the battery-exemption dialog, saving / unlocking a password with
+  fingerprint, approving through the new screens, the approval-window chips against the broker,
+  the bypass arm/confirm flow in the new UI, the watchdog alarm firing in Doze.
+- Doze: with the battery exemption the long-poll keeps network access; without it Android may
+  still delay it. Vendor battery managers (Samsung "Sleeping apps") can still kill the app; set it
+  to Unrestricted.
 - targetSdk 34: on Android 15 a `dataSync` service is capped at 6 h/day only for apps targeting
-  35+, so it doesn't apply yet. Moving to targetSdk 35 needs a different service type.
-- Clock skew between phone and laptop shifts the bypass countdown; the server is the judge
-  (an early confirm is rejected and can be pressed again).
+  35+, so it doesn't apply yet. Moving to targetSdk 35 needs a different service type (and
+  BOOT_COMPLETED can no longer start `dataSync` there).
+- Clock skew between phone and laptop shifts the countdowns; the server is the judge.
+- Material 3 "Expressive" components (MaterialExpressiveTheme, button groups, shape morphing) are
+  only in the material3 1.5 alpha line; v0.3 stays on stable 1.3.2 and gets the look from shapes and
+  type. To switch: pin `androidx.compose.material3:material3:1.5.0-alpha04` (as UScreen does) and
+  wrap `GatewayTheme` in `MaterialExpressiveTheme`.

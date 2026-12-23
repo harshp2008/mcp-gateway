@@ -1,0 +1,399 @@
+@file:OptIn(ExperimentalMaterial3Api::class)
+
+package dev.harshp.mcpgw.ui
+
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Done
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import dev.harshp.mcpgw.core.DeviceStore
+import dev.harshp.mcpgw.core.Discovery
+import dev.harshp.mcpgw.core.EmbeddedTailnet
+import dev.harshp.mcpgw.core.FoundComputer
+import dev.harshp.mcpgw.core.PairResult
+import dev.harshp.mcpgw.core.Pairing
+import dev.harshp.mcpgw.core.PasswordVault
+import dev.harshp.mcpgw.features.sudo.Infos
+import dev.harshp.mcpgw.features.sudo.WatchService
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+private const val STEPS = 6
+
+/** Welcome -> notifications -> background -> Tailscale -> computers -> done. Re-runnable. */
+@Composable
+fun OnboardingScreen(nav: Nav, onDone: () -> Unit) {
+    var step by rememberSaveable { mutableIntStateOf(0) }
+    @Suppress("UNUSED_VARIABLE") val t = Live.tick
+    Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding().padding(horizontal = 20.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 8.dp)) {
+            if (step > 0) IconButton(onClick = { step-- }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+            else Spacer(Modifier.size(48.dp))
+            LinearProgressIndicator(progress = { (step + 1) / STEPS.toFloat() }, modifier = Modifier.weight(1f).padding(horizontal = 8.dp))
+            TextButton(onClick = onDone) { Text(if (step == STEPS - 1) "" else "Skip") }
+        }
+        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(top = 12.dp)) {
+            when (step) {
+                0 -> WelcomeStep()
+                1 -> NotificationsStep()
+                2 -> BackgroundStep()
+                3 -> TailscaleStep()
+                4 -> ComputersStep()
+                else -> DoneStep()
+            }
+        }
+        Row(Modifier.fillMaxWidth().padding(vertical = 16.dp), horizontalArrangement = Arrangement.End) {
+            Button(
+                onClick = { if (step < STEPS - 1) step++ else onDone() },
+                modifier = Modifier.height(56.dp),
+                shape = MaterialTheme.shapes.extraLarge,
+            ) {
+                Text(when (step) { 0 -> "Get started"; STEPS - 1 -> "Done"; else -> "Next" }, style = MaterialTheme.typography.titleMedium)
+            }
+        }
+    }
+}
+
+@Composable
+private fun StepHeader(icon: ImageVector, title: String, body: String) {
+    Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primaryContainer, modifier = Modifier.size(72.dp)) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(icon, null, Modifier.size(36.dp), tint = MaterialTheme.colorScheme.onPrimaryContainer)
+        }
+    }
+    Spacer(Modifier.height(20.dp))
+    Text(title, style = MaterialTheme.typography.headlineMedium)
+    Spacer(Modifier.height(10.dp))
+    Text(body, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    Spacer(Modifier.height(20.dp))
+}
+
+@Composable
+private fun StateCard(ok: Boolean, okText: String, notOkText: String, content: @Composable ColumnScope.() -> Unit = {}) {
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = if (ok) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh
+        ),
+        shape = MaterialTheme.shapes.large, modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(18.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (ok) Icon(Icons.Filled.CheckCircle, null, tint = StatusColors.online)
+                else StatusDot(MaterialTheme.colorScheme.outline, 12)
+                Spacer(Modifier.width(10.dp))
+                Text(if (ok) okText else notOkText, style = MaterialTheme.typography.titleMedium)
+            }
+            content()
+        }
+    }
+}
+
+@Composable
+private fun WelcomeStep() {
+    StepHeader(
+        Icons.Filled.Lock, "Approve sudo from your phone",
+        "When something on your computer runs sudo through the gateway, this phone gets a notification. " +
+            "You see the exact command and tap Approve or Deny. Your computers talk to the phone only over your Tailscale network.",
+    )
+    Text("Setup takes about a minute: notifications, background, Tailscale, then pair your computers.",
+        style = MaterialTheme.typography.bodyMedium)
+}
+
+@Composable
+private fun NotificationsStep() {
+    val ctx = LocalContext.current
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { Live.bump() }
+    StepHeader(Icons.Filled.Notifications, "Notifications",
+        "Requests arrive as a notification you can answer right away. There's also one quiet, permanent notification while the app watches your computers.")
+    val ok = notificationsAllowed(ctx)
+    StateCard(ok, "Notifications are on", "Notifications are off") {
+        if (!ok && Build.VERSION.SDK_INT >= 33) {
+            Spacer(Modifier.height(12.dp))
+            Button(onClick = { launcher.launch(Manifest.permission.POST_NOTIFICATIONS) }) { Text("Allow notifications") }
+        }
+    }
+}
+
+@Composable
+private fun BackgroundStep() {
+    val ctx = LocalContext.current
+    StepHeader(Icons.Filled.Settings, "Keep running in the background",
+        "A sudo request waits only about a minute. Android's battery optimisation can pause the app when the screen is off, " +
+            "and then the request times out. Allowing the app to run unrestricted keeps the watcher (and its built-in Tailscale) alive. " +
+            "It mostly sleeps on an open connection, so battery use stays low.")
+    val ok = batteryExempt(ctx)
+    StateCard(ok, "Runs in the background", "Battery optimisation is on") {
+        if (!ok) {
+            Spacer(Modifier.height(12.dp))
+            Button(onClick = {
+                try {
+                    ctx.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${ctx.packageName}")))
+                } catch (e: Exception) {
+                    ctx.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                }
+            }) { Text("Allow") }
+            Spacer(Modifier.height(6.dp))
+            Text("Samsung: also check Settings > Apps > Gateway > Battery > Unrestricted.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+private fun TailscaleStep() {
+    val act = LocalContext.current as Activity
+    @Suppress("UNUSED_VARIABLE") val t = Live.tick
+    val phase = EmbeddedTailnet.phase
+    StepHeader(Icons.Filled.Home, "Built-in Tailscale",
+        "The app has its own Tailscale node, so requests reach the phone even when the Tailscale app is off. " +
+            "Sign in once with the account that owns your tailnet.")
+    StateCard(phase == EmbeddedTailnet.Phase.CONNECTED, EmbeddedTailnet.summary(), EmbeddedTailnet.summary()) {
+        Spacer(Modifier.height(12.dp))
+        when (phase) {
+            EmbeddedTailnet.Phase.CONNECTED -> Text("Tip: in the Tailscale admin page (Machines), turn off key expiry for this phone.",
+                style = MaterialTheme.typography.bodySmall)
+            EmbeddedTailnet.Phase.NEEDS_APPROVAL -> Text(
+                "Your tailnet asks for new devices to be approved: open the Tailscale admin page (Machines) on any device and approve this phone. This screen updates by itself.",
+                style = MaterialTheme.typography.bodyMedium)
+            EmbeddedTailnet.Phase.STARTING -> Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp); Spacer(Modifier.width(10.dp)); Text("Starting...")
+            }
+            EmbeddedTailnet.Phase.OFF -> Button(onClick = { EmbeddedTailnet.enabled = true }) { Text("Turn on") }
+            EmbeddedTailnet.Phase.UNAVAILABLE -> Text("Not available on this phone; the Tailscale app is used instead.")
+            else -> {
+                Button(onClick = { startTailnetSignIn(act) }) { Text("Sign in (opens the browser)") }
+                Spacer(Modifier.height(6.dp))
+                Text("Come back here after signing in; it turns green when connected.", style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ComputersStep() {
+    StepHeader(Icons.Filled.Search, "Pair your computers",
+        "Tap a computer and type its sudo password once. The computer checks it and that this phone is on your tailnet. Repeat for each computer.")
+    ComputerFinder()
+}
+
+@Composable
+private fun DoneStep() {
+    val ctx = LocalContext.current
+    val n = DeviceStore.all(ctx).size
+    StepHeader(Icons.Filled.Done, "All set",
+        if (n > 0) "Watching $n computer${if (n == 1) "" else "s"}. Requests will pop up as notifications; the Home screen shows what's waiting."
+        else "No computer paired yet. You can add one any time from Home.")
+}
+
+/**
+ * Lists gateway computers found through the known seeds; tap one to pair with its password.
+ * Used by onboarding and by Add a computer.
+ */
+@Composable
+fun ComputerFinder() {
+    val ctx = LocalContext.current
+    val act = ctx as Activity
+    @Suppress("UNUSED_VARIABLE") val t = Live.tick
+    var search by remember { mutableIntStateOf(0) }
+    var searching by remember { mutableStateOf(true) }
+    var found by remember { mutableStateOf<List<FoundComputer>>(emptyList()) }
+    var seed by remember { mutableStateOf("") }
+    var target by remember { mutableStateOf<FoundComputer?>(null) }
+    var manual by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(search) {
+        searching = true
+        found = withContext(Dispatchers.IO) { Discovery.find(ctx) }
+        searching = false
+    }
+    val paired = DeviceStore.all(ctx).map { Discovery.hostOf(it) }.toSet()
+
+    fun pair(host: String, pw: String, remember: Boolean) {
+        busy = true; error = null
+        Thread {
+            val r = Discovery.pair(ctx, host, pw)
+            act.runOnUiThread {
+                busy = false
+                when (r) {
+                    is PairResult.Ok -> {
+                        target = null; manual = false
+                        WatchService.start(ctx); Infos.refresh(ctx); Live.bump()
+                        Toast.makeText(ctx, "Paired with ${Discovery.friendly(r.device)}", Toast.LENGTH_SHORT).show()
+                        if (remember) PasswordVault.save(act, r.device, pw) { ok, why ->
+                            if (!ok && why != null && why != "Cancelled") Toast.makeText(ctx, "Password not saved: $why", Toast.LENGTH_LONG).show()
+                            Live.bump()
+                        }
+                    }
+                    is PairResult.Failed -> error = r.message
+                }
+            }
+        }.start()
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (searching) Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(4.dp)) {
+            CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+            Spacer(Modifier.width(12.dp))
+            Text("Looking for your computers...", style = MaterialTheme.typography.bodyMedium)
+        }
+        found.forEach { c ->
+            val isPaired = c.host in paired
+            Card(
+                onClick = { if (!busy) { error = null; target = c } },
+                shape = MaterialTheme.shapes.large,
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(Modifier.padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
+                    StatusDot(if (isPaired) StatusColors.online else MaterialTheme.colorScheme.primary, 12)
+                    Spacer(Modifier.width(14.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(Discovery.friendly(c.name), style = MaterialTheme.typography.titleMedium)
+                        Text(c.host, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    if (isPaired) Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Filled.Check, null, tint = StatusColors.online); Spacer(Modifier.width(4.dp)); Text("Paired")
+                    } else Text("Pair", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelLarge)
+                }
+            }
+        }
+        if (!searching && found.isEmpty()) {
+            Text("No computers found yet. Type one computer's Tailscale name (MagicDNS) or IP; the others are listed from it.",
+                style = MaterialTheme.typography.bodyMedium)
+            OutlinedTextField(
+                value = seed, onValueChange = { seed = it }, singleLine = true,
+                label = { Text("Computer name") }, placeholder = { Text("laptop.tail1234.ts.net") },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            FilledTonalButton(enabled = seed.isNotBlank(), onClick = { Discovery.addSeed(ctx, seed); search++ }) { Text("Look there") }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(enabled = !searching, onClick = { search++ }) {
+                Icon(Icons.Filled.Refresh, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Search again")
+            }
+            TextButton(onClick = { error = null; manual = true }) { Text("Type a name") }
+        }
+    }
+
+    target?.let { c ->
+        PasswordDialog(
+            title = "Pair ${Discovery.friendly(c.name)}",
+            message = "Type this computer's sudo password. The computer checks it itself.",
+            busy = busy, error = error,
+            onSubmit = { _, pw, rem -> pair(c.host, pw, rem) },
+            onDismiss = { target = null },
+        )
+    }
+    if (manual) PasswordDialog(
+        title = "Pair a computer",
+        message = "Its Tailscale name (MagicDNS) or 100.x IP, and its sudo password.",
+        askHost = true, busy = busy, error = error,
+        onSubmit = { host, pw, rem -> pair(host, pw, rem) },
+        onDismiss = { manual = false },
+    )
+}
+
+/** Add a computer from Home (and from mcpgw-pair:// / mcpgw-sudo:// links). */
+@Composable
+fun AddComputerScreen(nav: Nav, code: String?) {
+    val ctx = LocalContext.current
+    var pasted by remember { mutableStateOf(code ?: "") }
+    Scaffold(topBar = {
+        TopAppBar(title = { Text("Add a computer") }, navigationIcon = {
+            IconButton(onClick = { nav.pop() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+        })
+    }) { pad ->
+        Column(Modifier.padding(pad).imePadding().verticalScroll(rememberScrollState()).padding(16.dp)) {
+            ComputerFinder()
+            SectionTitle("Or paste a pairing code")
+            Text("Older brokers print mcpgw-sudo://HOST:8768?device=NAME&token=TOKEN.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = pasted, onValueChange = { pasted = it }, label = { Text("Pairing code") },
+                keyboardOptions = KeyboardOptions(autoCorrectEnabled = false), modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(8.dp))
+            FilledTonalButton(enabled = pasted.isNotBlank(), onClick = {
+                try {
+                    val d = Pairing.parse(pasted)
+                    val replacing = DeviceStore.get(ctx, d.name) != null
+                    DeviceStore.put(ctx, d)
+                    Toast.makeText(ctx, (if (replacing) "Updated " else "Added ") + d.name, Toast.LENGTH_SHORT).show()
+                    WatchService.start(ctx); Infos.refresh(ctx); Live.bump()
+                    nav.pop()
+                } catch (e: Exception) {
+                    Toast.makeText(ctx, e.message ?: "Bad pairing code", Toast.LENGTH_LONG).show()
+                }
+            }) { Text("Add") }
+        }
+    }
+}

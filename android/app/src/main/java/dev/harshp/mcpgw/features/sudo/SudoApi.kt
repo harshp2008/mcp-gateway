@@ -92,6 +92,12 @@ class SudoApi(private val c: GatewayClient) {
 
     fun forget(): Boolean = c.post("/v1/forget").optBoolean("ok", false)
 
+    /** Approval window in minutes: 0..1440, 0 = until turned off. */
+    fun setWindow(minutes: Int): AnswerResult {
+        val o = c.post("/v1/settings", JSONObject().put("cache_minutes", minutes))
+        return AnswerResult(o.optBoolean("ok", false), o.optString("error").takeIf { it.isNotEmpty() })
+    }
+
     fun log(limit: Int = 50): List<LogEntry> {
         val o = c.get("/v1/log?limit=$limit")
         val arr = o.optJSONArray("entries") ?: return emptyList()
