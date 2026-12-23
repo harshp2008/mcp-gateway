@@ -6271,7 +6271,7 @@ index 0000000..5e828b8
 +	mux.HandleFunc("/favicon.ico", h)
 +}
 diff --git a/cmd/mcpproxyd/main.go b/cmd/mcpproxyd/main.go
-index 75f897e..55dd671 100644
+index 75f897e..7c86378 100644
 --- a/cmd/mcpproxyd/main.go
 +++ b/cmd/mcpproxyd/main.go
 @@ -9,6 +9,7 @@ package main
@@ -6282,16 +6282,17 @@ index 75f897e..55dd671 100644
  	"errors"
  	"flag"
  	"fmt"
-@@ -16,6 +17,8 @@ import (
+@@ -16,6 +17,9 @@ import (
  	"net/http"
  	"os"
  	"os/signal"
++	"path/filepath"
 +	"strings"
 +	"sync/atomic"
  	"syscall"
  	"time"
  
-@@ -29,23 +32,52 @@ import (
+@@ -29,23 +33,52 @@ import (
  	"github.com/hoophq/mcpproxy/config"
  	"github.com/hoophq/mcpproxy/gateway"
  	"github.com/hoophq/mcpproxy/inspect"
@@ -6348,7 +6349,7 @@ index 75f897e..55dd671 100644
  		return
  	}
  
-@@ -56,13 +88,13 @@ func main() {
+@@ -56,13 +89,13 @@ func main() {
  	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: lvl}))
  	slog.SetDefault(log)
  
@@ -6364,7 +6365,7 @@ index 75f897e..55dd671 100644
  	cfg, err := config.Load(cfgPath)
  	if err != nil {
  		return fmt.Errorf("loading config: %w", err)
-@@ -74,11 +106,20 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -74,11 +107,20 @@ func run(cfgPath string, log *slog.Logger) error {
  	// ---- audit sinks --------------------------------------------------
  	sinks := audit.MultiSink{newLogSink(log)}
  	if cfg.WALDir != "" {
@@ -6387,7 +6388,7 @@ index 75f897e..55dd671 100644
  	}
  	var sink audit.Sink = sinks
  
-@@ -121,8 +162,11 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -121,8 +163,11 @@ func run(cfgPath string, log *slog.Logger) error {
  	if err != nil {
  		return fmt.Errorf("outbound auth: %w", err)
  	}
@@ -6399,7 +6400,7 @@ index 75f897e..55dd671 100644
  		ts, err := outbound.Resolve(ctx, name, bcfg, tokenDeps)
  		if err != nil {
  			return fmt.Errorf("backend %s auth: %w", name, err)
-@@ -132,8 +176,14 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -132,8 +177,14 @@ func run(cfgPath string, log *slog.Logger) error {
  
  	// ---- approvals -------------------------------------------------------
  	heldStore := approval.New(cfg.Approvals.Timeout, sink)
@@ -6414,7 +6415,7 @@ index 75f897e..55dd671 100644
  	hooks := inspect.Hooks{} // standalone: guardrails/redaction via future plugins
  	pipeline := checks.Assemble(cfg.Policy, hooks, sink, true)
  	if cfg.Optimizer != nil && cfg.Optimizer.TopK > 0 {
-@@ -141,26 +191,116 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -141,26 +192,117 @@ func run(cfgPath string, log *slog.Logger) error {
  	}
  
  	// ---- gateway ----------------------------------------------------------
@@ -6459,6 +6460,7 @@ index 75f897e..55dd671 100644
 +
 +		MultiDevice: withWebPresent(buildMultiDevice(cfg, asker), webPresent),
 +		Trace:       gateway.TraceOptions{Dir: cfg.Trace.Dir, MaxBytes: cfg.Trace.MaxBytes},
++		ChatKeyFile: chatKeyFile(cfg),
  	})
  	if err != nil {
  		return err
@@ -6534,7 +6536,7 @@ index 75f897e..55dd671 100644
  		w.WriteHeader(http.StatusOK)
  		_, _ = w.Write([]byte("ok"))
  	})
-@@ -173,6 +313,24 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -173,6 +315,24 @@ func run(cfgPath string, log *slog.Logger) error {
  		mux.Handle("/token", authSrv.Routes())
  		mux.Handle("/register", authSrv.Routes())
  		mux.Handle("/callback", authSrv.Routes())
@@ -6559,7 +6561,7 @@ index 75f897e..55dd671 100644
  	} else if cfg.Inbound.Mode == "oidc" {
  		// Serve RFC 9728 protected-resource metadata pointing at the
  		// external issuer, so MCP clients can discover where to
-@@ -188,7 +346,7 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -188,7 +348,7 @@ func run(cfgPath string, log *slog.Logger) error {
  	}
  	errCh := make(chan error, 1)
  	go func() { errCh <- srv.ListenAndServe() }()
@@ -6568,7 +6570,7 @@ index 75f897e..55dd671 100644
  
  	select {
  	case <-ctx.Done():
-@@ -205,15 +363,42 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -205,15 +365,42 @@ func run(cfgPath string, log *slog.Logger) error {
  	}
  }
  
@@ -6611,7 +6613,7 @@ index 75f897e..55dd671 100644
  			return authSrv.ValidateToken(r.Context(), tok)
  		}, nil
  	}
-@@ -252,7 +437,22 @@ func buildOutboundDeps(cfg *config.Config, authSrv *authserver.Server, log *slog
+@@ -252,7 +439,22 @@ func buildOutboundDeps(cfg *config.Config, authSrv *authserver.Server, log *slog
  	}
  	store, err := outbound.NewFileStore(stateDir+"/tokens.enc", stateDir+"/tokens.key")
  	if err != nil {
@@ -6635,7 +6637,7 @@ index 75f897e..55dd671 100644
  	}
  	deps := outbound.Deps{
  		Store:      store,
-@@ -300,3 +500,11 @@ func (s *logSink) Emit(_ context.Context, ev audit.Event) {
+@@ -300,3 +502,22 @@ func (s *logSink) Emit(_ context.Context, ev audit.Event) {
  	}
  	s.log.Info(string(ev.Type), attrs...)
  }
@@ -6646,6 +6648,17 @@ index 75f897e..55dd671 100644
 +		o.WebPresent = f
 +	}
 +	return o
++}
++
++// chatKeyFile is where the per-chat tag key lives (local patch, per-chat sudo
++// approval): next to the device state file, which `mcp-gateway render` always
++// puts in the gateway's home (~/.mcp-gateway). No such file configured = the
++// key lives in memory only.
++func chatKeyFile(cfg *config.Config) string {
++	if f := cfg.Resilience.DeviceStateFile; f != "" {
++		return filepath.Join(filepath.Dir(f), "chat-tag.key")
++	}
++	return ""
 +}
 diff --git a/cmd/mcpproxyd/outbound_none_test.go b/cmd/mcpproxyd/outbound_none_test.go
 new file mode 100644
@@ -9082,6 +9095,668 @@ index 0000000..450f8b2
 +		if st.Name == "b" && st.State == gateway.StateDown {
 +			t.Fatalf("backend marked down because a client hung up: %+v", st)
 +		}
++	}
++}
+diff --git a/gateway/chattag.go b/gateway/chattag.go
+new file mode 100644
+index 0000000..7a27766
+--- /dev/null
++++ b/gateway/chattag.go
+@@ -0,0 +1,213 @@
++package gateway
++
++// Local patch (2026-12-23, per-chat sudo approval): a per-chat tag on every
++// tools/call this gateway forwards to a backend.
++//
++// The tag lets a backend (the sudo broker, through sudo_mcp.py) remember "the
++// owner already approved this chat" without trusting anything the chat says.
++// It is HMAC-SHA256(this gateway's chat key, sidKey(Mcp-Session-Id)), cut to
++// 32 hex characters. The session id is random, issued by this gateway and
++// bound to the caller's identity, so another chat can neither learn nor reuse
++// it, and the key never leaves this gateway, so a tag cannot be computed from
++// a session id either.
++//
++// Where it goes: params._meta["mcpgw/chat"] (the tag) and
++// params._meta["mcpgw/chat_label"] (a short human label: the app's name from
++// initialize plus 6 hex characters of a SEPARATE hash of the tag, so the
++// label, shown on the phone and kept in logs, gives away no part of the tag).
++//
++// Who sets it:
++//   - A call from a chat (any caller that is not a paired hub): whatever the
++//     chat put under those two keys is removed and this gateway's own tag is
++//     set. On the hub this is the tag the laptops see.
++//   - A call from a paired hub (caller subject "client:hub-<name>", the token
++//     the hub got at pairing): the hub already set the tag, so it is kept, but
++//     only if it is well formed; a malformed one is removed (no tag = the
++//     backend asks as it always did).
++//
++// Limit (also in docs/SUDO.md): the tag stops one chat from riding on another
++// chat's approval. It does not stop malware running as the owner's user on a
++// laptop, which can talk to the broker socket directly (same limit as bypass).
++
++import (
++	"crypto/hmac"
++	"crypto/rand"
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"os"
++	"strings"
++	"unicode"
++
++	"github.com/hoophq/mcpproxy/internal/atomicfile"
++	"github.com/hoophq/mcpproxy/jsonrpc"
++)
++
++const (
++	// MetaChat and MetaChatLabel are the _meta keys of the per-chat tag.
++	MetaChat      = "mcpgw/chat"
++	MetaChatLabel = "mcpgw/chat_label"
++
++	chatTagHex    = 32 // hex characters kept of the HMAC (128 bits)
++	chatKeyBytes  = 32
++	maxChatLabel  = 60
++	hubSubjPrefix = "client:hub-"
++)
++
++// chatKey returns this gateway's chat key: read from Options.ChatKeyFile,
++// created there (mode 600) on first use. With no file configured, or if the
++// file cannot be read or written, a random key lives in memory only: tags
++// then change on restart, which only means each chat is asked again.
++func (g *Gateway) chatKey() []byte {
++	g.chatKeyOnce.Do(func() {
++		g.chatKeyVal = loadOrCreateChatKey(g.opts.ChatKeyFile, g)
++	})
++	return g.chatKeyVal
++}
++
++func loadOrCreateChatKey(path string, g *Gateway) []byte {
++	if path != "" {
++		if b, err := os.ReadFile(path); err == nil {
++			if k, derr := hex.DecodeString(strings.TrimSpace(string(b))); derr == nil && len(k) == chatKeyBytes {
++				return k
++			}
++			if g != nil && g.log != nil {
++				g.log.Warn("chat key file is damaged; making a new one (chats are asked again)", "file", path)
++			}
++		}
++	}
++	k := make([]byte, chatKeyBytes)
++	if _, err := rand.Read(k); err != nil {
++		panic("chat key: no randomness: " + err.Error())
++	}
++	if path != "" {
++		if err := atomicfile.Write(path, []byte(hex.EncodeToString(k)+"\n"), 0o600); err != nil && g != nil && g.log != nil {
++			g.log.Warn("chat key not saved; it lives in memory until restart", "file", path, "err", err)
++		}
++	}
++	return k
++}
++
++// chatTag computes the tag of one session id under key.
++func chatTag(key []byte, sid string) string {
++	m := hmac.New(sha256.New, key)
++	m.Write([]byte("mcpgw-chat\x00" + sidKey(sid)))
++	return hex.EncodeToString(m.Sum(nil))[:chatTagHex]
++}
++
++// chatLabel is the human label for a tag: the client's name and 6 hex
++// characters of a hash of the tag (never of the tag itself).
++func chatLabel(client, tag string) string {
++	sum := sha256.Sum256([]byte("mcpgw-chat-label\x00" + tag))
++	// No '#' in the name: the part after it is ours, so a chat cannot name
++	// itself "claude-code #3f9a1c" to look like another chat on the phone.
++	name := strings.TrimSpace(strings.ReplaceAll(cleanLabel(client), "#", ""))
++	if name == "" {
++		name = "chat"
++	}
++	if len(name) > 40 {
++		name = name[:40]
++	}
++	return name + " #" + hex.EncodeToString(sum[:])[:6]
++}
++
++// cleanLabel keeps printable characters only and trims to maxChatLabel.
++func cleanLabel(s string) string {
++	var b strings.Builder
++	for _, r := range s {
++		if unicode.IsPrint(r) && r != '\u2028' && r != '\u2029' {
++			b.WriteRune(r)
++		}
++	}
++	out := strings.TrimSpace(b.String())
++	if len(out) > maxChatLabel {
++		out = out[:maxChatLabel]
++	}
++	return out
++}
++
++// validChatTag reports whether s is a tag this code could have made.
++func validChatTag(s string) bool {
++	if len(s) != chatTagHex {
++		return false
++	}
++	for _, c := range s {
++		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
++			return false
++		}
++	}
++	return true
++}
++
++// isHubCaller reports whether the session's caller is a paired hub.
++func isHubCaller(subject string) bool {
++	return strings.HasPrefix(subject, hubSubjPrefix) && len(subject) > len(hubSubjPrefix)
++}
++
++// stampChat returns env with the per-chat tag set (or kept, for a paired
++// hub's call) and any tag the caller made up removed. env itself is never
++// changed. Params that are not a JSON object are returned as is (the backend
++// refuses them); a _meta that is not an object is dropped. The result is
++// always re-encoded, so duplicate JSON keys cannot smuggle a second tag past
++// a parser that reads the last copy.
++func stampChat(env *jsonrpc.Message, key []byte, subject, sid, client string) *jsonrpc.Message {
++	var params map[string]json.RawMessage
++	if len(env.Params) == 0 {
++		params = map[string]json.RawMessage{}
++	} else if err := json.Unmarshal(env.Params, &params); err != nil || params == nil {
++		return env // not an object: the backend refuses it anyway
++	}
++	meta := map[string]json.RawMessage{}
++	if raw, ok := params["_meta"]; ok {
++		if err := json.Unmarshal(raw, &meta); err != nil || meta == nil {
++			// _meta must be an object (MCP); anything else is dropped, so
++			// the message sent on is always this gateway's own encoding
++			// (no duplicate keys a later parser could read differently).
++			meta = map[string]json.RawMessage{}
++		}
++	}
++	gotTag, gotLabel := "", ""
++	_ = json.Unmarshal(meta[MetaChat], &gotTag)
++	_ = json.Unmarshal(meta[MetaChatLabel], &gotLabel)
++	delete(meta, MetaChat)
++	delete(meta, MetaChatLabel)
++
++	tag, label := "", ""
++	if isHubCaller(subject) {
++		if validChatTag(gotTag) {
++			tag, label = gotTag, cleanLabel(gotLabel)
++			if label == "" {
++				label = chatLabel("", tag)
++			}
++		}
++	} else if sid != "" {
++		tag = chatTag(key, sid)
++		label = chatLabel(client, tag)
++	}
++	if tag != "" {
++		tb, _ := json.Marshal(tag)
++		lb, _ := json.Marshal(label)
++		meta[MetaChat], meta[MetaChatLabel] = tb, lb
++	}
++	if len(meta) == 0 {
++		delete(params, "_meta")
++	} else {
++		mb, err := json.Marshal(meta)
++		if err != nil {
++			return env
++		}
++		params["_meta"] = mb
++	}
++	pb, err := json.Marshal(params)
++	if err != nil {
++		return env
++	}
++	clone := *env
++	clone.Params = pb
++	return &clone
++}
++
++// withChatTag stamps one tools/call of this session (see stampChat).
++func (c *conn) withChatTag(env *jsonrpc.Message) *jsonrpc.Message {
++	return stampChat(env, c.g.chatKey(), c.state.Identity().Subject, c.state.ID(), c.state.ClientInfo.Name)
++}
+diff --git a/gateway/chattag_internal_test.go b/gateway/chattag_internal_test.go
+new file mode 100644
+index 0000000..9611a38
+--- /dev/null
++++ b/gateway/chattag_internal_test.go
+@@ -0,0 +1,115 @@
++package gateway
++
++import (
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"github.com/hoophq/mcpproxy/jsonrpc"
++)
++
++func metaOf(t *testing.T, env *jsonrpc.Message) map[string]any {
++	t.Helper()
++	var p struct {
++		Meta map[string]any `json:"_meta"`
++	}
++	if err := json.Unmarshal(env.Params, &p); err != nil {
++		t.Fatalf("params: %v", err)
++	}
++	return p.Meta
++}
++
++func call(params string) *jsonrpc.Message {
++	return &jsonrpc.Message{JSONRPC: "2.0", ID: strID("1"), Method: "tools/call", Params: json.RawMessage(params)}
++}
++
++func TestChatTagDeterministicPerKeyAndSession(t *testing.T) {
++	k1, k2 := []byte(strings.Repeat("a", 32)), []byte(strings.Repeat("b", 32))
++	if chatTag(k1, "s1") != chatTag(k1, "s1") {
++		t.Fatal("same key + session must give the same tag (survives a hub restart with the same key file)")
++	}
++	if chatTag(k1, "s1") == chatTag(k1, "s2") || chatTag(k1, "s1") == chatTag(k2, "s1") {
++		t.Fatal("tags must differ per session and per key")
++	}
++	if !validChatTag(chatTag(k1, "s1")) {
++		t.Fatal("tag must be 32 lowercase hex")
++	}
++	tag := chatTag(k1, "s1")
++	if l := chatLabel("claude-ai", tag); !strings.HasPrefix(l, "claude-ai #") || strings.Contains(l, tag[:6]) || len(l) != len("claude-ai #")+6 {
++		t.Fatalf("label %q", l)
++	}
++	if l := chatLabel("", tag); !strings.HasPrefix(l, "chat #") {
++		t.Fatalf("empty client name: %q", l)
++	}
++	if l := chatLabel("a\nb\u0007c", tag); strings.ContainsAny(l, "\n\u0007") {
++		t.Fatalf("control characters must go: %q", l)
++	}
++	if l := chatLabel("claude-code #3f9a1c", tag); strings.Count(l, "#") != 1 || !strings.HasPrefix(l, "claude-code 3f9a1c #") {
++		t.Fatalf("a client name must not fake the hash part: %q", l)
++	}
++}
++
++func TestStampChatStripsDuplicateKeys(t *testing.T) {
++	key := []byte(strings.Repeat("k", 32))
++	forged := strings.Repeat("ab", 16)
++	// Two _meta objects: Go and Python both read the last one; the stamp must
++	// re-encode, so what is sent on has exactly one _meta with our tag.
++	env := call(`{"name":"x","_meta":{"mcpgw/chat":"` + forged + `"},"_meta":{"mcpgw/chat":"` + forged + `","mcpgw/chat":"` + forged + `"}}`)
++	out := stampChat(env, key, "oauth:claude", "sid-1", "claude-ai")
++	if strings.Count(string(out.Params), "_meta") != 1 || strings.Contains(string(out.Params), forged) {
++		t.Fatalf("re-encoded params still carry the forged tag: %s", out.Params)
++	}
++	if got := metaOf(t, out)[MetaChat]; got != chatTag(key, "sid-1") {
++		t.Fatalf("tag %v", got)
++	}
++	if string(env.Params) == string(out.Params) {
++		t.Fatal("the input message must not be changed in place")
++	}
++}
++
++func TestStampChatHubCallerWithoutTagGetsNone(t *testing.T) {
++	key := []byte(strings.Repeat("k", 32))
++	out := stampChat(call(`{"name":"x","_meta":{"other":1}}`), key, "client:hub-home", "sid", "claude")
++	m := metaOf(t, out)
++	if _, ok := m[MetaChat]; ok || m["other"] != float64(1) {
++		t.Fatalf("hub call without a tag: %v", m)
++	}
++	// "client:hub-" alone is not a hub subject.
++	out = stampChat(call(`{"name":"x"}`), key, "client:hub-", "sid", "claude")
++	if metaOf(t, out)[MetaChat] != chatTag(key, "sid") {
++		t.Fatal("an empty hub name is a normal caller: stamped with the local tag")
++	}
++	// Non-object params are passed on untouched (the backend refuses them).
++	raw := call(`[1,2]`)
++	if stampChat(raw, key, "oauth:x", "sid", "c") != raw {
++		t.Fatal("non-object params must be left alone")
++	}
++}
++
++func TestChatKeyFileCreatedReusedAndRepaired(t *testing.T) {
++	dir := t.TempDir()
++	p := filepath.Join(dir, "chat-tag.key")
++	k1 := loadOrCreateChatKey(p, nil)
++	st, err := os.Stat(p)
++	if err != nil || st.Mode().Perm() != 0o600 {
++		t.Fatalf("key file: %v %v", err, st)
++	}
++	if k2 := loadOrCreateChatKey(p, nil); string(k1) != string(k2) {
++		t.Fatal("the key must be reused across restarts")
++	}
++	if err := os.WriteFile(p, []byte("junk"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	k3 := loadOrCreateChatKey(p, nil)
++	if len(k3) != chatKeyBytes || string(k3) == string(k1) {
++		t.Fatal("a damaged key file is replaced by a new key")
++	}
++	if k4 := loadOrCreateChatKey(p, nil); string(k4) != string(k3) {
++		t.Fatal("the replacement key must have been saved")
++	}
++	if k := loadOrCreateChatKey("", nil); len(k) != chatKeyBytes {
++		t.Fatal("no file: memory key")
++	}
++}
+diff --git a/gateway/chattag_test.go b/gateway/chattag_test.go
+new file mode 100644
+index 0000000..8ba524f
+--- /dev/null
++++ b/gateway/chattag_test.go
+@@ -0,0 +1,316 @@
++package gateway_test
++
++// Local patch (per-chat sudo approval): the per-chat tag in _meta. A hub over
++// two fake laptops; each laptop's own gateway trusts the hub as
++// "client:hub-home" (as after pairing) and records the raw tools/call bodies
++// its backend receives, so the tests see exactly what a backend (sudo_mcp.py)
++// would read.
++
++import (
++	"bytes"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"os/exec"
++	"strings"
++	"sync"
++	"testing"
++
++	"github.com/hoophq/mcpproxy/audit"
++	"github.com/hoophq/mcpproxy/backend"
++	"github.com/hoophq/mcpproxy/checks"
++	"github.com/hoophq/mcpproxy/config"
++	"github.com/hoophq/mcpproxy/gateway"
++	"github.com/hoophq/mcpproxy/inspect"
++	"github.com/hoophq/mcpproxy/internal/testmcp"
++)
++
++type tagRecorder struct {
++	mu    sync.Mutex
++	metas []map[string]any // _meta of each tools/call the backend got (nil = none)
++}
++
++func (r *tagRecorder) last(t *testing.T) map[string]any {
++	t.Helper()
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	if len(r.metas) == 0 {
++		t.Fatal("the backend got no tools/call")
++	}
++	return r.metas[len(r.metas)-1]
++}
++
++// newTagNode is a laptop gateway whose resolver says "client:hub-home" (the
++// hub's pairing token) unless the request carries X-Direct (a chat that talks
++// to the laptop directly, e.g. Claude Code with its own static token).
++func newTagNode(t *testing.T, name string) (*mdNode, *tagRecorder) {
++	t.Helper()
++	rec := &tagRecorder{}
++	n := &mdNode{name: name}
++	inner := testmcp.New().HTTPHandler()
++	tm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		b, _ := io.ReadAll(r.Body)
++		var m struct {
++			Method string `json:"method"`
++			Params struct {
++				Meta map[string]any `json:"_meta"`
++			} `json:"params"`
++		}
++		if json.Unmarshal(b, &m) == nil && m.Method == "tools/call" {
++			n.calls.Add(1)
++			rec.mu.Lock()
++			rec.metas = append(rec.metas, m.Params.Meta)
++			rec.mu.Unlock()
++		}
++		r.Body = io.NopCloser(bytes.NewReader(b))
++		inner.ServeHTTP(w, r)
++	}))
++	t.Setenv("MCP_LABEL", strings.ToUpper(name))
++	pipe := checks.Assemble(config.Policy{}, inspect.Hooks{}, audit.Discard, false)
++	os.Unsetenv("MCP_LABEL")
++	gw, err := gateway.New(gateway.Options{
++		Backends: map[string]backend.Factory{
++			"terminal": backend.NewFactory("terminal", config.Backend{Transport: "streamable-http", URL: tm.URL}, nil),
++			"maps":     backend.NewFactory("maps", config.Backend{Transport: "streamable-http", URL: tm.URL}, nil),
++		},
++		Pipeline: pipe,
++		Resolver: func(r *http.Request) (inspect.Identity, error) {
++			if r.Header.Get("X-Direct") != "" {
++				return inspect.Identity{Subject: "client:claude-code"}, nil
++			}
++			return inspect.Identity{Subject: "client:hub-home"}, nil
++		},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	n.gw, n.h = gw, gw.Handler()
++	n.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.URL.Path == "/healthz" {
++			_, _ = w.Write([]byte("ok"))
++			return
++		}
++		n.h.ServeHTTP(w, r)
++	}))
++	t.Cleanup(func() { n.srv.Close(); gw.Close(); tm.Close() })
++	return n, rec
++}
++
++// callMeta makes one tools/call with the given raw _meta (may be "").
++func (c *mdClient) callMeta(tool, meta string) (string, bool) {
++	c.t.Helper()
++	c.n++
++	extra := ""
++	if meta != "" {
++		extra = `,"_meta":` + meta
++	}
++	m, code := c.post(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":%q,"arguments":{}%s}}`, 100+c.n, tool, extra))
++	if code != 200 || m == nil {
++		c.t.Fatalf("tools/call %s: HTTP %d", tool, code)
++	}
++	return resultText(m)
++}
++
++func tagOf(t *testing.T, meta map[string]any) (tag, label string) {
++	t.Helper()
++	tag, _ = meta[gateway.MetaChat].(string)
++	label, _ = meta[gateway.MetaChatLabel].(string)
++	return
++}
++
++func isTag(s string) bool {
++	if len(s) != 32 {
++		return false
++	}
++	for _, c := range s {
++		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
++			return false
++		}
++	}
++	return true
++}
++
++const forged = "0123456789abcdef0123456789abcdef"
++
++func tagHub(t *testing.T) (*mdHub, *tagRecorder, *tagRecorder) {
++	t.Helper()
++	a, ra := newTagNode(t, "laptop-a")
++	b, rb := newTagNode(t, "laptop-b")
++	h := newMDHub(t, []*mdNode{a, b}, nil)
++	waitOnline(t, h)
++	return h, ra, rb
++}
++
++func TestChatTagHubStampsAndLaptopPassesItOn(t *testing.T) {
++	h, ra, _ := tagHub(t)
++	c1 := h.client(t, "/mcp/d/laptop-a")
++	c1.init()
++	// The chat tries to claim another chat's tag; its other _meta keys stay.
++	if text, isErr := c1.callMeta("terminal_echo", `{"mcpgw/chat":"`+forged+`","mcpgw/chat_label":"evil","x-other":"keep"}`); isErr {
++		t.Fatalf("call: %q", text)
++	}
++	m := ra.last(t)
++	tag1, label1 := tagOf(t, m)
++	if !isTag(tag1) || tag1 == forged {
++		t.Fatalf("want the hub's own 32-hex tag, got %q", tag1)
++	}
++	if !strings.HasPrefix(label1, "t #") || strings.Contains(label1, "evil") || strings.Contains(label1, tag1[:6]) {
++		t.Fatalf("label %q: want the client name and a hash that is not part of the tag", label1)
++	}
++	if m["x-other"] != "keep" {
++		t.Fatalf("other _meta keys must pass through: %v", m)
++	}
++	// Same chat again: same tag.
++	c1.callMeta("terminal_echo", "")
++	if tag, _ := tagOf(t, ra.last(t)); tag != tag1 {
++		t.Fatalf("same chat, different tag: %q vs %q", tag, tag1)
++	}
++	// Another chat: another tag.
++	c2 := h.client(t, "/mcp/d/laptop-a")
++	c2.init()
++	c2.callMeta("terminal_echo", "")
++	if tag2, label2 := tagOf(t, ra.last(t)); !isTag(tag2) || tag2 == tag1 || label2 == label1 {
++		t.Fatalf("two chats must get two tags: %q/%q and %q/%q", tag1, label1, tag2, label2)
++	}
++}
++
++func TestChatTagSameChatSameTagOnBothLaptops(t *testing.T) {
++	h, ra, rb := tagHub(t)
++	c := h.client(t, "/mcp/all")
++	c.init()
++	c.call("terminal_echo", map[string]any{"device": "LAPTOP-A"})
++	c.call("terminal_echo", map[string]any{"device": "LAPTOP-B"})
++	ta, _ := tagOf(t, ra.last(t))
++	tb, _ := tagOf(t, rb.last(t))
++	if !isTag(ta) || ta != tb {
++		t.Fatalf("one chat, one tag on every laptop (grants stay per laptop in its broker): %q vs %q", ta, tb)
++	}
++}
++
++func TestChatTagNonObjectMetaDropped(t *testing.T) {
++	h, ra, _ := tagHub(t)
++	c := h.client(t, "/mcp/d/laptop-a")
++	c.init()
++	c.callMeta("terminal_echo", `"mcpgw/chat"`)
++	m := ra.last(t)
++	if tag, _ := tagOf(t, m); !isTag(tag) || tag == forged {
++		t.Fatalf("a non-object _meta is replaced by the hub's tag object, got %v", m)
++	}
++}
++
++func TestChatTagDirectClientCannotForge(t *testing.T) {
++	n, rec := newTagNode(t, "laptop-a")
++	c := &mdClient{t: t, url: n.srv.URL + "/mcp", header: map[string]string{"X-Direct": "1"}}
++	c.init()
++	c.callMeta("terminal_echo", `{"mcpgw/chat":"`+forged+`","mcpgw/chat_label":"hub chat"}`)
++	tag, label := tagOf(t, rec.last(t))
++	if !isTag(tag) || tag == forged || label == "hub chat" {
++		t.Fatalf("a direct (non-hub) caller gets the laptop's own tag, never its claim: %q %q", tag, label)
++	}
++}
++
++func TestChatTagFromHubKeptOnlyWhenWellFormed(t *testing.T) {
++	n, rec := newTagNode(t, "laptop-a")
++	c := &mdClient{t: t, url: n.srv.URL + "/mcp", header: map[string]string{}} // resolver: the hub
++	c.init()
++	c.callMeta("terminal_echo", `{"mcpgw/chat":"`+forged+`","mcpgw/chat_label":"claude-ai #abc123"}`)
++	if tag, label := tagOf(t, rec.last(t)); tag != forged || label != "claude-ai #abc123" {
++		t.Fatalf("the hub's tag must reach the backend unchanged: %q %q", tag, label)
++	}
++	for _, bad := range []string{`"NOTHEX"`, `"0123"`, `42`, `"` + strings.ToUpper(forged) + `"`} {
++		c.callMeta("terminal_echo", `{"mcpgw/chat":`+bad+`,"mcpgw/chat_label":"x"}`)
++		m := rec.last(t)
++		if _, has := m[gateway.MetaChat]; has {
++			t.Fatalf("malformed hub tag %s must be removed, got %v", bad, m)
++		}
++		if _, has := m[gateway.MetaChatLabel]; has {
++			t.Fatalf("label without a valid tag must be removed, got %v", m)
++		}
++	}
++	// No tag from the hub: none invented on the laptop (the backend asks as today).
++	c.callMeta("terminal_echo", "")
++	if m := rec.last(t); m != nil {
++		if _, has := m[gateway.MetaChat]; has {
++			t.Fatalf("no tag from the hub must stay no tag: %v", m)
++		}
++	}
++}
++
++// metaEchoPy is a stdio MCP server whose one tool answers with the _meta it
++// got (what sudo_mcp.py reads), so the test covers the real laptop path:
++// hub -> laptop gateway (HTTP) -> stdio backend.
++const metaEchoPy = `import json,sys
++for line in sys.stdin:
++    m=json.loads(line)
++    if "id" not in m: continue
++    meth=m.get("method"); p=m.get("params") or {}
++    if meth=="initialize": r={"protocolVersion":p.get("protocolVersion","2025-03-26"),"capabilities":{"tools":{}},"serverInfo":{"name":"meta","version":"0"}}
++    elif meth=="tools/list": r={"tools":[{"name":"meta","description":"x","inputSchema":{"type":"object"}}]}
++    elif meth=="tools/call": r={"content":[{"type":"text","text":"META="+json.dumps(p.get("_meta") or {})}]}
++    else: r={}
++    print(json.dumps({"jsonrpc":"2.0","id":m["id"],"result":r}),flush=True)
++`
++
++func TestChatTagReachesAStdioBackend(t *testing.T) {
++	py, err := exec.LookPath("python3")
++	if err != nil {
++		t.Skip("python3 not found")
++	}
++	dir := t.TempDir()
++	script := dir + "/meta.py"
++	if err := os.WriteFile(script, []byte(metaEchoPy), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	mk := func(name string) *mdNode {
++		n := &mdNode{name: name}
++		std := config.Backend{Transport: "stdio", Command: []string{py, "-I", script}}
++		t.Setenv("MCP_LABEL", strings.ToUpper(name))
++		pipe := checks.Assemble(config.Policy{}, inspect.Hooks{}, audit.Discard, false)
++		os.Unsetenv("MCP_LABEL")
++		gw, err := gateway.New(gateway.Options{
++			Backends: map[string]backend.Factory{
++				"sudo": backend.NewFactory("sudo", std, nil),
++				"misc": backend.NewFactory("misc", std, nil),
++			},
++			Pipeline: pipe,
++			Resolver: func(r *http.Request) (inspect.Identity, error) {
++				return inspect.Identity{Subject: "client:hub-home"}, nil
++			},
++		})
++		if err != nil {
++			t.Fatal(err)
++		}
++		n.gw, n.h = gw, gw.Handler()
++		n.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			if r.URL.Path == "/healthz" {
++				_, _ = w.Write([]byte("ok"))
++				return
++			}
++			n.h.ServeHTTP(w, r)
++		}))
++		t.Cleanup(func() { n.srv.Close(); gw.Close() })
++		return n
++	}
++	h := newMDHub(t, []*mdNode{mk("laptop-a"), mk("laptop-b")}, nil)
++	waitOnline(t, h)
++	c := h.client(t, "/mcp/d/laptop-a")
++	c.init()
++	text, isErr := c.callMeta("sudo_meta", `{"mcpgw/chat":"`+forged+`"}`)
++	if isErr || !strings.Contains(text, "META=") {
++		t.Fatalf("call: %q", text)
++	}
++	raw := text[strings.Index(text, "META=")+5:]
++	if i := strings.Index(raw, "\n"); i >= 0 {
++		raw = raw[:i]
++	}
++	var m map[string]any
++	if err := json.Unmarshal([]byte(raw), &m); err != nil {
++		t.Fatalf("meta %q: %v", raw, err)
++	}
++	if tag, label := tagOf(t, m); !isTag(tag) || tag == forged || !strings.HasPrefix(label, "t #") {
++		t.Fatalf("the stdio backend must get the hub's tag: %v", m)
 +	}
 +}
 diff --git a/gateway/conn.go b/gateway/conn.go
@@ -15334,7 +16009,7 @@ index 0000000..3112c09
 +	g.health.checked[name] = time.Time{}
 +}
 diff --git a/gateway/gateway.go b/gateway/gateway.go
-index dd4228f..e4a1d14 100644
+index dd4228f..0c9c0bd 100644
 --- a/gateway/gateway.go
 +++ b/gateway/gateway.go
 @@ -11,10 +11,12 @@ import (
@@ -15361,7 +16036,7 @@ index dd4228f..e4a1d14 100644
  	RequestTimeout time.Duration
  	// Held is the approval parking lot; nil disables Hold verdicts
  	// (they become Deny).
-@@ -45,6 +47,49 @@ type Options struct {
+@@ -45,6 +47,54 @@ type Options struct {
  	// Observer receives per-message timing/decision telemetry. Optional.
  	Observer Observer
  	Logger   *slog.Logger
@@ -15408,10 +16083,15 @@ index dd4228f..e4a1d14 100644
 +	MultiDevice *MultiDeviceOptions
 +	// Trace is the debug session trace (local patch).
 +	Trace TraceOptions
++
++	// ChatKeyFile keeps the key of the per-chat tag (local patch, per-chat
++	// sudo approval; see chattag.go). Created with mode 600 on first use.
++	// Empty = a random key in memory (tags change on restart).
++	ChatKeyFile string
  }
  
  // Observer is the telemetry seam: one call per gateway-processed message.
-@@ -67,6 +112,9 @@ type HeldCall struct {
+@@ -67,6 +117,9 @@ type HeldCall struct {
  	Tool    string
  	Args    []byte
  	Rule    string
@@ -15421,7 +16101,7 @@ index dd4228f..e4a1d14 100644
  }
  
  // Gateway is the shared front for all sessions.
-@@ -77,11 +125,28 @@ type Gateway struct {
+@@ -77,11 +130,32 @@ type Gateway struct {
  	mu     sync.Mutex
  	sess   map[string]*conn
  	closed bool
@@ -15434,6 +16114,10 @@ index dd4228f..e4a1d14 100644
 +	md       *multiDevice // nil = multi-device off
 +	tr       *tracer
 +	resumeMu sync.Mutex // one session resume at a time
++
++	// local patch (per-chat sudo approval): see chattag.go.
++	chatKeyOnce sync.Once
++	chatKeyVal  []byte
 +
 +	busy atomic.Int64 // tools/call requests in flight (local patch, versioning: the updater waits for 0)
 +
@@ -15451,7 +16135,7 @@ index dd4228f..e4a1d14 100644
  		return nil, fmt.Errorf("gateway requires at least one backend")
  	}
  	if opts.Sink == nil {
-@@ -94,20 +159,103 @@ func New(opts Options) (*Gateway, error) {
+@@ -94,20 +168,103 @@ func New(opts Options) (*Gateway, error) {
  		opts.SessionIdleTimeout = 30 * time.Minute
  	}
  	if opts.RequestTimeout == 0 {
@@ -15499,7 +16183,7 @@ index dd4228f..e4a1d14 100644
 +	g.tr = newTracer(opts.Trace, opts.Logger)
 +	if opts.MultiDevice != nil {
 +		g.md = newMultiDevice(g, *opts.MultiDevice)
-+	}
+ 	}
 +	for name := range opts.Backends {
 +		if g.spec(name).Kind == config.BackendKindDevice {
 +			go g.health.deviceWatch(name)
@@ -15507,7 +16191,7 @@ index dd4228f..e4a1d14 100644
 +	}
 +	if opts.ProbeOnStart {
 +		go g.health.probeAll()
- 	}
++	}
 +	go g.health.probeLoop()
  	go g.reaper()
  	return g, nil
@@ -15558,7 +16242,7 @@ index dd4228f..e4a1d14 100644
  
  func newSessionID() string {
  	b := make([]byte, 16)
-@@ -127,7 +275,17 @@ func (g *Gateway) putSession(c *conn) {
+@@ -127,7 +284,17 @@ func (g *Gateway) putSession(c *conn) {
  	g.sess[c.state.ID()] = c
  }
  
@@ -15576,7 +16260,7 @@ index dd4228f..e4a1d14 100644
  	g.mu.Lock()
  	c := g.sess[id]
  	delete(g.sess, id)
-@@ -145,6 +303,7 @@ func (g *Gateway) Close() {
+@@ -145,6 +312,7 @@ func (g *Gateway) Close() {
  		return
  	}
  	g.closed = true
@@ -15584,7 +16268,7 @@ index dd4228f..e4a1d14 100644
  	conns := make([]*conn, 0, len(g.sess))
  	for _, c := range g.sess {
  		conns = append(conns, c)
-@@ -177,12 +336,23 @@ func (g *Gateway) reaper() {
+@@ -177,12 +345,23 @@ func (g *Gateway) reaper() {
  			g.log.Info("reaping idle session", "sid", c.state.ID())
  			c.shutdown()
  		}
@@ -15610,7 +16294,7 @@ index dd4228f..e4a1d14 100644
  	c := &conn{
  		g:        g,
  		state:    st,
-@@ -192,24 +362,13 @@ func (g *Gateway) startSession(ctx context.Context, identity inspect.Identity) (
+@@ -192,24 +371,13 @@ func (g *Gateway) startSession(ctx context.Context, identity inspect.Identity) (
  	}
  	c.touch()
  	c.setCaller(ctx)
@@ -16666,7 +17350,7 @@ index 0000000..c963ae5
 +	return ok
 +}
 diff --git a/gateway/http.go b/gateway/http.go
-index cab3417..dc73f01 100644
+index cab3417..b878ab2 100644
 --- a/gateway/http.go
 +++ b/gateway/http.go
 @@ -3,12 +3,18 @@ package gateway
@@ -16924,7 +17608,7 @@ index cab3417..dc73f01 100644
  			return dec.Reply, nil
  		}
  		return nil, nil
-@@ -226,7 +388,13 @@ func (c *conn) handleC2S(ctx context.Context, env *jsonrpc.Message) (*jsonrpc.Me
+@@ -226,13 +388,27 @@ func (c *conn) handleC2S(ctx context.Context, env *jsonrpc.Message) (*jsonrpc.Me
  		}
  		return nil, nil
  	case inspect.Hold:
@@ -16939,7 +17623,21 @@ index cab3417..dc73f01 100644
  		if resp != nil || err != nil {
  			return resp, err
  		}
-@@ -247,14 +415,87 @@ func (c *conn) handleC2S(ctx context.Context, env *jsonrpc.Message) (*jsonrpc.Me
+ 		// approved: fall through to forwarding
+ 	}
+ 
++	// Local patch (per-chat sudo approval): every tools/call a backend gets
++	// carries this chat's tag in _meta, and never one the chat made up
++	// (chattag.go). After the pipeline, so checks and approvals see the call
++	// as the client sent it.
++	if bareEnv.Method == mcp.MethodToolsCall && bc != nil {
++		bareEnv = c.withChatTag(bareEnv)
++	}
++
+ 	// Forward.
+ 	switch bareEnv.Method {
+ 	case mcp.MethodInitialize:
+@@ -247,14 +423,87 @@ func (c *conn) handleC2S(ctx context.Context, env *jsonrpc.Message) (*jsonrpc.Me
  		if bareEnv.IsNotification() {
  			return nil, c.notifyAll(ctx, bareEnv)
  		}
@@ -17027,7 +17725,7 @@ index cab3417..dc73f01 100644
  			return nil, err
  		}
  		if bareEnv.Method == mcp.MethodToolsCall {
-@@ -297,6 +538,7 @@ func (c *conn) holdForApproval(ctx context.Context, m *inspect.Msg, dec inspect.
+@@ -297,6 +546,7 @@ func (c *conn) holdForApproval(ctx context.Context, m *inspect.Msg, dec inspect.
  	id, resolved, err := held.Hold(ctx, HeldCall{
  		Session: c.state.ID(), User: c.state.Identity().Subject,
  		Backend: m.Backend, Tool: tool, Args: m.Env.Params, Rule: dec.Rule,
@@ -17035,7 +17733,7 @@ index cab3417..dc73f01 100644
  	})
  	if err != nil {
  		return nil, err
-@@ -416,3 +658,37 @@ func writeJSON(w http.ResponseWriter, status int, msg *jsonrpc.Message) {
+@@ -416,3 +666,37 @@ func writeJSON(w http.ResponseWriter, status int, msg *jsonrpc.Message) {
  	w.WriteHeader(status)
  	_, _ = w.Write(b)
  }

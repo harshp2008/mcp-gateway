@@ -1,0 +1,1056 @@
+#!/usr/bin/env python3
+"""MCP gateway sudo broker: run one root command after the owner approves it on the phone.
+
+Why it exists: the gateway (and every shell a chat opens through it) runs with systemd's
+NoNewPrivileges=yes, so `sudo` cannot work there at all. This broker is a separate user
+service WITHOUT that flag. A chat asks it to run a command; the owner sees the exact command
+on the Gateway phone app, types this computer's password (or approves with the cached one),
+and the broker runs `sudo -S -k -- /bin/bash -c CMD`, feeding the password on a pipe.
+
+Pieces (stdlib only):
+  serve          the service: local unix socket (callers) + HTTP on this computer's Tailscale
+                 address, port 8768 (the phone app only).
+  run -- CMD     the client a chat uses:  mcp-gateway-sudo run -- apt install libfuse2t64
+  run --action reboot-once   asks for the "reboot and log in once" helper (opt-in, see
+                 docs/SUDO.md); refused unless that helper is installed.
+  pair NAME      prints a pairing string for the phone app (token stored only as SHA-256).
+  phones         lists paired phones;  unpair NAME  removes one.
+  status         asks the running broker for its state (no secrets).
+
+Security rules (docs/SUDO.md has the full list):
+  - The password is never written to disk, a log, a command line, an environment variable or
+    any answer to a caller. It lives in memory only (cache TTL, default 10 minutes, per
+    computer), and is dropped on wrong password, on "forget", on bypass off and on restart.
+  - `sudo -k` on every run: sudo's own timestamp is never created, so nothing else running
+    as this user can ride on an approval.
+  - Callers: unix socket mode 600, peer uid must be this user; every request is shown on the
+    phone with the exact command, and only the phone can say yes (unless bypass is on, which
+    the owner turns on deliberately with a 25 s countdown).
+  - What this does NOT stop (audit 2026-12-23, D1/D2; docs/SUDO.md "What it does NOT protect
+    against"): any process running as this user, a chat's own shell included, can do far more
+    than ask. It can rewrite this file and the user unit (both user-owned), restart the service
+    and capture the password at the next approval; it can read every file the user owns (e.g.
+    the hub approval token in ~/.mcp-gateway/remote-approvers/). Bypass auto-approves EVERY
+    command, including running /usr/local/sbin/mcpgw-reboot-once as a plain command: only the
+    dedicated reboot-once action keeps asking. Treat "same user" as "can do what the owner can".
+  - Phone: bearer token (32 random bytes, only its SHA-256 kept), HTTP bound to the Tailscale
+    address only, requests from outside 100.64.0.0/10 refused. Bypass ON/OFF is kept in
+    sudo-broker.json ("bypass_on"), the password never is: after a restart nothing runs on its
+    own until the phone re-sends the password (POST /v1/resupply).
+  - Security audit 2026-12-23: the serving process is made non-dumpable (prctl PR_SET_DUMPABLE 0,
+    core limit 0), so another process of the same user (a chat's shell) cannot read the password
+    out of its memory with ptrace or /proc/PID/mem, and no core dump can hold it. Every password
+    guess (answer, bypass confirm, resupply, check, pair) counts toward one lockout (5 wrong in
+    10 min = 10 min locked). An approval WITHOUT a typed password ("cached") is accepted only
+    from a phone that was already paired when the password was last supplied, so a token minted
+    later (e.g. `mcp-gateway-sudo pair` run by a chat's shell) cannot ride on the cached password.
+  - Per-chat approval (2026-12-23): a request may carry a chat tag that the gateway puts in the
+    MCP call's _meta (the chat cannot choose it). When the phone approves a tagged request, later
+    requests with the same tag run without asking for `chat_grant_hours` (default 12, 0 = off),
+    as long as the password is still held. Only the tag's SHA-256 is stored. Never for
+    reboot-once; never for the plain CLI (no tag). Same-user malware limit as bypass: it can talk
+    to the socket, but it cannot learn another chat's tag from anything this broker keeps.
+"""
+import hashlib, hmac, ipaddress, json, os, re, secrets, socket, socketserver, struct, subprocess
+import sys, threading, time, unicodedata, uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+VERSION = "0.1.0"
+HOME = os.path.expanduser("~")
+STATE = os.environ.get("MCPGW_HOME", os.path.join(HOME, ".mcp-gateway"))
+SOCK = os.path.join(STATE, "sudo.sock")
+CONF = os.path.join(STATE, "sudo-broker.json")
+LOG = os.path.join(STATE, "logs", "sudo.jsonl")
+PORT = int(os.environ.get("MCPGW_SUDO_PORT", "8768"))
+REQUEST_TTL = 120          # seconds a request waits for the phone
+ARM_DELAY, ARM_WINDOW = int(os.environ.get("MCPGW_SUDO_ARM_DELAY", "25")), 120
+REBOOT_HELPER = "/usr/local/sbin/mcpgw-reboot-once"
+_TESTING = os.environ.get("MCPGW_SUDO_TEST_OWNER_OK") == "1"     # tests only (tests/unit_sudo_broker.sh)
+if _TESTING and os.environ.get("MCPGW_SUDO_TEST_REBOOT_HELPER"):
+    REBOOT_HELPER = os.environ["MCPGW_SUDO_TEST_REBOOT_HELPER"]
+MAX_OUT = 200_000
+TAILNET4 = ipaddress.ip_network("100.64.0.0/10")
+TAILNET6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+DEFAULT_GRANT_HOURS = 12
+MAX_GRANT_HOURS = 168
+CHAT_TAG_RE = re.compile(r"[0-9a-f]{32}")      # what the gateway makes (gateway/chattag.go)
+
+
+def now():
+    return time.time()
+
+
+def visible(s):
+    """The text as shown to the owner (phone, history): invisible or direction-changing characters
+    (Unicode Cf/Cc/Co/Cs/Zl/Zp, e.g. U+202E RIGHT-TO-LEFT OVERRIDE, U+200B, ESC, CR) are written
+    as \\uXXXX, so a command cannot look different from what runs. Newline and tab are kept.
+    Display only: the command that runs is never changed."""
+    out = []
+    for ch in s:
+        if ch in "\n\t" or unicodedata.category(ch) not in ("Cf", "Cc", "Co", "Cs", "Zl", "Zp"):
+            out.append(ch)
+        else:
+            out.append("\\u%04x" % ord(ch) if ord(ch) <= 0xFFFF else "\\U%08x" % ord(ch))
+    return "".join(out)
+
+
+def device_name():
+    try:
+        with open(os.path.join(STATE, "settings.json")) as f:
+            s = json.load(f)
+        for k in ("label", "device_label", "name"):
+            if isinstance(s.get(k), str) and s[k]:
+                return s[k]
+    except Exception:
+        pass
+    return socket.gethostname()
+
+
+def load_conf():
+    try:
+        with open(CONF) as f:
+            c = json.load(f)
+    except FileNotFoundError:
+        c = {}
+    c.setdefault("phones", [])
+    c.setdefault("cache_minutes", 15)
+    return c
+
+
+def save_conf(c):
+    os.makedirs(STATE, exist_ok=True)
+    tmp = CONF + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(c, f, indent=2)
+        f.flush(); os.fsync(f.fileno())
+    os.replace(tmp, CONF)
+
+
+def log_event(entry):
+    os.makedirs(os.path.dirname(LOG), exist_ok=True)
+    fd = os.open(LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def read_log(limit):
+    try:
+        with open(LOG) as f:
+            lines = f.readlines()[-limit:]
+    except FileNotFoundError:
+        return []
+    out = []
+    for ln in lines:
+        try:
+            out.append(json.loads(ln))
+        except ValueError:
+            pass
+    return out
+
+
+def clean_chat(tag, label):
+    """(tag, label) from a socket request, or (None, None) when there is no well-formed tag."""
+    if not isinstance(tag, str) or not CHAT_TAG_RE.fullmatch(tag):
+        return None, None
+    lab = label if isinstance(label, str) else ""
+    lab = "".join(ch for ch in lab if ch.isprintable()).strip()[:60]
+    return tag, (lab or "chat")
+
+
+def tag_hash(tag):
+    return hashlib.sha256(b"mcpgw-chat-grant\x00" + tag.encode()).hexdigest()
+
+
+def phones_fp(conf):
+    """Fingerprint of the paired phones: a grant made under one set of phones dies when it changes
+    (pair or unpair, from the API or the CLI, which only edits the file)."""
+    hs = sorted(str(p.get("token_sha256", "")) for p in conf.get("phones", []))
+    return hashlib.sha256("\n".join(hs).encode()).hexdigest()
+
+
+class Broker:
+    def __init__(self):
+        self.lock = threading.Condition()
+        self.pending = {}            # id -> request dict
+        self._pw = None              # bytearray, memory only
+        self._pw_expires = 0.0
+        self._pw_phones = frozenset()   # token hashes of the phones paired when the password was supplied
+        self.bypass = bool(load_conf().get("bypass_on", False))   # persisted; the password never is
+        self.arm = None              # (confirm_after, arm_expires)
+        self.conf = load_conf()
+        # per-chat grants: [{id, tag_sha256, label, created, expires, phones_fp}] (persisted, no tag, no password)
+        self.grants = [g for g in self.conf.get("chat_grants", [])
+                       if isinstance(g, dict) and isinstance(g.get("tag_sha256"), str)
+                       and float(g.get("expires", 0)) > now()]
+
+    # ---- password cache -------------------------------------------------
+    def cached(self):
+        if self._pw is not None and now() >= self._pw_expires:
+            self.forget()
+        return self._pw is not None
+
+    def forget(self):
+        if self._pw is not None:
+            for i in range(len(self._pw)):
+                self._pw[i] = 0
+        self._pw = None
+        self._pw_expires = 0.0
+        self._pw_phones = frozenset()
+
+    def remember(self, pw):
+        self.forget()
+        self._pw = bytearray(pw.encode())
+        self._pw_phones = frozenset(str(p.get("token_sha256", "")) for p in load_conf().get("phones", []))
+        m = int(self.conf.get("cache_minutes", 15))
+        self._pw_expires = float("inf") if m <= 0 else now() + 60 * m     # 0 = until turned off / restart
+
+    # ---- per-chat grants (callers hold self.lock) ----------------------------
+    def grant_hours(self):
+        try:
+            return max(0, min(int(self.conf.get("chat_grant_hours", DEFAULT_GRANT_HOURS)), MAX_GRANT_HOURS))
+        except (TypeError, ValueError):
+            return DEFAULT_GRANT_HOURS
+
+    def grant_seconds(self):
+        h = self.grant_hours()
+        if h <= 0:
+            return 0
+        t = os.environ.get("MCPGW_SUDO_TEST_GRANT_SECONDS") if _TESTING else None
+        return int(t) if t else 3600 * h
+
+    def _expiry(self, g):
+        # a shorter setting also shortens grants made before it
+        return min(float(g.get("expires", 0)), float(g.get("created", 0)) + self.grant_seconds())
+
+    def _live_grants(self):
+        if self.grant_hours() <= 0:
+            return []
+        fp, t = phones_fp(load_conf()), now()
+        return [g for g in self.grants if self._expiry(g) > t and g.get("phones_fp") == fp]
+
+    def live_grant(self, tag):
+        if not tag:
+            return None
+        h = tag_hash(tag)
+        for g in self._live_grants():
+            if hmac.compare_digest(g["tag_sha256"], h):
+                return g
+        return None
+
+    def _persist_grants(self):
+        t = now()
+        self.grants = [g for g in self.grants if self._expiry(g) > t]
+        conf = load_conf(); conf["chat_grants"] = self.grants; save_conf(conf); self.conf = conf
+
+    def add_grant(self, tag, label):
+        hours = self.grant_hours()
+        if not tag or hours <= 0:
+            return None
+        h, t = tag_hash(tag), now()
+        self.grants = [g for g in self.grants if g.get("tag_sha256") != h]
+        g = {"id": uuid.uuid4().hex[:12], "tag_sha256": h, "label": label or "chat", "created": t,
+             "expires": t + self.grant_seconds(), "phones_fp": phones_fp(load_conf())}
+        self.grants.append(g)
+        self._persist_grants()
+        return g
+
+    def revoke_grants(self, gid=None):
+        before = len(self.grants)
+        self.grants = [] if gid is None else [g for g in self.grants if g.get("id") != gid]
+        n = before - len(self.grants)
+        if n or gid is None:
+            self._persist_grants()
+        return n
+
+    def grants_view(self):
+        with self.lock:
+            return [{"id": g["id"], "chat": g.get("label"), "created": g.get("created"),
+                     "expires": self._expiry(g)} for g in self._live_grants()]
+
+    # ---- sudo -------------------------------------------------------------
+    def _sudo(self, argv, pw, cwd=None, timeout=600):
+        p = subprocess.Popen(["sudo", "-S", "-k", "-p", ""] + argv, stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd or HOME)
+        try:
+            data = pw.encode() if isinstance(pw, str) else bytes(pw)
+            out, err = p.communicate(data + b"\n", timeout=timeout)
+        except subprocess.TimeoutExpired:
+            p.kill(); out, err = p.communicate()
+            return 124, out, err + b"\n[mcpgw-sudo] timed out\n"
+        return p.returncode, out, err
+
+    def check_password(self, pw):
+        rc, _, err = self._sudo(["--", "/bin/true"], pw, timeout=20)
+        return rc == 0, err.decode(errors="replace")
+
+    def execute(self, req, pw):
+        argv = (["--", REBOOT_HELPER] if req["action"] == "reboot-once"
+                else ["--", "/bin/bash", "-c", req["cmd"]])
+        rc, out, err = self._sudo(argv, pw, cwd=req["cwd"], timeout=req["timeout"])
+        return {"exit_code": rc,
+                "stdout": out[-MAX_OUT:].decode(errors="replace"),
+                "stderr": err[-MAX_OUT:].decode(errors="replace")}
+
+    # ---- requests ------------------------------------------------------------
+    def _auto(self, req):
+        """How a request may run with no phone answer: "bypass", "chat" (a live grant for its tag), or None.
+        reboot-once never runs on its own. Caller holds self.lock."""
+        if req["action"] == "reboot-once" or not self.cached():
+            return None
+        if self.bypass:
+            return "bypass"
+        if req.get("chat") and self.live_grant(req["chat"]):
+            return "chat"
+        return None
+
+    def submit(self, cmd, cwd, timeout, action, caller, chat=None, chat_label=None):
+        req = {"id": uuid.uuid4().hex[:16], "cmd": cmd, "cwd": cwd, "action": action,
+               "timeout": timeout, "caller": caller, "requested_at": now(),
+               "expires_at": now() + REQUEST_TTL, "answer": None,
+               "chat": chat, "chat_label": chat_label if chat else None}
+        with self.lock:
+            auto = self._auto(req)
+            if auto:
+                how = auto
+            else:
+                self.pending[req["id"]] = req
+                self.lock.notify_all()
+                while req["answer"] is None and now() < req["expires_at"]:
+                    if self._auto(req):
+                        break                     # the phone re-sent the password, or approved this chat
+                    self.lock.wait(timeout=1.0)
+                self.pending.pop(req["id"], None)
+                ans = req["answer"]
+                if ans is None:
+                    ans = self._auto(req)
+                if ans is None:
+                    how = "expired"
+                elif ans == "deny":
+                    how = "denied"
+                else:
+                    how = ans        # "phone" or "cached"
+            label = req["chat_label"]
+            if how in ("expired", "denied"):
+                log_event({"time": now(), "cmd": self._shown(req), "how": how, "exit_code": None, "chat": label})
+                return {"error": how}
+            if not self.cached():
+                return {"error": "no_password"}
+            pw = bytearray(self._pw)          # copy, so the lock is not held while it runs
+        try:
+            result = self.execute(req, pw)
+        finally:
+            for i in range(len(pw)):
+                pw[i] = 0
+        log_event({"time": now(), "cmd": self._shown(req), "how": how,
+                   "exit_code": result["exit_code"], "caller": caller, "chat": label})
+        result["approved_by"] = how
+        return result
+
+    @staticmethod
+    def _shown(req):
+        return "[reboot and log in once]" if req["action"] == "reboot-once" else visible(req["cmd"])
+
+    def phone_may_use_cache(self, phone):
+        """A cached-password approval only from a phone paired when the password was supplied.
+        phone=None (internal callers, tests of old API) keeps the old rule. Caller holds self.lock."""
+        if phone is None:
+            return True
+        return any(hmac.compare_digest(phone, h) for h in self._pw_phones)
+
+    def answer(self, rid, action, password, grant=True, phone=None):
+        checked = None
+        if action == "approve" and password:
+            checked, _ = self.check_password(password)     # outside the lock (takes ~1 s)
+        with self.lock:
+            req = self.pending.get(rid)
+            if req is None or now() >= req["expires_at"]:
+                return {"ok": False, "error": "expired"}
+            if action == "deny":
+                req["answer"] = "deny"
+                self.lock.notify_all()
+                return {"ok": True}
+            if action != "approve":
+                return {"ok": False, "error": "bad_action"}
+            how = "cached"
+            if password:
+                if not checked:
+                    self.forget()
+                    return {"ok": False, "error": "wrong_password"}
+                self.remember(password)
+                how = "phone"
+            elif not self.cached() or not self.phone_may_use_cache(phone):
+                return {"ok": False, "error": "password_needed"}
+            req["answer"] = how
+            out = {"ok": True}
+            if grant and req.get("chat") and req["action"] != "reboot-once":
+                g = self.add_grant(req["chat"], req["chat_label"])
+                if g:
+                    out["chat_grant"] = {"id": g["id"], "chat": g["label"], "expires": g["expires"]}
+                    log_event({"time": now(), "cmd": f"[chat {g['label']} approved for "
+                               f"{self.grant_hours()} h]", "how": how, "exit_code": None, "chat": g["label"]})
+            self.lock.notify_all()
+            return out
+
+    def pending_view(self, phone=None):
+        with self.lock:
+            c = self.cached() and self.phone_may_use_cache(phone)
+            hours = self.grant_hours()
+            return [{"id": r["id"], "cmd": self._shown(r), "cwd": r["cwd"],
+                     "requested_at": r["requested_at"], "expires_at": r["expires_at"],
+                     "needs_password": not c, "chat": r.get("chat_label"),
+                     "grant_hours": hours if (r.get("chat") and r["action"] != "reboot-once") else 0}
+                    for r in self.pending.values() if now() < r["expires_at"]]
+
+    def wait_pending(self, wait, phone=None):
+        end = now() + max(0, min(wait, 30))
+        with self.lock:
+            while not any(now() < r["expires_at"] for r in self.pending.values()) and now() < end:
+                self.lock.wait(timeout=min(1.0, max(0.05, end - now())))
+        return self.pending_view(phone)
+
+    def info(self):
+        with self.lock:
+            c = self.cached()
+            return {"device": device_name(), "version": VERSION,
+                    "bypass": {"on": self.bypass, "ready": bool(self.bypass and c),
+                               "confirm_after": self.arm[0] if self.arm else None,
+                               "arm_expires": self.arm[1] if self.arm else None},
+                    "cache": {"minutes": int(self.conf.get("cache_minutes", 15)), "cached": c,
+                              "expires_in": (-1 if self._pw_expires == float("inf") else
+                                             int(max(0, self._pw_expires - now()))) if c else 0},
+                    "reboot_once_installed": os.path.exists(REBOOT_HELPER),
+                    "chat_grants": {"hours": self.grant_hours(), "active": len(self._live_grants())}}
+
+    def _persist_bypass(self, on):
+        conf = load_conf(); conf["bypass_on"] = bool(on); save_conf(conf); self.conf = conf
+
+    def resupply(self, password):
+        """After a restart with bypass on, the phone sends the password back (POST /v1/resupply)."""
+        ok, _ = self.check_password(password)
+        if not ok:
+            return {"ok": False, "error": "wrong_password"}
+        with self.lock:
+            self.remember(password)
+            if self.bypass:
+                self._pw_expires = float("inf")
+            self.lock.notify_all()
+        log_event({"time": now(), "cmd": "[password re-sent by the phone]", "how": "phone", "exit_code": None})
+        return {"ok": True}
+
+    def bypass_action(self, action, password=""):
+        # Harsh's rule (2026-12-23): bypass is never on without a working password. `confirm` must carry the
+        # sudo password; it is checked with sudo and kept in memory for as long as bypass stays on.
+        ok_pw = None
+        if action == "confirm":
+            with self.lock:
+                armed = bool(self.arm) and self.arm[0] <= now() <= self.arm[1]
+            if not armed:
+                return {"ok": False, "error": "not_armed_or_too_early"}
+            if not password:
+                return {"ok": False, "error": "password_needed"}
+            ok_pw, _ = self.check_password(password)       # outside the lock
+        with self.lock:
+            t = now()
+            if action == "arm":
+                self.arm = (t + ARM_DELAY, t + ARM_WINDOW)
+                return {"confirm_after": self.arm[0], "arm_expires": self.arm[1]}
+            if action == "confirm":
+                if not self.arm or t < self.arm[0] or t > self.arm[1]:
+                    return {"ok": False, "error": "not_armed_or_too_early"}
+                if not ok_pw:
+                    return {"ok": False, "error": "wrong_password"}
+                self.remember(password)
+                self._pw_expires = float("inf")            # held while bypass is on
+                self.arm, self.bypass = None, True
+                self._persist_bypass(True)
+                log_event({"time": t, "cmd": "[bypass turned on]", "how": "phone", "exit_code": None})
+                return {"ok": True}
+            if action == "off":
+                self.arm, self.bypass = None, False
+                self._persist_bypass(False)
+                m = int(self.conf.get("cache_minutes", 15))
+                if self._pw is not None and self._pw_expires == float("inf") and m > 0:
+                    self._pw_expires = now() + 60 * m      # back to the normal approval window
+                log_event({"time": t, "cmd": "[bypass turned off]", "how": "phone", "exit_code": None})
+                return {"ok": True}
+            return {"ok": False, "error": "bad_action"}
+
+
+BROKER = None
+
+# ---------------------------------------------------------------- pairing by password (over Tailscale)
+# Harsh's rule (2026-12-23): over Tailscale no code is needed: the phone sends this computer's sudo password
+# once; if sudo accepts it, the phone is paired. The tailnet proves the computer is his (only his signed-in
+# nodes can be reached), the password proves the phone's owner owns the computer. A caller must be a node of
+# the SAME Tailscale user as this computer (tailscale whois), never just any tailnet address.
+PAIR_MAX_FAILS, PAIR_WINDOW, PAIR_LOCK = 5, 600, 600
+_pair_fails, _pair_locked_until = [], 0.0
+_pair_lock = threading.Lock()
+
+
+def _ts_json(args):
+    # `--json` must come right after the subcommand: `tailscale whois IP --json` is refused ("too many arguments")
+    out = subprocess.run(["tailscale", args[0], "--json"] + args[1:], capture_output=True, text=True, timeout=10)
+    return json.loads(out.stdout) if out.returncode == 0 and out.stdout.strip() else None
+
+
+def same_tailnet_owner(ip):
+    """True when `ip` is a node signed in as the same Tailscale user as this computer."""
+    if _TESTING:                                              # tests only (sandbox on 127.0.0.1)
+        return True
+    try:
+        me = _ts_json(["status", "--self"])
+        who = _ts_json(["whois", ip])
+        mine = str(me["Self"]["UserID"])
+        theirs = str(who["UserProfile"]["ID"])
+        return bool(mine) and mine == theirs
+    except Exception:
+        return False
+
+
+_computers_cache = (0.0, [])
+
+
+def gateway_computers():
+    """Other computers of the same Tailscale user that run this broker: [{name, host}] (cached 60 s).
+    Lets the phone list computers by their friendly names instead of making the owner type host names."""
+    global _computers_cache
+    if now() - _computers_cache[0] < 60:
+        return _computers_cache[1]
+    found = []
+    try:
+        st = _ts_json(["status"])
+        me = str(st["Self"]["UserID"])
+        cands = [st["Self"]] + list((st.get("Peer") or {}).values())
+        for p in cands:
+            if str(p.get("UserID")) != me or not p.get("Online", True) or p.get("OS") not in ("linux", "windows", "macOS"):
+                continue
+            ip = (p.get("TailscaleIPs") or [""])[0]
+            host = (p.get("DNSName") or "").rstrip(".") or ip
+            try:
+                import urllib.request
+                with urllib.request.urlopen(f"http://{ip}:{PORT}/v1/hello", timeout=1.5) as r:
+                    h = json.loads(r.read() or b"{}")
+                if h.get("service") == "mcpgw-sudo":
+                    found.append({"name": h.get("device") or host.split(".")[0], "host": host, "ip": ip})
+            except Exception:
+                pass
+    except Exception:
+        pass
+    _computers_cache = (now(), found)
+    return found
+
+
+def lockout_left():
+    """Seconds left of the shared password lockout (0 = not locked)."""
+    with _pair_lock:
+        return max(0, int(_pair_locked_until - now() + 0.999)) if now() < _pair_locked_until else 0
+
+
+def note_password_result(ok):
+    """Count one password guess made through any endpoint toward the shared lockout."""
+    global _pair_locked_until
+    t = now()
+    with _pair_lock:
+        if ok:
+            _pair_fails.clear()
+            return
+        _pair_fails[:] = [f for f in _pair_fails if t - f < PAIR_WINDOW] + [t]
+        if len(_pair_fails) >= PAIR_MAX_FAILS:
+            _pair_locked_until = t + PAIR_LOCK
+            _pair_fails.clear()
+
+
+def guarded_password_call(password, fn):
+    """Run fn() (which checks `password` with sudo) under the shared lockout.
+    No password = nothing is guessed, so fn() runs as before."""
+    if not password:
+        return fn()
+    left = lockout_left()
+    if left:
+        return {"ok": False, "error": "locked", "retry_after": left}
+    r = fn()
+    if isinstance(r, dict):
+        if r.get("error") == "wrong_password":
+            note_password_result(False)
+        elif r.get("ok"):
+            note_password_result(True)
+    return r
+
+
+def body_length(headers, cap):
+    """Content-Length as an int in 0..cap, or None (missing counts as 0; negative or junk = None,
+    so rfile.read(-1) can never wait for the end of the stream)."""
+    raw = headers.get("Content-Length")
+    if raw is None or raw == "":
+        return 0
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return n if 0 <= n <= cap else None
+
+
+def check_with_lockout(ip, password):
+    """(ok, reply). Shares the pairing lockout: 5 wrong in 10 min locks both for 10 min."""
+    global _pair_locked_until
+    t = now()
+    with _pair_lock:
+        if t < _pair_locked_until:
+            return False, {"ok": False, "error": "locked", "retry_after": int(_pair_locked_until - t)}
+    if not password:
+        return False, {"ok": False, "error": "password_needed"}
+    ok, _ = BROKER.check_password(password)
+    with _pair_lock:
+        if not ok:
+            _pair_fails[:] = [f for f in _pair_fails if t - f < PAIR_WINDOW] + [t]
+            left = PAIR_MAX_FAILS - len(_pair_fails)
+            if left <= 0:
+                _pair_locked_until = t + PAIR_LOCK
+                _pair_fails.clear()
+            return False, {"ok": False, "error": "wrong_password", "tries_left": max(left, 0)}
+        _pair_fails.clear()
+    return True, {"ok": True}
+
+
+def pair_by_password(ip, password, phone):
+    global _pair_locked_until
+    t = now()
+    with _pair_lock:
+        if t < _pair_locked_until:
+            return 200, {"ok": False, "error": "locked", "retry_after": int(_pair_locked_until - t)}
+    if not same_tailnet_owner(ip):
+        return 200, {"ok": False, "error": "not_your_tailnet"}
+    if not password:
+        return 200, {"ok": False, "error": "password_needed"}
+    ok, _ = BROKER.check_password(password)
+    with _pair_lock:
+        if not ok:
+            _pair_fails[:] = [f for f in _pair_fails if t - f < PAIR_WINDOW] + [t]
+            left = PAIR_MAX_FAILS - len(_pair_fails)
+            if left <= 0:
+                _pair_locked_until = t + PAIR_LOCK
+                _pair_fails.clear()
+            log_event({"time": t, "cmd": f"[pairing refused: wrong password, from {ip}]", "how": "denied",
+                       "exit_code": None})
+            return 200, {"ok": False, "error": "wrong_password", "tries_left": max(left, 0)}
+        _pair_fails.clear()
+    name = (phone or "phone")[:40]
+    tok = secrets.token_urlsafe(32)
+    conf = load_conf()
+    conf["phones"] = [p for p in conf["phones"] if p.get("name") != name]
+    conf["phones"].append({"name": name, "token_sha256": hashlib.sha256(tok.encode()).hexdigest(),
+                           "added": int(t), "how": "password", "from": ip})
+    save_conf(conf)
+    with BROKER.lock:
+        BROKER.revoke_grants()                 # pairing changed: every per-chat approval ends
+    log_event({"time": t, "cmd": f"[phone paired: {name}]", "how": "phone", "exit_code": None})
+    return 200, {"ok": True, "token": tok, "device": device_name()}
+
+
+# ---------------------------------------------------------------- local callers
+class LocalHandler(socketserver.StreamRequestHandler):
+    def handle(self):
+        cred = self.request.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        pid, uid, _ = struct.unpack("3i", cred)
+        if uid != os.getuid():
+            return
+        try:
+            msg = json.loads(self.rfile.readline(1_000_000) or b"{}")
+        except ValueError:
+            return self._send({"error": "bad_request"})
+        if msg.get("op") == "status":
+            return self._send(BROKER.info())
+        action = msg.get("action", "run")
+        cmd = msg.get("cmd", "")
+        if action == "reboot-once":
+            if not os.path.exists(REBOOT_HELPER):
+                return self._send({"error": "reboot_once_not_installed"})
+            cmd = ""
+        elif action != "run" or not isinstance(cmd, str) or not cmd.strip():
+            return self._send({"error": "bad_request"})
+        cwd = msg.get("cwd") if isinstance(msg.get("cwd"), str) and os.path.isdir(msg["cwd"]) else HOME
+        timeout = int(min(max(int(msg.get("timeout", 600)), 5), 3600))
+        chat, label = clean_chat(msg.get("chat"), msg.get("chat_label"))
+        self._send(BROKER.submit(cmd, cwd, timeout, action, caller=_caller(pid), chat=chat, chat_label=label))
+
+    def _send(self, obj):
+        self.wfile.write((json.dumps(obj) + "\n").encode())
+
+
+def _caller(pid):
+    try:
+        with open(f"/proc/{pid}/cgroup") as f:
+            cg = f.read().strip().rsplit("/", 1)[-1]
+    except OSError:
+        cg = "?"
+    return f"pid {pid} ({cg})"
+
+
+class LocalServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+
+# ---------------------------------------------------------------- phone API
+def token_hash(header):
+    """The paired phone's token hash for this Authorization header, or None."""
+    if not header or not header.startswith("Bearer "):
+        return None
+    h = hashlib.sha256(header[7:].strip().encode()).hexdigest()
+    conf = load_conf()
+    ok = False
+    for p in conf["phones"]:
+        ok |= hmac.compare_digest(h, str(p.get("token_sha256", "")))
+    return h if ok else None
+
+
+def token_ok(header):
+    return token_hash(header) is not None
+
+
+class PhoneHandler(BaseHTTPRequestHandler):
+    server_version = "mcpgw-sudo/" + VERSION
+
+    def log_message(self, *a):
+        pass
+
+    def _peer_ok(self):
+        try:
+            ip = ipaddress.ip_address(self.client_address[0])
+        except ValueError:
+            return False
+        return ip in TAILNET4 or ip in TAILNET6 or ip.is_loopback
+
+    def _reply(self, code, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _auth(self):
+        if not self._peer_ok():
+            self._reply(403, {"ok": False, "error": "not_tailnet"}); return False
+        self.phone = token_hash(self.headers.get("Authorization"))
+        if self.phone is None:
+            self._reply(401, {"ok": False, "error": "unauthorized"}); return False
+        return True
+
+    def do_GET(self):
+        if urlparse(self.path).path == "/v1/hello":
+            if not self._peer_ok():
+                return self._reply(403, {"ok": False, "error": "not_tailnet"})
+            body = {"service": "mcpgw-sudo", "device": device_name(), "version": VERSION}
+            if "computers=1" in (urlparse(self.path).query or ""):
+                body["computers"] = gateway_computers()
+            return self._reply(200, body)
+        if not self._auth():
+            return
+        u = urlparse(self.path); q = parse_qs(u.query)
+        if u.path == "/v1/info":
+            return self._reply(200, BROKER.info())
+        if u.path == "/v1/pending":
+            wait = float(q.get("wait", ["0"])[0] or 0)
+            return self._reply(200, {"requests": BROKER.wait_pending(wait, self.phone)})
+        if u.path == "/v1/log":
+            limit = max(1, min(int(q.get("limit", ["50"])[0] or 50), 500))
+            entries = [{k: e.get(k) for k in ("time", "cmd", "how", "exit_code", "chat")} for e in read_log(limit)]
+            return self._reply(200, {"entries": entries})
+        if u.path == "/v1/grants":
+            return self._reply(200, {"grants": BROKER.grants_view(), "hours": BROKER.grant_hours()})
+        self._reply(404, {"ok": False, "error": "not_found"})
+
+    def do_POST(self):
+        p0 = urlparse(self.path).path
+        if p0 == "/v1/pair":                    # the one call without a token: see pair_by_password
+            if not self._peer_ok():
+                return self._reply(403, {"ok": False, "error": "not_tailnet"})
+            n = body_length(self.headers, 4096)
+            if n is None:
+                return self._reply(400, {"ok": False, "error": "bad_length"})
+            try:
+                body = json.loads(self.rfile.read(n) or b"{}")
+            except ValueError:
+                return self._reply(400, {"ok": False, "error": "bad_json"})
+            code, r = pair_by_password(self.client_address[0], str(body.get("password") or ""),
+                                       str(body.get("phone") or "phone"))
+            body.clear()
+            return self._reply(code, r)
+        if p0 == "/v1/hello":                   # discovery: no secrets, tells the app this is a gateway computer
+            if not self._peer_ok():
+                return self._reply(403, {"ok": False, "error": "not_tailnet"})
+            return self._reply(200, {"service": "mcpgw-sudo", "device": device_name(), "version": VERSION})
+        if not self._auth():
+            return
+        n = body_length(self.headers, 65536)
+        if n is None:
+            return self._reply(400, {"ok": False, "error": "bad_length"})
+        try:
+            body = json.loads(self.rfile.read(n) or b"{}")
+        except ValueError:
+            return self._reply(400, {"ok": False, "error": "bad_json"})
+        p = urlparse(self.path).path
+        if p == "/v1/answer":
+            pw = body.get("password") or ""
+            pw = pw if (isinstance(pw, str) and body.get("action") == "approve") else ""
+            r = guarded_password_call(pw, lambda: BROKER.answer(
+                str(body.get("id", "")), body.get("action"), pw,
+                grant=body.get("grant", True) is not False, phone=self.phone))
+            pw = None
+            body.pop("password", None)
+            return self._reply(200, r)
+        if p == "/v1/bypass":
+            pw = str(body.get("password") or "") if body.get("action") == "confirm" else ""
+            r = guarded_password_call(pw, lambda: BROKER.bypass_action(body.get("action"), pw))
+            pw = None
+            body.pop("password", None)
+            return self._reply(200, r)
+        if p == "/v1/resupply":
+            pw = str(body.get("password") or "")
+            if not pw:
+                return self._reply(200, {"ok": False, "error": "password_needed"})
+            r = guarded_password_call(pw, lambda: BROKER.resupply(pw))
+            pw = None
+            body.pop("password", None)
+            return self._reply(200, r)
+        if p == "/v1/check":
+            ok, r = check_with_lockout(self.client_address[0], str(body.get("password") or ""))
+            body.pop("password", None)
+            return self._reply(200, r)
+        if p == "/v1/settings":
+            # cache_minutes: minutes the password stays cached after an approval (0 = until turned off)
+            # chat_grant_hours: how long one approval lets the same chat run without asking (0 = off)
+            m, gh = body.get("cache_minutes"), body.get("chat_grant_hours")
+            isint = lambda v: isinstance(v, int) and not isinstance(v, bool)
+            if m is None and gh is None:
+                return self._reply(200, {"ok": False, "error": "nothing to set"})
+            if m is not None and (not isint(m) or m < 0 or m > 24 * 60):
+                return self._reply(200, {"ok": False, "error": "cache_minutes must be 0..1440"})
+            if gh is not None and (not isint(gh) or gh < 0 or gh > MAX_GRANT_HOURS):
+                return self._reply(200, {"ok": False, "error": f"chat_grant_hours must be 0..{MAX_GRANT_HOURS}"})
+            with BROKER.lock:
+                conf = load_conf()
+                if m is not None:
+                    conf["cache_minutes"] = m
+                if gh is not None:
+                    conf["chat_grant_hours"] = gh
+                save_conf(conf); BROKER.conf = conf
+                if gh == 0:
+                    BROKER.revoke_grants()       # off means off: turning it on again revives nothing
+                if m is not None and BROKER._pw is not None:
+                    BROKER._pw_expires = float("inf") if m <= 0 else now() + 60 * m
+                out = {"ok": True, "cache_minutes": int(conf.get("cache_minutes", 15)),
+                       "chat_grant_hours": BROKER.grant_hours()}
+            if m is not None:
+                log_event({"time": now(), "cmd": f"[approval window set to {m or 'until off'} min]", "how": "phone",
+                           "exit_code": None})
+            if gh is not None:
+                log_event({"time": now(), "cmd": f"[per-chat approval set to {gh or 'off'}{' h' if gh else ''}]",
+                           "how": "phone", "exit_code": None})
+            return self._reply(200, out)
+        if p == "/v1/grants/revoke":
+            gid = body.get("id")
+            with BROKER.lock:
+                if body.get("all") is True:
+                    n = BROKER.revoke_grants()
+                elif isinstance(gid, str) and gid:
+                    n = BROKER.revoke_grants(gid)
+                    if not n:
+                        return self._reply(200, {"ok": False, "error": "not_found"})
+                else:
+                    return self._reply(200, {"ok": False, "error": "id or all needed"})
+            log_event({"time": now(), "cmd": f"[per-chat approval revoked ({n})]", "how": "phone", "exit_code": None})
+            return self._reply(200, {"ok": True, "revoked": n})
+        if p == "/v1/forget":
+            with BROKER.lock:
+                BROKER.forget()
+                BROKER.revoke_grants()           # forget = no approval of any kind is left
+            return self._reply(200, {"ok": True})
+        self._reply(404, {"ok": False, "error": "not_found"})
+
+
+def tailscale_ip():
+    if os.environ.get("MCPGW_SUDO_BIND"):
+        return os.environ["MCPGW_SUDO_BIND"]
+    out = subprocess.run(["tailscale", "ip", "-4"], capture_output=True, text=True, timeout=10)
+    ip = out.stdout.strip().splitlines()[0] if out.stdout.strip() else ""
+    if not ip:
+        raise SystemExit("mcpgw-sudo: no Tailscale address yet (is Tailscale up?)")
+    return ip
+
+
+def tailscale_name():
+    try:
+        out = subprocess.run(["tailscale", "status", "--self", "--json"], capture_output=True,
+                             text=True, timeout=10)
+        return json.loads(out.stdout)["Self"]["DNSName"].rstrip(".")
+    except Exception:
+        return tailscale_ip()
+
+
+# ---------------------------------------------------------------- commands
+PR_SET_DUMPABLE = 4
+
+
+def harden_process():
+    """Make this process non-dumpable and turn core dumps off.
+
+    The sudo password lives in this process's memory. On a computer where
+    kernel.yama.ptrace_scope is 0, any other process of the same user (for example a chat's shell
+    started by the gateway) could attach with ptrace or read /proc/PID/mem and take it; and a
+    crash (or a signal sent on purpose) could write it into a core dump / apport report.
+    PR_SET_DUMPABLE 0 makes /proc/PID/mem, /proc/PID/environ and ptrace need CAP_SYS_PTRACE, and
+    disables core dumps. Returns True when prctl succeeded (best effort elsewhere)."""
+    try:
+        import resource
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except (ImportError, ValueError, OSError):
+        pass
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        return libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) == 0
+    except (OSError, AttributeError):
+        return False
+
+
+def cmd_serve():
+    global BROKER
+    if not harden_process():
+        print("mcpgw-sudo: warning: could not make the process non-dumpable", file=sys.stderr, flush=True)
+    BROKER = Broker()
+    os.makedirs(STATE, exist_ok=True)
+    if os.path.exists(SOCK):
+        os.unlink(SOCK)
+    old = os.umask(0o177)
+    local = LocalServer(SOCK, LocalHandler)
+    os.umask(old)
+    os.chmod(SOCK, 0o600)
+    bind = tailscale_ip()
+    phone = ThreadingHTTPServer((bind, PORT), PhoneHandler)
+    phone.daemon_threads = True
+    threading.Thread(target=local.serve_forever, daemon=True).start()
+    print(f"mcpgw-sudo {VERSION}: socket {SOCK}, phone API http://{bind}:{PORT}", flush=True)
+    phone.serve_forever()
+
+
+def _ask(msg, wait):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(wait)
+    try:
+        s.connect(SOCK)
+    except OSError:
+        raise SystemExit("mcpgw-sudo: the sudo broker is not running "
+                         "(systemctl --user status mcp-gateway-sudo)")
+    s.sendall((json.dumps(msg) + "\n").encode())
+    buf = b""
+    while not buf.endswith(b"\n"):
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+    return json.loads(buf or b"{}")
+
+
+def cmd_run(args):
+    action = "run"
+    timeout = 600
+    while args and args[0].startswith("--") and args[0] != "--":
+        a = args.pop(0)
+        if a == "--action":
+            action = args.pop(0)
+        elif a == "--timeout":
+            timeout = int(args.pop(0))
+    if args and args[0] == "--":
+        args.pop(0)
+    cmd = " ".join(args)
+    if action == "run" and not cmd:
+        raise SystemExit("usage: mcp-gateway-sudo run [--timeout S] -- COMMAND...")
+    print("mcpgw-sudo: waiting for approval on the phone (2 minutes)...", file=sys.stderr, flush=True)
+    r = _ask({"action": action, "cmd": cmd, "cwd": os.getcwd(), "timeout": timeout},
+             REQUEST_TTL + timeout + 30)
+    if "error" in r:
+        print(f"mcpgw-sudo: not run: {r['error']}", file=sys.stderr)
+        sys.exit(126)
+    sys.stdout.write(r.get("stdout", "")); sys.stderr.write(r.get("stderr", ""))
+    print(f"mcpgw-sudo: approved by {r.get('approved_by')}, exit {r['exit_code']}", file=sys.stderr)
+    sys.exit(r["exit_code"])
+
+
+def cmd_self_update(args):
+    """Replace this file with gateway/sudo_broker.py from the clone's origin branch, then restart the service."""
+    repo = os.environ.get("MCPGW_SUDO_REPO", os.path.join(HOME, "Documents", "GITHUB PROJECTS", "mcp-gateway"))
+    branch = args[0] if args else "feat/sudo-approval"
+    subprocess.run(["git", "-C", repo, "fetch", "-q", "origin", branch], check=True, timeout=120)
+    new = subprocess.run(["git", "-C", repo, "--no-pager", "show", f"origin/{branch}:gateway/sudo_broker.py"],
+                         check=True, capture_output=True, timeout=60).stdout
+    compile(new, "sudo_broker.py", "exec")                       # refuse a broken file
+    me = os.path.realpath(__file__)
+    if open(me, "rb").read() == new:
+        print("already up to date"); return
+    tmp = me + ".new"
+    with open(tmp, "wb") as f:
+        f.write(new)
+    os.chmod(tmp, 0o755); os.replace(tmp, me)
+    subprocess.run(["systemctl", "--user", "restart", "mcp-gateway-sudo"], check=False, timeout=60)
+    print("updated and restarted")
+
+
+def cmd_pair(args):
+    name = args[0] if args else "phone"
+    tok = secrets.token_urlsafe(32)
+    c = load_conf()
+    c["phones"] = [p for p in c["phones"] if p.get("name") != name]
+    c["phones"].append({"name": name, "token_sha256": hashlib.sha256(tok.encode()).hexdigest(),
+                        "added": int(now())})
+    c["chat_grants"] = []          # pairing changed (the running broker also checks the phones' fingerprint)
+    save_conf(c)
+    # Shown in the phone's history: a phone paired from a shell (by anyone running as this user) is visible.
+    log_event({"time": now(), "cmd": f"[phone paired from the command line: {name[:40]}]", "how": "cli",
+               "exit_code": None})
+    dev = device_name().replace(" ", "%20")
+    print("Paste this into the Gateway app (Add computer). It is shown once; it works until "
+          f"`mcp-gateway-sudo unpair {name}`:")
+    print(f"mcpgw-sudo://{tailscale_name()}:{PORT}?device={dev}&token={tok}")
+
+
+def main():
+    a = sys.argv[1:]
+    if not a:
+        print(__doc__); return
+    c, rest = a[0], a[1:]
+    if c == "serve":
+        cmd_serve()
+    elif c == "run":
+        cmd_run(rest)
+    elif c == "self-update":
+        cmd_self_update(rest)
+    elif c == "pair":
+        cmd_pair(rest)
+    elif c == "phones":
+        for p in load_conf()["phones"]:
+            print(p["name"], time.strftime("%Y-%m-%d %H:%M", time.localtime(p.get("added", 0))))
+    elif c == "unpair":
+        conf = load_conf()
+        conf["phones"] = [p for p in conf["phones"] if p.get("name") != (rest[0] if rest else "")]
+        conf["chat_grants"] = []
+        save_conf(conf)
+        log_event({"time": now(), "cmd": f"[phone unpaired from the command line: {(rest[0] if rest else '')[:40]}]",
+                   "how": "cli", "exit_code": None})
+        print("removed; restart not needed")
+    elif c == "status":
+        print(json.dumps(_ask({"op": "status"}, 10), indent=2))
+    elif c == "--version":
+        print(VERSION)
+    else:
+        print(__doc__); sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

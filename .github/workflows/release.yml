@@ -1,7 +1,10 @@
 # Release: push a tag vX.Y.Z that matches the VERSION file (docs/UPDATES.md, "Making a release").
 # Builds linux amd64 + linux armv7 with scripts/release.sh, records build provenance (GitHub attestation),
-# and publishes a GitHub Release with the archives and SHA256SUMS. Every installed computer then updates itself.
-# Not built yet: windows, macOS, android (experimental, not run yet).
+# and creates the GitHub Release with the archives and SHA256SUMS as a DRAFT. The release is finished on Main laptop
+# with `scripts/release.sh --publish-apk vX.Y.Z` (the APK is signed there; CI has no key): it attaches the APK, adds
+# its SHA256SUMS line and publishes. Drafts are invisible to the updaters (gateway and app), so nothing updates to a
+# release without its APK. Then every installed computer updates itself.
+# Not built yet: windows, macOS (experimental, not run yet).
 # "Run workflow" by hand builds the files as a workflow artifact only (no release).
 name: release
 
@@ -56,13 +59,14 @@ jobs:
         with:
           subject-path: "dist/*.tar.gz"
 
-      - name: Publish the release
+      - name: Create the release as a draft (scripts/release.sh --publish-apk finishes it)
         if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS \
-            --title "mcp-gateway $GITHUB_REF_NAME" --notes-file dist/RELEASE-NOTES.md --verify-tag
+            --title "mcp-gateway $GITHUB_REF_NAME" --notes-file dist/RELEASE-NOTES.md --verify-tag --draft
+          echo "::notice::Draft release $GITHUB_REF_NAME created. Finish it on Main laptop: scripts/release.sh --publish-apk $GITHUB_REF_NAME"
 
       - name: Keep the files (manual run)
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}

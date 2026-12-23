@@ -1,0 +1,12 @@
+[Unit]
+Description=MCP gateway: turn the one-time auto-login back off after it was used
+ConditionPathExists=/var/lib/mcpgw/autologin-once
+After=display-manager.service systemd-logind.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/mcpgw-autologin-reset
+TimeoutStartSec=300
+
+[Install]
+WantedBy=graphical.target

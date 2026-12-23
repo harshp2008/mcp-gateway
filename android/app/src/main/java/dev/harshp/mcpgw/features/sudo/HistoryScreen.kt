@@ -1,0 +1,155 @@
+@file:OptIn(ExperimentalMaterial3Api::class)
+
+package dev.harshp.mcpgw.features.sudo
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import dev.harshp.mcpgw.core.DeviceStore
+import dev.harshp.mcpgw.core.Discovery
+import dev.harshp.mcpgw.ui.Mono
+import dev.harshp.mcpgw.ui.Nav
+import dev.harshp.mcpgw.ui.fmtAgo
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
+
+private data class HistoryRow(val computer: String, val e: LogEntry)
+
+private fun howLabel(how: String) = when (how) {
+    "phone" -> "Asked you"
+    "cached" -> "One tap"
+    "bypass" -> "Bypass"
+    "denied" -> "Denied"
+    "expired" -> "Expired"
+    "chat" -> "Chat allowed"
+    else -> how
+}
+
+/** v0.3.1: /v1/log of every paired computer merged, newest first; filter chips per computer. */
+@Composable
+fun HistoryScreen(nav: Nav, only: String?) {
+    val ctx = LocalContext.current
+    val devices = DeviceStore.all(ctx)
+    var reload by remember { mutableIntStateOf(0) }
+    var filter by remember { mutableStateOf(only) }
+    var rows by remember { mutableStateOf<List<HistoryRow>?>(null) }
+    var errors by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var open by remember { mutableStateOf<Set<String>>(emptySet()) }
+    LaunchedEffect(reload) {
+        rows = null
+        val res = withContext(Dispatchers.IO) {
+            coroutineScope {
+                devices.map { d ->
+                    async { d.name to runCatching { SudoApi(d.client()).log(100) } }
+                }.awaitAll()
+            }
+        }
+        errors = res.mapNotNull { (n, r) -> r.exceptionOrNull()?.let { n to (it.message ?: "network error") } }.toMap()
+        rows = res.flatMap { (n, r) -> r.getOrDefault(emptyList()).map { HistoryRow(n, it) } }.sortedByDescending { it.e.time }
+    }
+    Scaffold(topBar = {
+        TopAppBar(
+            title = { Text("History") },
+            navigationIcon = { IconButton(onClick = { nav.pop() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
+            actions = { IconButton(onClick = { reload++ }) { Icon(Icons.Filled.Refresh, "Refresh") } },
+        )
+    }) { pad ->
+        LazyColumn(
+            contentPadding = PaddingValues(top = pad.calculateTopPadding(), bottom = pad.calculateBottomPadding() + 24.dp),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            item {
+                Row(
+                    Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    FilterChip(selected = filter == null, onClick = { filter = null }, label = { Text("All") })
+                    devices.forEach { d ->
+                        FilterChip(selected = filter == d.name, onClick = { filter = d.name }, label = { Text(Discovery.friendly(d.name)) })
+                    }
+                }
+            }
+            errors.filterKeys { filter == null || it == filter }.forEach { (n, msg) ->
+                item(key = "err/$n") {
+                    Text("${Discovery.friendly(n)}: couldn't load ($msg)", color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+                }
+            }
+            val list = rows
+            if (list == null) {
+                item {
+                    Row(Modifier.padding(24.dp), verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(); Spacer(Modifier.width(12.dp)); Text("Loading...")
+                    }
+                }
+            } else {
+                val shown = list.filter { filter == null || it.computer == filter }
+                if (shown.isEmpty()) item { Text("Nothing yet.", modifier = Modifier.padding(24.dp)) }
+                items(shown, key = { "${it.computer}/${it.e.time}/${it.e.cmd.hashCode()}" }) { row ->
+                    val k = "${row.computer}/${row.e.time}"
+                    val expanded = k in open
+                    val e = row.e
+                    val bad = e.how == "denied" || e.how == "expired"
+                    ListItem(
+                        overlineContent = { Text(Discovery.friendly(row.computer)) },
+                        headlineContent = {
+                            Text(e.cmd, fontFamily = Mono, maxLines = if (expanded) 20 else 1, overflow = TextOverflow.Ellipsis)
+                        },
+                        supportingContent = {
+                            Text(
+                                fmtAgo(e.time) + " · " + howLabel(e.how) + (e.exitCode?.let { " · exit $it" } ?: "") +
+                                    (e.chat?.let { "\n$it" } ?: ""),
+                                color = when {
+                                    e.how == "bypass" -> MaterialTheme.colorScheme.error
+                                    bad -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    e.exitCode != null && e.exitCode != 0 -> MaterialTheme.colorScheme.error
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+                        },
+                        modifier = Modifier.clickable { open = if (expanded) open - k else open + k },
+                    )
+                    HorizontalDivider()
+                }
+            }
+        }
+    }
+}

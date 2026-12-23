@@ -1,0 +1,74 @@
+# Roadmap
+
+Approved by Harsh on 2026-12-23, in this order. Each item is done on its own branch, with tests run after every step
+and an experiment record in `docs/experiments/`. The backlog at the end is not scheduled.
+
+## 1. Install and update design (phone app and gateway)
+
+No Google developer registration. The main way to install the phone app, for everyone, is from a laptop over ADB
+(USB, or wireless debugging). The app gets a new private signing key through APK Signature Scheme v3 key rotation, so
+nobody has to uninstall; the updater's lineage support ships first (done in audit fix F6, 0.1.4). Gateway and app get
+one shared version number, and the app's versionCode only ever goes up. A new `mcp-gateway app` command
+(list / identify / install / update / pair / forget) and a plug-in watcher: when a known phone is plugged in, it is
+updated silently if the app is installed, asked first before a first install, and "Identify" makes the phone show
+itself (like UScreen Pro). The in-app updater stays optional and asks before a ~45 MB download on mobile data. Note:
+from 2027 Android needs a one-time "advanced flow" on the phone before an unregistered app can update itself; updates
+over ADB from a laptop never need it. Check that adb works on the TV box hub.
+
+## 2. Easy setup for all three roles
+
+One command per role: `mcp-gateway setup hub` (headless, over SSH), `mcp-gateway setup laptop`, and the app. Arrow-key
+menus and proper text inputs (a small TUI if that is simpler), a non-interactive flag for headless installs, clear
+pairing steps, and a `doctor`/check command that says what is wrong and how to fix it. Slow downloads handled the way
+spawn-at's installer does it: retries, resume, a progress bar and plain "this is slow" messages. Test a fresh setup on
+the old laptop in a separate user or a container, and time it.
+
+## 3. Encryption review
+
+Every link encrypted and authenticated, and checked: phone app to broker (Tailscale WireGuard), laptop to hub, chats
+to hub (TLS), and LAN pairing. No plaintext on the LAN. Keys pinned so an evil-twin Wi-Fi or a man in the middle
+cannot pose as the hub, a laptop or the phone.
+
+## 4. Cleanup pass
+
+Remove dead code (find it with gortex `find_usages`), give the repository a clear folder layout, and comment the code
+so a person can read it, not only an AI. Run the full tests after every step, revert any step that breaks a test, and
+record what was removed and why.
+
+## 5. Full-codebase vulnerability review
+
+A review of everything, including what the 2026-12-23 audit did not read (the 21,850-line mcpproxy patch, dcg guard,
+policy, devwatch proxy, hub-to-device calls, backend launch, CIMD fetcher, the CLI, the updater's rollback, the rest of
+the app), with fixes and tests for each finding.
+
+## 6. Platform split
+
+One shared helper interface (elevation, services and autostart, reboot-and-log-in, paths, notifications, device
+discovery) with one adapter per OS: Linux implemented, Windows and macOS as stubs. Each OS's package contains only its
+own adapter, so a Linux install carries no Windows or macOS code. Measure size, CPU and RAM before and after. Known
+pitfalls to design around: Windows UAC cannot take a piped password and has no GDM-style one-boot auto-login; macOS
+has TCC and SIP, launchd instead of systemd, and the keychain.
+
+## Backlog (not scheduled)
+
+- **Opt-in sudo command review.** Stage 1: static rules. Stage 2, only for commands stage 1 flags: a read-only
+  investigator that weighs evidence the asking AI cannot fake (the repository's files, Harsh's own messages, past
+  approvals) above the AI's stated reason or transcript. Stage 3: remembered approvals per project or command
+  pattern. It never auto-allows and never auto-denies: it holds the request and asks the phone, showing the session
+  ID, the AI's reason and the reviewer's notes. If the reviewer fails, the human is asked.
+- **AirDrop-style LAN pairing** with a short code, plus a desktop GUI.
+- **Screen share over Tailscale**, peer to peer.
+- **Open decisions from the 2026-12-23 audit** (`docs/experiments/2026-12-23_1833_security-audit.md`):
+  - D1: chat shells run as the user, so they can read user-owned secrets and rewrite the broker; move the broker and
+    secrets out of the user's reach.
+  - D2: bypass is on on both laptops and approves everything; keep it short, maybe an auto-off timer.
+  - D3: whatsapp-bridge listens on `*:8080` with no auth; bind it to 127.0.0.1 before using shared Wi-Fi.
+  - D4: `ptrace_scope = 0` on Main laptop lets any user process read others' memory; set it back to 1.
+  - D5: an OAuth consent over public Funnel can be started by a stranger; add a "connect window".
+  - D6: both updaters trust GitHub alone; sign releases with an offline key and pin it.
+  - D7: the Android key is a copy of a debug key with the public default password; rotate to a strong new key.
+  - D8: the approver popup truncates long commands at 1500 characters; show head and tail.
+  - D9: `mcp-gateway-sudo self-update` defaults to an old branch; require a branch or follow the release.
+  - D10: fluidsynth `*:9800` and Quick Share are reachable on the LAN; bind fluidsynth to localhost.
+  - D11: hub sshd `X11Forwarding yes`, `kptr_restrict = 0`, old laptop `*:3000`; minor hardening.
+  - D12: session codes are unsalted SHA-256 of 6 digits; harmless, HMAC them if it matters.

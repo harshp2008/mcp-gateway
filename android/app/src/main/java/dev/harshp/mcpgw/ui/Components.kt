@@ -1,0 +1,232 @@
+package dev.harshp.mcpgw.ui
+
+import android.app.Activity
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.activity.compose.LocalActivity
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
+import dev.harshp.mcpgw.core.EmbeddedTailnet
+import dev.harshp.mcpgw.core.PasswordVault
+
+@Composable
+fun StatusDot(color: Color, size: Int = 10) {
+    Box(Modifier.size(size.dp).background(color, CircleShape))
+}
+
+@Composable
+fun SectionTitle(text: String, modifier: Modifier = Modifier) {
+    Text(
+        text, style = MaterialTheme.typography.titleMedium,
+        color = MaterialTheme.colorScheme.primary,
+        modifier = modifier.padding(top = 20.dp, bottom = 8.dp, start = 4.dp)
+    )
+}
+
+@Composable
+fun tailnetColor(): Color = when (EmbeddedTailnet.phase) {
+    EmbeddedTailnet.Phase.CONNECTED -> StatusColors.online
+    EmbeddedTailnet.Phase.OFF, EmbeddedTailnet.Phase.STARTING -> StatusColors.unknown
+    else -> StatusColors.offline
+}
+
+/** The Tailscale status chip on Home; tap for sign in / out / off. */
+@Composable
+fun TailnetChip() {
+    @Suppress("UNUSED_VARIABLE") val t = Live.tick
+    var open by remember { mutableStateOf(false) }
+    val label = when (EmbeddedTailnet.phase) {
+        EmbeddedTailnet.Phase.CONNECTED -> "Tailscale connected"
+        EmbeddedTailnet.Phase.NEEDS_SIGN_IN -> "Tailscale: sign in"
+        EmbeddedTailnet.Phase.NEEDS_APPROVAL -> "Tailscale: needs approval"
+        EmbeddedTailnet.Phase.OFF -> "Built-in Tailscale off"
+        EmbeddedTailnet.Phase.STARTING -> "Tailscale starting"
+        EmbeddedTailnet.Phase.FAILED -> "Tailscale failed"
+        EmbeddedTailnet.Phase.UNAVAILABLE -> "Built-in Tailscale n/a"
+    }
+    AssistChip(
+        onClick = { open = true },
+        label = { Text(label) },
+        leadingIcon = { StatusDot(tailnetColor(), 9) },
+        colors = AssistChipDefaults.assistChipColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+        border = null,
+    )
+    if (open) TailnetDialog { open = false }
+}
+
+fun startTailnetSignIn(act: Activity) {
+    Toast.makeText(act, "Getting the Tailscale sign-in page...", Toast.LENGTH_SHORT).show()
+    EmbeddedTailnet.signIn(
+        onUrl = { url ->
+            act.runOnUiThread {
+                try {
+                    act.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                } catch (e: Exception) {
+                    Toast.makeText(act, "No browser found to open the sign-in page", Toast.LENGTH_LONG).show()
+                }
+            }
+        },
+        onFail = { why -> act.runOnUiThread { Toast.makeText(act, "Sign-in: $why", Toast.LENGTH_LONG).show() } },
+    )
+}
+
+@Composable
+fun TailnetDialog(onClose: () -> Unit) {
+    @Suppress("UNUSED_VARIABLE") val t = Live.tick
+    val act = LocalActivity.current as Activity
+    val phase = EmbeddedTailnet.phase
+    var confirmOut by remember { mutableStateOf(false) }
+    if (confirmOut) {
+        AlertDialog(
+            onDismissRequest = { confirmOut = false },
+            title = { Text("Sign out?") },
+            text = { Text("Removes this phone's built-in node from your tailnet and forgets its keys. You can sign in again later.") },
+            confirmButton = { TextButton(onClick = { EmbeddedTailnet.signOut(); confirmOut = false; onClose() }) { Text("Sign out") } },
+            dismissButton = { TextButton(onClick = { confirmOut = false }) { Text("Cancel") } },
+        )
+        return
+    }
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text("Tailscale (built in)") },
+        text = {
+            Column {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    StatusDot(tailnetColor()); Spacer(Modifier.width(8.dp))
+                    Text(EmbeddedTailnet.summary(), style = MaterialTheme.typography.bodyLarge)
+                }
+                val s = EmbeddedTailnet.status
+                if (s != null && s.keyExpiry > 0) Text("Key expires ${fmtTime(s.keyExpiry.toDouble())}", style = MaterialTheme.typography.bodySmall)
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    "The app runs its own Tailscale node, so sudo requests reach the phone even when the Tailscale app is off. " +
+                        "If both are on, the built-in one is tried first.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Spacer(Modifier.height(8.dp))
+                when (phase) {
+                    EmbeddedTailnet.Phase.CONNECTED ->
+                        TextButton(onClick = { confirmOut = true }) { Text("Sign out and forget this phone") }
+                    EmbeddedTailnet.Phase.OFF ->
+                        TextButton(onClick = { EmbeddedTailnet.enabled = true }) { Text("Turn on") }
+                    EmbeddedTailnet.Phase.UNAVAILABLE -> {}
+                    else -> TextButton(onClick = { startTailnetSignIn(act) }) { Text("Sign in (opens the browser)") }
+                }
+                if (phase != EmbeddedTailnet.Phase.OFF && phase != EmbeddedTailnet.Phase.UNAVAILABLE) {
+                    TextButton(onClick = { EmbeddedTailnet.enabled = false }) { Text("Turn off (use only the Tailscale app)") }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onClose) { Text("Close") } },
+    )
+}
+
+/**
+ * Password entry in its own secure window (FLAG_SECURE via SecureFlagPolicy.SecureOn): no
+ * screenshots. The text lives only in this composable's state (not saved state) and is handed
+ * to [onSubmit] once.
+ */
+@Composable
+fun PasswordDialog(
+    title: String,
+    message: String,
+    askHost: Boolean = false,
+    busy: Boolean = false,
+    error: String? = null,
+    confirmLabel: String = "Pair",
+    onSubmit: (host: String, password: String, remember: Boolean) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val ctx = LocalContext.current
+    var host by remember { mutableStateOf("") }
+    var pw by remember { mutableStateOf("") }
+    val canRemember = remember { PasswordVault.canRemember(ctx) }
+    var rememberIt by remember { mutableStateOf(canRemember) }
+    AlertDialog(
+        onDismissRequest = { if (!busy) { pw = ""; onDismiss() } },
+        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+        title = { Text(title) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(message, style = MaterialTheme.typography.bodyMedium)
+                if (askHost) OutlinedTextField(
+                    value = host, onValueChange = { host = it }, singleLine = true,
+                    label = { Text("Computer name") },
+                    placeholder = { Text("laptop.tail1234.ts.net") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false, imeAction = ImeAction.Next),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = pw, onValueChange = { pw = it }, singleLine = true,
+                    label = { Text("sudo password") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false, imeAction = ImeAction.Done),
+                    isError = error != null,
+                    supportingText = error?.let { { Text(it) } },
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                RememberRow(rememberIt, canRemember) { rememberIt = it }
+            }
+        },
+        confirmButton = {
+            Button(enabled = !busy && pw.isNotEmpty() && (!askHost || host.isNotBlank()), onClick = {
+                val p = pw; pw = ""
+                onSubmit(host, p, rememberIt && canRemember)
+            }) { Text(if (busy) "Checking..." else confirmLabel) }
+        },
+        dismissButton = { TextButton(enabled = !busy, onClick = { pw = ""; onDismiss() }) { Text("Cancel") } },
+    )
+}
+
+@Composable
+fun RememberRow(checked: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.weight(1f)) {
+            Text("Remember for this computer", style = MaterialTheme.typography.bodyLarge)
+            Text(
+                if (enabled) "Saved encrypted in the phone's keystore; unlocked by fingerprint or screen lock."
+                else "Set a screen lock on the phone to use this.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Switch(checked = checked && enabled, enabled = enabled, onCheckedChange = onChange)
+    }
+}

@@ -168,5 +168,32 @@ class InstallerAndCli(unittest.TestCase):
         self.assertNotIn("/approvals", cli.FUNNEL_PATHS, "the approvals API must never be public")
 
 
+class PopupText(unittest.TestCase):
+    """Security audit 2026-12-23: popup text cannot hide or reorder what runs."""
+
+    def tearDown(self):
+        restore_env()
+
+    def test_invisible_and_bidi_characters_are_shown_escaped(self):
+        a = load_approver({"MCPGW_REMOTE": None, "MCPGW_HOME": tmpdir()})
+        self.assertEqual(a.visible("rm -rf /tmp/x \u202e#gnp.olleh"), "rm -rf /tmp/x \\u202e#gnp.olleh")
+        self.assertEqual(a.visible("a\u200bb\x1b[2Kc\rd"), "a\\u200bb\\u001b[2Kc\\u000dd")
+        self.assertEqual(a.visible("line1\nline2\tcaf\u00e9 \u0928\u092e\u0938\u094d\u0924\u0947"),
+                         "line1\nline2\tcaf\u00e9 \u0928\u092e\u0938\u094d\u0924\u0947")   # normal text untouched
+
+    def test_tool_popup_uses_the_escaped_text(self):
+        a = load_approver({"MCPGW_REMOTE": None, "MCPGW_HOME": tmpdir()})
+        seen = {}
+
+        class P:
+            def ask(self, title, text, *rest):
+                seen["title"], seen["text"] = title, text
+                return "cancel"
+        a.popup = lambda: P()
+        a.ask_tool({"tool": "run\u202ecommand", "user": "client:x", "args": {"command": "echo \u202eevil"}}, "LAPTOP", None)
+        self.assertNotIn("\u202e", seen["text"] + seen["title"])
+        self.assertIn("\\u202e", seen["text"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The sudo broker speaks plain HTTP on the laptop's Tailscale address; the tailnet (WireGuard)
+  already encrypts it end to end.
+
+  Android's config can name domains but not IP ranges, so 100.64.0.0/10 cannot be listed here.
+  That is why base-config allows cleartext. The real limit is in code: GatewayClient resolves the
+  host and refuses any request whose address is not in 100.64.0.0/10 or fd7a:115c:a1e0::/48
+  (Tailscale's ranges). The ts.net entry is kept so the intent is explicit.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="true">ts.net</domain>
+    </domain-config>
+</network-security-config>
