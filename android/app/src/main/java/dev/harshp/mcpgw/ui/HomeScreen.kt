@@ -4,6 +4,7 @@ package dev.harshp.mcpgw.ui
 
 import android.Manifest
 import android.app.Activity
+import android.app.NotificationManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
@@ -80,8 +81,10 @@ import dev.harshp.mcpgw.features.sudo.PendingRequest
 import dev.harshp.mcpgw.features.sudo.PendingStore
 import kotlinx.coroutines.delay
 
-fun notificationsAllowed(ctx: Context) = Build.VERSION.SDK_INT < 33 ||
-    ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+/** 0.5.1: also false when notifications are switched off in the app's settings (any Android version). */
+fun notificationsAllowed(ctx: Context) = (Build.VERSION.SDK_INT < 33 ||
+    ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) &&
+    ctx.getSystemService(NotificationManager::class.java)?.areNotificationsEnabled() != false
 
 fun batteryExempt(ctx: Context) =
     ctx.getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(ctx.packageName) == true
@@ -179,6 +182,7 @@ fun HomeScreen(nav: Nav) {
 @Composable
 private fun SetupCard(nav: Nav) {
     val ctx = LocalContext.current
+    liveTick() // 0.5.1: was never redrawn (same nav every time, so Compose skipped it)
     val missing = buildList {
         if (!notificationsAllowed(ctx)) add("Notifications are off: requests can't pop up.")
         if (!batteryExempt(ctx)) add("Battery optimisation is on: Android may stop the watcher.")
@@ -201,6 +205,7 @@ private fun SetupCard(nav: Nav) {
 @Composable
 private fun RequestCard(device: String, r: PendingRequest) {
     val act = LocalActivity.current as Activity
+    liveTick() // saved password state
     var now by remember { mutableDoubleStateOf(nowSec()) }
     var busy by remember { mutableStateOf(false) }
     LaunchedEffect(r.id) { while (true) { now = nowSec(); delay(1000) } }
@@ -273,6 +278,7 @@ private fun RequestCard(device: String, r: PendingRequest) {
 @Composable
 private fun ComputerRow(d: Device, onClick: () -> Unit) {
     val ctx = LocalContext.current
+    liveTick() // saved password state
     val online = Infos.online(d.name)
     val info = Infos.map[d.name]?.getOrNull()
     val bad = info?.bypassOn == true || online == false

@@ -161,30 +161,68 @@ object EmbeddedTailnet {
     fun lastDialError(): String = status?.dialError.orEmpty()
 
     /**
-     * Get a one-time sign-in page and hand it to [onUrl] (on the tailnet thread; the caller opens
-     * the browser). [onFail] gets a short reason.
+     * 0.5.1: true while a sign-in waits for its page. The Sign in buttons show a spinner and ignore
+     * taps meanwhile (before, every tap queued another 20-second wait on the tailnet thread, so the
+     * button looked dead and the error came long after).
      */
-    fun signIn(onUrl: (String) -> Unit, onFail: (String) -> Unit) = executor.execute {
+    @Volatile var signingIn = false
+        private set
+
+    /**
+     * 0.5.1: the phone has a network with internet that is not a VPN, the kind the node uses.
+     * Without one the node cannot reach Tailscale, so there is no sign-in page to wait for.
+     */
+    fun online(): Boolean = runCatching { (network ?: DefaultNetwork(app)).current().isNotEmpty() }.getOrDefault(true)
+
+    /**
+     * Get a one-time sign-in page and hand it to [onUrl] (on the tailnet thread; the caller opens
+     * the browser). [onFail] gets a short reason. Returns what happened to the tap: only
+     * [SetupLogic.SignInGate.GO] starts a sign-in; OFFLINE and ALREADY also call [onFail] at once,
+     * BUSY calls nothing (one is already waiting).
+     */
+    fun signIn(onUrl: (String) -> Unit, onFail: (String) -> Unit): SetupLogic.SignInGate {
+        val gate = SetupLogic.signInGate(online(), signingIn, phase == Phase.CONNECTED)
+        when (gate) {
+            SetupLogic.SignInGate.BUSY -> return gate
+            SetupLogic.SignInGate.OFFLINE -> { onFail(SetupLogic.OFFLINE_TEXT); return gate }
+            SetupLogic.SignInGate.ALREADY -> { onFail("already signed in"); return gate }
+            SetupLogic.SignInGate.GO -> {}
+        }
+        signingIn = true
+        publish()
+        executor.execute {
+            try {
+                getSignInPage(onUrl, onFail)
+            } finally {
+                signingIn = false
+                publish()
+            }
+        }
+        return gate
+    }
+
+    private fun getSignInPage(onUrl: (String) -> Unit, onFail: (String) -> Unit) {
         if (!enabled) prefs().edit().putBoolean("enabled", true).apply()
         run()
-        val n = node ?: return@execute onFail(startError ?: "the node did not start")
+        val n = node ?: return onFail(startError ?: "the node did not start")
         refresh()
-        if (status?.state == "Running") return@execute onFail("already signed in")
+        if (status?.state == "Running") return onFail("already signed in")
         if (status?.authUrl.isNullOrEmpty()) {
             try {
                 n.login()
             } catch (e: Exception) {
-                return@execute onFail("could not ask Tailscale for a sign-in page (is the phone online?)")
+                return onFail(if (online()) "could not ask Tailscale for a sign-in page" else SetupLogic.OFFLINE_TEXT)
             }
         }
         // A fresh node asks for its page by itself; either way it shows up in Status within seconds.
         repeat(40) {
             refresh()
             val url = status?.authUrl.orEmpty()
-            if (url.isNotEmpty()) return@execute onUrl(url)
+            if (url.isNotEmpty()) return onUrl(url)
+            if (!online()) return onFail(SetupLogic.OFFLINE_TEXT)
             Thread.sleep(500)
         }
-        onFail("Tailscale gave no sign-in page within 20 s (is the phone online?)")
+        onFail("Tailscale gave no sign-in page within 20 s. Check the connection and tap Sign in again.")
     }
 
     /** Remove this phone's node from the tailnet and forget its keys. */
