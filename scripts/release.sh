@@ -16,13 +16,18 @@
 #       FINISH A RELEASE (Main laptop only, after the tag's workflow ran). Every release carries the app APK:
 #       builds the release APK from the TAGGED commit (JAVA_HOME java-21), checks its package, version and signing
 #       certificate (must be in ALLOWED_APK_CERTS below), waits for the workflow's release, uploads
-#       mcp-gateway-android-<appVersion>.apk, appends its line to SHA256SUMS and re-uploads SHA256SUMS (--clobber),
-#       re-downloads everything and runs `sha256sum -c`, then publishes the release (the workflow leaves it a
-#       DRAFT, so no computer and no phone sees it before the APK is in it). Refuses to finish if any piece is
-#       missing. Safe to run again after a failure (an identical APK/line already there is kept).
+#       mcp-gateway-android-<version>.apk and app.json, appends their lines to SHA256SUMS and re-uploads SHA256SUMS
+#       (--clobber), re-downloads everything and runs `sha256sum -c`, then publishes the release (the workflow leaves
+#       it a DRAFT, so no computer and no phone sees it before the APK is in it). Refuses to finish if any piece is
+#       missing, or if the versions disagree: since 0.5.0 the gateway and the app carry ONE version (VERSION), so
+#       the APK's versionName must equal the tag and its versionCode must be the one gateway/appversion.py gives
+#       for it (docs/UPDATES.md, "Version numbers"). Safe to run again after a failure (identical files are kept).
+#       app.json: {app_id, version, version_code, asset, size, sha256, signer_sha256, lineage_sha256, data_schema,
+#       min_sdk, broker_api, format}, read by `mcp-gateway app` and the app's updater (docs/UPDATES.md).
 #
 #   scripts/release.sh --check-apk [REF] [--out DIR]
-#       Build and verify the release APK from REF (default HEAD) into DIR (default dist/), upload nothing.
+#       Build and verify the release APK from REF (default HEAD) into DIR (default dist/), with its app.json and
+#       a SHA256SUMS for both; upload nothing. A REF that is not a release tag gives a dev build (X.Y.Z-dev.N+sha).
 #
 # Not built yet (no code of this project has run there): windows, macOS.
 # The build mode never tags, pushes or publishes; --publish-apk only uploads to and publishes the existing release.
@@ -106,11 +111,17 @@ build_apk() {
 verify_apk() {
   local f="$1" badge vout certs c ok
   badge="$("$BT/aapt2" dump badging "$f" 2>/dev/null)" || die_apk "aapt2 cannot read $f"
+  APK_MINSDK="$(sed -n "s/^minSdkVersion:'\([0-9]*\)'.*/\1/p" <<< "$badge")"
   badge="$(head -1 <<< "$badge")"      # not a pipe: with pipefail, head closing early would fail aapt2
   [ "$(sed -n "s/.* name='\([^']*\)'.*/\1/p" <<< "$badge")" = "$APP_ID" ] || die_apk "APK package is not $APP_ID ($badge)"
   APK_VER="$(sed -n "s/.*versionName='\([^']*\)'.*/\1/p" <<< "$badge")"
   APK_CODE="$(sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" <<< "$badge")"
-  printf '%s' "$APK_VER" | grep -Eq '^[0-9][0-9A-Za-z.-]*$' || die_apk "APK versionName '$APK_VER' is not usable in the asset name"
+  printf '%s' "$APK_VER" | grep -Eq '^[0-9][0-9A-Za-z.+-]*$' || die_apk "APK versionName '$APK_VER' is not usable in the asset name"
+  # One version scheme (gateway/appversion.py): the versionCode must be exactly the one its versionName gives.
+  local want_code
+  want_code="$(python3 -I "$REPO_DIR/gateway/appversion.py" --code "$APK_VER")" || die_apk "APK versionName '$APK_VER' is not a version of this project"
+  [ "$APK_CODE" = "$want_code" ] || die_apk "APK versionCode $APK_CODE does not match its versionName $APK_VER (expected $want_code)"
+  case "$APK_VER" in *.dirty) die_apk "APK $APK_VER was built from uncommitted changes";; esac
   vout="$("$BT/apksigner" verify -v --print-certs "$f" 2>&1)" || die_apk "apksigner verify failed: $(head -3 <<< "$vout")"
   grep -Eq '^Verified using v(2|3|3\.1) scheme .*: true' <<< "$vout" || die_apk "APK has no v2/v3 signature"
   [ "$(grep -c '^Signer #[0-9]* certificate SHA-256 digest' <<< "$vout")" = 1 ] || die_apk "APK must have exactly one signer"
@@ -119,7 +130,27 @@ verify_apk() {
   for c in "${ALLOWED_APK_CERTS[@]}"; do [ "$certs" = "$c" ] && ok=1; done
   [ -n "$ok" ] || die_apk "APK signer cert $certs is not an allowed key (wrong or missing keystore?)"
   APK_CERT="$certs"
+  APK_LINEAGE="$APK_CERT"
   echo "APK ok: $APP_ID $APK_VER (code $APK_CODE), signer cert SHA-256 $APK_CERT"
+}
+
+# write_app_json APK_FILE ASSET_NAME OUT_FILE: the release's app.json (after verify_apk). Sorted keys, so a re-run
+# writes the same bytes. data_schema comes from the app's Migrations.CURRENT at the built commit; broker_api is the
+# sudo broker's API (/v1).
+write_app_json() {
+  local f="$1" asset="$2" out="$3" schema
+  schema="$(sed -n 's/^ *const val CURRENT *= *\([0-9]*\).*/\1/p' "$TMPD/apk-src/android/app/src/main/java/dev/harshp/mcpgw/core/Migrations.kt" 2>/dev/null | head -1)"
+  [ -n "$schema" ] || die_apk "cannot read the data schema (Migrations.CURRENT)"
+  python3 -I -c '
+import json, os, sys, hashlib
+f, asset, out, app_id, ver, code, signer, lineage, schema, minsdk = sys.argv[1:11]
+h = hashlib.sha256(open(f, "rb").read()).hexdigest()
+d = {"format": 1, "app_id": app_id, "version": ver, "version_code": int(code), "asset": asset,
+     "size": os.path.getsize(f), "sha256": h, "signer_sha256": signer, "lineage_sha256": lineage.split(),
+     "data_schema": int(schema), "min_sdk": int(minsdk or 0), "broker_api": 1}
+open(out, "w").write(json.dumps(d, indent=2, sort_keys=True) + "\n")
+' "$f" "$asset" "$out" "$APP_ID" "$APK_VER" "$APK_CODE" "$APK_CERT" "$APK_LINEAGE" "$schema" "$APK_MINSDK" \
+    || die_apk "writing app.json failed"
 }
 
 if [ "$MODE" = check-apk ]; then
@@ -129,8 +160,9 @@ if [ "$MODE" = check-apk ]; then
   mkdir -p "$OUT"
   name="mcp-gateway-android-$APK_VER.apk"
   cp "$APK" "$OUT/$name"
-  ( cd "$OUT" && sha256sum "$name" )
-  echo "checked only: nothing was uploaded"
+  write_app_json "$OUT/$name" "$name" "$OUT/app.json"
+  ( cd "$OUT" && sha256sum "$name" app.json | tee SHA256SUMS.apk )
+  echo "checked only: nothing was uploaded ($OUT/app.json, $OUT/SHA256SUMS.apk)"
   exit 0
 fi
 
@@ -145,8 +177,12 @@ if [ "$MODE" = publish-apk ]; then
   [ "v$(git -C "$REPO_DIR" show "$commit:VERSION" | tr -d ' \n\r')" = "$APK_TAG" ] || die_apk "VERSION at $APK_TAG does not match the tag"
   V="${APK_TAG#v}"
   build_apk "$commit"
+  # One version (0.5.0+): the app built from the tag must carry exactly the tag's version, as a release build.
+  [ "$APK_VER" = "$V" ] || die_apk "versions disagree: the tag is $APK_TAG but the APK says $APK_VER (it must be $V)"
+  [ "$APK_CODE" = "$(python3 -I "$REPO_DIR/gateway/appversion.py" --code "$V")" ] || die_apk "APK versionCode $APK_CODE is not the release code of $V"
   NAME="mcp-gateway-android-$APK_VER.apk"
   mkdir -p "$TMPD/up"; cp "$APK" "$TMPD/up/$NAME"
+  write_app_json "$TMPD/up/$NAME" "$NAME" "$TMPD/up/app.json"
   SUM="$(cd "$TMPD/up" && sha256sum "$NAME" | cut -d' ' -f1)"
 
   # Wait for the workflow's release with both archives and SHA256SUMS (default up to 40 min).
@@ -162,21 +198,27 @@ if [ "$MODE" = publish-apk ]; then
     echo "waiting for the workflow's release $APK_TAG ..."; sleep 20
   done
 
-  # The APK: upload, or keep an identical one already there (re-run); a different one is an error.
-  if grep -qxF "$NAME" <<< "$assets"; then
-    mkdir -p "$TMPD/have"; gh release download "$APK_TAG" -R "$GH_REPO" -D "$TMPD/have" -p "$NAME" || die_apk "cannot download the existing $NAME"
-    [ "$(sha256sum "$TMPD/have/$NAME" | cut -d' ' -f1)" = "$SUM" ] || die_apk "$NAME is already on the release with other bytes; delete that asset by hand first"
-    echo "$NAME already on the release (identical)"
-  else
-    gh release upload "$APK_TAG" -R "$GH_REPO" "$TMPD/up/$NAME" || die_apk "uploading $NAME failed"
-  fi
-
-  # SHA256SUMS: add the APK's line (or keep the identical one), re-upload.
+  # The APK and app.json: upload, or keep identical ones already there (re-run); different bytes are an error.
   mkdir -p "$TMPD/sums"; gh release download "$APK_TAG" -R "$GH_REPO" -D "$TMPD/sums" -p SHA256SUMS || die_apk "cannot download SHA256SUMS"
-  if grep -Eq "^[0-9a-f]{64} [ *]$NAME\$" "$TMPD/sums/SHA256SUMS"; then
-    grep -qxF "$SUM  $NAME" "$TMPD/sums/SHA256SUMS" || die_apk "SHA256SUMS already has another line for $NAME"
-  else
-    printf '%s  %s\n' "$SUM" "$NAME" >> "$TMPD/sums/SHA256SUMS"
+  sums_changed=""
+  for up in "$NAME" app.json; do
+    usum="$(sha256sum "$TMPD/up/$up" | cut -d' ' -f1)"
+    if grep -qxF "$up" <<< "$assets"; then
+      mkdir -p "$TMPD/have"; rm -f "$TMPD/have/$up"
+      gh release download "$APK_TAG" -R "$GH_REPO" -D "$TMPD/have" -p "$up" || die_apk "cannot download the existing $up"
+      [ "$(sha256sum "$TMPD/have/$up" | cut -d' ' -f1)" = "$usum" ] || die_apk "$up is already on the release with other bytes; delete that asset by hand first"
+      echo "$up already on the release (identical)"
+    else
+      gh release upload "$APK_TAG" -R "$GH_REPO" "$TMPD/up/$up" || die_apk "uploading $up failed"
+    fi
+    # SHA256SUMS: add the file's line (or keep the identical one).
+    if grep -Eq "^[0-9a-f]{64} [ *]${up//./\\.}\$" "$TMPD/sums/SHA256SUMS"; then
+      grep -qxF "$usum  $up" "$TMPD/sums/SHA256SUMS" || die_apk "SHA256SUMS already has another line for $up"
+    else
+      printf '%s  %s\n' "$usum" "$up" >> "$TMPD/sums/SHA256SUMS"; sums_changed=1
+    fi
+  done
+  if [ -n "$sums_changed" ]; then
     gh release upload "$APK_TAG" -R "$GH_REPO" "$TMPD/sums/SHA256SUMS" --clobber || die_apk "re-uploading SHA256SUMS failed"
   fi
 
@@ -187,8 +229,9 @@ if [ "$MODE" = publish-apk ]; then
     b="$(basename "$f")"; [ "$b" = SHA256SUMS ] && continue
     grep -Eq "^[0-9a-f]{64} [ *]$b\$" "$TMPD/check/SHA256SUMS" || die_apk "$b is on the release but not in SHA256SUMS"
   done
-  for a in "${want[@]}" "$NAME"; do [ -f "$TMPD/check/$a" ] || die_apk "$a is missing from the release"; done
+  for a in "${want[@]}" "$NAME" app.json; do [ -f "$TMPD/check/$a" ] || die_apk "$a is missing from the release"; done
   cmp -s "$TMPD/check/$NAME" "$TMPD/up/$NAME" || die_apk "the downloaded APK differs from the one built"
+  cmp -s "$TMPD/check/app.json" "$TMPD/up/app.json" || die_apk "the downloaded app.json differs from the one written"
   verify_apk "$TMPD/check/$NAME"
 
   # Publish (the workflow leaves it a draft) and check that it is the latest release.
@@ -197,7 +240,7 @@ if [ "$MODE" = publish-apk ]; then
   fi
   latest="$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name 2>/dev/null || true)"
   [ "$latest" = "$APK_TAG" ] || die_apk "releases/latest is '$latest', not $APK_TAG"
-  echo "release $APK_TAG finished: $NAME ($SUM, signer $APK_CERT) attached, SHA256SUMS checked, published as latest"
+  echo "release $APK_TAG finished: $NAME ($SUM, signer $APK_CERT) and app.json attached, SHA256SUMS checked, published as latest"
   exit 0
 fi
 
@@ -210,7 +253,8 @@ fi
 GO="${GO:-go}"
 UPSTREAM="${MCPGW_UPSTREAM:-https://github.com/hoophq/mcpproxy}"
 UPSTREAM_COMMIT="$(sed -n 's/^UPSTREAM_COMMIT=//p' "$REPO_DIR/install.sh")"
-APP_VERSION="$(sed -n 's/^ *versionName *= *"\([^"]*\)".*/\1/p' "$REPO_DIR/android/app/build.gradle.kts" 2>/dev/null | head -1)"
+# 0.5.0+: the app carries the same version as the gateway (gateway/appversion.py).
+APP_VERSION="$VERSION"
 
 if [ -z "$SRC" ]; then
   SRC="$TMPD/src"
@@ -280,7 +324,7 @@ echo "not built yet: windows, macOS (experimental, not run yet)"
 cat <<EOF
 
 ######################################################################################################
-##  REMINDER: these files do NOT include the Android APK (mcp-gateway-android-${APP_VERSION:-?}.apk).
+##  REMINDER: these files do NOT include the Android APK (mcp-gateway-android-${APP_VERSION:-?}.apk, app.json).
 ##  Every release must carry it. After the tag's workflow has made the (draft) release, on Main laptop:
 ##      scripts/release.sh --publish-apk v$VERSION
 ##  It builds and checks the APK, attaches it, fixes SHA256SUMS and publishes the release.

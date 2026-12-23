@@ -19,6 +19,35 @@ if (!mcpgwKeystore.exists()) {
         "Copy the keystore from ~/mcp-gateway-backups/mcpgw-android-signing.keystore or this APK won't update the installed app.")
 }
 
+// 0.5.0: ONE version for the gateway and the app. The VERSION file at the top of the repo is the only place it is
+// written; gateway/appversion.py turns it (plus git: tag, commits since it, uncommitted changes) into the
+// versionName and a versionCode that only goes up (docs/UPDATES.md, "Version numbers"):
+//   release (HEAD == tag vX.Y.Z, clean)  name X.Y.Z                      code major*10M + minor*100k + patch*1k + 900
+//   dev (anything else)                  name X.Y.Z-dev.N+sha[.dirty]    code ... + N (1..199)
+val appVersion: Map<String, String> = run {
+    val script = rootDir.resolve("../gateway/appversion.py")
+    val out = try {
+        providers.exec {
+            commandLine("python3", "-I", script.path, "--repo", rootDir.resolve("..").canonicalPath, "--gradle")
+        }.standardOutput.asText.get()
+    } catch (e: Exception) {
+        throw GradleException("Cannot read the app version: `python3 -I gateway/appversion.py --gradle` failed (${e.message}). " +
+            "It needs python3 and git, and a VERSION file like 0.5.0.")
+    }
+    val kv = out.lines().filter { "=" in it }.map { it.substringBefore("=") to it.substringAfter("=") }
+    kv.filter { it.first == "warning" }.forEach { logger.warn("WARNING (app version): ${it.second}") }
+    kv.toMap()
+}
+if (appVersion["dirty"] == "true") {
+    // stderr, not logger.warn: shown even with `gradlew -q`.
+    System.err.println(
+        "\n##########################################################################################\n" +
+        "##  DIRTY BUILD: uncommitted changes. versionName ${appVersion["name"]}.\n" +
+        "##  Fine for testing on your own phone; NEVER publish it (release.sh refuses it).\n" +
+        "##########################################################################################"
+    )
+}
+
 android {
     namespace = "dev.harshp.mcpgw"
     compileSdk = 36
@@ -28,8 +57,8 @@ android {
         // 29: the built-in Tailscale library (tsbridge.aar) is built for API 29+.
         minSdk = 29
         targetSdk = 34
-        versionCode = 9
-        versionName = "0.4.1"
+        versionCode = appVersion.getValue("code").toInt()   // 0.4.1 was 9; 0.5.0 is 500900
+        versionName = appVersion.getValue("name")
     }
 
     signingConfigs {
