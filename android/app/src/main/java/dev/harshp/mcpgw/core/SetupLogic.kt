@@ -10,21 +10,31 @@ object SetupLogic {
     enum class NotifyAction { NONE, ASK, OPEN_SETTINGS }
 
     /**
-     * [granted]: notifications can be shown now. [askedBefore]: the app already asked once
-     * (saved in prefs). [showRationale]: Activity.shouldShowRequestPermissionRationale.
-     *
-     * Android shows its "Allow notifications?" dialog only while the user has not refused it twice
-     * ("don't ask again"); after that a request returns "denied" at once with no dialog, which
-     * looked like a dead button. Then the app's notification settings are the only way.
+     * What a tap on "Allow notifications" does. [granted]: notifications can be shown now.
      * Before Android 13 there is no runtime permission: notifications turned off in Settings can
-     * only be turned on there.
+     * only be turned on there. From 13 on, the app always asks Android first (its dialog is the
+     * one-tap way); [afterRequest] decides whether settings must open after that.
      */
-    fun notifyAction(granted: Boolean, sdk: Int, askedBefore: Boolean, showRationale: Boolean): NotifyAction = when {
+    fun notifyAction(granted: Boolean, sdk: Int): NotifyAction = when {
         granted -> NotifyAction.NONE
         sdk < 33 -> NotifyAction.OPEN_SETTINGS
-        !askedBefore -> NotifyAction.ASK
-        showRationale -> NotifyAction.ASK
-        else -> NotifyAction.OPEN_SETTINGS
+        else -> NotifyAction.ASK
+    }
+
+    /** A person cannot answer Android's dialog faster than this. */
+    const val NO_DIALOG_MS = 500L
+
+    /**
+     * After the permission request came back. Android shows its dialog only while the user has
+     * not refused it twice ("don't ask again"); after that the request comes back "denied" at once
+     * with no dialog, which looked like a dead button. Then (denied, answered in under
+     * [NO_DIALOG_MS], and Android would not show a rationale) the app's notification settings are
+     * the only way, so they open.
+     */
+    fun afterRequest(granted: Boolean, answeredInMs: Long, showRationale: Boolean): NotifyAction = when {
+        granted -> NotifyAction.NONE
+        answeredInMs in 0 until NO_DIALOG_MS && !showRationale -> NotifyAction.OPEN_SETTINGS
+        else -> NotifyAction.NONE
     }
 
     /** Whether a tap on "Sign in" starts a sign-in. */

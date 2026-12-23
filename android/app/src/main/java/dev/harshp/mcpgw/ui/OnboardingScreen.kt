@@ -9,6 +9,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
+import android.util.Log
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -177,13 +178,13 @@ private fun NotificationsStep() {
     val ctx = LocalContext.current
     val act = LocalActivity.current as Activity
     liveTick() // 0.5.1: redraw after Allow / coming back from Settings (see liveTick)
-    val prefs = remember { ctx.getSharedPreferences("app", Context.MODE_PRIVATE) }
     var askedAt by remember { mutableStateOf(0L) }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         // Answered faster than a person can: Android did not show its dialog (refused twice
         // before), so the app's notification settings are the only way to turn them on.
-        val noDialog = SystemClock.elapsedRealtime() - askedAt < 400
-        if (!granted && noDialog && !rationale(act)) openNotificationSettings(ctx)
+        val ms = SystemClock.elapsedRealtime() - askedAt
+        Log.i("mcpgw", "onboarding: notification request answered in $ms ms, granted=$granted")
+        if (SetupLogic.afterRequest(granted, ms, rationale(act)) == SetupLogic.NotifyAction.OPEN_SETTINGS) openNotificationSettings(ctx)
         Live.bump()
     }
     StepHeader(Icons.Filled.Notifications, "Notifications",
@@ -193,9 +194,8 @@ private fun NotificationsStep() {
         if (!ok) {
             Spacer(Modifier.height(12.dp))
             Button(onClick = {
-                when (SetupLogic.notifyAction(false, Build.VERSION.SDK_INT, prefs.getBoolean("notif_asked", false), rationale(act))) {
+                when (SetupLogic.notifyAction(notificationsAllowed(ctx), Build.VERSION.SDK_INT)) {
                     SetupLogic.NotifyAction.ASK -> {
-                        prefs.edit().putBoolean("notif_asked", true).apply()
                         askedAt = SystemClock.elapsedRealtime()
                         launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
                     }
