@@ -24,8 +24,15 @@ Security rules (docs/SUDO.md has the full list):
   - `sudo -k` on every run: sudo's own timestamp is never created, so nothing else running
     as this user can ride on an approval.
   - Callers: unix socket mode 600, peer uid must be this user; every request is shown on the
-    phone with the exact command. Same-user malware can still ASK; only the phone can say yes
-    (unless bypass is on, which the owner turns on deliberately with a 25 s countdown).
+    phone with the exact command, and only the phone can say yes (unless bypass is on, which
+    the owner turns on deliberately with a 25 s countdown).
+  - What this does NOT stop (audit 2026-12-23, D1/D2; docs/SUDO.md "What it does NOT protect
+    against"): any process running as this user, a chat's own shell included, can do far more
+    than ask. It can rewrite this file and the user unit (both user-owned), restart the service
+    and capture the password at the next approval; it can read every file the user owns (e.g.
+    the hub approval token in ~/.mcp-gateway/remote-approvers/). Bypass auto-approves EVERY
+    command, including running /usr/local/sbin/mcpgw-reboot-once as a plain command: only the
+    dedicated reboot-once action keeps asking. Treat "same user" as "can do what the owner can".
   - Phone: bearer token (32 random bytes, only its SHA-256 kept), HTTP bound to the Tailscale
     address only, requests from outside 100.64.0.0/10 refused. Bypass ON/OFF is kept in
     sudo-broker.json ("bypass_on"), the password never is: after a restart nothing runs on its

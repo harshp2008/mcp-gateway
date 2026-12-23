@@ -14,8 +14,28 @@ one on the phone (Gateway app). Pieces:
 Security rules, short form (the module docstring of `sudo_broker.py` has the full list): the password is never
 written to disk, a log, a command line, the environment or an answer; it is held in memory for the approval window
 (`cache_minutes`) and dropped on a wrong password, on `/v1/forget`, on bypass off and on restart. `sudo -k` on every
-run. The phone needs a bearer token (only its SHA-256 is stored) and a tailnet address. `reboot-once` always asks,
-even in bypass mode.
+run. The phone needs a bearer token (only its SHA-256 is stored) and a tailnet address. The `reboot-once` *action*
+always asks, even in bypass mode (but see bypass below: that rule covers the action, not the helper run as a command).
+
+## What it does NOT protect against (read this)
+
+Found in the 2026-12-23 security audit (`docs/experiments/2026-12-23_1833_security-audit.md`, D1 and D2). Plainly:
+
+- **Anything running as your user can do much more than "ask".** Every chat's shell, every backend and any other
+  program started as you runs as the same Linux user as the broker. Such a process can:
+  - **rewrite the broker itself**: `~/.local/lib/mcpgw-sudo/sudo_broker.py` and the user unit are owned by you, so a
+    process can replace them, restart the user service, and capture the password the next time the phone approves;
+  - **read every file you own**, including `~/.mcp-gateway/remote-approvers/*.env` (the hub's approval token, which
+    can approve calls held on the hub), `~/.mcp-gateway/sudo-broker.json` and any other secret in your home folder;
+  - **talk to the broker socket** and ask for any command, like any caller.
+  The audit's fixes (non-dumpable broker, shared password lockout, cached approvals bound to the phones paired when
+  the password was given) close the easy shortcuts, not this. Treat "same user" as "can do what you can do". The
+  real fix (broker as a system service with root-owned code and state, secrets out of the user's reach) is on the
+  roadmap, not done.
+- **Bypass approves everything.** With bypass on, every `sudo_run` command runs without the phone, **including
+  `/usr/local/sbin/mcpgw-reboot-once` run as a plain command** (only the dedicated reboot action keeps asking), editing
+  `/etc/gdm3/custom.conf`, adding users, anything root can do. "Never auto-approved" means "never through the reboot
+  action", not "root cannot do it". Keep bypass for short, deliberate windows and turn it off afterwards.
 
 ## Per-chat approval
 
@@ -88,8 +108,8 @@ sudo for 12 h without asking", with an "Approve once" option that sends `"grant"
 
 ### The limit
 
-The tag stops one chat from riding on another chat's approval. It does **not** stop malware running as the owner's
-user on the laptop: such a program can talk to the broker socket directly (same limit as bypass). It cannot learn a
-live chat's tag from anything the broker or the gateway stores (only hashes are kept), but it can ask for its own
-commands like any caller, and it could replace the broker or the gateway's files. Same-user malware is out of scope
-for the broker, as it always was.
+The tag stops one chat from riding on another chat's approval. It does **not** stop a process running as the owner's
+user on the laptop (a chat's own shell included, see "What it does NOT protect against" above): such a process can
+talk to the broker socket directly, read the user's files, and replace the broker or the gateway's files, then wait
+for the next approval. It cannot learn a live chat's tag from anything the broker or the gateway stores (only hashes
+are kept). Same-user code is out of scope for the broker, as it always was.
