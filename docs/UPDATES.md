@@ -18,7 +18,8 @@ of this project has run on them. Linux arm64 builds (`scripts/release.sh --arch 
 
 ## One version, two numbers
 
-- **The version** (semver, `X.Y.Z`) is in the file `VERSION` at the top of the repository, and only there.
+- **The version** (semver, `X.Y.Z`) is in the file `VERSION` at the top of the repository, and only there. Since
+  0.5.0 it is also the **phone app's** version (see "Version numbers" below).
   `install.sh` and `scripts/release.sh` stamp it into the gateway binary (`mcpproxyd -version`) and write it to
   `~/.mcp-gateway/VERSION`. A release is the git tag `vX.Y.Z` with a GitHub Release of the same name.
 - **The wire protocol** (a small integer) is how a hub and its devices talk. It changes only when two releases could
@@ -28,6 +29,56 @@ of this project has run on them. Linux arm64 builds (`scripts/release.sh --arch 
 
 `mcp-gateway version` shows both. `mcp-gateway status` has a `version:` line and, when computers differ, a
 `version mismatch` line. The hub's website Home shows each computer's version and flags the ones that differ.
+
+## Version numbers (gateway and phone app)
+
+Since 0.5.0 the gateway and the app carry **one** version: the `VERSION` file. `gateway/appversion.py` turns it into
+the app's `versionName` and `versionCode` when the APK is built, so the code only ever goes up:
+
+```
+versionCode = major * 10,000,000 + minor * 100,000 + patch * 1,000 + stage
+stage: dev 1..199 (commits since the last release tag) | alpha.N 200+N | beta.N 400+N | rc.N 600+N | release 900
+0.4.1 (the last app with its own number) = 9     0.5.0 = 500900     0.5.1-dev.3 = 501003     1.2.3 = 10203900
+```
+
+- A **release build** is made from exactly the tag `vX.Y.Z` with no changes: `versionName` = `X.Y.Z`.
+- Anything else is a **dev build**: `versionName` = `X.Y.Z-dev.N+<commit>`, plus `.dirty` (and a loud warning in the
+  build) when there are uncommitted changes. When `VERSION` is already released (not bumped yet), a dev build counts as
+  the next patch, so it is never older than that release. `scripts/release.sh` refuses dev and dirty builds.
+- Why the first unified number is **0.5.0** and not 0.2.0: the 0.4.x app's own updater compares versionNames, so the
+  first unified app must be above 0.4.1 or phones would never be offered it; for the gateway 0.1.5 -> 0.5.0 is just
+  a jump up. Undo: none needed; a later release only has to be higher.
+- Every release carries `app.json` (listed in `SHA256SUMS`): `version`, `version_code`, `asset`, `size`, `sha256`,
+  `signer_sha256`, `lineage_sha256` (oldest first), `data_schema` (the app's `Migrations.CURRENT`), `min_sdk`,
+  `broker_api` (the sudo broker API, `/v1`), `format`. `mcp-gateway app` and the app's updater read it.
+- `python3 -I gateway/appversion.py` shows what a build of the checkout would be.
+
+## The phone app
+
+Installed and updated **from a laptop over adb** (USB or Wireless debugging); no Play Store, no Google developer
+registration. Details and commands: README, "Install the app".
+
+- `mcp-gateway app` (gateway/app_install.py) takes the APK of the latest release that has `app.json`, checks
+  `app.json` against `SHA256SUMS`, the APK against both, and the signer against the pinned project key (every
+  signature scheme, read by `gateway/apksig.py`; Android checks the cryptography itself at install). It caches the APK
+  in `~/.mcp-gateway/app/apk/`, resumes a cut download and retries. Then `adb install -r`, never `-d`, never an
+  uninstall; a signature clash, a downgrade, no space or a declined prompt stops with a plain sentence.
+- The **plug-in watcher** runs inside the updater service on computers with adb (the real install only, never from a
+  test home). A phone with an older app is updated by itself, never while a sudo approval waits on it; a phone without
+  the app gets an offer (laptop popup "Install Gateway on <model>?" Identify / Install / Not now; on a headless
+  computer it waits in `mcp-gateway app list`). At most 2 installs at once; a failed one waits 30 min; "Not now" waits
+  a day. Switches in `settings.json`: `"app": {"watch": false}` (no watcher), `"auto_update": false` (offer only),
+  `"offer": false` (no first-install offers).
+- After an install, `REQUEST_INSTALL_PACKAGES` is granted with `appops`, so the optional in-app updater never sends
+  anyone to Settings. A first install opens the app.
+- **The in-app updater is optional.** It checks the same files, decides by `versionCode` (app.json), asks before a
+  download on mobile data ("Update now / On Wi-Fi") and never runs while a sudo request waits. **From 2027** Android
+  asks for a one-time "advanced flow" on the phone before an app from an unregistered developer can update itself;
+  updates over adb from a laptop never need it.
+- The **signing key** was rotated in 0.5.0 (APK Signature Scheme v3, lineage old -> new): no uninstall, phones on
+  0.4.x take 0.5.0 as a normal update. Files, recovery note: [RELEASING.md](RELEASING.md), "Signing key".
+- The TV-box hub (Debian 13 armhf) has no adb installed; Debian's `adb` package (1:34.0.5) is available for it, so
+  `sudo apt install adb` would make the box a place to plug phones into too (not done, not tested there).
 
 ## How each computer learns the others' versions
 
@@ -153,6 +204,9 @@ A device newer than its hub gets "update the hub first".
   (`actions/attest-build-provenance`), so a file can be checked by hand:
   `gh attestation verify mcp-gateway-0.1.0-linux-amd64.tar.gz --repo harshp2008/mcp-gateway`. Checking that on
   every device (or a minisign/Ed25519 key pinned at install) is on the to-do list.
+- **The phone app's APK is pinned to the project's signing key** before it reaches a phone (`mcp-gateway app`) and
+  by Android itself on every update, so publishing a release alone cannot put another app on a phone. The gateway
+  archives have no such pin yet (audit D6).
 - **Peers are never a source of files.** The hub can only make a device *look* (and name a pin, which is again
   fetched from GitHub and verified). Anyone on the tailnet who fakes a version header can at most cause an extra,
   rate-limited check.
@@ -168,8 +222,9 @@ A device newer than its hub gets "update the hub first".
    linux amd64 and linux armv7 with `scripts/release.sh`, checks the archives, records build provenance and
    creates the GitHub Release with the two archives and `SHA256SUMS` **as a draft** (no updater sees a draft).
 4. On Main laptop, `scripts/release.sh --publish-apk v0.2.0` builds and checks the phone app's APK (CI cannot sign
-   it), attaches it, adds its line to `SHA256SUMS`, re-checks everything and publishes the release
-   ([RELEASING.md](RELEASING.md)). Every release carries the APK.
+   it): its versionName must be the tag and its versionCode the scheme's, its signer the pinned key with the lineage.
+   It attaches the APK and `app.json`, adds their lines to `SHA256SUMS`, re-checks everything and publishes the
+   release ([RELEASING.md](RELEASING.md)). Every release carries the APK.
 5. Within 6 hours (or at the next boot, or at once with `mcp-gateway update now` on the hub) the hub updates, then
    its devices follow.
 
@@ -186,6 +241,9 @@ Copy-paste steps with backup and rollback for the first release: [RELEASING.md](
 
 ## Tests
 
+- `tests/unit_appversion.py` (version numbers), `tests/unit_apksig.py` (signer and lineage pin, fixture APKs signed
+  with throwaway test keys), `tests/unit_app_install.py` (`mcp-gateway app` and the watcher against a fake adb and a
+  fake release server), Android `AppJsonTest`, `AdbStatusTest`.
 - `tests/unit_versioning.py`: the update rule, HTTPS-only, SHA256SUMS, archive checks, switch + roll back,
   interrupted updates, the per-OS adapter and the honest stubs, the installer and release texts.
 - `tests/live_versioning.py`: a real hub and two real devices with their real updaters against a local fake

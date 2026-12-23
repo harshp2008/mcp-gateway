@@ -67,20 +67,45 @@ How releases are made, what happens offline, and the trust model: [docs/UPDATES.
 ## Install the app
 
 The Android app (**Gateway**, package `dev.harshp.mcpgw`, Android 10+, arm64) approves `sudo` on your computers from
-the phone. See [android/README.md](android/README.md) for what it does.
+the phone. See [android/README.md](android/README.md) for what it does. It is not on the Play Store and the project
+is not registered with Google (on purpose): it is installed from your laptop, which you set up anyway.
 
-1. On the phone, open this repository's [GitHub Releases](https://github.com/harshp2008/mcp-gateway/releases) and
-   download `mcp-gateway-android-<version>.apk` (for example `mcp-gateway-android-0.4.0.apk`).
-2. Open the file. Android asks once to allow installs from that source (your browser or Files app): allow it, then
-   install.
-3. Optional, before installing, on a computer:
-   - `sha256sum mcp-gateway-android-<version>.apk` must equal the APK's line in the release's `SHA256SUMS`;
-   - `apksigner verify --print-certs mcp-gateway-android-<version>.apk` (Android SDK build-tools) must show
-     `Signer #1 certificate SHA-256 digest: 61c2d6f57e8da73418ed6f11b1c79591677a83fe93810511b50c96fabc2b63fa`.
-4. Later updates come through the app itself: menu > **Check for updates** (it also checks once a day, on Wi-Fi or
-   mobile data). It checks the SHA-256 against `SHA256SUMS`, that the new APK is signed with the same key and has a
-   higher version, then Android asks you to confirm. Pairings and saved passwords stay. Never uninstall to update:
-   that wipes them.
+**From a laptop over adb (the main way, for everyone):**
+
+1. On the phone, turn on USB debugging once: Settings > About phone > tap **Build number** 7 times, then
+   Settings > Developer options > **USB debugging**. Plug the phone into the laptop and tap **Allow** on
+   "Allow USB debugging?" (tick "Always allow from this computer").
+   No cable? Android 11+: `mcp-gateway app pair` shows a QR code to scan in Developer options > **Wireless
+   debugging** > Pair device with QR code (or `mcp-gateway app pair --code` with the 6-digit code).
+2. On the laptop (needs `adb`: `sudo apt install adb`):
+
+```bash
+mcp-gateway app list            # which phones, which app version, update due?
+mcp-gateway app identify        # the phone shows "MCP gateway: <model>" and buzzes (which one is it?)
+mcp-gateway app install         # first install: asks y/N, then installs and opens the app
+```
+
+3. From then on, plugging the phone into a laptop that runs the gateway **updates the app by itself** (the updater
+   service watches adb; it never downgrades and waits while a sudo approval is open on the phone). A phone without
+   the app gets a popup on the laptop: "Install Gateway on <model>?" with Identify / Install / Not now.
+   `mcp-gateway app update` does it by hand; `mcp-gateway app forget PHONE` removes this laptop's Wi-Fi pairing.
+
+Before anything reaches the phone, the laptop checks the release's `SHA256SUMS` and `app.json` and that the APK is
+signed by this project's key (pinned: `61c2d6f5...2b63fa` up to 0.4.1, `ea386e85...37cf5e0` with the rotation
+lineage from 0.5.0). It always uses `adb install -r` and never uninstalls: pairings and saved passwords stay.
+
+**Optional: the app's own updater.** Menu > **Check for updates** (and a daily check) downloads the new APK from
+GitHub, with the same checks, and asks before a ~40 MB download on mobile data. Android then asks you to confirm.
+Note: from 2027 Android wants a one-time "advanced flow" on the phone before an app from a developer that is not
+registered with Google can update itself; updating from a laptop over adb never needs it.
+
+**By hand** (no laptop): download `mcp-gateway-android-<version>.apk` from
+[GitHub Releases](https://github.com/harshp2008/mcp-gateway/releases) on the phone and open it. To check it first
+on a computer: its `sha256sum` must equal its line in the release's `SHA256SUMS`, and
+`python3 -I gateway/apksig.py mcp-gateway-android-<version>.apk` (or `apksigner verify --print-certs -v`) must show
+the v3 signer `ea386e85c519346d5b2746bb4a100994a86ecc314a8924ff355457efd37cf5e0` with the lineage from
+`61c2d6f57e8da73418ed6f11b1c79591677a83fe93810511b50c96fabc2b63fa`. Never uninstall to update: that wipes the
+pairings and saved passwords.
 
 ## Roles, with examples
 
@@ -211,6 +236,7 @@ Common cases:
 | `mcp-gateway approver export [--remote]` / `approver remote add\|list\|remove` | a hub without a screen: its popups on your PC (hub side / PC side) |
 | `mcp-gateway devices list\|rename NAME "Name"\|forget NAME --yes\|footer` | the hub's computers, their display names, the result footer |
 | `mcp-gateway connect devices [--qr]` / `whoami-config` | one connector URL per computer / device_whoami snippets |
+| `mcp-gateway app list\|identify\|install\|update\|pair\|forget` | the phone app over adb: see, identify, install or update phones; Wireless debugging pairing ([Install the app](#install-the-app)) |
 | `mcp-gateway devwatch status\|once`, `devwatch proxy ...`, `devwatch chrome` | activity hint; optional narrow proxy (off by default) |
 | `mcp-gateway debug trace on\|off\|show` | record what apps send for 24 h (hashed ids, header names, no secrets) |
 | `mcp-gateway backend list\|add NAME [--optional] [--cwd DIR] [--hint TEXT] -- cmd args\|remove NAME` | MCP servers behind the gateway |

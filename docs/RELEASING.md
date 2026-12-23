@@ -7,8 +7,10 @@ How the updater works: [UPDATES.md](UPDATES.md). **Only Linux has been run.** Wi
 
 Every installed computer updates itself within about 6 hours of a release, so run the gate first.
 
-1. On a branch: change `VERSION` (for example `0.1.2`), write `docs/release-notes/0.1.2.md` (the workflow puts it in
-   the release notes), open a PR, run the gate on it.
+1. On a branch: change `VERSION` (for example `0.5.1`; it is the gateway's AND the phone app's version since 0.5.0),
+   write `docs/release-notes/0.5.1.md` (the workflow puts it in the release notes), open a PR, run the gate on it.
+   If the app changed, also run `cd android && ./gradlew testDebugUnitTest` and install a dev build on a test phone
+   with `mcp-gateway app install` (Main laptop; the build needs the signing key, "Signing key" below).
 2. The gate (the release workflow runs **no Go tests**, so this is by hand):
 
 ```bash
@@ -35,19 +37,22 @@ gh run list -R harshp2008/mcp-gateway --workflow release.yml --limit 1
 
 5. **Every release carries the phone app's APK** (owner's rule). CI cannot sign it (the key never leaves Main
    laptop), so finish the release **on Main laptop** from the repository clone. This builds the release APK from the
-   tagged commit (`JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64`), checks the package, its version and that the
-   signing certificate SHA-256 is `61c2d6f57e8da73418ed6f11b1c79591677a83fe93810511b50c96fabc2b63fa` (`apksigner`),
-   waits for the workflow's draft, uploads `mcp-gateway-android-<appVersion>.apk`, appends its line to `SHA256SUMS`
-   and re-uploads it (`--clobber`), re-downloads everything and runs `sha256sum -c`, then publishes the draft as the
-   latest release. It stops with "RELEASE NOT FINISHED" if any piece is missing; running it again is safe.
+   tagged commit (`JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64`), checks the package, that its versionName is the
+   tag and its versionCode the scheme's (docs/UPDATES.md, "Version numbers"), and that it is signed by the pinned key:
+   v3 signer `ea386e85c519346d5b2746bb4a100994a86ecc314a8924ff355457efd37cf5e0` with the lineage from
+   `61c2d6f57e8da73418ed6f11b1c79591677a83fe93810511b50c96fabc2b63fa` (`gateway/apksig.py` and `apksigner`, "Signing
+   key" below). It waits for the workflow's draft, uploads `mcp-gateway-android-<version>.apk` and `app.json`, appends
+   their lines to `SHA256SUMS` and re-uploads it (`--clobber`), re-downloads everything and runs `sha256sum -c`, then
+   publishes the draft as the latest release. It stops with "RELEASE NOT FINISHED" if any piece is missing or a
+   version disagrees; running it again is safe.
 
 ```bash
 cd "$HOME/Documents/GITHUB PROJECTS/mcp-gateway" && scripts/release.sh --publish-apk "v$(tr -d ' \n' < VERSION)"
 ```
 
    Before tagging you can build and check the APK alone (uploads nothing): `scripts/release.sh --check-apk HEAD --out /tmp/apk-check`.
-   The app's version is its own (`android/app/build.gradle.kts`, `versionName`/`versionCode`); the asset name uses it.
-   If the app did not change, the same app version is attached again (the app sees no update; that is fine).
+   Since 0.5.0 the app's version IS the release's version (`VERSION`), so every release carries a new app build,
+   even when the app did not change (phones then update to an identical app; that is fine).
 
 6. Check the result:
 
@@ -55,8 +60,13 @@ cd "$HOME/Documents/GITHUB PROJECTS/mcp-gateway" && scripts/release.sh --publish
 gh release view -R harshp2008/mcp-gateway --json tagName,isDraft,isPrerelease,assets --jq '{tagName,isDraft,isPrerelease,assets:[.assets[].name]}'
 ```
 
-Expect `isDraft: false`, `isPrerelease: false` and four assets (two archives, the APK, `SHA256SUMS`). Never mark it
-pre-release: computers follow `releases/latest`.
+Expect `isDraft: false`, `isPrerelease: false` and five assets (two archives, the APK, `app.json`, `SHA256SUMS`).
+Never mark it pre-release: computers follow `releases/latest`.
+
+7. Phones: plug a phone into a laptop (or wait: laptops update plugged-in phones by themselves) and check
+   `mcp-gateway app list` shows the new version. **The first release after a key change (0.5.0)**: update ONE phone
+   first with `mcp-gateway app update` and check it reports "updated" and that its pairings and saved passwords are
+   still there, before the others.
 
 Checklist: [ ] VERSION + release notes  [ ] gate (Go 5x, Python, broker, Android unit tests)  [ ] PR merged (merge
 commit)  [ ] tag pushed  [ ] workflow green (draft made)  [ ] `--publish-apk` finished  [ ] four assets, not draft

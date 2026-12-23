@@ -1,15 +1,47 @@
-# Gateway (Android companion app) v0.4.1
+# Gateway (Android companion app) v0.5.0
 
 Phone app for the MCP gateway: **approve or deny `sudo` on your computers from your phone.** Each
 laptop runs a small "sudo broker" HTTP API on its Tailscale address; the app watches every paired
 laptop and pops a heads-up notification when one wants sudo.
 
-Package `dev.harshp.mcpgw`, minSdk 29, targetSdk 34, version 0.4.1 (code 9).
+Package `dev.harshp.mcpgw`, minSdk 29, targetSdk 34. Since 0.5.0 its version is the gateway's (the
+`VERSION` file): 0.5.0 is versionCode 500900 (0.4.1 was 9); `gateway/appversion.py` computes both when
+the APK is built (docs/UPDATES.md, "Version numbers").
 
 > **Updating: always `adb install -r`, never uninstall.** Uninstalling wipes the pairings, the
-> saved passwords and the built-in Tailscale node. Every build is signed with the same key (below),
-> so `install -r` always works. If it ever says `INSTALL_FAILED_UPDATE_INCOMPATIBLE`, the APK was
-> signed with another key: fix the keystore, don't uninstall.
+> saved passwords and the built-in Tailscale node. If it ever says `INSTALL_FAILED_UPDATE_INCOMPATIBLE`,
+> the APK was signed with another key: build with the right key, don't uninstall.
+
+**Installing and updating** (no Play Store, no Google developer registration): from a laptop over adb,
+`mcp-gateway app install` / `update` (README, "Install the app"). Plugging the phone into a laptop that
+runs the gateway updates it by itself. The in-app updater (menu > Check for updates) is optional; from
+2027 Android asks for a one-time "advanced flow" before an unregistered app can update itself, adb never does.
+
+**Building** (Main laptop only): `./gradlew assembleDebug` / `assembleRelease` build the APK unsigned and
+then sign it (`mcpgwSignDebugApk` / `mcpgwSignReleaseApk`) -> `app/build/outputs/apk/<type>/app-<type>.apk`.
+The build needs `python3` and `git` (version) and the signing properties file named by
+`MCPGW_SIGNING_PROPERTIES` or `mcpgwSigningProperties` in `~/.gradle/gradle.properties`; without it the
+APK build stops with a plain message. `./gradlew testDebugUnitTest` needs no key.
+
+**Signing** (0.5.0): a private 2026 key (RSA 4096) through APK Signature Scheme v3 key rotation: the v2
+block is signed by the old key (cert `61c2d6f5...2b63fa`), the v3 block by the new key (cert
+`ea386e85c519346d5b2746bb4a100994a86ecc314a8924ff355457efd37cf5e0`) with the lineage old -> new, so
+phones with 0.2 .. 0.4.1 update without an uninstall. No password is in this repository. Files and the
+recovery note: `docs/RELEASING.md`, "Signing key".
+
+**v0.5.0 (2026-12-23)**:
+- One version with the gateway (above). Dev builds are `X.Y.Z-dev.N+<commit>[.dirty]`.
+- New signing key through v3 rotation (above); the build has no password any more.
+- **Asked by a laptop over adb** (`features/adb/AdbReceivers.kt`, both receivers guarded by the DUMP
+  permission, so only adb and the system can call them): `IdentifyReceiver` (a heads-up notification
+  "Gateway: <model>", for `mcp-gateway app identify`) and `StatusReceiver` (how many sudo requests wait,
+  so a laptop never updates the app while one is open).
+- **In-app updater**: reads the release's `app.json` (checked against `SHA256SUMS`) and decides by
+  versionCode; asks before a download on mobile data ("Gateway X is ready (40 MB)": Update now / On
+  Wi-Fi, which reminds you once the phone is on Wi-Fi); never runs while a sudo request waits; "About
+  updates" note on the App updates screen. A laptop that installs the app grants Install unknown apps
+  with appops, so the updater no longer sends you to Settings.
+- No stored data changed: no migration step (schema stays 3), pairings and saved passwords stay.
 
 **v0.4.1 (2026-12-23)**: bypass time limit (needs broker 0.1.1, `docs/SUDO.md` "Bypass time limit").
 - Each computer shows **"Bypass on, turns off at <local time>"** (home list and computer screen; the
