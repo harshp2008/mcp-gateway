@@ -69,7 +69,7 @@ class MainActivity : Activity() {
         col.addView(devicesBox)
 
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(12), 0, 0) }
-        row.addView(button("Pair") { showPasswordPair(null) }, weighted())
+        row.addView(button("Pair") { showComputerPicker(null) }, weighted())
         row.addView(button("Paste code") { showAddDialog(null) }, weighted())
         row.addView(button("Log") { openLog() }, weighted())
         row.addView(button("Refresh") { refreshInfo() }, weighted())
@@ -188,7 +188,7 @@ class MainActivity : Activity() {
     private fun handlePairingLink(i: Intent?) {
         val data = i?.data ?: return
         if (data.scheme == Pairing.SCHEME) showAddDialog(data.toString())
-        if (data.scheme == "mcpgw-pair") showPasswordPair(data.host)
+        if (data.scheme == "mcpgw-pair") showComputerPicker(data.host)
     }
 
     /**
@@ -196,7 +196,55 @@ class MainActivity : Activity() {
      * password once. The computer checks the password with sudo and that the phone is the same Tailscale
      * user, then hands back a token. The password is sent once and not kept by this screen.
      */
-    private fun showPasswordPair(prefillHost: String?) {
+    /** Hosts the app knows to ask "which gateway computers are there?" (from links, pairings). */
+    private fun seeds(): MutableSet<String> {
+        val p = getSharedPreferences("pairing", MODE_PRIVATE)
+        val set = (p.getStringSet("seeds", emptySet()) ?: emptySet()).toMutableSet()
+        DeviceStore.all(this).forEach { set.add(android.net.Uri.parse(it.baseUrl).host ?: "") }
+        set.remove("")
+        return set
+    }
+
+    private fun addSeed(h: String) {
+        val p = getSharedPreferences("pairing", MODE_PRIVATE)
+        p.edit().putStringSet("seeds", seeds().apply { add(h) }).apply()
+    }
+
+    private fun friendly(n: String) = n.replace('-', ' ').replace('_', ' ').replaceFirstChar { it.uppercase() }
+
+    /** Tap a computer, then type its password. Computers are found by asking any known one. */
+    private fun showComputerPicker(prefillHost: String?) {
+        if (prefillHost != null) addSeed(prefillHost)
+        val wait = Toast.makeText(this, "Looking for your computers...", Toast.LENGTH_SHORT); wait.show()
+        Thread {
+            val found = LinkedHashMap<String, String>()   // host -> friendly name
+            for (h in seeds()) {
+                try {
+                    val r = GatewayClient("http://$h:8768", "").get("/v1/hello?computers=1", 25_000)
+                    val arr = r.optJSONArray("computers")
+                    if (arr != null) for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        found[o.optString("host")] = friendly(o.optString("name"))
+                    }
+                    if (r.optString("service") == "mcpgw-sudo") found.putIfAbsent(h, friendly(r.optString("device", h)))
+                } catch (e: Exception) { }
+            }
+            val paired = DeviceStore.all(this).map { android.net.Uri.parse(it.baseUrl).host }.toSet()
+            runOnUiThread {
+                if (found.isEmpty()) { showPasswordPair(null); return@runOnUiThread }
+                val hosts = found.keys.toList()
+                val labels = hosts.map { found[it] + if (it in paired) "  (paired)" else "" }.toTypedArray()
+                AlertDialog.Builder(this)
+                    .setTitle("Pair which computer?")
+                    .setItems(labels) { _, i -> showPasswordPair(hosts[i], found[hosts[i]]) }
+                    .setNeutralButton("Type a name") { _, _ -> showPasswordPair(null) }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            }
+        }.start()
+    }
+
+    private fun showPasswordPair(prefillHost: String?, title: String? = null) {
         val host = EditText(this).apply {
             hint = "computer name, e.g. mylaptop.tailnet-name.ts.net"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
@@ -208,11 +256,12 @@ class MainActivity : Activity() {
             importantForAutofill = android.view.View.IMPORTANT_FOR_AUTOFILL_NO
         }
         val box = column().apply {
-            addView(label("Pair over Tailscale: the computer checks its own sudo password.", 14f))
-            addView(host); addView(pw)
+            addView(label("Type this computer's sudo password. The computer checks it itself.", 14f))
+            if (prefillHost == null) addView(host)
+            addView(pw)
         }
         AlertDialog.Builder(this)
-            .setTitle("Pair a computer")
+            .setTitle(title?.let { "Pair $it" } ?: "Pair a computer")
             .setView(box)
             .setPositiveButton("Pair") { _, _ ->
                 val h = host.text.toString().trim().removePrefix("http://").substringBefore('/').substringBefore(':')
@@ -230,7 +279,8 @@ class MainActivity : Activity() {
                         if (r.optBoolean("ok") && r.optString("token").isNotEmpty()) {
                             val name = r.optString("device").ifEmpty { h }
                             DeviceStore.put(this, Device(name, base, r.optString("token")))
-                            "Paired with $name"
+                            addSeed(h)
+                            "Paired with " + friendly(name)
                         } else when (r.optString("error")) {
                             "wrong_password" -> "Wrong password (" + r.optInt("tries_left") + " tries left)"
                             "locked" -> "Too many wrong passwords. Try again in " + (r.optInt("retry_after") / 60 + 1) + " min"

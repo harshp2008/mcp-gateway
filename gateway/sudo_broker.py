@@ -287,7 +287,8 @@ _pair_lock = threading.Lock()
 
 
 def _ts_json(args):
-    out = subprocess.run(["tailscale"] + args + ["--json"], capture_output=True, text=True, timeout=10)
+    # `--json` must come right after the subcommand: `tailscale whois IP --json` is refused ("too many arguments")
+    out = subprocess.run(["tailscale", args[0], "--json"] + args[1:], capture_output=True, text=True, timeout=10)
     return json.loads(out.stdout) if out.returncode == 0 and out.stdout.strip() else None
 
 
@@ -303,6 +304,39 @@ def same_tailnet_owner(ip):
         return bool(mine) and mine == theirs
     except Exception:
         return False
+
+
+_computers_cache = (0.0, [])
+
+
+def gateway_computers():
+    """Other computers of the same Tailscale user that run this broker: [{name, host}] (cached 60 s).
+    Lets the phone list computers by their friendly names instead of making the owner type host names."""
+    global _computers_cache
+    if now() - _computers_cache[0] < 60:
+        return _computers_cache[1]
+    found = []
+    try:
+        st = _ts_json(["status"])
+        me = str(st["Self"]["UserID"])
+        cands = [st["Self"]] + list((st.get("Peer") or {}).values())
+        for p in cands:
+            if str(p.get("UserID")) != me or not p.get("Online", True) or p.get("OS") not in ("linux", "windows", "macOS"):
+                continue
+            ip = (p.get("TailscaleIPs") or [""])[0]
+            host = (p.get("DNSName") or "").rstrip(".") or ip
+            try:
+                import urllib.request
+                with urllib.request.urlopen(f"http://{ip}:{PORT}/v1/hello", timeout=1.5) as r:
+                    h = json.loads(r.read() or b"{}")
+                if h.get("service") == "mcpgw-sudo":
+                    found.append({"name": h.get("device") or host.split(".")[0], "host": host, "ip": ip})
+            except Exception:
+                pass
+    except Exception:
+        pass
+    _computers_cache = (now(), found)
+    return found
 
 
 def pair_by_password(ip, password, phone):
@@ -422,7 +456,10 @@ class PhoneHandler(BaseHTTPRequestHandler):
         if urlparse(self.path).path == "/v1/hello":
             if not self._peer_ok():
                 return self._reply(403, {"ok": False, "error": "not_tailnet"})
-            return self._reply(200, {"service": "mcpgw-sudo", "device": device_name(), "version": VERSION})
+            body = {"service": "mcpgw-sudo", "device": device_name(), "version": VERSION}
+            if "computers=1" in (urlparse(self.path).query or ""):
+                body["computers"] = gateway_computers()
+            return self._reply(200, body)
         if not self._auth():
             return
         u = urlparse(self.path); q = parse_qs(u.query)
