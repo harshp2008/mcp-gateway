@@ -147,4 +147,21 @@ object UpdateLogic {
      */
     fun signersMatch(own: Set<String>, apk: Set<String>): Boolean =
         own.isNotEmpty() && apk.isNotEmpty() && own.map { it.lowercase() }.toSet() == apk.map { it.lowercase() }.toSet()
+
+    /**
+     * Security audit 2026-12-23: also accept a planned signing-key rotation (APK Signature Scheme
+     * v3). Exactly one signer on each side, the APK's signing history (proof-of-rotation lineage,
+     * oldest first, verified by PackageManager when it parsed the archive, and checked again by
+     * Android at install) contains the installed app's signer, and ends with the APK's own signer.
+     * Without this the in-app updater would refuse the first APK signed with the new key, although
+     * Android itself accepts it. Anything else falls back to the exact match.
+     */
+    fun signersMatch(own: Set<String>, apk: Set<String>, apkHistory: List<String>): Boolean {
+        if (signersMatch(own, apk)) return true
+        if (own.size != 1 || apk.size != 1 || apkHistory.size < 2) return false
+        val o = own.first().lowercase()
+        val a = apk.first().lowercase()
+        val h = apkHistory.map { it.lowercase() }
+        return h.last() == a && o in h.dropLast(1)
+    }
 }

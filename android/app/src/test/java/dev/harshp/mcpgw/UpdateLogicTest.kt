@@ -104,5 +104,19 @@ class UpdateLogicTest {
         assertFalse(UpdateLogic.signersMatch(emptySet(), emptySet()))
     }
 
+    @Test fun signersRotation() {
+        // same key: history does not matter
+        assertTrue(UpdateLogic.signersMatch(setOf(sha), setOf(sha), emptyList()))
+        // v3 rotation old (sha) -> new (sha2): accepted only with a lineage that ends in the new key
+        assertTrue(UpdateLogic.signersMatch(setOf(sha), setOf(sha2), listOf(sha, sha2)))
+        assertTrue(UpdateLogic.signersMatch(setOf(sha.uppercase()), setOf(sha2), listOf(sha, sha2.uppercase())))
+        assertFalse(UpdateLogic.signersMatch(setOf(sha), setOf(sha2), emptyList()))
+        assertFalse(UpdateLogic.signersMatch(setOf(sha), setOf(sha2), listOf(sha2)))
+        assertFalse(UpdateLogic.signersMatch(setOf(sha), setOf(sha2), listOf(sha2, sha)))   // wrong direction
+        val other = "c".repeat(64)
+        assertFalse(UpdateLogic.signersMatch(setOf(other), setOf(sha2), listOf(sha, sha2))) // lineage not from our key
+        assertFalse(UpdateLogic.signersMatch(setOf(sha), setOf(sha, sha2), listOf(sha, sha2))) // several signers
+    }
+
     @Test fun hex() = assertEquals("00ff10", UpdateLogic.hex(byteArrayOf(0, -1, 16)))
 }

@@ -125,6 +125,15 @@ object Updater {
     private fun archiveSigners(info: PackageInfo): Set<String> =
         info.signingInfo?.apkContentsSigners?.let { certSha(it) }?.takeIf { it.isNotEmpty() } ?: certSha(info.signatures)
 
+    /** The archive's proof-of-rotation history (oldest first), empty when it has none or several signers. */
+    private fun archiveHistory(info: PackageInfo): List<String> {
+        val si = info.signingInfo ?: return emptyList()
+        if (si.hasMultipleSigners()) return emptyList()
+        return si.signingCertificateHistory.orEmpty().map {
+            UpdateLogic.hex(MessageDigest.getInstance("SHA-256").digest(it.toByteArray()))
+        }
+    }
+
     // ------------------------------------------------------------------ network (https only)
 
     /** GET with manual redirects: every hop must be https on an allowed host. Caller closes the stream. */
@@ -246,7 +255,7 @@ object Updater {
                 if (info.packageName != app.packageName) throw SecurityException("The APK is for another app (${info.packageName})")
                 val own = currentVersionCode(app)
                 if (info.longVersionCode <= own) throw SecurityException("The APK is not newer (versionCode ${info.longVersionCode}, installed $own)")
-                if (!UpdateLogic.signersMatch(ownSigners(app), archiveSigners(info)))
+                if (!UpdateLogic.signersMatch(ownSigners(app), archiveSigners(info), archiveHistory(info)))
                     throw SecurityException("The APK is signed with a different key than this app")
                 post { State.phase = Phase.INSTALLING; State.message = "Android will ask you to confirm the update." }
                 install(app, f, expected)
