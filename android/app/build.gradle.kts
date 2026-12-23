@@ -1,23 +1,27 @@
 // Gateway companion app. v0.3: Jetpack Compose + Material 3 UI (same Compose BOM as UScreen and
 // clipsync-lab, so it builds from the local Gradle cache). Everything else stays framework:
 // HttpURLConnection, org.json, framework BiometricPrompt + Android Keystore, AlarmManager.
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-// v0.3.1: one signing key for every build, on either laptop, so `adb install -r` always works and
-// an update never wipes saved passwords or pairings. The key is a copy of the debug key the 0.2/0.3
-// installs were signed with (cert SHA-256 61c2d6f5...2b63fa), kept OUTSIDE the repo at
-// ~/.config/mcpgw-android/signing.keystore (backup: ~/mcp-gateway-backups/mcpgw-android-signing.keystore).
-// Missing file -> falls back to the default debug key with a warning (that APK may not install over
-// the existing app; never uninstall to "fix" it, copy the keystore instead).
-val mcpgwKeystore = file(System.getProperty("user.home") + "/.config/mcpgw-android/signing.keystore")
-if (!mcpgwKeystore.exists()) {
-    logger.warn("WARNING: ${mcpgwKeystore} not found; signing with the default debug key. " +
-        "Copy the keystore from ~/mcp-gateway-backups/mcpgw-android-signing.keystore or this APK won't update the installed app.")
-}
+// 0.5.0: SIGNING (docs/RELEASING.md, "Signing key"). Gradle builds the APK UNSIGNED; the task mcpgwSign<Variant>Apk
+// below signs it with apksigner using key rotation (APK Signature Scheme v3 + lineage), so a phone with an app signed
+// by the OLD key (0.2 .. 0.4.1, cert 61c2d6f5...2b63fa) accepts it as an update and switches to the NEW 2026 key:
+//   v2 block: old key (what Android 9+ checks against the installed app's signer history)
+//   v3 block: new key + lineage old -> new (from Android 9; --rotation-min-sdk-version 28, so every supported phone,
+//             minSdk 29, uses the new key at once)
+// No password is in this repository. The build reads ONE properties file outside it, named by (first found):
+//   environment MCPGW_SIGNING_PROPERTIES, or mcpgwSigningProperties in ~/.gradle/gradle.properties
+// (Main laptop: ~/.config/mcpgw-android/release-2026.properties, made once by scripts/android-key.py create).
+// No file -> the APK build stops with a plain message (the unit tests still run). Never "fix" a signature clash on a
+// phone by uninstalling: that wipes pairings and saved passwords; build with the right key instead.
+val mcpgwSigningProps: String? = System.getenv("MCPGW_SIGNING_PROPERTIES")?.takeIf { it.isNotBlank() }
+    ?: (findProperty("mcpgwSigningProperties") as String?)?.takeIf { it.isNotBlank() }
 
 // 0.5.0: ONE version for the gateway and the app. The VERSION file at the top of the repo is the only place it is
 // written; gateway/appversion.py turns it (plus git: tag, commits since it, uncommitted changes) into the
@@ -61,22 +65,14 @@ android {
         versionName = appVersion.getValue("name")
     }
 
-    signingConfigs {
-        create("mcpgw") {
-            storeFile = mcpgwKeystore
-            storePassword = "android"
-            keyAlias = "androiddebugkey"
-            keyPassword = "android"
-        }
-    }
-
     buildTypes {
+        // Both unsigned here: mcpgwSign<Variant>Apk signs them (see the top of this file).
         debug {
-            if (mcpgwKeystore.exists()) signingConfig = signingConfigs.getByName("mcpgw")
+            signingConfig = null
         }
         release {
             isMinifyEnabled = false
-            if (mcpgwKeystore.exists()) signingConfig = signingConfigs.getByName("mcpgw")
+            signingConfig = null
         }
     }
 
@@ -116,3 +112,75 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20231013")
 }
+
+// ------------------------------------------------------------------------------------------------- signing with rotation
+// mcpgwSignDebugApk / mcpgwSignReleaseApk: build/outputs/apk/<variant>/app-<variant>-unsigned.apk -> app-<variant>.apk
+// (assembleDebug / assembleRelease run them). Passwords go to apksigner only through its environment (env:NAME), never
+// on a command line, in a log or in the build output.
+fun registerMcpgwSign(variant: String) {
+    val cap = variant.replaceFirstChar { it.uppercase() }
+    val sign = tasks.register("mcpgwSign${cap}Apk") {
+        group = "build"
+        description = "Signs the $variant APK with the release key and the rotation lineage (docs/RELEASING.md)."
+        dependsOn("package$cap")
+        val dir = layout.buildDirectory.dir("outputs/apk/$variant")
+        val sdk = android.sdkDirectory
+        val btVersion = android.buildToolsVersion
+        outputs.upToDateWhen { false }
+        doLast {
+            val propsPath = mcpgwSigningProps ?: throw GradleException(
+                "No signing key configured, so no APK can be built. Set the environment variable MCPGW_SIGNING_PROPERTIES " +
+                "or add mcpgwSigningProperties=<path> to ~/.gradle/gradle.properties (outside the repo), pointing at the " +
+                "release-2026.properties file (Main laptop: ~/.config/mcpgw-android/release-2026.properties). " +
+                "See docs/RELEASING.md, \"Signing key\". Unit tests (testDebugUnitTest) need no key.")
+            val propsFile = File(propsPath)
+            if (!propsFile.isFile) throw GradleException("Signing properties file not found: $propsPath (docs/RELEASING.md, \"Signing key\").")
+            val p = Properties()
+            propsFile.inputStream().use { stream -> p.load(stream) }
+            fun need(k: String): String = (p.getProperty(k) ?: "").trim().takeIf { v -> v.isNotEmpty() }
+                ?: throw GradleException("$propsPath has no $k (docs/RELEASING.md, \"Signing key\").")
+            fun path(k: String): File = File(need(k)).let { if (it.isAbsolute) it else File(propsFile.parentFile, it.path) }
+                .also { if (!it.isFile) throw GradleException("$k file not found: $it") }
+            val oldKs = path("oldStoreFile"); val newKs = path("storeFile"); val lineage = path("lineageFile")
+            val bt = File(sdk, "build-tools/$btVersion")
+            val apksigner = File(bt, "apksigner")
+            if (!apksigner.canExecute()) throw GradleException("apksigner not found in $bt")
+            val outDir = dir.get().asFile
+            val unsigned = File(outDir, "app-$variant-unsigned.apk")
+            if (!unsigned.isFile) throw GradleException("expected the unsigned APK at $unsigned")
+            val signed = File(outDir, "app-$variant.apk")
+            val tmp = File(outDir, "app-$variant.apk.signing")
+            tmp.delete()
+            fun runSigner(args: List<String>): String {
+                val pb = ProcessBuilder(listOf(apksigner.path) + args).redirectErrorStream(true)
+                val env = pb.environment()
+                env["MCPGW_OLD_STORE_PASS"] = need("oldStorePassword"); env["MCPGW_OLD_KEY_PASS"] = need("oldKeyPassword")
+                env["MCPGW_NEW_STORE_PASS"] = need("storePassword"); env["MCPGW_NEW_KEY_PASS"] = need("keyPassword")
+                val proc = pb.start()
+                val out = proc.inputStream.bufferedReader().readText()
+                if (proc.waitFor() != 0) {
+                    tmp.delete()
+                    throw GradleException("apksigner failed: " + out.lines().filter { it.isNotBlank() && !it.startsWith("WARNING:") }.takeLast(3).joinToString(" / "))
+                }
+                return out
+            }
+            runSigner(listOf("sign", "--in", unsigned.path, "--out", tmp.path,
+                "--v1-signing-enabled", "false", "--v2-signing-enabled", "true", "--v3-signing-enabled", "true",
+                "--v4-signing-enabled", "false", "--rotation-min-sdk-version", "28",
+                "--ks", oldKs.path, "--ks-key-alias", need("oldKeyAlias"),
+                "--ks-pass", "env:MCPGW_OLD_STORE_PASS", "--key-pass", "env:MCPGW_OLD_KEY_PASS",
+                "--next-signer",
+                "--ks", newKs.path, "--ks-key-alias", need("keyAlias"),
+                "--ks-pass", "env:MCPGW_NEW_STORE_PASS", "--key-pass", "env:MCPGW_NEW_KEY_PASS",
+                "--lineage", lineage.path))
+            val v = runSigner(listOf("verify", "-v", "--min-sdk-version", "29", tmp.path))
+            if (!Regex("(?m)^Verified using v3 scheme \\(APK Signature Scheme v3\\): true").containsMatchIn(v))
+                throw GradleException("the signed APK has no valid v3 signature")
+            if (!tmp.renameTo(signed)) throw GradleException("cannot write $signed")
+            logger.lifecycle("signed $signed (v2 old key, v3 new key + lineage)")
+        }
+    }
+    tasks.matching { it.name == "assemble$cap" }.configureEach { dependsOn(sign) }
+}
+registerMcpgwSign("debug")
+registerMcpgwSign("release")

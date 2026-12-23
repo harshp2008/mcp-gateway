@@ -62,6 +62,57 @@ Checklist: [ ] VERSION + release notes  [ ] gate (Go 5x, Python, broker, Android
 commit)  [ ] tag pushed  [ ] workflow green (draft made)  [ ] `--publish-apk` finished  [ ] four assets, not draft
 [ ] after the hub updated: `mcp-gateway-sudo self-update main` on each laptop (the broker is not in the updater).
 
+## Signing key (phone app)
+
+Since 0.5.0 the app is signed with a **private 2026 key** through **APK Signature Scheme v3 key rotation**, so
+phones that have 0.2 .. 0.4.1 (signed with the old, publicly-known-password key) take 0.5.0 as a normal update: no
+uninstall, pairings and saved passwords stay. What every release APK carries:
+
+| Block | Signed by | Read by |
+|---|---|---|
+| v2 | OLD key, cert `61c2d6f57e8da73418ed6f11b1c79591677a83fe93810511b50c96fabc2b63fa` | (nothing on Android 9+; kept for tools) |
+| v3 (Android 9+, `--rotation-min-sdk-version 28`) | NEW key, cert `ea386e85c519346d5b2746bb4a100994a86ecc314a8924ff355457efd37cf5e0`, with the lineage OLD -> NEW | every supported phone (minSdk 29) |
+
+Android accepts it as an update because the lineage proves that the old key handed over to the new one. After the
+first update a phone's app is signed by the new key; every later APK must be too.
+
+**The files (Main laptop only, all `chmod 600`, never in the repo):**
+
+| File | What |
+|---|---|
+| `~/.config/mcpgw-android/release-2026.keystore` | the NEW key (PKCS12, RSA 4096, valid 100 years, alias `mcpgw-release-2026`) |
+| `~/.config/mcpgw-android/release-2026.properties` | its random password and the paths below. The only file the build reads |
+| `~/.config/mcpgw-android/release-2026.lineage` | the proof of rotation OLD -> NEW |
+| `~/.config/mcpgw-android/signing.keystore` | the OLD key (still needed: it signs the v2 block) |
+| `~/mcp-gateway-backups/mcpgw-android-release-2026.{keystore,properties,lineage}`, `~/mcp-gateway-backups/mcpgw-android-signing.keystore` | backups |
+
+The build finds the properties file through the environment variable `MCPGW_SIGNING_PROPERTIES`, or the line
+`mcpgwSigningProperties=/home/harsh/.config/mcpgw-android/release-2026.properties` in `~/.gradle/gradle.properties`
+(a path, no secret; already set on Main laptop). Without it `assembleDebug` / `assembleRelease` stop with a plain
+message; `testDebugUnitTest` needs no key. Gradle builds the APK unsigned and the task `mcpgwSign<Variant>Apk`
+signs it with `apksigner` (passwords only through apksigner's environment). APKs are built on Main laptop only.
+
+Checks: `python3 -I scripts/android-key.py check` (files present and private, passwords open the keystores, lineage
+is OLD -> NEW, backups identical). `scripts/release.sh` pins the two certs (`OLD_APK_CERT`, `NEW_APK_CERT`) and
+accepts exactly "old alone" or "new with lineage old -> new", reading the signing block itself (`gateway/apksig.py`)
+and comparing with `apksigner verify --print-certs -v` and `apksigner lineage`. `mcp-gateway app install` applies the
+same pin before anything reaches a phone.
+
+### Recovery note (read this if a laptop dies)
+
+* **Losing the NEW key (keystore or properties) means no phone can be updated any more.** Android accepts an update
+  only from the key that signed the installed app. The only way out would be for every user to uninstall the app (which
+  wipes its pairings, saved passwords and the built-in Tailscale node) and install an app signed with yet another key.
+  So keep the backups, and keep one more copy somewhere that is not this laptop's disk (for example an encrypted USB
+  stick). Never send the properties file over chat, mail or a cloud folder in clear text.
+* Restore: copy the three `mcpgw-android-release-2026.*` backups back to `~/.config/mcpgw-android/` under the names
+  above (and `mcpgw-android-signing.keystore` to `signing.keystore`), `chmod 600` each, then run
+  `python3 -I scripts/android-key.py check`.
+* Never run `scripts/android-key.py create` again while these files exist anywhere: it refuses by itself, because a
+  second new key would lock out every phone already on the first one.
+* Losing only the OLD key is not fatal for phones already on 0.5.0+, but the build signs v2 with it, so restore it
+  from the backup too (or change the build to sign with the new key alone; then 0.4.x phones can no longer update).
+
 ## Roll back
 
 **The whole system, to an earlier release (hub pin).** On the box (see `mg` below). The hub goes back at once, the

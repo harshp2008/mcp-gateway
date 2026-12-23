@@ -15,7 +15,7 @@
 #   scripts/release.sh --publish-apk vX.Y.Z
 #       FINISH A RELEASE (Main laptop only, after the tag's workflow ran). Every release carries the app APK:
 #       builds the release APK from the TAGGED commit (JAVA_HOME java-21), checks its package, version and signing
-#       certificate (must be in ALLOWED_APK_CERTS below), waits for the workflow's release, uploads
+#       certificate (must be the pinned key, OLD_APK_CERT / NEW_APK_CERT below), waits for the workflow's release, uploads
 #       mcp-gateway-android-<version>.apk and app.json, appends their lines to SHA256SUMS and re-uploads SHA256SUMS
 #       (--clobber), re-downloads everything and runs `sha256sum -c`, then publishes the release (the workflow leaves
 #       it a DRAFT, so no computer and no phone sees it before the APK is in it). Refuses to finish if any piece is
@@ -44,13 +44,14 @@ APK_TAG=""
 APK_REF="HEAD"
 GH_REPO="${MCPGW_GH_REPO:-harshp2008/mcp-gateway}"
 APP_ID="dev.harshp.mcpgw"
-# Signing certificates (SHA-256 of the cert, lower-case hex) an APK may be signed with. The key itself stays on Main
-# laptop (~/.config/mcpgw-android/signing.keystore, used only by Gradle; this script never reads it).
-# Key rotation later (docs/ROADMAP.md): add the NEW cert here only after `apksigner verify --print-certs -v` on the
-# rotated APK shows a v3 lineage that starts at the old cert. The app's updater checks that lineage itself (audit F6).
-ALLOWED_APK_CERTS=(
-  61c2d6f57e8da73418ed6f11b1c79591677a83fe93810511b50c96fabc2b63fa
-)
+# The app's signing certificates (SHA-256 of the cert, lower-case hex), pinned. 0.5.0 rotated the key (APK Signature
+# Scheme v3, docs/RELEASING.md "Signing key"). An APK is accepted ONLY as exactly one of:
+#   OLD alone, no lineage                  releases up to 0.4.1
+#   v3 signer NEW with lineage OLD -> NEW  0.5.0 on (v2 block still by OLD)
+# The same pin is in gateway/app_install.py (what `mcp-gateway app install` accepts). The keys stay on Main laptop
+# (~/.config/mcpgw-android/, read only by the Android build through the properties file; this script never reads them).
+OLD_APK_CERT=61c2d6f57e8da73418ed6f11b1c79591677a83fe93810511b50c96fabc2b63fa
+NEW_APK_CERT=ea386e85c519346d5b2746bb4a100994a86ecc314a8924ff355457efd37cf5e0
 while [ $# -gt 0 ]; do
   case "$1" in
     --version) VERSION="${2#v}"; shift 2;;
@@ -91,8 +92,12 @@ apk_tools() {
   [ -d "$SDK/build-tools" ] || die_apk "no Android SDK build-tools under $SDK (set ANDROID_HOME)"
   BT="$SDK/build-tools/$(ls "$SDK/build-tools" | sort -V | tail -1)"
   [ -x "$BT/apksigner" ] && [ -x "$BT/aapt2" ] || die_apk "apksigner/aapt2 missing in $BT"
-  # Presence only: the file is never read, printed or copied here (Gradle signs with it).
-  [ -f "$HOME/.config/mcpgw-android/signing.keystore" ] || die_apk "signing key missing (~/.config/mcpgw-android/signing.keystore); a build would fall back to a debug key"
+  # Presence only: the files are never read, printed or copied here (the Android build signs with them).
+  local props="${MCPGW_SIGNING_PROPERTIES:-}"
+  if [ -z "$props" ] && [ -f "$HOME/.gradle/gradle.properties" ]; then
+    props="$(sed -n 's/^ *mcpgwSigningProperties *= *//p' "$HOME/.gradle/gradle.properties" | tail -1)"
+  fi
+  [ -n "$props" ] && [ -f "$props" ] || die_apk "no signing properties (MCPGW_SIGNING_PROPERTIES or mcpgwSigningProperties in ~/.gradle/gradle.properties; docs/RELEASING.md \"Signing key\")"
 }
 
 # build_apk COMMIT -> sets APK (path), APK_VER, APK_CODE
@@ -109,7 +114,7 @@ build_apk() {
 
 # verify_apk FILE -> sets APK_VER, APK_CODE; dies unless package, version and signer are right
 verify_apk() {
-  local f="$1" badge vout certs c ok
+  local f="$1" badge vout certs lout
   badge="$("$BT/aapt2" dump badging "$f" 2>/dev/null)" || die_apk "aapt2 cannot read $f"
   APK_MINSDK="$(sed -n "s/^minSdkVersion:'\([0-9]*\)'.*/\1/p" <<< "$badge")"
   badge="$(head -1 <<< "$badge")"      # not a pipe: with pipefail, head closing early would fail aapt2
@@ -122,16 +127,22 @@ verify_apk() {
   want_code="$(python3 -I "$REPO_DIR/gateway/appversion.py" --code "$APK_VER")" || die_apk "APK versionName '$APK_VER' is not a version of this project"
   [ "$APK_CODE" = "$want_code" ] || die_apk "APK versionCode $APK_CODE does not match its versionName $APK_VER (expected $want_code)"
   case "$APK_VER" in *.dirty) die_apk "APK $APK_VER was built from uncommitted changes";; esac
-  vout="$("$BT/apksigner" verify -v --print-certs "$f" 2>&1)" || die_apk "apksigner verify failed: $(head -3 <<< "$vout")"
+  vout="$("$BT/apksigner" verify -v --print-certs "$f" 2>&1)" || die_apk "apksigner verify failed: $(grep -v '^WARNING' <<< "$vout" | head -3)"
   grep -Eq '^Verified using v(2|3|3\.1) scheme .*: true' <<< "$vout" || die_apk "APK has no v2/v3 signature"
   [ "$(grep -c '^Signer #[0-9]* certificate SHA-256 digest' <<< "$vout")" = 1 ] || die_apk "APK must have exactly one signer"
   certs="$(sed -n 's/^Signer #1 certificate SHA-256 digest: *\([0-9a-f]*\).*/\1/p' <<< "$vout")"
-  ok=""
-  for c in "${ALLOWED_APK_CERTS[@]}"; do [ "$certs" = "$c" ] && ok=1; done
-  [ -n "$ok" ] || die_apk "APK signer cert $certs is not an allowed key (wrong or missing keystore?)"
-  APK_CERT="$certs"
-  APK_LINEAGE="$APK_CERT"
-  echo "APK ok: $APP_ID $APK_VER (code $APK_CODE), signer cert SHA-256 $APK_CERT"
+  # The pin, read from the signing block itself (every scheme, and the v3 lineage): gateway/apksig.py.
+  local pin
+  pin="$(python3 -I "$REPO_DIR/gateway/apksig.py" --pin "$OLD_APK_CERT" "$NEW_APK_CERT" "$f" 2>&1)" || die_apk "APK signer is not this project's key: $pin"
+  read -r _ APK_CERT APK_LINEAGE <<< "$pin"
+  # apksigner must agree: same signer, and for a rotated APK the same lineage.
+  [ "$certs" = "$APK_CERT" ] || die_apk "apksigner says the signer is $certs, the signing block says $APK_CERT"
+  if [ "$APK_CERT" = "$NEW_APK_CERT" ]; then
+    lout="$("$BT/apksigner" lineage --in "$f" --print-certs 2>&1)" || die_apk "apksigner lineage failed"
+    [ "$(sed -n 's/^Signer #[0-9]* in lineage certificate SHA-256 digest: *\([0-9a-f]*\).*/\1/p' <<< "$lout" | tr '\n' ' ' | sed 's/ $//')" = "$APK_LINEAGE" ] \
+      || die_apk "apksigner's lineage differs from the signing block's"
+  fi
+  echo "APK ok: $APP_ID $APK_VER (code $APK_CODE), signer cert SHA-256 $APK_CERT, lineage $(sed 's/\([0-9a-f]\{12\}\)[0-9a-f]*/\1/g; s/ / -> /g' <<< "$APK_LINEAGE")"
 }
 
 # write_app_json APK_FILE ASSET_NAME OUT_FILE: the release's app.json (after verify_apk). Sorted keys, so a re-run

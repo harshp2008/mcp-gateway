@@ -15,6 +15,11 @@ dist/
 update-state.json
 # Built APKs and signing keys: never commit (the signing key lives in ~/.config/mcpgw-android/).
 *.apk
+# ...except the tiny test APKs signed with throwaway test keys (tests/unit_apksig.py)
+!tests/fixtures/apk/*.apk
 *.keystore
 *.jks
+*.p12
+*.lineage
+release-*.properties
 /out/

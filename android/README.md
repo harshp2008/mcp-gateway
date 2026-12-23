@@ -78,13 +78,10 @@ Without the `SHA256SUMS` line the app refuses to install it. `scripts/release.sh
 and checks only.
 
 **v0.3.1 (2026-12-23)**:
-- **One signing key, forever.** `app/build.gradle.kts` signs debug and release builds with
-  `~/.config/mcpgw-android/signing.keystore` (a copy of the debug key the 0.2/0.3 installs used,
-  alias `androiddebugkey`, store/key password `android`; cert SHA-256
-  `61c2d6f57e8da73418ed6f11b1c79591677a83fe93810511b50c96fabc2b63fa`). Backup:
-  `~/mcp-gateway-backups/mcpgw-android-signing.keystore` on Main laptop. To build on another laptop,
-  copy that file to the same path there. Missing file: the build falls back to that machine's
-  default debug key and prints a warning (that APK won't update the installed app).
+- **One signing key** (0.3.1 .. 0.4.1): `~/.config/mcpgw-android/signing.keystore`, a copy of the
+  debug key the 0.2/0.3 installs used (cert SHA-256
+  `61c2d6f57e8da73418ed6f11b1c79591677a83fe93810511b50c96fabc2b63fa`). 0.5.0 rotated it to a private
+  key ("Signing" above); the old key is kept because it signs the rotation.
 - **Saved-data schema version** (`core/Migrations.kt`, prefs `app` key `schema`, now 2). The one
   place to convert saved data in a later version; 1 -> 2 is a no-op.
 - **Bypass is a pop-up.** Turning the switch on opens a red warning dialog with a 25 s countdown
