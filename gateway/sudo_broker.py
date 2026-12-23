@@ -29,8 +29,14 @@ Security rules (docs/SUDO.md has the full list):
   - Phone: bearer token (32 random bytes, only its SHA-256 kept), HTTP bound to the Tailscale
     address only, requests from outside 100.64.0.0/10 refused. Bypass lives in memory: a
     restart or reboot turns it off.
+  - Per-chat approval (2026-12-23): a request may carry a chat tag that the gateway puts in the
+    MCP call's _meta (the chat cannot choose it). When the phone approves a tagged request, later
+    requests with the same tag run without asking for `chat_grant_hours` (default 12, 0 = off),
+    as long as the password is still held. Only the tag's SHA-256 is stored. Never for
+    reboot-once; never for the plain CLI (no tag). Same-user malware limit as bypass: it can talk
+    to the socket, but it cannot learn another chat's tag from anything this broker keeps.
 """
-import hashlib, hmac, ipaddress, json, os, secrets, socket, socketserver, struct, subprocess
+import hashlib, hmac, ipaddress, json, os, re, secrets, socket, socketserver, struct, subprocess
 import sys, threading, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
@@ -45,9 +51,15 @@ PORT = int(os.environ.get("MCPGW_SUDO_PORT", "8768"))
 REQUEST_TTL = 120          # seconds a request waits for the phone
 ARM_DELAY, ARM_WINDOW = int(os.environ.get("MCPGW_SUDO_ARM_DELAY", "25")), 120
 REBOOT_HELPER = "/usr/local/sbin/mcpgw-reboot-once"
+_TESTING = os.environ.get("MCPGW_SUDO_TEST_OWNER_OK") == "1"     # tests only (tests/unit_sudo_broker.sh)
+if _TESTING and os.environ.get("MCPGW_SUDO_TEST_REBOOT_HELPER"):
+    REBOOT_HELPER = os.environ["MCPGW_SUDO_TEST_REBOOT_HELPER"]
 MAX_OUT = 200_000
 TAILNET4 = ipaddress.ip_network("100.64.0.0/10")
 TAILNET6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+DEFAULT_GRANT_HOURS = 12
+MAX_GRANT_HOURS = 168
+CHAT_TAG_RE = re.compile(r"[0-9a-f]{32}")      # what the gateway makes (gateway/chattag.go)
 
 
 def now():
@@ -109,6 +121,26 @@ def read_log(limit):
     return out
 
 
+def clean_chat(tag, label):
+    """(tag, label) from a socket request, or (None, None) when there is no well-formed tag."""
+    if not isinstance(tag, str) or not CHAT_TAG_RE.fullmatch(tag):
+        return None, None
+    lab = label if isinstance(label, str) else ""
+    lab = "".join(ch for ch in lab if ch.isprintable()).strip()[:60]
+    return tag, (lab or "chat")
+
+
+def tag_hash(tag):
+    return hashlib.sha256(b"mcpgw-chat-grant\x00" + tag.encode()).hexdigest()
+
+
+def phones_fp(conf):
+    """Fingerprint of the paired phones: a grant made under one set of phones dies when it changes
+    (pair or unpair, from the API or the CLI, which only edits the file)."""
+    hs = sorted(str(p.get("token_sha256", "")) for p in conf.get("phones", []))
+    return hashlib.sha256("\n".join(hs).encode()).hexdigest()
+
+
 class Broker:
     def __init__(self):
         self.lock = threading.Condition()
@@ -118,6 +150,10 @@ class Broker:
         self.bypass = bool(load_conf().get("bypass_on", False))   # persisted; the password never is
         self.arm = None              # (confirm_after, arm_expires)
         self.conf = load_conf()
+        # per-chat grants: [{id, tag_sha256, label, created, expires, phones_fp}] (persisted, no tag, no password)
+        self.grants = [g for g in self.conf.get("chat_grants", [])
+                       if isinstance(g, dict) and isinstance(g.get("tag_sha256"), str)
+                       and float(g.get("expires", 0)) > now()]
 
     # ---- password cache -------------------------------------------------
     def cached(self):
@@ -137,6 +173,69 @@ class Broker:
         self._pw = bytearray(pw.encode())
         m = int(self.conf.get("cache_minutes", 15))
         self._pw_expires = float("inf") if m <= 0 else now() + 60 * m     # 0 = until turned off / restart
+
+    # ---- per-chat grants (callers hold self.lock) ----------------------------
+    def grant_hours(self):
+        try:
+            return max(0, min(int(self.conf.get("chat_grant_hours", DEFAULT_GRANT_HOURS)), MAX_GRANT_HOURS))
+        except (TypeError, ValueError):
+            return DEFAULT_GRANT_HOURS
+
+    def grant_seconds(self):
+        h = self.grant_hours()
+        if h <= 0:
+            return 0
+        t = os.environ.get("MCPGW_SUDO_TEST_GRANT_SECONDS") if _TESTING else None
+        return int(t) if t else 3600 * h
+
+    def _expiry(self, g):
+        # a shorter setting also shortens grants made before it
+        return min(float(g.get("expires", 0)), float(g.get("created", 0)) + self.grant_seconds())
+
+    def _live_grants(self):
+        if self.grant_hours() <= 0:
+            return []
+        fp, t = phones_fp(load_conf()), now()
+        return [g for g in self.grants if self._expiry(g) > t and g.get("phones_fp") == fp]
+
+    def live_grant(self, tag):
+        if not tag:
+            return None
+        h = tag_hash(tag)
+        for g in self._live_grants():
+            if hmac.compare_digest(g["tag_sha256"], h):
+                return g
+        return None
+
+    def _persist_grants(self):
+        t = now()
+        self.grants = [g for g in self.grants if self._expiry(g) > t]
+        conf = load_conf(); conf["chat_grants"] = self.grants; save_conf(conf); self.conf = conf
+
+    def add_grant(self, tag, label):
+        hours = self.grant_hours()
+        if not tag or hours <= 0:
+            return None
+        h, t = tag_hash(tag), now()
+        self.grants = [g for g in self.grants if g.get("tag_sha256") != h]
+        g = {"id": uuid.uuid4().hex[:12], "tag_sha256": h, "label": label or "chat", "created": t,
+             "expires": t + self.grant_seconds(), "phones_fp": phones_fp(load_conf())}
+        self.grants.append(g)
+        self._persist_grants()
+        return g
+
+    def revoke_grants(self, gid=None):
+        before = len(self.grants)
+        self.grants = [] if gid is None else [g for g in self.grants if g.get("id") != gid]
+        n = before - len(self.grants)
+        if n or gid is None:
+            self._persist_grants()
+        return n
+
+    def grants_view(self):
+        with self.lock:
+            return [{"id": g["id"], "chat": g.get("label"), "created": g.get("created"),
+                     "expires": self._expiry(g)} for g in self._live_grants()]
 
     # ---- sudo -------------------------------------------------------------
     def _sudo(self, argv, pw, cwd=None, timeout=600):
@@ -163,32 +262,46 @@ class Broker:
                 "stderr": err[-MAX_OUT:].decode(errors="replace")}
 
     # ---- requests ------------------------------------------------------------
-    def submit(self, cmd, cwd, timeout, action, caller):
+    def _auto(self, req):
+        """How a request may run with no phone answer: "bypass", "chat" (a live grant for its tag), or None.
+        reboot-once never runs on its own. Caller holds self.lock."""
+        if req["action"] == "reboot-once" or not self.cached():
+            return None
+        if self.bypass:
+            return "bypass"
+        if req.get("chat") and self.live_grant(req["chat"]):
+            return "chat"
+        return None
+
+    def submit(self, cmd, cwd, timeout, action, caller, chat=None, chat_label=None):
         req = {"id": uuid.uuid4().hex[:16], "cmd": cmd, "cwd": cwd, "action": action,
                "timeout": timeout, "caller": caller, "requested_at": now(),
-               "expires_at": now() + REQUEST_TTL, "answer": None}
+               "expires_at": now() + REQUEST_TTL, "answer": None,
+               "chat": chat, "chat_label": chat_label if chat else None}
         with self.lock:
-            if self.bypass and self.cached() and req["action"] != "reboot-once":
-                how = "bypass"
+            auto = self._auto(req)
+            if auto:
+                how = auto
             else:
                 self.pending[req["id"]] = req
                 self.lock.notify_all()
                 while req["answer"] is None and now() < req["expires_at"]:
-                    if self.bypass and self.cached() and req["action"] != "reboot-once":
-                        break                                  # the phone re-sent the password
+                    if self._auto(req):
+                        break                     # the phone re-sent the password, or approved this chat
                     self.lock.wait(timeout=1.0)
                 self.pending.pop(req["id"], None)
                 ans = req["answer"]
-                if ans is None and self.bypass and self.cached() and req["action"] != "reboot-once":
-                    ans = "bypass"
+                if ans is None:
+                    ans = self._auto(req)
                 if ans is None:
                     how = "expired"
                 elif ans == "deny":
                     how = "denied"
                 else:
                     how = ans        # "phone" or "cached"
+            label = req["chat_label"]
             if how in ("expired", "denied"):
-                log_event({"time": now(), "cmd": self._shown(req), "how": how, "exit_code": None})
+                log_event({"time": now(), "cmd": self._shown(req), "how": how, "exit_code": None, "chat": label})
                 return {"error": how}
             if not self.cached():
                 return {"error": "no_password"}
@@ -199,7 +312,7 @@ class Broker:
             for i in range(len(pw)):
                 pw[i] = 0
         log_event({"time": now(), "cmd": self._shown(req), "how": how,
-                   "exit_code": result["exit_code"], "caller": caller})
+                   "exit_code": result["exit_code"], "caller": caller, "chat": label})
         result["approved_by"] = how
         return result
 
@@ -207,7 +320,7 @@ class Broker:
     def _shown(req):
         return "[reboot and log in once]" if req["action"] == "reboot-once" else req["cmd"]
 
-    def answer(self, rid, action, password):
+    def answer(self, rid, action, password, grant=True):
         checked = None
         if action == "approve" and password:
             checked, _ = self.check_password(password)     # outside the lock (takes ~1 s)
@@ -231,15 +344,24 @@ class Broker:
             elif not self.cached():
                 return {"ok": False, "error": "password_needed"}
             req["answer"] = how
+            out = {"ok": True}
+            if grant and req.get("chat") and req["action"] != "reboot-once":
+                g = self.add_grant(req["chat"], req["chat_label"])
+                if g:
+                    out["chat_grant"] = {"id": g["id"], "chat": g["label"], "expires": g["expires"]}
+                    log_event({"time": now(), "cmd": f"[chat {g['label']} approved for "
+                               f"{self.grant_hours()} h]", "how": how, "exit_code": None, "chat": g["label"]})
             self.lock.notify_all()
-            return {"ok": True}
+            return out
 
     def pending_view(self):
         with self.lock:
             c = self.cached()
+            hours = self.grant_hours()
             return [{"id": r["id"], "cmd": self._shown(r), "cwd": r["cwd"],
                      "requested_at": r["requested_at"], "expires_at": r["expires_at"],
-                     "needs_password": not c}
+                     "needs_password": not c, "chat": r.get("chat_label"),
+                     "grant_hours": hours if (r.get("chat") and r["action"] != "reboot-once") else 0}
                     for r in self.pending.values() if now() < r["expires_at"]]
 
     def wait_pending(self, wait):
@@ -259,7 +381,8 @@ class Broker:
                     "cache": {"minutes": int(self.conf.get("cache_minutes", 15)), "cached": c,
                               "expires_in": (-1 if self._pw_expires == float("inf") else
                                              int(max(0, self._pw_expires - now()))) if c else 0},
-                    "reboot_once_installed": os.path.exists(REBOOT_HELPER)}
+                    "reboot_once_installed": os.path.exists(REBOOT_HELPER),
+                    "chat_grants": {"hours": self.grant_hours(), "active": len(self._live_grants())}}
 
     def _persist_bypass(self, on):
         conf = load_conf(); conf["bypass_on"] = bool(on); save_conf(conf); self.conf = conf
@@ -336,7 +459,7 @@ def _ts_json(args):
 
 def same_tailnet_owner(ip):
     """True when `ip` is a node signed in as the same Tailscale user as this computer."""
-    if os.environ.get("MCPGW_SUDO_TEST_OWNER_OK") == "1":      # tests only (sandbox on 127.0.0.1)
+    if _TESTING:                                              # tests only (sandbox on 127.0.0.1)
         return True
     try:
         me = _ts_json(["status", "--self"])
@@ -432,6 +555,8 @@ def pair_by_password(ip, password, phone):
     conf["phones"].append({"name": name, "token_sha256": hashlib.sha256(tok.encode()).hexdigest(),
                            "added": int(t), "how": "password", "from": ip})
     save_conf(conf)
+    with BROKER.lock:
+        BROKER.revoke_grants()                 # pairing changed: every per-chat approval ends
     log_event({"time": t, "cmd": f"[phone paired: {name}]", "how": "phone", "exit_code": None})
     return 200, {"ok": True, "token": tok, "device": device_name()}
 
@@ -459,7 +584,8 @@ class LocalHandler(socketserver.StreamRequestHandler):
             return self._send({"error": "bad_request"})
         cwd = msg.get("cwd") if isinstance(msg.get("cwd"), str) and os.path.isdir(msg["cwd"]) else HOME
         timeout = int(min(max(int(msg.get("timeout", 600)), 5), 3600))
-        self._send(BROKER.submit(cmd, cwd, timeout, action, caller=_caller(pid)))
+        chat, label = clean_chat(msg.get("chat"), msg.get("chat_label"))
+        self._send(BROKER.submit(cmd, cwd, timeout, action, caller=_caller(pid), chat=chat, chat_label=label))
 
     def _send(self, obj):
         self.wfile.write((json.dumps(obj) + "\n").encode())
@@ -534,8 +660,10 @@ class PhoneHandler(BaseHTTPRequestHandler):
             return self._reply(200, {"requests": BROKER.wait_pending(wait)})
         if u.path == "/v1/log":
             limit = max(1, min(int(q.get("limit", ["50"])[0] or 50), 500))
-            entries = [{k: e.get(k) for k in ("time", "cmd", "how", "exit_code")} for e in read_log(limit)]
+            entries = [{k: e.get(k) for k in ("time", "cmd", "how", "exit_code", "chat")} for e in read_log(limit)]
             return self._reply(200, {"entries": entries})
+        if u.path == "/v1/grants":
+            return self._reply(200, {"grants": BROKER.grants_view(), "hours": BROKER.grant_hours()})
         self._reply(404, {"ok": False, "error": "not_found"})
 
     def do_POST(self):
@@ -569,7 +697,8 @@ class PhoneHandler(BaseHTTPRequestHandler):
             return self._reply(400, {"ok": False, "error": "bad_json"})
         p = urlparse(self.path).path
         if p == "/v1/answer":
-            r = BROKER.answer(str(body.get("id", "")), body.get("action"), body.get("password") or "")
+            r = BROKER.answer(str(body.get("id", "")), body.get("action"), body.get("password") or "",
+                              grant=body.get("grant", True) is not False)
             body.pop("password", None)
             return self._reply(200, r)
         if p == "/v1/bypass":
@@ -589,20 +718,53 @@ class PhoneHandler(BaseHTTPRequestHandler):
             body.pop("password", None)
             return self._reply(200, r)
         if p == "/v1/settings":
-            # approval window: minutes the password stays cached after an approval (0 = until turned off)
-            m = body.get("cache_minutes")
-            if not isinstance(m, int) or m < 0 or m > 24 * 60:
+            # cache_minutes: minutes the password stays cached after an approval (0 = until turned off)
+            # chat_grant_hours: how long one approval lets the same chat run without asking (0 = off)
+            m, gh = body.get("cache_minutes"), body.get("chat_grant_hours")
+            isint = lambda v: isinstance(v, int) and not isinstance(v, bool)
+            if m is None and gh is None:
+                return self._reply(200, {"ok": False, "error": "nothing to set"})
+            if m is not None and (not isint(m) or m < 0 or m > 24 * 60):
                 return self._reply(200, {"ok": False, "error": "cache_minutes must be 0..1440"})
+            if gh is not None and (not isint(gh) or gh < 0 or gh > MAX_GRANT_HOURS):
+                return self._reply(200, {"ok": False, "error": f"chat_grant_hours must be 0..{MAX_GRANT_HOURS}"})
             with BROKER.lock:
-                conf = load_conf(); conf["cache_minutes"] = m; save_conf(conf); BROKER.conf = conf
-                if BROKER._pw is not None:
+                conf = load_conf()
+                if m is not None:
+                    conf["cache_minutes"] = m
+                if gh is not None:
+                    conf["chat_grant_hours"] = gh
+                save_conf(conf); BROKER.conf = conf
+                if gh == 0:
+                    BROKER.revoke_grants()       # off means off: turning it on again revives nothing
+                if m is not None and BROKER._pw is not None:
                     BROKER._pw_expires = float("inf") if m <= 0 else now() + 60 * m
-            log_event({"time": now(), "cmd": f"[approval window set to {m or 'until off'} min]", "how": "phone",
-                       "exit_code": None})
-            return self._reply(200, {"ok": True, "cache_minutes": m})
+                out = {"ok": True, "cache_minutes": int(conf.get("cache_minutes", 15)),
+                       "chat_grant_hours": BROKER.grant_hours()}
+            if m is not None:
+                log_event({"time": now(), "cmd": f"[approval window set to {m or 'until off'} min]", "how": "phone",
+                           "exit_code": None})
+            if gh is not None:
+                log_event({"time": now(), "cmd": f"[per-chat approval set to {gh or 'off'}{' h' if gh else ''}]",
+                           "how": "phone", "exit_code": None})
+            return self._reply(200, out)
+        if p == "/v1/grants/revoke":
+            gid = body.get("id")
+            with BROKER.lock:
+                if body.get("all") is True:
+                    n = BROKER.revoke_grants()
+                elif isinstance(gid, str) and gid:
+                    n = BROKER.revoke_grants(gid)
+                    if not n:
+                        return self._reply(200, {"ok": False, "error": "not_found"})
+                else:
+                    return self._reply(200, {"ok": False, "error": "id or all needed"})
+            log_event({"time": now(), "cmd": f"[per-chat approval revoked ({n})]", "how": "phone", "exit_code": None})
+            return self._reply(200, {"ok": True, "revoked": n})
         if p == "/v1/forget":
             with BROKER.lock:
                 BROKER.forget()
+                BROKER.revoke_grants()           # forget = no approval of any kind is left
             return self._reply(200, {"ok": True})
         self._reply(404, {"ok": False, "error": "not_found"})
 
@@ -714,6 +876,7 @@ def cmd_pair(args):
     c["phones"] = [p for p in c["phones"] if p.get("name") != name]
     c["phones"].append({"name": name, "token_sha256": hashlib.sha256(tok.encode()).hexdigest(),
                         "added": int(now())})
+    c["chat_grants"] = []          # pairing changed (the running broker also checks the phones' fingerprint)
     save_conf(c)
     dev = device_name().replace(" ", "%20")
     print("Paste this into the Gateway app (Add computer). It is shown once; it works until "
@@ -740,6 +903,7 @@ def main():
     elif c == "unpair":
         conf = load_conf()
         conf["phones"] = [p for p in conf["phones"] if p.get("name") != (rest[0] if rest else "")]
+        conf["chat_grants"] = []
         save_conf(conf); print("removed; restart not needed")
     elif c == "status":
         print(json.dumps(_ask({"op": "status"}, 10), indent=2))

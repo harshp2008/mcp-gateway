@@ -21,6 +21,7 @@ TOK=$(B pair testphone | sed -n 's/.*token=//p')
 [ -n "$TOK" ] && ok "pair prints a token" || bad "pair"
 grep -q "$TOK" "$T/home/sudo-broker.json" && bad "token stored in plain text" || ok "only the hash is stored"
 python3 -I "$REPO/gateway/sudo_broker.py" serve > "$T/serve.log" 2>&1 & SP=$!
+trap 'kill $SP 2>/dev/null' EXIT    # never leave a test broker on the port
 sleep 1.5
 H="Authorization: Bearer $TOK"; U=http://127.0.0.1:18768
 api(){ curl -s -H "$H" "$@"; }
@@ -75,6 +76,106 @@ grep -q '"bypass_on": false' "$T/home/sudo-broker.json" && ok "bypass off persis
 api -X POST $U/v1/forget | grep -q true && api $U/v1/info | grep -q '"cached": false' && ok "forget drops the cache" || bad "forget"
 api "$U/v1/log?limit=10" | grep -q '"how": "denied"' && ok "log has entries" || bad "log"
 [ "$(stat -c %a $T/home/sudo.sock)" = 600 ] && ok "socket mode 600" || bad "socket mode"
+
+# 6: per-chat approval (chat tag from the gateway's _meta, through sudo_mcp.py like a real chat)
+cat > "$T/mc.py" <<'EOF'
+import json, subprocess, sys
+tag, cmd, tool, mcp = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+meta = {"mcpgw/chat": tag, "mcpgw/chat_label": "test-chat #" + tag[:2]} if tag else {}
+req = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+       "params": {"name": tool, "arguments": {"command": cmd} if cmd else {}, "_meta": meta}}
+out = subprocess.run([sys.executable, "-I", mcp], input=json.dumps(req) + "\n", capture_output=True, text=True)
+for line in out.stdout.splitlines():
+    r = json.loads(line).get("result") or {}
+    print(r.get("content", [{}])[0].get("text", ""))
+EOF
+cat > "$T/bin/fake-reboot" <<'EOF'
+#!/usr/bin/env bash
+echo fake-reboot-ran
+EOF
+chmod +x "$T/bin/fake-reboot"
+TA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; TB=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+MC(){ python3 -I "$T/mc.py" "$1" "$2" "${3:-sudo_run}" "$REPO/gateway/sudo_mcp.py"; }
+pend(){ api "$U/v1/pending?wait=5"; }
+pid_of(){ python3 -I -c 'import json,sys;r=json.load(sys.stdin)["requests"];print(r[0]["id"] if r else "")'; }
+answer(){ api -X POST -d "{\"id\":\"$1\",\"action\":\"$2\"${3:-}}" $U/v1/answer; }
+# asks TAG CMD [TOOL]: the request must wait for the phone; it is denied; prints PASS/FAIL with $4
+asks(){ ( MC "$1" "$2" "$3" > "$T/ask.out" 2>&1 ) & local bg=$!; local id; id=$(pend | pid_of)
+  if [ -n "$id" ]; then answer "$id" deny >/dev/null; wait $bg; grep -q "not run: denied" "$T/ask.out" && ok "$4" || bad "$4 (no denial: $(cat $T/ask.out))"
+  else wait $bg; bad "$4 (ran without asking: $(cat $T/ask.out))"; fi; }
+restart(){ kill $SP 2>/dev/null; wait $SP 2>/dev/null; env "$@" python3 -I "$REPO/gateway/sudo_broker.py" serve >> "$T/serve.log" 2>&1 & SP=$!; sleep 1.5; }
+restart MCPGW_SUDO_TEST_REBOOT_HELPER="$T/bin/fake-reboot"
+
+( MC $TA 'echo first-from-A' > "$T/c1" 2>&1 ) & BG=$!
+P=$(pend); ID=$(echo "$P" | pid_of)
+echo "$P" | grep -q '"chat": "test-chat #aa"' && echo "$P" | grep -q '"grant_hours": 12' && ok "pending shows the chat label and the grant length" || bad "pending chat ($P)"
+echo "$P" | grep -q "$TA" && bad "raw chat tag shown to the phone" || ok "raw tag not in /v1/pending"
+R=$(answer "$ID" approve ',"password":"testpw"'); wait $BG
+echo "$R" | grep -q '"chat_grant"' && grep -q "first-from-A" "$T/c1" && ok "approval with a tag runs it and creates a grant" || bad "grant on approval ($R / $(cat $T/c1))"
+MC $TA 'echo second-from-A' > "$T/c2" 2>&1
+grep -q "second-from-A" "$T/c2" && grep -q "approved by chat" "$T/c2" && ok "same chat runs without asking" || bad "same chat auto ($(cat $T/c2))"
+asks $TB 'touch /tmp/should-not-exist-b' sudo_run "another chat still asks"
+asks "" 'touch /tmp/should-not-exist-c' sudo_run "no tag (plain caller) still asks"
+( B run -- 'echo cli' > "$T/cli.out" 2>&1 ) & BG=$!; ID=$(pend | pid_of)
+[ -n "$ID" ] && answer "$ID" deny >/dev/null; wait $BG
+[ -n "$ID" ] && ok "plain CLI mcp-gateway-sudo run never uses a grant" || bad "CLI ran without asking"
+asks $TA "" reboot_and_log_in_once "reboot-once is never auto-approved by a chat grant"
+api "$U/v1/log?limit=20" | grep -q '"how": "chat"' && api "$U/v1/log?limit=20" | grep -q '"chat": "test-chat #aa"' && ok "auto-run logged with the chat label" || bad "log chat"
+G=$(api $U/v1/grants); GID=$(echo "$G" | python3 -I -c 'import json,sys;g=json.load(sys.stdin)["grants"];print(g[0]["id"] if len(g)==1 else "")')
+[ -n "$GID" ] && echo "$G" | grep -q '"chat": "test-chat #aa"' && ok "/v1/grants lists the one grant" || bad "grants list ($G)"
+grep -q "$TA" "$T/home/sudo-broker.json" && bad "raw chat tag stored" || ok "state file keeps only the tag's hash"
+grep -q testpw "$T/home/sudo-broker.json" "$T/home/logs/sudo.jsonl" && bad "password stored" || ok "no password in the state file or log"
+api $U/v1/info | grep -q '"active": 1' && ok "info counts active grants" || bad "info grants"
+api -X POST -d '{"id":"nope"}' $U/v1/grants/revoke | grep -q not_found && ok "revoke: unknown id refused" || bad "revoke unknown"
+api -X POST -d "{\"id\":\"$GID\"}" $U/v1/grants/revoke | grep -q '"revoked": 1' && ok "revoke one grant" || bad "revoke one"
+asks $TA 'touch /tmp/should-not-exist-a' sudo_run "after revoke the chat asks again"
+
+# approve with grant:false = once only
+( MC $TA 'echo once' > "$T/c3" 2>&1 ) & BG=$!; ID=$(pend | pid_of); answer "$ID" approve ',"grant":false' >/dev/null; wait $BG
+grep -q once "$T/c3" && ok "approve with grant:false runs once" || bad "grant false run"
+asks $TA 'touch /tmp/should-not-exist-a2' sudo_run "grant:false leaves no grant"
+
+# settings: chat_grant_hours
+api -X POST -d '{"chat_grant_hours":-1}' $U/v1/settings | grep -q '"ok": false' && \
+  api -X POST -d '{"chat_grant_hours":999}' $U/v1/settings | grep -q '"ok": false' && \
+  api -X POST -d '{"chat_grant_hours":true}' $U/v1/settings | grep -q '"ok": false' && ok "chat_grant_hours: bad values refused" || bad "grant hours bad"
+( MC $TA 'echo g' >/dev/null 2>&1 ) & BG=$!; ID=$(pend | pid_of); answer "$ID" approve >/dev/null; wait $BG
+api -X POST -d '{"chat_grant_hours":0}' $U/v1/settings | grep -q '"chat_grant_hours": 0' && ok "chat_grant_hours 0 accepted" || bad "grant hours 0"
+asks $TA 'touch /tmp/should-not-exist-a3' sudo_run "chat_grant_hours 0 = off: asks"
+P=$( ( MC $TA 'echo z' >/dev/null 2>&1 & ); pend ); ID=$(echo "$P" | pid_of)
+echo "$P" | grep -q '"grant_hours": 0' && ok "pending says no grant when off" || bad "pending grant 0 ($P)"
+answer "$ID" deny >/dev/null; sleep 1
+api -X POST -d '{"chat_grant_hours":12}' $U/v1/settings | grep -q '"chat_grant_hours": 12' && ok "chat_grant_hours back to 12" || bad "grant hours 12"
+asks $TA 'touch /tmp/should-not-exist-a4' sudo_run "turning it on again revives no old grant"
+
+# forget revokes grants (and the password)
+( MC $TA 'echo f' >/dev/null 2>&1 ) & BG=$!; ID=$(pend | pid_of); answer "$ID" approve >/dev/null; wait $BG
+api -X POST $U/v1/forget >/dev/null
+api $U/v1/grants | grep -q '"grants": \[\]' && ok "forget revokes all grants" || bad "forget grants"
+
+# persisted across a restart, but with no password held it asks as before
+( MC $TA 'echo p' >/dev/null 2>&1 ) & BG=$!; ID=$(pend | pid_of); answer "$ID" approve ',"password":"testpw"' >/dev/null; wait $BG
+restart
+api $U/v1/grants | grep -q '"chat": "test-chat #aa"' && ok "grant survives a broker restart" || bad "grant persisted"
+( MC $TA 'echo after-restart-A' > "$T/c4" 2>&1 ) & BG=$!; P=$(pend); ID=$(echo "$P" | pid_of)
+echo "$P" | grep -q '"needs_password": true' && ok "no password held: the granted chat is asked again" || bad "no-password ask ($P)"
+answer "$ID" approve ',"password":"testpw"' >/dev/null; wait $BG
+grep -q after-restart-A "$T/c4" && ok "runs after the phone sends the password" || bad "after restart run"
+MC $TA 'echo again-A' 2>&1 | grep -q "approved by chat" && ok "then the grant works again" || bad "grant after restart"
+
+# pairing change (CLI pair writes the file) ends every grant
+B pair otherphone > /dev/null
+asks $TA 'touch /tmp/should-not-exist-a5' sudo_run "pairing a phone ends the grants"
+
+# expiry (grants of 3 s in this run)
+restart MCPGW_SUDO_TEST_GRANT_SECONDS=3
+api -X POST -d '{"password":"testpw"}' $U/v1/resupply >/dev/null
+( MC $TA 'echo e' >/dev/null 2>&1 ) & BG=$!; ID=$(pend | pid_of); answer "$ID" approve >/dev/null; wait $BG
+MC $TA 'echo e2' 2>&1 | grep -q "approved by chat" && ok "short grant: runs at once" || bad "short grant"
+sleep 3.5
+asks $TA 'touch /tmp/should-not-exist-a6' sudo_run "expired grant asks again"
+api -X POST $U/v1/forget >/dev/null
+restart
 
 # 5: pairing by password (no token)
 api -X POST -d '{"cache_minutes":0}' $U/v1/settings | grep -q '"cache_minutes": 0' && api $U/v1/info | grep -q '"minutes": 0' && ok "approval window: until off" || bad "settings"

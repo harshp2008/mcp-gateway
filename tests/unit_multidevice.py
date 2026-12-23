@@ -158,7 +158,10 @@ class Approver(unittest.TestCase):
 
     def test_popup_without_device_uses_this_computers_label(self):
         open(os.path.join(self.sb.home, "gateway.env"), "w").write('MCP_LABEL="HOME (hostname h)"\n')
-        with mock.patch.object(self.ap, "api", lambda *a: []):
+        # A shell opened through the gateway has MCP_LABEL set (e.g. MAIN-LAPTOP), which wins over gateway.env:
+        # take it out so the test reads the file it wrote (fixed 2026-12-23, it failed when run from a chat).
+        with mock.patch.dict(os.environ), mock.patch.object(self.ap, "api", lambda *a: []):
+            os.environ.pop("MCP_LABEL", None)
             self.ap.ask({"id": "9", "tool": "x", "args": {}})
         self.assertIn("HOME wants to run", self.shown[0][0])
 

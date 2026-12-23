@@ -3,21 +3,27 @@
 
   mcp-gateway backend add sudo -- /usr/bin/python3 -I ~/.local/lib/mcpgw-sudo/sudo_mcp.py
 
-It only talks to the broker's local socket (~/.mcp-gateway/sudo.sock); the broker decides (phone approval or
-bypass) and runs the command. Nothing here can approve anything. Stdlib only.
+It only talks to the broker's local socket (~/.mcp-gateway/sudo.sock); the broker decides (phone approval,
+per-chat approval or bypass) and runs the command. Nothing here can approve anything. Stdlib only.
+
+Per-chat approval: the gateway puts this chat's tag in the call's _meta ("mcpgw/chat", plus a short label in
+"mcpgw/chat_label"); the chat cannot set or change it (gateway/chattag.go). It is passed to the broker as is.
+No tag (an older gateway, or a direct caller) = the request is sent exactly as before.
 """
 import json, os, socket, sys
 
 STATE = os.environ.get("MCPGW_HOME", os.path.expanduser("~/.mcp-gateway"))
 SOCK = os.path.join(STATE, "sudo.sock")
 TTL = 120
+META_CHAT, META_LABEL = "mcpgw/chat", "mcpgw/chat_label"
 
 TOOLS = [
     {
         "name": "sudo_run",
         "description": (
             "Run ONE shell command as root on this computer. Sudo IS supported here: the owner approves each "
-            "command on their phone (Gateway app), or it runs at once when they turned bypass on. Use this tool "
+            "command on their phone (Gateway app); once they approve one command from this chat, later ones from "
+            "the same chat may run without asking for a while; or it runs at once when they turned bypass on. Use this tool "
             "instead of refusing, instead of `sudo` in a terminal (which cannot work through the gateway), and "
             "instead of workarounds. Write the command WITHOUT a leading `sudo` (it already runs as root). "
             "Waits up to 2 minutes for the approval. If the answer is 'not run: denied' or 'not run: expired', "
@@ -62,21 +68,35 @@ def ask(msg, wait):
     return json.loads(buf or b"{}")
 
 
-def call(name, args):
+def chat_of(meta):
+    """{"chat": tag, "chat_label": label} from the call's _meta, or {} (no tag: ask exactly as before)."""
+    if not isinstance(meta, dict):
+        return {}
+    tag, label = meta.get(META_CHAT), meta.get(META_LABEL)
+    if not isinstance(tag, str) or not tag:
+        return {}
+    return {"chat": tag, "chat_label": label if isinstance(label, str) else ""}
+
+
+def call(name, args, meta=None):
+    chat = chat_of(meta)
     if name == "sudo_run":
         cmd = str(args.get("command") or "").strip()
         if not cmd:
             return "not run: empty command", True
         t = int(min(max(int(args.get("timeout") or 600), 5), 3600))
         cwd = args.get("cwd") if isinstance(args.get("cwd"), str) else os.path.expanduser("~")
-        r = ask({"action": "run", "cmd": cmd, "cwd": cwd, "timeout": t}, TTL + t + 30)
+        r = ask({"action": "run", "cmd": cmd, "cwd": cwd, "timeout": t, **chat}, TTL + t + 30)
     elif name == "reboot_and_log_in_once":
-        r = ask({"action": "reboot-once"}, TTL + 60)
+        r = ask({"action": "reboot-once", **chat}, TTL + 60)       # the broker never auto-approves this one
     else:
         return f"unknown tool {name}", True
     if "error" in r:
         return f"not run: {r['error']}", True
-    text = (f"exit code {r.get('exit_code')} (approved by {r.get('approved_by')})\n"
+    how = r.get("approved_by")
+    if how == "chat":
+        how = "chat (the owner approved this chat earlier)"
+    text = (f"exit code {r.get('exit_code')} (approved by {how})\n"
             f"--- stdout ---\n{r.get('stdout', '')}\n--- stderr ---\n{r.get('stderr', '')}")
     return text, r.get("exit_code") not in (0, None)
 
@@ -97,7 +117,7 @@ def main():
         elif meth == "tools/list":
             res = {"tools": TOOLS}
         elif meth == "tools/call":
-            text, err = call(p.get("name"), p.get("arguments") or {})
+            text, err = call(p.get("name"), p.get("arguments") or {}, p.get("_meta"))
             res = {"content": [{"type": "text", "text": text}], "isError": bool(err)}
         elif meth == "ping":
             res = {}
