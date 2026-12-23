@@ -139,10 +139,17 @@ class Terminal:
             return False
 
     def width(self):
+        """Columns of the terminal; a terminal that reports no size (0, as some pseudo-terminals do) counts as 80."""
         try:
-            return max(20, os.get_terminal_size(self.fout.fileno()).columns)
+            cols = os.get_terminal_size(self.fout.fileno()).columns
         except (OSError, ValueError):
-            return 80
+            cols = 0
+        if not cols:
+            try:
+                cols = int(os.environ.get("COLUMNS") or 0)
+            except ValueError:
+                cols = 0
+        return max(20, cols or 80)
 
     def write(self, s):
         self.fout.write(s)

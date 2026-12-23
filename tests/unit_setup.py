@@ -199,6 +199,18 @@ v, e, _ = run_pty(lambda ui: ui.confirm("go", "Go?", False), [b"yes\n"])
 check("pty confirm: yes", v is True, v)
 v, e, shown = run_pty(lambda ui: ui.text("approvals_line", "Line", secret=True), [b"s3cret\n"])
 check("pty secret: typed text is not echoed", v == "s3cret" and "s3cret" not in shown, f"{v} {shown!r}")
+m0, ui0 = pty_ui()
+check("a terminal that reports no size (0 columns, some pseudo-terminals) counts as 80 columns",
+      ui0.term.width() == 80, ui0.term.width())
+import fcntl
+import struct
+import termios
+fcntl.ioctl(m0, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 132, 0, 0))
+check("the real width is used when the terminal has one", ui0.term.width() == 132, ui0.term.width())
+v, e, shown = run_pty(lambda ui: ui.choose("access", "How?", [("a", "A long option label that must not be cut short", "and its detail")],
+                                           default="a"), [b"\r"])
+check("pty menu on a terminal without a size: labels are not cut to a few letters",
+      "A long option label that must not be cut short" in shown, shown[-300:])
 os.environ["TERM"] = "dumb"
 
 # ------------------------------------------------------------------------------------------------ setup's parser
