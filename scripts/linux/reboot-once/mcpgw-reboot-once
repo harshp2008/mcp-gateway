@@ -16,6 +16,8 @@ rm -f "$CRED"
 # the phone re-sends the password, and apps wrapped by mcpgw-keyring-gate wait for that instead of prompting.
 TPM=no
 if [ -x /usr/bin/systemd-creds ] && /usr/bin/systemd-creds has-tpm2 >/dev/null 2>&1; then TPM=yes; fi
+# Root-made test switch: /etc/mcpgw/reboot-once-no-tpm makes this run act as if there were no TPM (one use).
+if [ -f /etc/mcpgw/reboot-once-no-tpm ]; then rm -f /etc/mcpgw/reboot-once-no-tpm; MCPGW_REBOOT_ONCE_NO_TPM=1; fi
 if [ "${MCPGW_REBOOT_ONCE_NO_TPM:-}" = 1 ]; then TPM=no; fi
 if [ "$TPM" = no ]; then
     logger -t mcpgw-reboot-once "no usable TPM2: password not sealed; keyring waits for the phone"
