@@ -1,8 +1,9 @@
 Gateway Android app: third-party notices
 
-Built-in Tailscale: app/libs/tsbridge.aar (libgojni.so), copied unchanged from clipsync-lab
-(android/app/libs/tsbridge.aar, sha256 2ceafc28046871ed3b41fbb2eaf3833684ee98c505d427d55565533d6bbeb136),
-built there from android/tsbridge with scripts/build_tsbridge.sh (gomobile, arm64, API 29).
+Built-in Tailscale: app/libs/tsbridge.aar (libgojni.so), built here from android/tsbridge with
+scripts/build_tsbridge.sh (gomobile, arm64, API 29; sha256 3b8d2ae70479a18e74a0806d202306b321caceb8bade8cf71081f67893ea22d8). The Go source was copied
+from clipsync-lab android/tsbridge (b46c3a8, same Go modules) and 0.5.2 added Node.Peers().
+Before 0.5.2 the .aar was clipsync-lab's own build, copied unchanged (sha256 2ceafc28...bb136).
 The Kotlin glue in core/EmbeddedTailnet.kt is adapted from clipsync-lab tailnet/Tailnet.kt.
 The licences of everything inside libgojni.so (Go and the other Go modules) ship in the app as
 assets/third_party_licenses.txt.

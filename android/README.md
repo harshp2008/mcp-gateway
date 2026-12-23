@@ -160,12 +160,16 @@ The app runs its **own Tailscale node**, so sudo requests reach the phone even w
 Tailscale app is switched off (it does not start by itself after a reboot). Reused from
 clipsync-lab's built-in Tailscale spike (`feat/embedded-tailscale`):
 
-- `app/libs/tsbridge.aar` is clipsync-lab's prebuilt gomobile library, copied unchanged
-  (sha256 `2ceafc28046871ed3b41fbb2eaf3833684ee98c505d427d55565533d6bbeb136`). It is Tailscale's
+- `app/libs/tsbridge.aar` is a gomobile library built from `android/tsbridge` with
+  `scripts/build_tsbridge.sh` (sha256 `3b8d2ae70479a18e74a0806d202306b321caceb8bade8cf71081f67893ea22d8`). It is Tailscale's
   `tsnet`: userspace networking, **no VpnService**, so it does not take Android's one VPN slot and
-  works next to the Tailscale app. arm64 only, API 29+. Source and build script live in
-  clipsync-lab (`android/tsbridge`, `scripts/build_tsbridge.sh`; needs Go and the NDK). Its Java
-  package is still `app.clipsync.tsnet` (a rebuild would be needed to rename it).
+  works next to the Tailscale app. arm64 only, API 29+. The Go source was copied from clipsync-lab
+  (`android/tsbridge`, b46c3a8; same Go modules, so the same Tailscale version); 0.5.2 added
+  `Node.Peers()` (name, host, IP, OS, online, same Tailscale user of every peer) for the computer
+  list. Build: Go 1.27.4 and NDK 28.2.13676358, e.g. on Main laptop
+  `GO=~/go-toolchains/go1.27.4/bin TSBRIDGE_TOOLS=~/.cache/tsbridge-tools ANDROID_NDK_HOME=~/.cache/tsbridge-tools/sdk/ndk/28.2.13676358 scripts/build_tsbridge.sh`;
+  Go tests: `cd android/tsbridge && go test -tags "$(cat build_tags.txt)" .`. Its Java package is still
+  `app.clipsync.tsnet` (renaming it would change nothing for users and is not worth a migration).
 - `core/EmbeddedTailnet.kt` is the Android glue, adapted from clipsync's `tailnet/Tailnet.kt`:
   starts the node in `App.onCreate` (so with the app, the watcher service and after
   `BOOT_COMPLETED`), hands Go the interface list and the default non-VPN network, and turns the
