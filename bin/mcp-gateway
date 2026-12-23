@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """mcp-gateway: manage a shared, OAuth-protected MCP gateway on this PC.
 
+Set up (one command per role; asks with arrow-key menus, every answer can be given up front; docs/SETUP.md)
+  mcp-gateway setup [hub|laptop|app] [--yes] [--answers FILE] [--KEY VALUE ...]   (--help lists the answers)
 Connect apps
   mcp-gateway connect [claude|claude-code|gemini|other] [--qr] [--json]   step-by-step, one paste value each (alias: info)
   mcp-gateway connect open [--minutes N] | close | status [--json]   the connect window: new apps can sign in
@@ -1936,12 +1938,19 @@ def cmd_role(a):
 def cmd_pair(a):
     """Hub: print a one-time code (8 chars, 10 minutes, single use) and wait for the device to join.
 
-    Usage: mcp-gateway pair [--yes] [--no-qr]
-      --yes    make this computer a hub first without asking, if it is not one yet
-      --no-qr  do not print the QR code of the join link
+    Usage: mcp-gateway pair [--yes] [--no-qr] [--no-wait | --code-only]
+      --yes        make this computer a hub first without asking, if it is not one yet
+      --no-qr      do not print the QR code of the join link
+      --no-wait    print the code and the device's command, then return (the hub adds the device by itself when
+                   its website is on, as for a website code; otherwise run `mcp-gateway restart` after the join)
+      --code-only  like --no-wait, printing only the code (for `ssh HUB mcp-gateway pair --code-only`)
     On the device: mcp-gateway join <hub URL> <CODE>  (or ./install.sh --role node --hub <URL> --code <CODE>)"""
     import glob, hashlib
     s = load()
+    code_only = "--code-only" in a
+    no_wait = code_only or "--no-wait" in a
+    if code_only and not has_role(s, "hub"):
+        die("this computer is not a hub (on the hub: mcp-gateway setup hub)")
     if not has_role(s, "hub"):
         print("This computer is not a hub yet. A hub is an always-on computer that fronts your other devices.")
         if not ask("Make this computer a hub now?", False, "--yes" in a):
@@ -1956,7 +1965,13 @@ def cmd_pair(a):
     os.makedirs(PAIR_CODES, mode=0o700, exist_ok=True)
     expires = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=10)
     h = hashlib.sha256(code.encode()).hexdigest()           # the code itself is never written to disk
-    write_atomic(f"{PAIR_CODES}/{h}.json", json.dumps({"expires": expires.isoformat(timespec="seconds")}))
+    meta = {"expires": expires.isoformat(timespec="seconds")}
+    if no_wait and web_yaml(s):
+        meta["by"] = "web"          # nobody waits here: the hub applies the join itself, exactly as for a website code
+    write_atomic(f"{PAIR_CODES}/{h}.json", json.dumps(meta))
+    if code_only:
+        print(shown)
+        return
     join_url = f"{hub}/join?code={shown}"
     print("\nOn the device you want to add, run this (or open the link on it):")
     print(f"\n    mcp-gateway join {hub} {shown}\n")
@@ -1964,6 +1979,11 @@ def cmd_pair(a):
     if "--no-qr" not in a:
         print_qr(join_url)
     print(f"The code works once and expires at {expires.astimezone().strftime('%H:%M')} (10 minutes).")
+    print(f"With the easy setup, on the device:  mcp-gateway setup laptop --hub {hub} --code {shown}")
+    if no_wait:
+        print("The hub adds the device by itself within about 10 seconds of the join." if web_yaml(s) else
+              "After the device joined, run here:  mcp-gateway restart   (the hub website is off, so nothing waits for it)")
+        return
     print("Waiting for the device ... (Ctrl+C stops waiting; the code stays valid until it expires)", flush=True)
     deadline = time.time() + 600
     try:
@@ -2037,6 +2057,7 @@ def cmd_join(a):
     created = client not in s["clients"]
     if created:
         s["clients"].append(client)
+    role_before = s.get("role") or "standalone"
     set_role(s, "node")
     s["hub"] = {"url": hub, "name": hub_name, "device": name}
     save(s)
@@ -2068,6 +2089,7 @@ def cmd_join(a):
             s["clients"].remove(client)
             env = read_env(); env.pop(var, None); write_env(env)
         s["hub"] = {}
+        s["role"] = role_before          # a failed join leaves this computer what it was (not a node of nothing)
         save(s)
         if not trusted_before:
             trust = load_trust(); trust.pop(f"client:{client}", None); save_trust(trust)
@@ -2489,6 +2511,12 @@ def load_module(name):
     die(f"{name}.py is missing; re-run ./install.sh")
 
 
+def cmd_setup(a):
+    """Easy setup, one command per role: mcp-gateway setup [hub|laptop|app] [--yes] [--answers FILE] [--KEY VALUE]
+    (gateway/easysetup.py; `mcp-gateway setup --help` lists every question's key)"""
+    sys.exit(load_module("easysetup").main(a, sys.modules[__name__]))
+
+
 def cmd_app(a):
     """The phone app over adb: list | identify | install | update | pair | forget | watch (gateway/app_install.py)"""
     sys.exit(load_module("app_install").cli(a, print_qr=print_qr))
@@ -2744,23 +2772,147 @@ def cmd_approver(a):
         die(cmd_approver.__doc__)
 
 
+def doctor_hub(s, rec):
+    """Hub: reachable by its devices on the tailnet, pairing open, its website, its devices."""
+    url = (s.get("tailnet_url") or "").rstrip("/")
+    if not url:
+        rec("FAIL", "the hub has no tailnet address yet: devices cannot reach or join it", "mcp-gateway role hub")
+    else:
+        code, body = http_get(url + "/pair/info", timeout=8)
+        if code == 200:
+            rec("ok", f"devices can reach the hub and join it: {url}")
+        else:
+            rec("FAIL", f"the hub's tailnet address does not answer ({url}/pair/info: HTTP {code})",
+                "mcp-gateway role hub   (re-applies `tailscale serve` for the hub's paths)")
+        if web_yaml(s):
+            rec("ok", f"hub website (tailnet only): {url}/hub/  (Add device, approvals, chats, settings)")
+        elif s.get("web") is False:
+            rec("ok", "hub website off (\"web\": false in settings.json)")
+    devs = s.get("devices") or {}
+    if not devs:
+        rec("warn", "no laptop is paired to this hub yet", "on the laptop: mcp-gateway setup laptop   (code here: mcp-gateway pair)")
+    else:
+        rec("ok", f"{len(devs)} computer(s) paired: " + ", ".join(sorted(devs)))
+        if len(devs) >= 2:
+            d, _mode = md_prefs(s)
+            if not d:
+                rec("warn", "no default computer: a chat that does not say which computer is asked every time",
+                    'mcp-gateway devices default NAME   (or the website\'s Settings)')
+    if not s.get("backends") and not devs:
+        rec("warn", "this hub has no tools and no devices: Claude would see nothing", "mcp-gateway pair")
+
+
+def doctor_node(s, rec):
+    hub = s.get("hub") or {}
+    var = "CLIENT_TOKEN_" + f"hub-{hub.get('name') or ''}"[:31].upper().replace("-", "_")
+    if read_env().get(var):
+        rec("ok", f"the hub's credential is here (this computer is '{hub.get('device') or machine_name(s)}' on the hub)")
+    else:
+        rec("FAIL", "the hub's credential is missing here: the hub cannot call this computer",
+            "get a code on the hub (mcp-gateway pair), then here: mcp-gateway setup laptop")
+
+
+def doctor_approvals(s, rec):
+    remotes = sorted(os.path.basename(f)[:-4] for f in glob_mod(os.path.join(REMOTE_DIR, "*.env")))
+    for n in remotes:
+        act = sctl("is-active", f"mcp-gateway-approver-{n}.service").stdout.strip()
+        if act == "active":
+            rec("ok", f"this computer shows the popups of the hub '{n}'")
+        else:
+            rec("warn", f"the popups of the hub '{n}' are set up here but not running ({act or 'stopped'}); they need "
+                        "you logged in to the desktop", f"systemctl --user restart mcp-gateway-approver-{n}")
+    if s.get("approver") == "remote" and has_role(s, "hub"):
+        rec("ok", "this hub's popups are answered on another computer (`setup laptop` there shows them); with none "
+                  "running, every request that needs a click is refused")
+    if not remotes and s.get("approver") != "remote":
+        rec("ok", "approval popups are shown on this computer (see the service line above)")
+
+
+def doctor_updates(s, rec, mine):
+    if not mine or IS_WINDOWS:
+        rec("ok", "updater: no service for this home (test home or Windows)")
+        return
+    act = sctl("is-active", "mcp-gateway-updater.service").stdout.strip()
+    en = sctl("is-enabled", "mcp-gateway-updater.service").stdout.strip()
+    if act == "active" and en == "enabled":
+        rec("ok", "updater running: this computer keeps itself on the latest release (mcp-gateway update)")
+    elif en == "disabled":
+        rec("warn", "updater turned off: this computer stays on its version", "systemctl --user enable --now mcp-gateway-updater")
+    else:
+        rec("FAIL", f"updater not running ({act or 'stopped'}, {en or 'not installed'})",
+            "systemctl --user enable --now mcp-gateway-updater   (why: mcp-gateway update log)")
+
+
+def doctor_optional(s, rec, mine):
+    lib = os.path.expanduser("~/.local/lib/mcpgw-sudo/sudo_broker.py")
+    if os.path.exists(lib):
+        act = sctl("is-active", "mcp-gateway-sudo.service").stdout.strip() if mine else "unknown"
+        if act == "active":
+            rec("ok", "sudo broker running (sudo approved on the phone; docs/SUDO.md)")
+        else:
+            rec("FAIL", f"sudo broker installed but not running ({act or 'stopped'})",
+                "systemctl --user restart mcp-gateway-sudo   (why: journalctl --user -u mcp-gateway-sudo -n 30)")
+        try:
+            import filecmp
+            here = os.path.dirname(os.path.realpath(__file__))
+            src = next((p for p in (os.path.join(os.path.dirname(here), "gateway", "sudo_broker.py"),
+                                    os.path.join(HOME, "sudo_broker.py")) if os.path.isfile(p)), None)
+            if src and not filecmp.cmp(src, lib, shallow=False):
+                rec("warn", "the sudo broker differs from this release's (it is not updated by the updater)",
+                    "mcp-gateway setup laptop   (offers to update it; phones and settings are kept)")
+        except OSError:
+            pass
+        if "sudo" not in (s.get("backends") or {}):
+            rec("warn", "the sudo broker runs, but chats cannot reach it (no 'sudo' tool server)",
+                "mcp-gateway setup laptop")
+        if os.path.exists("/usr/local/sbin/mcpgw-reboot-once"):
+            rec("ok", "'reboot and log in once' installed (asked on the phone every time)")
+        else:
+            rec("ok", "'reboot and log in once' not installed (optional: mcp-gateway setup laptop)")
+    else:
+        rec("ok", "sudo broker not installed (optional: mcp-gateway setup laptop --sudo-broker yes)")
+    if shutil.which("adb"):
+        rec("ok", "adb present: phones plugged in here get the Gateway app updated (mcp-gateway setup app)")
+    else:
+        rec("ok", "adb not installed (only needed to install the phone app from here: mcp-gateway setup app)")
+
+
 def glob_mod(p):
     import glob
     return glob.glob(p)
 
 
 def cmd_doctor(args):
-    """Read-only health check. One line per check; every FAIL names the one command that fixes it."""
+    """Read-only health check, grouped by part (this computer, its role, approvals, updates, sudo, phone).
+    One line per check, green ok / yellow warn / red FAIL on a terminal; every FAIL and warn names the command
+    that fixes it. --no-probe skips starting the tool servers, --json is for scripts (each check has a section)."""
     as_json = "--json" in args
     probe = "--no-probe" not in args
     s = load()
     results = []
+    color = sys.stdout.isatty() and not os.environ.get("NO_COLOR") and os.environ.get("TERM", "") not in ("", "dumb")
+    cur = {"section": ""}
+
+    def sec(name):
+        cur["section"] = name
+        cur["shown"] = False
 
     def rec(status, what, fix=""):
-        results.append({"status": status, "check": what, "fix": fix})
+        results.append({"status": status, "check": what, "fix": fix, "section": cur["section"]})
         if not as_json:
+            if cur["section"] and not cur.get("shown"):
+                print(("\n\x1b[1m" + cur["section"] + "\x1b[0m") if color else f"\n== {cur['section']}")
+                cur["shown"] = True
             tag = {"ok": "ok  ", "FAIL": "FAIL", "warn": "warn"}[status]
+            if color:
+                tag = {"ok": "\x1b[32mok  \x1b[0m", "FAIL": "\x1b[1;31mFAIL\x1b[0m", "warn": "\x1b[33mwarn\x1b[0m"}[status]
             print(f"{tag}  {what}" + (f"\n        fix: {fix}" if fix and status != "ok" else ""))
+
+    roles = (s.get("role") or "standalone").split("+")
+    if not as_json:
+        print(f"mcp-gateway doctor: {machine_name(s)}, role {s.get('role') or 'standalone'}, version "
+              f"{installed_version() or '?'}")
+    sec("This computer: services")
 
     if IS_WINDOWS:
         rec("warn", "Windows: this node was set up by install.ps1, which is written but NOT tested on a real Windows machine",
@@ -2804,6 +2956,7 @@ def cmd_doctor(args):
             rec("ok", "linger on (services start at boot, before anyone logs in)")
         else:
             rec("FAIL", "linger off: the gateway only starts after you log in", f"loginctl enable-linger {user or '$USER'}")
+    sec("This computer: the gateway")
     code, body = http_get(f"http://127.0.0.1:{PORT}/healthz", timeout=3)
     if code == 200:
         rec("ok", f"gateway answers on 127.0.0.1:{PORT}")
@@ -2858,6 +3011,7 @@ def cmd_doctor(args):
     else:
         rec("FAIL", f"secrets {ENVF}: missing or incomplete", "mcp-gateway restart   (restores them from gateway.env.bak if it can)")
     if probe and os.path.exists(exe):
+        sec("Tools (backends) and devices")
         r = subprocess.run([exe, "-config", CFG, "-env-file", ENVF, "-probe"], capture_output=True, text=True, timeout=120)
         try:
             for b in json.loads(r.stdout or "[]"):
@@ -2871,6 +3025,7 @@ def cmd_doctor(args):
                     rec("warn" if b.get("optional") else "FAIL", f"{what}: {b['reason']}{last}", hint)
         except ValueError:
             rec("FAIL", "backend probe failed: " + r.stderr.strip()[:200], "mcp-gateway logs")
+    sec("Tailscale and public access")
     st = tailscale_status()
     if st is None:
         rec("FAIL" if s.get("public_url") else "warn", "tailscale not installed (needed for web apps and other devices)",
@@ -2908,12 +3063,27 @@ def cmd_doctor(args):
             else:
                 rec("FAIL", "hub not reachable: " + s["hub"]["url"], "tailscale status   (both machines must be on the same tailnet and online)")
     if s.get("public_url"):
+        sec("Tailscale and public access")
         if connect_window_off(s):
             rec("warn", "connect window off: anyone who has the public URL can raise a sign-in popup on your computers",
                 f'remove "oauth": {{"connect_window": false}} from {SETTINGS}, then: mcp-gateway restart')
         else:
             rec("ok", "connect window on: new apps sign in only after `mcp-gateway connect open`")
+    if "hub" in roles:
+        sec("Role: hub")
+        doctor_hub(s, rec)
+    if "node" in roles:
+        sec("Role: device of the hub " + ((s.get("hub") or {}).get("name") or "?"))
+        doctor_node(s, rec)
+    sec("Approvals")
+    doctor_approvals(s, rec)
+    sec("Several computers (multi-device)")
     doctor_multidevice(s, rec, st)
+    sec("Updates")
+    doctor_updates(s, rec, mine)
+    sec("Optional: sudo from the phone, reboot once, phone app")
+    doctor_optional(s, rec, mine)
+    sec("Desktop alerts")
     if shutil.which("notify-send"):
         rec("ok", "notify-send present (desktop alert when a backend goes down)")
     else:
@@ -2922,7 +3092,11 @@ def cmd_doctor(args):
     if as_json:
         print(json.dumps({"ok": not fails, "checks": results}, indent=2))
     else:
-        print("\nALL GOOD" if not fails else f"\n{len(fails)} problem(s). Run the fix line under each FAIL, then: mcp-gateway doctor")
+        if color:
+            print("\n\x1b[1;32mALL GOOD\x1b[0m" if not fails else
+                  f"\n\x1b[1;31m{len(fails)} problem(s).\x1b[0m Run the fix line under each FAIL, then: mcp-gateway doctor")
+        else:
+            print("\nALL GOOD" if not fails else f"\n{len(fails)} problem(s). Run the fix line under each FAIL, then: mcp-gateway doctor")
     sys.exit(1 if fails else 0)
 
 
@@ -3207,6 +3381,8 @@ def main():
               "connect": cmd_connect, "doctor": cmd_doctor, "debug": cmd_debug, "devwatch": cmd_devwatch,
               "approver": cmd_approver, "uninstall": cmd_uninstall, "whoami-config": cmd_whoami_config,
               "update": cmd_update, "version": cmd_version, "app": cmd_app}.get(c)
+        if c == "setup":          # setup prints its own, longer help (every answer's key)
+            cmd_setup(["--help"])
         doc = (fn.__doc__ or "").strip() if fn else ""
         print(f"mcp-gateway {c}: {doc}" if doc else f"mcp-gateway {c}: no help for this command; see: mcp-gateway help")
         return
@@ -3215,7 +3391,7 @@ def main():
              "doctor": cmd_doctor, "pair": cmd_pair, "join": cmd_join, "devices": cmd_devices, "role": cmd_role,
              "debug": cmd_debug, "whoami-server": cmd_whoami_server, "whoami-config": cmd_whoami_config,
              "devwatch": cmd_devwatch, "win-setup": cmd_win_setup, "approver": cmd_approver,
-             "version": cmd_version, "update": cmd_update, "app": cmd_app}
+             "version": cmd_version, "update": cmd_update, "app": cmd_app, "setup": cmd_setup}
     if c in table:
         table[c](rest)
     elif c == "render":
