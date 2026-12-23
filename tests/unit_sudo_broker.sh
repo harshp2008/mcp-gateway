@@ -14,7 +14,7 @@ if [ "$pw" != "testpw" ]; then echo "sudo: 1 incorrect password attempt" >&2; ex
 exec "$@"
 EOF
 chmod +x "$T/bin/sudo"
-export PATH="$T/bin:$PATH" MCPGW_HOME="$T/home" MCPGW_SUDO_BIND=127.0.0.1 MCPGW_SUDO_PORT=18768 MCPGW_SUDO_TEST_OWNER_OK=1
+export PATH="$T/bin:$PATH" MCPGW_HOME="$T/home" MCPGW_SUDO_BIND=127.0.0.1 MCPGW_SUDO_PORT=18768 MCPGW_SUDO_TEST_OWNER_OK=1 MCPGW_SUDO_ARM_DELAY=2
 B(){ python3 -I "$REPO/gateway/sudo_broker.py" "$@"; }
 fails=0; ok(){ echo "PASS $1"; }; bad(){ echo "FAIL $1"; fails=$((fails+1)); }
 TOK=$(B pair testphone | sed -n 's/.*token=//p')
@@ -59,6 +59,13 @@ api -X POST -d '{"action":"confirm"}' $U/v1/bypass | grep -q not_armed && ok "by
 api -X POST -d '{"action":"arm"}' $U/v1/bypass >/dev/null
 api -X POST -d '{"action":"confirm"}' $U/v1/bypass | grep -q not_armed_or_too_early && ok "bypass refused before countdown" || bad "bypass early"
 api -X POST -d '{"action":"off"}' $U/v1/bypass >/dev/null
+# bypass needs the password at confirm (short arm via MCPGW_SUDO_ARM_DELAY=2)
+api -X POST -d '{"action":"arm"}' $U/v1/bypass >/dev/null; sleep 2.2
+api -X POST -d '{"action":"confirm"}' $U/v1/bypass | grep -q password_needed && ok "bypass confirm without password refused" || bad "bypass no pw"
+api -X POST -d '{"action":"confirm","password":"nope"}' $U/v1/bypass | grep -q wrong_password && ok "bypass confirm with wrong password refused" || bad "bypass wrong pw"
+api -X POST -d '{"action":"confirm","password":"testpw"}' $U/v1/bypass | grep -q '"ok": true' && api $U/v1/info | grep -q '"ready": true' && ok "bypass on with password: ready" || bad "bypass right pw"
+B run -- 'echo quiet' 2>&1 | grep -q "approved by bypass" && ok "bypass runs with no prompt" || bad "bypass run"
+api -X POST -d '{"action":"off"}' $U/v1/bypass >/dev/null
 api -X POST $U/v1/forget | grep -q true && api $U/v1/info | grep -q '"cached": false' && ok "forget drops the cache" || bad "forget"
 api "$U/v1/log?limit=10" | grep -q '"how": "denied"' && ok "log has entries" || bad "log"
 [ "$(stat -c %a $T/home/sudo.sock)" = 600 ] && ok "socket mode 600" || bad "socket mode"
@@ -66,9 +73,12 @@ api "$U/v1/log?limit=10" | grep -q '"how": "denied"' && ok "log has entries" || 
 # 5: pairing by password (no token)
 api -X POST -d '{"cache_minutes":0}' $U/v1/settings | grep -q '"cache_minutes": 0' && api $U/v1/info | grep -q '"minutes": 0' && ok "approval window: until off" || bad "settings"
 api -X POST -d '{"cache_minutes":-3}' $U/v1/settings | grep -q '"ok": false' && ok "approval window: bad value refused" || bad "settings bad"
+api -X POST -d '{"password":"testpw"}' $U/v1/check | grep -q '"ok": true' && ok "check: right password" || bad "check right"
+api -X POST -d '{"password":"bad"}' $U/v1/check | grep -q wrong_password && ok "check: wrong password" || bad "check wrong"
+curl -s -X POST -d '{"password":"testpw"}' $U/v1/check | grep -q unauthorized && ok "check needs a token" || bad "check token"
 curl -s $U/v1/hello | grep -q mcpgw-sudo && ok "hello answers without a token" || bad "hello"
 R=$(curl -s -X POST -d '{"password":"nope","phone":"p2"}' $U/v1/pair)
-echo "$R" | grep -q '"tries_left": 4' && ok "pair: wrong password refused, 4 tries left" || bad "pair wrong ($R)"
+echo "$R" | grep -q '"tries_left": 3' && ok "pair: wrong password refused, 3 tries left (shared with check)" || bad "pair wrong ($R)"
 R=$(curl -s -X POST -d '{"password":"testpw","phone":"p2"}' $U/v1/pair)
 T2=$(echo "$R" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("token",""))')
 [ -n "$T2" ] && [ "$(curl -s -o /dev/null -w %{http_code} -H "Authorization: Bearer $T2" $U/v1/info)" = 200 ] && ok "pair: right password gives a working token" || bad "pair right ($R)"

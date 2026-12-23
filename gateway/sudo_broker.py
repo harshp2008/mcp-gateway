@@ -43,7 +43,7 @@ CONF = os.path.join(STATE, "sudo-broker.json")
 LOG = os.path.join(STATE, "logs", "sudo.jsonl")
 PORT = int(os.environ.get("MCPGW_SUDO_PORT", "8768"))
 REQUEST_TTL = 120          # seconds a request waits for the phone
-ARM_DELAY, ARM_WINDOW = 25, 120
+ARM_DELAY, ARM_WINDOW = int(os.environ.get("MCPGW_SUDO_ARM_DELAY", "25")), 120
 REBOOT_HELPER = "/usr/local/sbin/mcpgw-reboot-once"
 MAX_OUT = 200_000
 TAILNET4 = ipaddress.ip_network("100.64.0.0/10")
@@ -249,7 +249,7 @@ class Broker:
         with self.lock:
             c = self.cached()
             return {"device": device_name(), "version": VERSION,
-                    "bypass": {"on": self.bypass,
+                    "bypass": {"on": self.bypass, "ready": bool(self.bypass and c),
                                "confirm_after": self.arm[0] if self.arm else None,
                                "arm_expires": self.arm[1] if self.arm else None},
                     "cache": {"minutes": int(self.conf.get("cache_minutes", 15)), "cached": c,
@@ -257,7 +257,18 @@ class Broker:
                                              int(max(0, self._pw_expires - now()))) if c else 0},
                     "reboot_once_installed": os.path.exists(REBOOT_HELPER)}
 
-    def bypass_action(self, action):
+    def bypass_action(self, action, password=""):
+        # Harsh's rule (2026-12-23): bypass is never on without a working password. `confirm` must carry the
+        # sudo password; it is checked with sudo and kept in memory for as long as bypass stays on.
+        ok_pw = None
+        if action == "confirm":
+            with self.lock:
+                armed = bool(self.arm) and self.arm[0] <= now() <= self.arm[1]
+            if not armed:
+                return {"ok": False, "error": "not_armed_or_too_early"}
+            if not password:
+                return {"ok": False, "error": "password_needed"}
+            ok_pw, _ = self.check_password(password)       # outside the lock
         with self.lock:
             t = now()
             if action == "arm":
@@ -266,11 +277,18 @@ class Broker:
             if action == "confirm":
                 if not self.arm or t < self.arm[0] or t > self.arm[1]:
                     return {"ok": False, "error": "not_armed_or_too_early"}
+                if not ok_pw:
+                    return {"ok": False, "error": "wrong_password"}
+                self.remember(password)
+                self._pw_expires = float("inf")            # held while bypass is on
                 self.arm, self.bypass = None, True
                 log_event({"time": t, "cmd": "[bypass turned on]", "how": "phone", "exit_code": None})
                 return {"ok": True}
             if action == "off":
                 self.arm, self.bypass = None, False
+                m = int(self.conf.get("cache_minutes", 15))
+                if self._pw is not None and self._pw_expires == float("inf") and m > 0:
+                    self._pw_expires = now() + 60 * m      # back to the normal approval window
                 log_event({"time": t, "cmd": "[bypass turned off]", "how": "phone", "exit_code": None})
                 return {"ok": True}
             return {"ok": False, "error": "bad_action"}
@@ -339,6 +357,28 @@ def gateway_computers():
         pass
     _computers_cache = (now(), found)
     return found
+
+
+def check_with_lockout(ip, password):
+    """(ok, reply). Shares the pairing lockout: 5 wrong in 10 min locks both for 10 min."""
+    global _pair_locked_until
+    t = now()
+    with _pair_lock:
+        if t < _pair_locked_until:
+            return False, {"ok": False, "error": "locked", "retry_after": int(_pair_locked_until - t)}
+    if not password:
+        return False, {"ok": False, "error": "password_needed"}
+    ok, _ = BROKER.check_password(password)
+    with _pair_lock:
+        if not ok:
+            _pair_fails[:] = [f for f in _pair_fails if t - f < PAIR_WINDOW] + [t]
+            left = PAIR_MAX_FAILS - len(_pair_fails)
+            if left <= 0:
+                _pair_locked_until = t + PAIR_LOCK
+                _pair_fails.clear()
+            return False, {"ok": False, "error": "wrong_password", "tries_left": max(left, 0)}
+        _pair_fails.clear()
+    return True, {"ok": True}
 
 
 def pair_by_password(ip, password, phone):
@@ -511,7 +551,13 @@ class PhoneHandler(BaseHTTPRequestHandler):
             body.pop("password", None)
             return self._reply(200, r)
         if p == "/v1/bypass":
-            return self._reply(200, BROKER.bypass_action(body.get("action")))
+            r = BROKER.bypass_action(body.get("action"), str(body.get("password") or ""))
+            body.pop("password", None)
+            return self._reply(200, r)
+        if p == "/v1/check":
+            ok, r = check_with_lockout(self.client_address[0], str(body.get("password") or ""))
+            body.pop("password", None)
+            return self._reply(200, r)
         if p == "/v1/settings":
             # approval window: minutes the password stays cached after an approval (0 = until turned off)
             m = body.get("cache_minutes")
