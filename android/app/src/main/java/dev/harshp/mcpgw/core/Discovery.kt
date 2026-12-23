@@ -6,6 +6,7 @@ import android.os.Build
 import android.util.Log
 import org.json.JSONObject
 import java.util.concurrent.Callable
+import java.util.concurrent.ExecutorCompletionService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -50,9 +51,12 @@ object Discovery {
      * Blocking; call off the main thread. Waits up to 15 s for the built-in Tailscale node to leave
      * STARTING, then asks, all at once with short timeouts, every online computer of the same
      * Tailscale user that the node sees, plus the seeds (0.5.2; before, only the seeds, which a
-     * fresh install does not have, so the list was always empty). Returns in about 20 s at most.
+     * fresh install does not have, so the list was always empty). Returns in about 30 s at most
+     * (15 s for a starting node, 15 s for the answers). [onPartial] gets the list so far, on a
+     * worker thread, each time an answer adds to it, so the first computers show in about a
+     * second while a silent one is still timing out.
      */
-    fun find(ctx: Context): PairList.Result {
+    fun find(ctx: Context, onPartial: ((PairList.Result) -> Unit)? = null): PairList.Result {
         var w = 0
         while (EmbeddedTailnet.enabled && EmbeddedTailnet.phase == EmbeddedTailnet.Phase.STARTING && w < 30) {
             Thread.sleep(500); w++
@@ -60,7 +64,12 @@ object Discovery {
         val node = nodeState()
         val peers = if (node == PairList.Node.CONNECTED) EmbeddedTailnet.peers() else emptyList()
         val targets = PairList.targets(peers, seeds(ctx))
-        val answers = ask(targets)
+        val answers = ask(targets) { soFar ->
+            if (onPartial != null) {
+                val partial = PairList.result(node, peers, soFar)
+                if (partial.computers.isNotEmpty()) onPartial(partial)
+            }
+        }
         val r = PairList.result(node, peers, answers)
         Log.i("mcpgw", "find: node ${node.name.lowercase()}, ${peers.size} peers, ${targets.size} asked, " +
             "${answers.values.count { it != null }} answered, ${r.computers.size} listed" +
@@ -78,22 +87,31 @@ object Discovery {
     }
 
     /** /v1/hello?computers=1 on every target in parallel; null for a target that did not answer as a broker. */
-    private fun ask(targets: List<String>): Map<String, HelloReply?> {
+    private fun ask(targets: List<String>, progress: (Map<String, HelloReply?>) -> Unit): Map<String, HelloReply?> {
         if (targets.isEmpty()) return emptyMap()
         val pool = Executors.newFixedThreadPool(minOf(8, targets.size)) { r -> Thread(r, "find").apply { isDaemon = true } }
+        val done = ExecutorCompletionService<Pair<String, HelloReply?>>(pool)
+        val answers = LinkedHashMap<String, HelloReply?>()
+        targets.forEach { answers[it] = null }
         return try {
-            val jobs = targets.map { h ->
-                Callable {
-                    try {
-                        HelloReply.parse(GatewayClient("http://${hostPart(h)}:$PORT", "", connectTimeoutMs = 3_000).get("/v1/hello?computers=1", 6_000))
-                    } catch (e: Exception) {
-                        Log.w("mcpgw", "hello failed: ${e.javaClass.simpleName}")
-                        null
-                    }
+            for (h in targets) done.submit(Callable {
+                h to try {
+                    HelloReply.parse(GatewayClient("http://${hostPart(h)}:$PORT", "", connectTimeoutMs = 3_000).get("/v1/hello?computers=1", 6_000))
+                } catch (e: Exception) {
+                    Log.w("mcpgw", "hello failed: ${e.javaClass.simpleName}")
+                    null
                 }
+            })
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15)
+            repeat(targets.size) {
+                val left = deadline - System.nanoTime()
+                val f = if (left > 0) done.poll(left, TimeUnit.NANOSECONDS) else null
+                    ?: return answers // the rest did not answer in time: counted as not gateway computers
+                val (h, r) = runCatching { f.get() }.getOrNull() ?: return@repeat
+                answers[h] = r
+                if (r != null) progress(answers.toMap())
             }
-            val done = pool.invokeAll(jobs, 15, TimeUnit.SECONDS)
-            targets.zip(done).associate { (h, f) -> h to (if (f.isCancelled) null else runCatching { f.get() }.getOrNull()) }
+            answers
         } finally {
             pool.shutdownNow()
         }

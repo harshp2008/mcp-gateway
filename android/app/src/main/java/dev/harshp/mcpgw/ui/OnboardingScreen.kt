@@ -371,9 +371,14 @@ fun ComputerFinder() {
 
     // Search again by itself once the node is connected (it may still be signing in or starting).
     val connected = EmbeddedTailnet.phase == EmbeddedTailnet.Phase.CONNECTED
+    val run = remember { intArrayOf(0) } // which search may still write partial lists
     LaunchedEffect(search, connected) {
+        val mine = ++run[0]
         searching = true
-        result = withContext(Dispatchers.IO) { Discovery.find(ctx) }
+        // Show each computer as soon as one answer names it (a silent peer takes up to 6 s).
+        result = withContext(Dispatchers.IO) {
+            Discovery.find(ctx) { partial -> act.runOnUiThread { if (run[0] == mine && searching) result = partial } }
+        }
         searching = false
         // Nothing yet and it may fill in (laptop waking, helper starting): look again quietly, up to 5 min.
         var tries = 0
