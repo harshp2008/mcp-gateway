@@ -46,6 +46,9 @@ def mcp(tok,method,params=None):
 s,_,b=req("GET",B+"/.well-known/oauth-authorization-server"); check("AS metadata",s==200 and b"S256" in b)
 s,_,b=req("GET",B+"/.well-known/oauth-protected-resource"); check("protected-resource metadata",s==200)
 s,_,_=req("POST",B+"/mcp",{"jsonrpc":"2.0","id":1,"method":"ping"}); check("no token -> 401",s==401)
+# 0.1.5: new sign-ins only inside a connect window (a 0.1.4 gateway has none: 404/405 here, and needs none)
+s,_,b=req("POST",B+"/approvals/connect-window",{"action":"open","minutes":30},{"Authorization":"Bearer "+AT})
+check("connect window opened (or none on an older gateway)",s in (200,404,405),(s,b[:200]))
 
 # deny path
 cid=new_client("Fake Gemini"); v,c=pkce(); out=[]

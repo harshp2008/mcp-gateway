@@ -3,6 +3,8 @@
 
 Connect apps
   mcp-gateway connect [claude|claude-code|gemini|other] [--qr] [--json]   step-by-step, one paste value each (alias: info)
+  mcp-gateway connect open [--minutes N] | close | status [--json]   the connect window: new apps can sign in
+                                   only while it is open (default 10 min, 1-60); on the hub or a paired laptop
   mcp-gateway funnel               public HTTPS URL for web apps (Claude.ai, Gemini) via Tailscale Funnel
 Health
   mcp-gateway doctor [--no-probe] [--json]   read-only check of everything, with the fix for each problem
@@ -530,10 +532,13 @@ def auth_extra_yaml(s):
     CIMD on, allowlist = claude.ai, DCR clients unused for 30 days pruned.
       "oauth_client_mode": "dcr"   turns CIMD off (clients must register automatically)
       "cimd_hosts": ["example.com"] extra hosts allowed to publish client identity documents
-      "dcr_prune_days": 0           never prune registered clients"""
+      "dcr_prune_days": 0           never prune registered clients
+      "oauth": {"connect_window": false}   new sign-ins without opening a connect window first (default: on)"""
     y = []
     if s.get("oauth_client_mode") == "dcr":
         y.append("  cimd: false")
+    if connect_window_off(s):
+        y.append("  connect_window: false")
     hosts = [h for h in (s.get("cimd_hosts") or []) if isinstance(h, str) and re.fullmatch(r"[A-Za-z0-9.-]+", h)]
     if hosts:
         y += ["  cimd_hosts:"] + [f"    - {h.lower()}" for h in hosts]
@@ -2890,6 +2895,12 @@ def cmd_doctor(args):
                 rec("ok", "hub reachable over the tailnet: " + s["hub"]["url"])
             else:
                 rec("FAIL", "hub not reachable: " + s["hub"]["url"], "tailscale status   (both machines must be on the same tailnet and online)")
+    if s.get("public_url"):
+        if connect_window_off(s):
+            rec("warn", "connect window off: anyone who has the public URL can raise a sign-in popup on your computers",
+                f'remove "oauth": {{"connect_window": false}} from {SETTINGS}, then: mcp-gateway restart')
+        else:
+            rec("ok", "connect window on: new apps sign in only after `mcp-gateway connect open`")
     doctor_multidevice(s, rec, st)
     if shutil.which("notify-send"):
         rec("ok", "notify-send present (desktop alert when a backend goes down)")
@@ -2901,6 +2912,137 @@ def cmd_doctor(args):
     else:
         print("\nALL GOOD" if not fails else f"\n{len(fails)} problem(s). Run the fix line under each FAIL, then: mcp-gateway doctor")
     sys.exit(1 if fails else 0)
+
+
+# ---------------------------------------------------------------- the connect window (audit D5)
+# A hub's /authorize is on the public internet (Funnel) and every new sign-in raises an approval popup, so a
+# stranger could add the hub's URL in their own Claude account and get a popup that looks like the owner's own.
+# With the connect window on (the default), /authorize raises a popup only while the owner has opened a window;
+# outside it the browser gets a plain page and nobody is asked. Refresh tokens and connected chats need no window.
+# The gateway keeps the window in memory (a restart closes it); these commands talk to it over the approvals API.
+
+def connect_window_off(s):
+    """settings.json "oauth": {"connect_window": false} turns the gate off (default on)."""
+    o = s.get("oauth")
+    return isinstance(o, dict) and o.get("connect_window") is False
+
+
+def _remote_hubs():
+    """Hubs whose popups this computer answers (`approver remote add`): name -> (tailnet URL, approvals token)."""
+    out = {}
+    units = os.path.expanduser("~/.config/systemd/user")
+    for f in sorted(glob_mod(os.path.join(REMOTE_DIR, "*.env"))):
+        name = os.path.basename(f)[:-4]
+        try:
+            tok = _parse_env(f).get("MCPPROXY_APPROVAL_TOKEN", "")
+            with open(os.path.join(units, f"mcp-gateway-approver-{name}.service")) as fh:
+                unit = fh.read()
+        except OSError:
+            continue
+        m = re.search(r"^Environment=MCPGW_URL=(https://\S+)$", unit, re.M)
+        if tok and m:
+            out[name] = (m.group(1).rstrip("/"), tok)
+    return out
+
+
+def _connect_window_target(a):
+    """Which gateway `connect open|close|status` talks to: (label, base URL, token).
+    --local: this computer. --hub NAME: that hub (needs `approver remote add`). Default: the one hub this computer
+    answers popups for when it is a device of a hub or has no public sign-in of its own; otherwise this computer
+    (e.g. on the hub over SSH)."""
+    s = load()
+    hubs = _remote_hubs()
+    want = a[a.index("--hub") + 1] if "--hub" in a and a.index("--hub") + 1 < len(a) else None
+    local = (f"this computer ({machine_name(s)})", f"http://127.0.0.1:{PORT}",
+             read_env().get("MCPPROXY_APPROVAL_TOKEN", ""))
+    if "--local" in a:
+        return local
+    if want:
+        w = slug(want)
+        if w not in hubs:
+            die(f"this computer does not answer popups for a hub called '{w}' (known: {', '.join(hubs) or 'none'}). "
+                "Run it on the hub instead, or set it up: ssh HUB mcp-gateway approver export | mcp-gateway approver remote add")
+        return (f"the hub {w}", *hubs[w])
+    if not hubs or (s.get("public_url") and not has_role(s, "node")):
+        return local
+    if len(hubs) > 1:
+        die("this computer answers popups for several hubs; pick one: --hub " + " | --hub ".join(hubs))
+    (name, (url, tok)), = hubs.items()
+    return (f"the hub {name}", url, tok)
+
+
+def cmd_connect_window(a):
+    """connect open [--minutes N] | close | status [--json] [--hub NAME | --local]
+    New apps can sign in (and raise an approval popup) only while a connect window is open. Default 10 minutes,
+    1 to 60. Apps that are already connected keep working when it is closed."""
+    what = a[0]
+    label, base, tok = _connect_window_target(a[1:])
+    if not tok:
+        die(f"no approvals token for {label}: run ./install.sh (or `mcp-gateway restart`) first")
+    body = None
+    if what == "open":
+        mins = 10
+        if "--minutes" in a:
+            i = a.index("--minutes")
+            try:
+                mins = int(a[i + 1])
+            except (IndexError, ValueError):
+                die("--minutes needs a whole number from 1 to 60")
+        if not 1 <= mins <= 60:
+            die("a connect window is 1 to 60 minutes long")
+        body = {"action": "open", "minutes": mins}
+    elif what == "close":
+        body = {"action": "close"}
+    headers = {"Authorization": f"Bearer {tok}"}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    code, raw = http_get(base + "/approvals/connect-window", timeout=10, headers=headers,
+                         data=None if body is None else json.dumps(body).encode(),
+                         method="GET" if body is None else "POST")
+    try:
+        ans = json.loads(raw or b"{}")
+    except ValueError:
+        ans = {}
+    if code == 0:
+        die(f"{label} did not answer ({raw.decode(errors='replace')[:120]}). Is its gateway running? (mcp-gateway status)")
+    if code == 404:
+        die(f"{label} runs a gateway without the connect window (older than 0.1.5): every new sign-in raises the popup there")
+    if code in (401, 403):
+        die(f"{label} refused the approvals token (HTTP {code}). On a laptop: set up the hub's popups again "
+            "(ssh HUB mcp-gateway approver export | mcp-gateway approver remote add)")
+    if "--json" in a:
+        print(json.dumps(ans, indent=2))
+        sys.exit(0 if code == 200 else 1)
+    if not ans.get("enabled"):
+        msg = f"Connect window: off on {label} ({ans.get('reason') or 'no reason given'})."
+        if code != 200:
+            die(msg)
+        print(msg)
+        return
+    if code != 200:
+        die(f"nothing changed on {label}: {ans.get('reason') or raw.decode(errors='replace')[:200]}")
+
+    def local_time(iso):
+        try:
+            return datetime.datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone().strftime("%H:%M:%S %Z")
+        except (ValueError, AttributeError):
+            return iso
+    if ans.get("open"):
+        mins, secs = divmod(int(ans.get("remaining_seconds") or 0), 60)
+        print(f"Connect window OPEN on {label} until {local_time(ans.get('until'))} ({mins} min {secs} s left"
+              + (f", opened by {ans['opened_by']}" if ans.get("opened_by") else "") + ").")
+        if what == "open":
+            print("Connect the app now and approve its popup (a new app still needs your Approve).\n"
+                  "Close it early: mcp-gateway connect close")
+    else:
+        print(f"Connect window CLOSED on {label}: new apps cannot sign in, nobody is asked. "
+              "Apps that are already connected keep working.")
+        if what != "close":
+            print("Open it before connecting an app: mcp-gateway connect open [--minutes N]")
+    if ans.get("refused_while_closed"):
+        print(f"Sign-in attempts refused while closed since that gateway started: {ans['refused_while_closed']} "
+              f"(last at {local_time(ans.get('last_refused'))}). Attempts you did not make mean someone else has the URL; "
+              "nothing was asked on your computers.")
 
 
 CLIENT_ALIASES = {"claude": "claude", "claude.ai": "claude", "claude-ai": "claude", "claude-desktop": "claude",
@@ -2950,6 +3092,11 @@ def section(title, lines):
 
 
 def cmd_connect(a):
+    """connect [claude|claude-code|gemini|other|devices] [--qr] [--json]: how to connect each app.
+    connect open [--minutes N] | close | status [--json] [--hub NAME | --local]: the connect window (new apps
+    can sign in only while it is open; default 10 minutes, 1 to 60)."""
+    if a and a[0] in ("open", "close", "status"):
+        return cmd_connect_window(a)
     s = load()
     info = connect_info(s)
     if "--json" in a:
@@ -2995,6 +3142,8 @@ def cmd_connect(a):
                 lines.append(f"     (if Connect fails with that, remove the connector and add it again with \"{cc['oauth_fallback']}\")")
             lines += ["  4. PASTE THIS as the URL:", "", f"        {url}", "",
                       f"  5. Click Connect, then approve the popup on {info['machine']} (\"Approve & trust\")."]
+            if not connect_window_off(s):
+                lines.insert(0, "  0. First open a connect window (10 minutes):  mcp-gateway connect open")
             section("Claude.ai and Claude Desktop", lines)
     if "claude-code" in show:
         cc = c["claude-code"]
@@ -3008,14 +3157,17 @@ def cmd_connect(a):
             section("Claude Code (on another computer)",
                     ["  PASTE THIS into a terminal on that computer:", "",
                      f"    claude mcp add --transport http {info['server_name']} {url}", "",
-                     "  Then run /mcp in Claude Code and sign in (OAuth). Approve the popup on "
+                     "  Then " + ("open a connect window (mcp-gateway connect open), " if not connect_window_off(s) else "")
+                     + "run /mcp in Claude Code and sign in (OAuth). Approve the popup on "
                      f"{info['machine']} (\"Approve & trust\")."])
     if "gemini" in show:
         cc = c["gemini"]
         if not url:
             section("Gemini (web)", no_url)
         else:
-            section("Gemini (web)", [f"  1. Open: {cc['where']}", f"  2. Name:  {cc['name']}", "  3. Authentication: OAuth",
+            section("Gemini (web)", ([] if connect_window_off(s) else
+                                     ["  0. First open a connect window (10 minutes):  mcp-gateway connect open"]) +
+                                    [f"  1. Open: {cc['where']}", f"  2. Name:  {cc['name']}", "  3. Authentication: OAuth",
                                      "  4. PASTE THIS as the URL:", "", f"        {url}", "",
                                      f"  5. Approve the popup on {info['machine']}. In chats, @mention {cc['name']}.",
                                      "  Optional: stop Gemini's per-call Allow cards: mcp-gateway extension"])

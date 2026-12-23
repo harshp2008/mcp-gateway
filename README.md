@@ -3,6 +3,7 @@
 One MCP endpoint that fronts all your MCP servers (terminal, Figma, WhatsApp, anything) for **Claude.ai, Claude Desktop, Claude Code, Gemini web, or any MCP client**, protected by OAuth and by a popup on your own computer.
 
 - **Nothing gets in without a click on the computer.** Every new client triggers a popup there. No click, no access.
+- **Strangers cannot even ask.** A new app can sign in only while you have opened a *connect window* (`mcp-gateway connect open`, 10 minutes). The rest of the time the public sign-in page answers "closed" and no popup appears, so nobody who finds your URL can make a look-alike popup show up. Apps already connected are not affected.
 - **Dangerous commands are blocked.** Terminal commands go through [dcg](https://github.com/Dicklesworthstone/destructive_command_guard) (blocks `rm -rf /`-class commands).
 - **One broken server never takes the rest down.** If Figma's server crashes, the terminal still works, and Claude can tell you what broke (`gateway_status`).
 - **Survives reboots and power cuts** without you doing anything.
@@ -14,7 +15,7 @@ One MCP endpoint that fronts all your MCP servers (terminal, Figma, WhatsApp, an
 
 1. `git clone https://github.com/harshp2008/mcp-gateway && cd mcp-gateway && ./install.sh`
 2. `mcp-gateway funnel`: gives the gateway a public HTTPS URL so web apps can reach it (needs [Tailscale](https://tailscale.com/download), logged in).
-3. `mcp-gateway connect`: step-by-step instructions for each app. Each one has exactly one **PASTE THIS** value. Paste it, click Connect, then approve the popup on the computer.
+3. `mcp-gateway connect`: step-by-step instructions for each app. Each one has exactly one **PASTE THIS** value. Run `mcp-gateway connect open` first (opens the connect window for 10 minutes), paste the value, click Connect, then approve the popup on the computer.
 
 **Add a second device, 3 steps** (needs a computer that is always on, for example a desktop or a mini PC, to be the *hub*):
 
@@ -100,6 +101,8 @@ Two standalone computers also work without a hub: one connector each (`mcp-main-
 ### Claude.ai and Claude Desktop
 Settings > Connectors > Add custom connector. Paste the URL that `connect` shows (`https://<machine>.<tailnet>.ts.net/mcp`, port 443, no `:10000`). Connectors you add on claude.ai also appear in Claude Desktop.
 
+**First open a connect window** (since 0.1.5): `mcp-gateway connect open` on the computer, on the hub over SSH, or on a laptop that answers the hub's popups (it then opens the hub's window); or **Open a connect window** on the hub website's Connect page. It stays open 10 minutes (`--minutes N`, 1 to 60) or until `mcp-gateway connect close`; `mcp-gateway connect status` shows it and how many sign-in attempts were refused while it was closed. Outside the window the sign-in page says "Connecting a new app is closed" and nothing pops up. A gateway restart closes it. Not affected by a closed window: apps that are already connected, their token refreshes, and Claude Code with a static token. An app that has to **sign in again** (for example after "Connector worked, now asks to sign in again" below) needs a window, like a new app.
+
 Which **OAuth client** option to pick:
 - **"Use Claude's published identity"** (CIMD): the gateway reads Claude's identity document from claude.ai; nothing is registered on the gateway. *Honest status:* tested end to end against the real gateway with a local stand-in for claude.ai (`tests/live_cimd.py`), **not yet against real Claude.ai**.
 - **"Register automatically"** (DCR): Claude registers a client with the gateway. This is the path that has been used with real Claude.ai. Pick it if the first option fails.
@@ -117,7 +120,7 @@ claude mcp add --transport http mcp-<name> http://127.0.0.1:8765/mcp --header "A
 The first use shows a popup on the computer: "Trust this client". From another computer, use the public URL instead (`claude mcp add --transport http mcp-<name> https://<machine>.<tailnet>.ts.net/mcp`), then run `/mcp` in Claude Code to sign in with OAuth (the gateway accepts both CIMD and DCR clients; approve the popup).
 
 ### Gemini (web)
-Settings > Connectors > Add custom connector, Authentication: OAuth, paste the same URL. Gemini registers itself (DCR). Approve the popup. In chats, @mention the connector.
+Settings > Connectors > Add custom connector, Authentication: OAuth, paste the same URL. Gemini registers itself (DCR). Open a connect window first (`mcp-gateway connect open`), then approve the popup. In chats, @mention the connector.
 
 Optional: Gemini shows an "Allow" card for every tool call. `mcp-gateway extension` writes a small Chrome extension that clicks **Allow once** for connectors named `mcp-*`. Load it at `chrome://extensions` > Developer mode > Load unpacked. dcg still blocks dangerous commands.
 
@@ -200,6 +203,7 @@ Common cases:
 | Command | What it does |
 |---|---|
 | `mcp-gateway connect [app] [--qr] [--json]` | step-by-step setup for each app, one paste value each (alias: `info`) |
+| `mcp-gateway connect open [--minutes N]` / `close` / `status [--json]` | the connect window: new apps can sign in only while it is open (10 min default, 1-60); `--hub NAME` / `--local` pick the gateway |
 | `mcp-gateway funnel` | public HTTPS URL for web apps (Tailscale Funnel, port 443, only the MCP/OAuth paths) |
 | `mcp-gateway doctor [--no-probe] [--json]` | read-only check of everything, with the fix for each problem |
 | `mcp-gateway role [standalone\|hub\|node]` | show / change what this computer is |
@@ -217,7 +221,7 @@ Common cases:
 | `mcp-gateway version` / `update [status]\|now [--force]\|pin VERSION\|unpin\|rollback\|log` | versions and automatic updates ([docs/UPDATES.md](docs/UPDATES.md)) |
 | `mcp-gateway desktop`, `extension`, `name`, `url`, `uninstall [--dry-run]` | see `mcp-gateway help` |
 
-Settings that have no command live in `~/.mcp-gateway/settings.json` (applied at the next `mcp-gateway restart`): `"oauth_client_mode": "dcr"` turns CIMD off; `"cimd_hosts": ["example.com"]` allows more identity-document hosts (default: claude.ai only); `"dcr_prune_days": 0` stops removing registered clients unused for 30 days.
+Settings that have no command live in `~/.mcp-gateway/settings.json` (applied at the next `mcp-gateway restart`): `"oauth_client_mode": "dcr"` turns CIMD off; `"cimd_hosts": ["example.com"]` allows more identity-document hosts (default: claude.ai only); `"dcr_prune_days": 0` stops removing registered clients unused for 30 days; `"oauth": {"connect_window": false}` turns the connect window off (every new sign-in raises the popup at once, as before 0.1.5; `doctor` warns).
 
 Multi-device settings (`"multidevice": {...}` on the hub; `mcp-gateway doctor` lists them with their current values): `enabled` (`"auto"` = on with 2+ paired devices, or `true`/`false`), `footer` (true), `picker_seconds` (60), `first_call` (a chat with no computer is always answered at once with a session code; `"popup"` also shows the popups meanwhile, `"code"` shows none), `code_seconds` (900: the code in a refusal; single use), `init_code_hours` (12: the code in the hub's instructions; single use, kept in `device-codes.json` as hashes across hub restarts), `sticky_hours` (4, 0 = off: how long the last computer of a sign-in is named as a suggestion; never chosen), `scope_idle_hours` (336 = 14 days: how long a chat keeps its computer without use; 12 before 0.1.4), `watchdog` (true), `hint_high` (0.7), `hint_low` (0.3), `resume` (true: a chat keeps its computer across a hub restart), `hub_label`. Activity hint and proxy: `"devwatch": {"ai_hosts_extra": [...], "proxy": false, "proxy_port": 18799, "proxy_patterns": [...]}`.
 
@@ -254,6 +258,7 @@ Stops and removes the services, turns off only this gateway's Funnel paths, remo
 ## Security notes
 - Device scoping (multi-device) only prevents mistakes. Anyone the hub trusts can still name any computer; the popup gate, OAuth and dcg are what protect you. The new `/device/ask` and `/device/report` endpoints are on the tailnet port only (never Funnel); a device proves itself with the token it gave the hub at join time.
 - A trusted client has full access to every server (including the terminal). The popup is the gate: only approve what *you* just started.
+- **The connect window** (0.1.5, audit D5): the hub's sign-in is on the public internet, so anyone could add its URL as a connector in *their own* Claude account, and the popup would look exactly like yours. Outside a window you opened, `/authorize` answers a fixed "closed" page before it looks at the client (no popup, no consent slot used, no identity document fetched). Refused attempts are counted (`connect status`) and logged at most once per client per hour and 20 lines per hour in all; more than 30 a minute get a bare 429. Inside the window the popup is still the gate: a stranger who connects during those minutes still needs your Approve. Opening a window needs the approvals token (this computer, a laptop that answers the hub's popups, or the hub website behind its tailnet login), never anything reachable from Funnel.
 - **Claude's published identity (CIMD) is shared by every Claude.ai account**, so the gateway never trusts it as a whole. "Approve & trust" trusts that one sign-in (`oauth:https://claude.ai/…#<id>`, kept across token refreshes). `mcp-gateway trust add oauth:https://…` without `#<id>` is refused, and such an entry in trusted.json is ignored (`doctor` warns about it). The alternative, not taken: trusting the app id itself, which would let *any* future Claude.ai account skip the session popup once it got past the consent popup.
 - CIMD documents are fetched only from allowlisted hosts (default claude.ai), over https, never from private/loopback/Tailscale addresses, no redirects, at most 64 KiB.
 - Device links (hub to node) use the Tailscale network only (`tailscale serve`, port 8766), never Funnel. A hub also serves its approvals API there (bearer token), so a headless hub can be approved from your PC; never over Funnel.

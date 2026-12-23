@@ -64,7 +64,8 @@ has TCC and SIP, launchd instead of systemd, and the keychain.
   - D2: bypass is on on both laptops and approves everything; keep it short, maybe an auto-off timer.
   - D3: whatsapp-bridge listens on `*:8080` with no auth; bind it to 127.0.0.1 before using shared Wi-Fi.
   - D4: `ptrace_scope = 0` on Main laptop lets any user process read others' memory; set it back to 1.
-  - D5: an OAuth consent over public Funnel can be started by a stranger; add a "connect window".
+  - D5: an OAuth consent over public Funnel can be started by a stranger; add a "connect window". **Built** on branch
+    `feat/connect-window` for 0.1.5 (`docs/experiments/2026-12-23_2020_connect-window.md`), not released yet.
   - D6: both updaters trust GitHub alone; sign releases with an offline key and pin it.
   - D7: the Android key is a copy of a debug key with the public default password; rotate to a strong new key.
   - D8: the approver popup truncates long commands at 1500 characters; show head and tail.

@@ -18,7 +18,7 @@ Claude Desktop / Code ─────────────┼──► mcppro
 - `gateway/approver.py`: the popups. "Approve & trust" writes the request's subject to `trusted.json`.
 - State in `~/.mcp-gateway`: `settings.json` (+`.bak`), `gateway.env` (+`.bak`, secrets, mode 600), `config.yaml` (generated), `trusted.json`, `oauth-clients.json`, `oauth-refresh.json` (hashes only), `oauth-signing-key.pem`, `backend-status.json`, `catalogs/`, `sessions/`, `pairing/`.
 
-## The patch (`patches/mcpproxy.patch`, 107 files)
+## The patch (`patches/mcpproxy.patch`, 114 files)
 
 | Area | Files | What the patch adds |
 |---|---|---|
@@ -29,6 +29,7 @@ Claude Desktop / Code ─────────────┼──► mcppro
 | Owner notices | `cmd/mcpproxyd/health.go`, `cmd/mcpproxyd/heartbeat.go` | `notify-send` on down/recovered. Approver heartbeat: a missing approver fails gated calls at once. |
 | Power loss | `internal/atomicfile`, `auth/authserver/{keys,store}.go`, `cmd/mcpproxyd/check.go`, `config/config.go` | Atomic writes. Damaged files set aside as `.corrupt-<time>`. Refresh tokens persisted. `-check` / `-probe` for `doctor`. `-env-file`. |
 | OAuth | `auth/authserver/{authorize,cimd,consent,server,token}.go`, `cmd/mcpproxyd/consent.go` | No IdP: every `/authorize` waits for the owner's popup. CIMD (URL client ids, allowlisted hosts, SSRF-safe fetch, cache). `iss` in responses. DCR pruning. CIMD subjects are per sign-in (`oauth:<url>#<id>`). |
+| Connect window | `auth/authserver/connectwindow.go`, `cmd/mcpproxyd/connectwindow.go`, `cmd/mcpproxyd/hubweb.go`, `config/config.go` | Audit D5 (0.1.5). `/authorize` goes on to the popup only while the owner opened a window (in memory, 1-60 min, default 10; a restart closes it); otherwise a fixed 403 page, before any client lookup or CIMD fetch. Refusals counted, logged once per client per hour (20 lines/hour cap), 429 past 30/min. `GET`/`POST /approvals/connect-window` (approvals token; refuses Funnel requests) for `mcp-gateway connect open\|close\|status`; a button on the hub website's Connect page. `/token` (code exchange, refresh), `/register` and authenticated MCP requests are not gated. `auth_server.connect_window: false` turns it off. |
 | Checks | `checks/{sessiongate,cmdguard,label,approval,checks}.go` | Session gate (popup per new session unless trusted; never trusts a bare CIMD id). dcg on terminal tools. `[RUNS ON: <machine>]` label. |
 | Roles | `cmd/mcpproxyd/pairing.go`, `backend/remote.go`, `gateway/http.go`, `auth/inbound/*.go` | Hub pairing endpoints. Device backends with health URL and cached catalogs. Remote sessions closed with DELETE. |
 | Remote approver | `cmd/mcpproxyd/remotetrust.go` | `POST /approvals/{id}/trust`: an approver on another computer (a headless hub approved from the owner's PC) records "Approve & trust" for the subject of ONE pending OAuth-consent or session question, with the local approver's rules (approvals token; session questions only for `client:` subjects; never a bare CIMD id; torn trust file set aside, fail closed). |
