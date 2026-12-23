@@ -42,22 +42,32 @@ Found in the 2026-12-23 security audit (`docs/experiments/2026-12-23_1833_securi
 - **Bypass covers reboot-once.** With bypass on, `reboot_and_log_in_once` runs with no phone tap and is logged as
   `[reboot and log in once]` with `"how": "bypass"`. A per-chat grant still never covers it.
   Undo: revert commit "bypass covers reboot-once" (one `if` in `Broker._auto`).
-- **The login keyring unlocks itself after the one-time auto-login.** GDM's auto-login has no password, so
-  `pam_gnome_keyring` cannot unlock the "login" keyring and GNOME shows its unlock prompts (seen on Main laptop,
-  2026-12-24 01:42 IST: `gkr-pam: no password is available for user`). Now, whenever the broker receives the
-  password (the phone re-sends it after a restart, an approval carries it, or bypass is confirmed) and the login
-  keyring reports `Locked=true`, the broker unlocks it through gnome-keyring's own D-Bus method
-  `UnlockWithMasterPassword` over a `plain` secret session on your session bus, and logs
-  `[login keyring unlocked after auto-login]` (`"how": "keyring"`).
-- **Security trade-off.** The password goes only into `gnome-keyring-daemon` (your own process, over the session bus
-  that only your user can open), the same thing a normal password login does through PAM. It never goes on a command
-  line, into a file or into the log. A process running as you could already ask the keyring for secrets once it is
-  unlocked, and the broker's same-user limit above still applies. What changes: the keyring is unlocked a few seconds
-  after the phone sends the password, instead of when you type it.
-- **Off switch:** `"unlock_keyring": false` in `~/.mcp-gateway/sudo-broker.json`, then restart the broker.
-- **Not ours:** the `faulty module: pam_howdy.so` lines in the journal come from the Howdy face-unlock install in
-  `/etc/pam.d/common-auth` (line 2) and `/etc/pam.d/sudo`; the `.so` it names is missing, PAM skips it. Left as is
-  (editing common-auth risks a lock-out; it is harmless noise).
+- **The login keyring unlocks inside the one-time auto-login (no prompts).** GDM's auto-login has no password, so
+  `pam_gnome_keyring` alone cannot unlock the "login" keyring and apps that start right after login show
+  "Authentication required" (seen twice on Main laptop, 2026-12-24). The fix has three parts:
+  1. When the reboot action runs, the broker sends the password a second time on the helper's stdin (never argv).
+     `mcpgw-reboot-once` seals it to this machine's TPM2 with `systemd-creds encrypt --with-key=tpm2` into
+     `/var/lib/mcpgw/autologin-once.cred` (root, 0600). Setting `seal_for_autologin` (default true).
+  2. `pam_mcpgw_autologin.so` sits in `/etc/pam.d/gdm-autologin`, right before `pam_gnome_keyring.so` in the auth
+     stack. At the one auto-login it decrypts the credential once, deletes it, and sets `PAM_AUTHTOK`, so
+     `pam_gnome_keyring` unlocks the keyring exactly as on a password login. It acts only when the one-boot flag
+     exists, the file is root-only, under 30 minutes old and the user is the one in `/etc/mcpgw/autologin-user`. It
+     always returns `PAM_IGNORE`, so it can never make a login fail.
+  3. Fallback (in-session): when the phone re-sends the password and the keyring is still locked, the broker
+     unlocks it over D-Bus (`UnlockWithMasterPassword`). Off switch: `unlock_keyring` false.
+- **No TPM2?** `mcpgw-reboot-once` checks `systemd-creds has-tpm2`; without it nothing is sealed or written, and the
+  keyring waits for the phone (about 40 s). To stop apps prompting in that time, wrap their autostart entries:
+  `mcpgw-keyring-gate add NAME` (makes them start through `mcpgw-wait-keyring`, which waits for the unlock, at most
+  120 s and only in the first 10 minutes after boot); `mcpgw-keyring-gate remove NAME` puts them back exactly.
+- **Security trade-off.** For one reboot, the password is on disk encrypted to this laptop's TPM chip, readable only by
+  root on this same machine. Someone with root here could already read it in other ways; someone who takes the disk
+  out cannot decrypt it on another machine. It is deleted at the login, by the reset service, if the reboot fails, or
+  when older than 30 minutes. It never goes on a command line, into a log or into a plain file.
+- **Undo:** `sudo /root/mcpgw-backups-20261224/revert.sh` (puts back gdm-autologin, common-auth, sudo and both helpers
+  from the backups, removes the module and any credential), or remove the one `pam_mcpgw_autologin.so` line.
+- **Howdy:** the stale `pam_howdy.so` lines (the `.so` is missing, so PAM logged "faulty module" on every login and
+  sudo) were removed from `/etc/pam.d/common-auth` and `/etc/pam.d/sudo` on 2026-12-24 with the owner's yes; the
+  `pam_python.so /lib/security/howdy/pam.py` line was kept. Backups and revert as above.
 
 ## Bypass time limit (broker 0.1.1, app 0.4.1)
 

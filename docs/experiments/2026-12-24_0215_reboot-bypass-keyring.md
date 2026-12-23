@@ -41,3 +41,21 @@ password prompts. Also the reboot action asked the phone although bypass was on.
 - Created ~/.local/share/cc-prompts/main-reboots.done.
 - Bug: the `reboot_and_log_in_once` tool description still says "always asks the owner's phone first, even in
   bypass mode" (gateway/sudo_mcp.py); update it.
+
+## Fix 2: unlock inside the login (2026-12-24 02:20-02:35 IST, Main laptop, same specs)
+Owner's yes (02:29 IST): "install the gateway login module in gdm-autologin and remove the stale howdy lines".
+- Built `pam_mcpgw_autologin.so` (scripts/linux/reboot-once/pam_mcpgw_autologin.c), TPM seal in mcpgw-reboot-once,
+  broker `pass_on`, no-TPM fallback (`mcpgw-wait-keyring`, `mcpgw-keyring-gate`).
+- Tests: tests/unit_reboot_once_login.sh fails=0 (module through libpam with a private config dir, waiter, gate,
+  helper checks); tests/unit_sudo_broker.sh fails=0.
+- Installed with backups in /root/mcpgw-backups-20261224 and revert.sh there. Removed 1 howdy line each from
+  common-auth and sudo. The broker's sudo still works through the edited stack.
+- No-reboot test: `/etc/mcpgw/reboot-once-dry` + the chat reboot tool sealed the real password (no reboot); locked
+  the keyring (`Locked=true`); `pamtester mcpgw-keyring-test harsh authenticate` (module + pam_gnome_keyring):
+  journal `login password supplied for the one-time auto-login`, `gkr-pam: unlocked login keyring`;
+  `Locked=false`; credential deleted.
+- Clean restart test: reboot via the chat tool, bypass, no phone tap, 02:33:57 boot. Journal 02:34:05
+  `pam_mcpgw_autologin ... login password supplied`, `gkr-pam: stashed password to try later in open session`,
+  session opened, `gkr-pam: unlocked login keyring`. No gcr-prompter process, `Locked=false`, no "faulty module"
+  lines, auto-login turned back off 02:34:12, credential gone.
+- Waiting on the owner to confirm he saw no prompt on screen.
