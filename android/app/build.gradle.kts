@@ -11,10 +11,11 @@ android {
 
     defaultConfig {
         applicationId = "dev.harshp.mcpgw"
-        minSdk = 26
+        // 29: the built-in Tailscale library (tsbridge.aar) is built for API 29+.
+        minSdk = 29
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
     }
 
     buildTypes {
@@ -34,5 +35,9 @@ android {
 }
 
 dependencies {
-    // Kotlin stdlib comes from the Kotlin plugin. Nothing else.
+    // Kotlin stdlib comes from the Kotlin plugin.
+    // The built-in Tailscale node (tsnet), prebuilt with gomobile, arm64 only. Copied unchanged from
+    // clipsync-lab android/app/libs (source: clipsync-lab android/tsbridge, scripts/build_tsbridge.sh).
+    // See android/NOTICE.
+    implementation(files("libs/tsbridge.aar"))
 }

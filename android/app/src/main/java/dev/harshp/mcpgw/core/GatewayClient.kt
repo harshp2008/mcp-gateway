@@ -5,6 +5,7 @@ import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.InetAddress
+import java.net.SocketTimeoutException
 import java.net.URL
 
 /**
@@ -12,8 +13,15 @@ import java.net.URL
  * a computer through this class, so auth and the tailnet-only rule live in one place.
  *
  * - Sends `Authorization: Bearer <token>` on every request.
- * - Refuses to connect unless the host resolves to a Tailscale address (100.64.0.0/10 or
- *   fd7a:115c:a1e0::/48), because the traffic is plain HTTP and only the tailnet encrypts it.
+ * - Route 1, the app's own Tailscale node ([EmbeddedTailnet]): while it is connected, a plain
+ *   http:// request to a tailnet host (100.64.0.0/10, fd7a:115c:a1e0::/48 or *.ts.net, judged by
+ *   text because the node resolves MagicDNS itself) goes to a 127.0.0.1 port that the node carries
+ *   over WireGuard to that host. The node refuses targets that are not its peers.
+ * - Route 2, the Tailscale app's VPN (as in v0.1), used when route 1 is off, not signed in, or
+ *   the connection could not be carried: refuses to connect unless the host resolves to a
+ *   Tailscale address, because the traffic is plain HTTP and only the tailnet encrypts it.
+ * - A read timeout on route 1 is not retried on route 2 (the request may have reached the
+ *   computer already, e.g. a long-poll or an approve).
  * - Must be called off the main thread.
  */
 class GatewayClient(val baseUrl: String, private val token: String) {
@@ -29,7 +37,36 @@ class GatewayClient(val baseUrl: String, private val token: String) {
     private fun request(method: String, path: String, body: JSONObject?, readTimeoutMs: Int): JSONObject {
         val url = URL(baseUrl.trimEnd('/') + path)
         if (url.protocol != "http" && url.protocol != "https") throw GatewayException("Bad URL scheme")
-        checkTailnet(url.host)
+        var embeddedError: String? = null
+        if (url.protocol == "http" && EmbeddedTailnet.isTailnetHost(url.host)) {
+            val port = if (url.port > 0) url.port else url.defaultPort
+            val local = EmbeddedTailnet.portFor("${url.host}:$port")
+            if (local != null) {
+                try {
+                    return send(URL("http", "127.0.0.1", local, url.file), url.authority, method, body, readTimeoutMs)
+                } catch (e: GatewayException) {
+                    throw e
+                } catch (e: SocketTimeoutException) {
+                    throw e
+                } catch (e: IOException) {
+                    // The node closed the connection without carrying it: try the Tailscale app.
+                    embeddedError = EmbeddedTailnet.lastDialError().ifEmpty { e.javaClass.simpleName }
+                }
+            }
+        }
+        try {
+            checkTailnet(url.host)
+            return send(url, null, method, body, readTimeoutMs)
+        } catch (e: IOException) {
+            if ((e is GatewayException && e.http != 0) || e is SocketTimeoutException) throw e
+            val builtIn = embeddedError?.let { "built-in Tailscale: ${EmbeddedTailnet.redact(it)}" }
+                ?: if (EmbeddedTailnet.enabled) "built-in Tailscale: ${EmbeddedTailnet.phase.name.lowercase()}" else null
+            throw GatewayException(listOfNotNull(builtIn, e.message).joinToString("; "))
+        }
+    }
+
+    /** One HTTP exchange with [url]. [hostHeader] is the real host:port when [url] is the loopback forward. */
+    private fun send(url: URL, hostHeader: String?, method: String, body: JSONObject?, readTimeoutMs: Int): JSONObject {
         val c = url.openConnection() as HttpURLConnection
         try {
             c.requestMethod = method
@@ -39,6 +76,7 @@ class GatewayClient(val baseUrl: String, private val token: String) {
             c.instanceFollowRedirects = false
             c.setRequestProperty("Authorization", "Bearer $token")
             c.setRequestProperty("Accept", "application/json")
+            if (hostHeader != null) c.setRequestProperty("Host", hostHeader)
             if (body != null) {
                 val bytes = body.toString().toByteArray(Charsets.UTF_8)
                 c.doOutput = true
@@ -79,7 +117,7 @@ class GatewayClient(val baseUrl: String, private val token: String) {
             val addrs = try {
                 InetAddress.getAllByName(host)
             } catch (e: Exception) {
-                throw GatewayException("Can't resolve $host (is Tailscale on?)")
+                throw GatewayException("Can't resolve $host (Tailscale app off?)")
             }
             if (addrs.isEmpty() || !addrs.all { isTailnetAddress(it) }) {
                 throw GatewayException("$host is not a Tailscale address; refusing plain HTTP")

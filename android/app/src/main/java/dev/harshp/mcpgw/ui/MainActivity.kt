@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Build
+import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import android.text.InputType
@@ -18,6 +19,7 @@ import android.widget.TextView
 import android.widget.Toast
 import dev.harshp.mcpgw.core.Device
 import dev.harshp.mcpgw.core.DeviceStore
+import dev.harshp.mcpgw.core.EmbeddedTailnet
 import dev.harshp.mcpgw.core.Pairing
 import dev.harshp.mcpgw.features.sudo.ApprovalActivity
 import dev.harshp.mcpgw.features.sudo.ComputerSettingsActivity
@@ -33,6 +35,17 @@ class MainActivity : Activity() {
 
     private lateinit var pendingBox: LinearLayout
     private lateinit var devicesBox: LinearLayout
+    private lateinit var tailnetRow: TextView
+    private var lastTailnetPhase: EmbeddedTailnet.Phase? = null
+    private val tailnetListener: () -> Unit = {
+        runOnUiThread {
+            val now = EmbeddedTailnet.phase
+            // Just connected: the computers' dots may have been red only for lack of a route.
+            if (now == EmbeddedTailnet.Phase.CONNECTED && lastTailnetPhase != now && lastTailnetPhase != null) refreshInfo()
+            lastTailnetPhase = now
+            renderTailnet()
+        }
+    }
     private val infos = ConcurrentHashMap<String, Result<SudoInfo>>()
     private val listener: () -> Unit = { render() }
     private val green = Color.rgb(0x27, 0xAE, 0x60)
@@ -41,7 +54,12 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val col = column()
-        col.addView(label("Waiting for you", 18f, bold = true))
+        tailnetRow = label("", 15f).apply {
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            setOnClickListener { showTailnetDialog() }
+        }
+        col.addView(tailnetRow)
+        col.addView(label("Waiting for you", 18f, bold = true).apply { setPadding(0, dp(12), 0, dp(4)) })
         pendingBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         col.addView(pendingBox)
         col.addView(label("Computers", 18f, bold = true).apply { setPadding(0, dp(16), 0, dp(4)) })
@@ -73,13 +91,86 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         PendingStore.addListener(listener)
+        EmbeddedTailnet.addListener(tailnetListener)
+        renderTailnet()
         render()
         refreshInfo()
     }
 
     override fun onPause() {
         PendingStore.removeListener(listener)
+        EmbeddedTailnet.removeListener(tailnetListener)
         super.onPause()
+    }
+
+    /** "Tailscale (built in): signed in as ..." / "Not signed in. Tap to sign in." */
+    private fun renderTailnet() {
+        val phase = EmbeddedTailnet.phase
+        val sb = SpannableStringBuilder("● ")
+        val color = when (phase) {
+            EmbeddedTailnet.Phase.CONNECTED -> green
+            EmbeddedTailnet.Phase.OFF, EmbeddedTailnet.Phase.STARTING -> Color.GRAY
+            else -> red
+        }
+        sb.setSpan(ForegroundColorSpan(color), 0, 1, 0)
+        sb.append("Tailscale (built in): ").append(EmbeddedTailnet.summary())
+        tailnetRow.text = sb
+        tailnetRow.setBackgroundColor(if (phase == EmbeddedTailnet.Phase.NEEDS_SIGN_IN) 0x22C0392B else 0x11000000)
+    }
+
+    private fun showTailnetDialog() {
+        val phase = EmbeddedTailnet.phase
+        val options = ArrayList<Pair<String, () -> Unit>>()
+        when (phase) {
+            EmbeddedTailnet.Phase.CONNECTED -> options += "Sign out and forget this phone" to { confirmSignOut() }
+            EmbeddedTailnet.Phase.UNAVAILABLE -> {}
+            EmbeddedTailnet.Phase.OFF -> options += "Turn on" to { EmbeddedTailnet.enabled = true }
+            else -> options += "Sign in (opens the browser)" to { startSignIn() }
+        }
+        if (phase != EmbeddedTailnet.Phase.OFF && phase != EmbeddedTailnet.Phase.UNAVAILABLE) {
+            options += "Turn off (use only the Tailscale app)" to { EmbeddedTailnet.enabled = false }
+        }
+        val s = EmbeddedTailnet.status
+        val msg = buildString {
+            append(EmbeddedTailnet.summary())
+            if (s != null && s.keyExpiry > 0) append("\nKey expires ").append(fmtTime(s.keyExpiry.toDouble()))
+            append("\n\nThis app runs its own Tailscale node, so sudo requests reach the phone even when the ")
+            append("Tailscale app is off. If both are on, the built-in one is tried first.")
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Tailscale (built in)")
+            .setMessage(msg)
+            .apply {
+                options.getOrNull(0)?.let { (t, f) -> setPositiveButton(t) { _, _ -> f() } }
+                options.getOrNull(1)?.let { (t, f) -> setNeutralButton(t) { _, _ -> f() } }
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun startSignIn() {
+        Toast.makeText(this, "Getting the Tailscale sign-in page...", Toast.LENGTH_SHORT).show()
+        EmbeddedTailnet.signIn(
+            onUrl = { url ->
+                runOnUiThread {
+                    try {
+                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                    } catch (e: Exception) {
+                        Toast.makeText(this, "No browser found to open the sign-in page", Toast.LENGTH_LONG).show()
+                    }
+                }
+            },
+            onFail = { why -> runOnUiThread { Toast.makeText(this, "Sign-in: $why", Toast.LENGTH_LONG).show() } },
+        )
+    }
+
+    private fun confirmSignOut() {
+        AlertDialog.Builder(this)
+            .setTitle("Sign out?")
+            .setMessage("Removes this phone's built-in node from your tailnet and forgets its keys. You can sign in again later.")
+            .setPositiveButton("Sign out") { _, _ -> EmbeddedTailnet.signOut() }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun askNotificationPermission() {

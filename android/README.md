@@ -1,11 +1,73 @@
-# Gateway (Android companion app) v0.1
+# Gateway (Android companion app) v0.2
 
 Phone app for the MCP gateway. v0.1 does one thing: **approve or deny `sudo` on your computers
 from your phone.** Each laptop runs a small "sudo broker" HTTP API on its Tailscale address; the
 app watches every paired laptop and pops a heads-up notification when one wants sudo.
 
-Package `dev.harshp.mcpgw`, minSdk 26, targetSdk 34. No AndroidX, no Firebase, no third-party
-libraries: framework `Activity`/`Service`, `HttpURLConnection`, `org.json`. Debug APK is ~0.9 MB.
+Package `dev.harshp.mcpgw`, minSdk 29, targetSdk 34. No AndroidX, no Firebase: framework
+`Activity`/`Service`, `HttpURLConnection`, `org.json`. The one library is the built-in Tailscale
+node (`app/libs/tsbridge.aar`, see below), which takes the debug APK from ~0.9 MB to ~21.6 MB.
+
+## Built-in Tailscale (v0.2)
+
+The app runs its **own Tailscale node**, so sudo requests reach the phone even when the
+Tailscale app is switched off (it does not start by itself after a reboot). Reused from
+clipsync-lab's built-in Tailscale spike (`feat/embedded-tailscale`):
+
+- `app/libs/tsbridge.aar` is clipsync-lab's prebuilt gomobile library, copied unchanged
+  (sha256 `2ceafc28046871ed3b41fbb2eaf3833684ee98c505d427d55565533d6bbeb136`). It is Tailscale's
+  `tsnet`: userspace networking, **no VpnService**, so it does not take Android's one VPN slot and
+  works next to the Tailscale app. arm64 only, API 29+. Source and build script live in
+  clipsync-lab (`android/tsbridge`, `scripts/build_tsbridge.sh`; needs Go and the NDK). Its Java
+  package is still `app.clipsync.tsnet` (a rebuild would be needed to rename it).
+- `core/EmbeddedTailnet.kt` is the Android glue, adapted from clipsync's `tailnet/Tailnet.kt`:
+  starts the node in `App.onCreate` (so with the app, the watcher service and after
+  `BOOT_COMPLETED`), hands Go the interface list and the default non-VPN network, and turns the
+  node's status into the main-screen row.
+- Node name: `gateway-<phone model>` (e.g. `gateway-sm-a556e`), so the phone and the tablet get
+  different names. Keys live in `noBackupFilesDir/tailscale` (app-private, out of backups, not
+  Keystore-encrypted), so it stays signed in across restarts and reboots.
+
+**How requests go.** `GatewayClient` tries two routes:
+
+1. Built-in node, while it is connected: a plain `http://` request to a tailnet host goes to a
+   `127.0.0.1` port that the node carries over WireGuard to that one `host:port` (with the real
+   `Host` header). Tailnet host here means `100.64.0.0/10`, `fd7a:115c:a1e0::/48` or `*.ts.net`,
+   judged by text, because the node resolves MagicDNS names itself (the phone's DNS can't when
+   the Tailscale app is off). The Go side refuses any target that is not a peer of this node, so
+   the port never reaches the open internet.
+2. The Tailscale app's VPN, exactly as in v0.1 (the host must *resolve* to a Tailscale address),
+   when the built-in node is off, not signed in, or could not carry the connection.
+
+A read timeout on route 1 is not retried on route 2, because the request may already have
+reached the computer (a long-poll, an approve). The laptops' brokers see the phone's new
+tailnet IP (still in `100.64.0.0/10`, so their peer check passes).
+
+**Sign in once (per phone).**
+
+1. Open **Gateway**. The top row says "Tailscale (built in): Not signed in. Tap to sign in."
+2. Tap it, then **Sign in (opens the browser)**. A Tailscale page opens; sign in with the account
+   that owns the tailnet and approve the device if asked.
+3. Go back to Gateway: the row turns green, "Signed in as gateway-... (100.x.y.z)".
+4. In the Tailscale admin page (Machines), open that machine's menu and **Disable key expiry**,
+   otherwise it needs signing in again after about 180 days.
+5. Test: switch the Tailscale app off, run `sudo true` through the gateway on a laptop, and the
+   approval notification should still arrive.
+
+If your tailnet has access rules narrower than allow-all, the new machine needs access to the
+laptops' port 8768.
+
+**Turn it off.** Tap the row, **Turn off (use only the Tailscale app)**; the app then behaves like
+v0.1. **Sign out and forget this phone** (on the same dialog, when connected) removes the node
+from the tailnet and deletes its keys; also delete the machine in the admin page if it is still
+listed. To remove it from the code: drop `implementation(files("libs/tsbridge.aar"))`, delete
+`core/EmbeddedTailnet.kt`, the `EmbeddedTailnet` lines in `App.kt`, `MainActivity.kt` and
+`GatewayClient.kt` (route 1), `app/libs/`, `assets/third_party_licenses.txt` and `NOTICE`.
+
+**Untested so far:** sign-in against the real Tailscale control server from this app, and a
+real request over the built-in node (clipsync tested the same library on the tablet against a
+test control server only). Mobile data, Doze with the screen off, and node-key expiry also
+untested. Licences: `NOTICE` and `app/src/main/assets/third_party_licenses.txt`.
 
 ## What it does
 
@@ -94,9 +156,12 @@ Notes for the broker side:
 - **FLAG_SECURE** on the approval screen: no screenshots, no recents thumbnail.
 - **Cleartext only inside the tailnet.** Android's network security config can't express IP
   ranges, so `base-config` allows cleartext (plus an explicit `ts.net` domain-config). The real
-  limit is in `GatewayClient`: before every request it resolves the host and refuses unless every
-  address is in Tailscale's ranges (100.64.0.0/10 or fd7a:115c:a1e0::/48). WireGuard encrypts
-  the traffic.
+  limit is in `GatewayClient`: through the Tailscale app it resolves the host and refuses unless
+  every address is in Tailscale's ranges (100.64.0.0/10 or fd7a:115c:a1e0::/48); through the
+  built-in node the host must be a tailnet IP or `*.ts.net` name and the node only carries
+  connections to its own peers. WireGuard encrypts the traffic either way. The built-in node's
+  loopback port can be opened by any app on the phone, but it only reaches that one laptop port,
+  and the broker still needs the token.
 - **Tokens** are in normal `SharedPreferences` (`MODE_PRIVATE`): `androidx.security`
   (EncryptedSharedPreferences) isn't in the offline Gradle cache. `allowBackup=false` keeps them
   out of cloud backups. Upgrade path: add `androidx.security:security-crypto` and swap
@@ -110,7 +175,8 @@ Notes for the broker side:
 app/src/main/java/dev/harshp/mcpgw/
   App.kt                      notification channels
   BootReceiver.kt             restart watcher after boot / update
-  core/GatewayClient.kt       THE http client: bearer auth + tailnet-only check
+  core/GatewayClient.kt       THE http client: bearer auth + tailnet-only check, two routes
+  core/EmbeddedTailnet.kt     built-in Tailscale node (tsbridge.aar from clipsync-lab)
   core/DeviceStore.kt         paired computers (+ Pairing string parser)
   core/Notifications.kt       channel ids
   ui/MainActivity.kt          main screen
