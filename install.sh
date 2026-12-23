@@ -238,8 +238,15 @@ mcpgw_bootstrap() {
     b_say ""
     python3 -I "$tree/bin/mcp-gateway" setup ${args[@]+"${args[@]}"} < "$input"; rc=$?
   else
+    # Before 0.6.0 there was no `setup`: its installer takes --role, not setup's answers.
+    local old=()
+    case "${args[0]:-}" in
+      hub) old=(--role hub);;
+      --*) old=(${args[@]+"${args[@]}"});;
+    esac
     b_say "Release $ver is older than 'mcp-gateway setup': running its installer (it asks what this computer is)."
-    bash "$tree/install.sh" ${args[@]+"${args[@]}"} < "$input"; rc=$?
+    b_say "Once it has updated itself to a newer release, 'mcp-gateway setup' does the rest."
+    bash "$tree/install.sh" ${old[@]+"${old[@]}"} < "$input"; rc=$?
   fi
   rm -rf "$work"
   if [ "$rc" = 0 ] || [ "$rc" = 3 ]; then rm -rf "$cache"; fi    # installed: the download is not needed any more
