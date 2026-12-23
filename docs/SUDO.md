@@ -32,11 +32,32 @@ Found in the 2026-12-23 security audit (`docs/experiments/2026-12-23_1833_securi
   the password was given) close the easy shortcuts, not this. Treat "same user" as "can do what you can do". The
   real fix (broker as a system service with root-owned code and state, secrets out of the user's reach) is on the
   roadmap, not done.
-- **Bypass approves everything.** With bypass on, every `sudo_run` command runs without the phone, **including
-  `/usr/local/sbin/mcpgw-reboot-once` run as a plain command** (only the dedicated reboot action keeps asking), editing
-  `/etc/gdm3/custom.conf`, adding users, anything root can do. "Never auto-approved" means "never through the reboot
-  action", not "root cannot do it". Keep bypass for short, deliberate windows and turn it off afterwards. Since
+- **Bypass approves everything.** With bypass on, every `sudo_run` command runs without the phone, **including the
+  reboot-and-log-in-once action** (since 2026-12-24, owner's call), editing `/etc/gdm3/custom.conf`, adding users,
+  anything root can do. A per-chat grant never covers the reboot action. Keep bypass for short, deliberate windows and turn it off afterwards. Since
   broker 0.1.1 it also turns itself off after `bypass_hours` (default 2 h), see below.
+
+## Reboot under bypass, and the login keyring (2026-12-24)
+
+- **Bypass covers reboot-once.** With bypass on, `reboot_and_log_in_once` runs with no phone tap and is logged as
+  `[reboot and log in once]` with `"how": "bypass"`. A per-chat grant still never covers it.
+  Undo: revert commit "bypass covers reboot-once" (one `if` in `Broker._auto`).
+- **The login keyring unlocks itself after the one-time auto-login.** GDM's auto-login has no password, so
+  `pam_gnome_keyring` cannot unlock the "login" keyring and GNOME shows its unlock prompts (seen on Main laptop,
+  2026-12-24 01:42 IST: `gkr-pam: no password is available for user`). Now, whenever the broker receives the
+  password (the phone re-sends it after a restart, an approval carries it, or bypass is confirmed) and the login
+  keyring reports `Locked=true`, the broker unlocks it through gnome-keyring's own D-Bus method
+  `UnlockWithMasterPassword` over a `plain` secret session on your session bus, and logs
+  `[login keyring unlocked after auto-login]` (`"how": "keyring"`).
+- **Security trade-off.** The password goes only into `gnome-keyring-daemon` (your own process, over the session bus
+  that only your user can open), the same thing a normal password login does through PAM. It never goes on a command
+  line, into a file or into the log. A process running as you could already ask the keyring for secrets once it is
+  unlocked, and the broker's same-user limit above still applies. What changes: the keyring is unlocked a few seconds
+  after the phone sends the password, instead of when you type it.
+- **Off switch:** `"unlock_keyring": false` in `~/.mcp-gateway/sudo-broker.json`, then restart the broker.
+- **Not ours:** the `faulty module: pam_howdy.so` lines in the journal come from the Howdy face-unlock install in
+  `/etc/pam.d/common-auth` (line 2) and `/etc/pam.d/sudo`; the `.so` it names is missing, PAM skips it. Left as is
+  (editing common-auth risks a lock-out; it is harmless noise).
 
 ## Bypass time limit (broker 0.1.1, app 0.4.1)
 
@@ -61,7 +82,7 @@ The owner agreed (2026-12-23): bypass must not stay on by accident. It now turns
   turned on, so the end becomes **load time + `bypass_hours`** (2 h by default), persisted, and logged as
   `[bypass time limit added: turns off in 2 h]` (`"how": "timer"`). So after `self-update`, a bypass that was
   already on stays on for at most `bypass_hours` more.
-- **Unchanged:** reboot-once is never auto-approved, per-chat grants work as before, the password is never stored,
+- **Unchanged (at 0.1.1):** reboot-once was never auto-approved (bypass covers it since 2026-12-24), per-chat grants work as before, the password is never stored,
   confirm still needs the 25 s countdown and the password.
 - **API:** `GET /v1/info` has `bypass.until` (Unix seconds while on, `null` while off) and top-level `bypass_hours`.
   The confirm answer is `{"ok": true, "until": T}`. `POST /v1/settings` answers also carry `bypass_hours` and
