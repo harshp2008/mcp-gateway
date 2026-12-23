@@ -1,4 +1,4 @@
-# Status (newest record: 2026-12-23_2020_connect-window.md)
+# Status (newest record: 2026-12-23_2243_app-install-update.md)
 
 ## Done
 - [x] Website on the hub, default computer, relaxed mode, devices_probe, approvals from the website.
@@ -31,8 +31,14 @@
 - [x] On branch `feat/connect-window` (from v0.1.4; not merged, not released, not deployed): audit D5 connect
       window. New OAuth sign-ins only while the owner opened a window (`mcp-gateway connect open`, hub website button);
       refresh and connected chats unaffected; `"oauth": {"connect_window": false}` turns it off (2026-12-23, Main laptop).
+- [x] On branch `feat/app-install-update` (from v0.1.5; PR, not merged, not released): roadmap item 1. One version
+      0.5.0 (versionCode 500900), app.json, new private app key via v3 rotation (cert ea386e85...), `mcp-gateway app`
+      list/identify/install/update/pair/forget, plug-in watcher, in-app updater on app.json (2026-12-23, Main laptop).
 
 ## To do
+- [ ] 0.5.0: before releasing, install the rotated APK on ONE phone with `mcp-gateway app update` (it must say
+      "updated" and keep pairings and saved passwords), then merge, tag, `release.sh --publish-apk v0.5.0`
+      (record 2026-12-23_2243). Keep a second, off-laptop copy of the key backups.
 - [ ] Connect window: release it as 0.1.5; first time after the hub updates, open a window before connecting or
       reconnecting an app (record 2026-12-23_2020).
 - [ ] Per-chat sudo: Harsh to pick (a) keep grants tied to the 15-min password window, (b) hold the password while a
