@@ -410,12 +410,14 @@ class Broker:
                      "expires": self._expiry(g)} for g in self._live_grants()]
 
     # ---- sudo -------------------------------------------------------------
-    def _sudo(self, argv, pw, cwd=None, timeout=600):
+    def _sudo(self, argv, pw, cwd=None, timeout=600, pass_on=False):
+        """Run argv under sudo with the password on stdin. pass_on=True sends the password a second time, for the
+        command itself (only the reboot-once helper, which seals it to the TPM for the one auto-login)."""
         p = subprocess.Popen(["sudo", "-S", "-k", "-p", ""] + argv, stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd or HOME)
         try:
             data = pw.encode() if isinstance(pw, str) else bytes(pw)
-            out, err = p.communicate(data + b"\n", timeout=timeout)
+            out, err = p.communicate(data + b"\n" + (data + b"\n" if pass_on else b""), timeout=timeout)
         except subprocess.TimeoutExpired:
             p.kill(); out, err = p.communicate()
             return 124, out, err + b"\n[mcpgw-sudo] timed out\n"
@@ -428,7 +430,8 @@ class Broker:
     def execute(self, req, pw):
         argv = (["--", REBOOT_HELPER] if req["action"] == "reboot-once"
                 else ["--", "/bin/bash", "-c", req["cmd"]])
-        rc, out, err = self._sudo(argv, pw, cwd=req["cwd"], timeout=req["timeout"])
+        seal = req["action"] == "reboot-once" and self.conf.get("seal_for_autologin", True)
+        rc, out, err = self._sudo(argv, pw, cwd=req["cwd"], timeout=req["timeout"], pass_on=seal)
         return {"exit_code": rc,
                 "stdout": out[-MAX_OUT:].decode(errors="replace"),
                 "stderr": err[-MAX_OUT:].decode(errors="replace")}

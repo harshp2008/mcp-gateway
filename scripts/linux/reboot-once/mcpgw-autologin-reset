@@ -15,5 +15,5 @@ sleep 5
 if [ -f "$STATE/custom.conf.orig" ]; then
     cp -a "$STATE/custom.conf.orig" /etc/gdm3/custom.conf
 fi
-rm -f "$STATE/autologin-once"
+rm -f "$STATE/autologin-once" "$STATE/autologin-once.cred"
 logger -t mcpgw-autologin-reset "auto-login turned back off"
