@@ -188,6 +188,10 @@ def phones_fp(conf):
 # except into gnome-keyring-daemon (same user), which is what a normal login does via PAM.
 # Off switch: "unlock_keyring": false in sudo-broker.json.
 _SECRETS = "org.freedesktop.secrets"
+# Written by mcpgw-autologin-reset (root, on /run, so it is gone at the next boot) once a one-time auto-login was
+# used. The in-session unlock runs only when it exists: on a normal boot the owner types the password at the login
+# screen, and the broker must not unlock (or even start) the keyring before that.
+AUTOLOGIN_USED = "/run/mcpgw/autologin-used"
 _LOGIN = "/org/freedesktop/secrets/collection/login"
 
 
@@ -236,8 +240,20 @@ def unlock_keyring(pw):
         return False
 
 
+def _secrets_running():
+    try:
+        Gio, GLib, bus = _session_bus()
+        r = bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner",
+                          GLib.Variant("(s)", (_SECRETS,)), GLib.VariantType("(b)"), Gio.DBusCallFlags.NONE, 3000, None)
+        return bool(r.unpack()[0])
+    except Exception:
+        return False
+
+
 def unlock_keyring_if_locked(pw):
     try:
+        if not os.path.exists(AUTOLOGIN_USED) or not _secrets_running():
+            return
         if keyring_locked() is not True:
             return
         ok = unlock_keyring(pw)

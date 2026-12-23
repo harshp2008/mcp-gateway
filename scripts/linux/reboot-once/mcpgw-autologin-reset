@@ -16,4 +16,7 @@ if [ -f "$STATE/custom.conf.orig" ]; then
     cp -a "$STATE/custom.conf.orig" /etc/gdm3/custom.conf
 fi
 rm -f "$STATE/autologin-once" "$STATE/autologin-once.cred"
+# Tell the user's sudo broker this boot used the one-time auto-login (tmpfs: gone at the next boot). Its in-session
+# keyring unlock (fallback when nothing was sealed) runs only when this exists.
+install -d -m 755 /run/mcpgw && touch /run/mcpgw/autologin-used && chmod 644 /run/mcpgw/autologin-used
 logger -t mcpgw-autologin-reset "auto-login turned back off"
