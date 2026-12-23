@@ -45,7 +45,7 @@ Security rules (docs/SUDO.md has the full list):
     to the socket, but it cannot learn another chat's tag from anything this broker keeps.
 """
 import hashlib, hmac, ipaddress, json, os, re, secrets, socket, socketserver, struct, subprocess
-import sys, threading, time, uuid
+import sys, threading, time, unicodedata, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -72,6 +72,20 @@ CHAT_TAG_RE = re.compile(r"[0-9a-f]{32}")      # what the gateway makes (gateway
 
 def now():
     return time.time()
+
+
+def visible(s):
+    """The text as shown to the owner (phone, history): invisible or direction-changing characters
+    (Unicode Cf/Cc/Co/Cs/Zl/Zp, e.g. U+202E RIGHT-TO-LEFT OVERRIDE, U+200B, ESC, CR) are written
+    as \\uXXXX, so a command cannot look different from what runs. Newline and tab are kept.
+    Display only: the command that runs is never changed."""
+    out = []
+    for ch in s:
+        if ch in "\n\t" or unicodedata.category(ch) not in ("Cf", "Cc", "Co", "Cs", "Zl", "Zp"):
+            out.append(ch)
+        else:
+            out.append("\\u%04x" % ord(ch) if ord(ch) <= 0xFFFF else "\\U%08x" % ord(ch))
+    return "".join(out)
 
 
 def device_name():
@@ -329,7 +343,7 @@ class Broker:
 
     @staticmethod
     def _shown(req):
-        return "[reboot and log in once]" if req["action"] == "reboot-once" else req["cmd"]
+        return "[reboot and log in once]" if req["action"] == "reboot-once" else visible(req["cmd"])
 
     def phone_may_use_cache(self, phone):
         """A cached-password approval only from a phone paired when the password was supplied.

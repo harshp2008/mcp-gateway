@@ -218,6 +218,10 @@ echo "$R" | grep -q password_needed && ok "a token minted later cannot approve w
 api "$U/v1/pending?wait=0" | grep -q '"needs_password": false' && ok "the original phone still approves in one tap" || bad "old phone needs_password"
 answer "$ID" approve >/dev/null; wait $BG
 grep -q forged-should-not-run "$T/forge.out" && ok "original phone's cached approval runs it" || bad "old phone cached approve ($(cat $T/forge.out))"
+( B run -- $'echo safe \u202e#txt.olleh' >/dev/null 2>&1 ) & BG=$!
+P=$(pend); ID=$(echo "$P" | pid_of)
+echo "$P" | grep -q 'u202e' && ! echo "$P" | python3 -I -c 'import sys,json;sys.exit(0 if "\u202e" in json.load(sys.stdin)["requests"][0]["cmd"] else 1)' && ok "phone sees a right-to-left override escaped, not applied" || bad "bidi in pending ($P)"
+answer "$ID" deny >/dev/null; wait $BG
 for i in 1 2 3 4 5; do api -X POST -d '{"password":"guess'$i'"}' $U/v1/resupply >/dev/null; done
 R=$(api -X POST -d '{"password":"testpw"}' $U/v1/resupply)
 echo "$R" | grep -q '"locked"' && ok "resupply: 5 wrong guesses lock it, even the right one" || bad "resupply lockout ($R)"

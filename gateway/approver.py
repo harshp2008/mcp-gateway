@@ -8,7 +8,16 @@ A popup whose question is gone (another computer answered first, or the chat sto
 itself; a click that arrives too late changes nothing and says so.
 Linux: zenity. Windows: a PowerShell window (written but NOT tested on a real Windows machine).
 """
-import datetime, json, os, shutil, subprocess, sys, threading, time, urllib.error, urllib.request
+import datetime, json, os, shutil, subprocess, sys, threading, time, unicodedata, urllib.error, urllib.request
+
+
+def visible(s):
+    """Popup text as shown: invisible or direction-changing characters (Unicode Cf/Cc/Co/Cs/Zl/Zp,
+    e.g. U+202E RIGHT-TO-LEFT OVERRIDE, ESC, CR) become \\uXXXX, so arguments cannot look different
+    from what runs (security audit 2026-12-23). Newline and tab are kept. Display only."""
+    s = str(s)
+    return "".join(ch if ch in "\n\t" or unicodedata.category(ch) not in ("Cf", "Cc", "Co", "Cs", "Zl", "Zp")
+                   else ("\\u%04x" % ord(ch) if ord(ch) <= 0xFFFF else "\\U%08x" % ord(ch)) for ch in s)
 
 HOME_DIR = os.environ.get("MCPGW_HOME", os.path.expanduser("~/.mcp-gateway"))
 BASE = os.environ.get("MCPGW_URL", "http://127.0.0.1:8765")
@@ -234,7 +243,7 @@ def ask_oauth(item, dev, still):
                  f"(mcp-gateway trust revoke {item.get('user')}). Any other account of the same app asks again.")
     else:
         scope = "Approving trusts this client until you revoke it (mcp-gateway trust revoke)."
-    text = (f"A NEW app wants OAuth access to the MCP gateway on {dev} (full access: terminal, figma...).\n\n"
+    text = visible(f"A NEW app wants OAuth access to the MCP gateway on {dev} (full access: terminal, figma...).\n\n"
             + who + f"Redirects to: {a.get('redirect_host')}\n\n"
             "Only approve if YOU just started connecting this app (e.g. Gemini). "
             + scope + " Dangerous terminal commands are blocked by dcg.")
@@ -269,8 +278,8 @@ def ask_tool(item, dev, still):
     args = json.dumps(item.get("args"), indent=2, ensure_ascii=False)
     if len(args) > 1500:
         args = args[:1500] + "\n…(truncated)"
-    text = f"{dev} wants to run: {item.get('tool')}\n\nComputer: {dev}\nCaller: {item.get('user')}\n\nArguments:\n{args}"
-    r = popup().ask(f"{dev} wants to run: {item.get('tool')}", text, "Approve", "Deny", None, 280, still)
+    text = visible(f"{dev} wants to run: {item.get('tool')}\n\nComputer: {dev}\nCaller: {item.get('user')}\n\nArguments:\n{args}")
+    r = popup().ask(visible(f"{dev} wants to run: {item.get('tool')}"), text, "Approve", "Deny", None, 280, still)
     return "gone" if r == "gone" else r == "ok"
 
 
