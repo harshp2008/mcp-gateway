@@ -3,6 +3,10 @@ package dev.harshp.mcpgw.ui
 import android.app.Activity
 import android.content.Intent
 import android.net.Uri
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.provider.Settings
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -26,7 +30,9 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -44,6 +50,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import dev.harshp.mcpgw.core.EmbeddedTailnet
 import dev.harshp.mcpgw.core.PasswordVault
+import dev.harshp.mcpgw.core.SetupLogic
 
 @Composable
 fun StatusDot(color: Color, size: Int = 10) {
@@ -91,8 +98,7 @@ fun TailnetChip() {
 }
 
 fun startTailnetSignIn(act: Activity) {
-    Toast.makeText(act, "Getting the Tailscale sign-in page...", Toast.LENGTH_SHORT).show()
-    EmbeddedTailnet.signIn(
+    val gate = EmbeddedTailnet.signIn(
         onUrl = { url ->
             act.runOnUiThread {
                 try {
@@ -104,6 +110,63 @@ fun startTailnetSignIn(act: Activity) {
         },
         onFail = { why -> act.runOnUiThread { Toast.makeText(act, "Sign-in: $why", Toast.LENGTH_LONG).show() } },
     )
+    if (gate == SetupLogic.SignInGate.GO) Toast.makeText(act, "Getting the Tailscale sign-in page...", Toast.LENGTH_SHORT).show()
+    Live.bump()
+}
+
+/**
+ * 0.5.1: the Sign in button with its states: a spinner while the page is being fetched (taps are
+ * ignored then), and, when the phone has no internet, a line saying so with a button to the
+ * system's Internet panel. Used by onboarding and the Tailscale dialog.
+ */
+@Composable
+fun TailnetSignInButton(act: Activity, compact: Boolean = false) {
+    liveTick()
+    val online = rememberOnline()
+    if (EmbeddedTailnet.signingIn) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 8.dp)) {
+            CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+            Spacer(Modifier.width(10.dp))
+            Text("Getting the sign-in page...", style = MaterialTheme.typography.bodyMedium)
+        }
+    } else if (compact) {
+        TextButton(onClick = { startTailnetSignIn(act) }) { Text("Sign in (opens the browser)") }
+    } else {
+        Button(onClick = { startTailnetSignIn(act) }) { Text("Sign in (opens the browser)") }
+    }
+    if (!online) {
+        Spacer(Modifier.height(6.dp))
+        Text("No internet connection: turn on Wi-Fi or mobile data first.",
+            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
+        TextButton(onClick = { openInternetSettings(act) }) { Text("Open Wi-Fi settings") }
+    }
+}
+
+fun openInternetSettings(act: Activity) {
+    try {
+        act.startActivity(Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY))
+    } catch (e: Exception) {
+        runCatching { act.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) }
+    }
+}
+
+/** True while the phone has a non-VPN network with internet; redraws when that changes. */
+@Composable
+fun rememberOnline(): Boolean {
+    val ctx = LocalContext.current
+    var online by remember { mutableStateOf(EmbeddedTailnet.online()) }
+    DisposableEffect(ctx) {
+        val cm = ctx.getSystemService(ConnectivityManager::class.java)
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) { online = EmbeddedTailnet.online() }
+            override fun onLost(network: Network) { online = EmbeddedTailnet.online() }
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) { online = EmbeddedTailnet.online() }
+        }
+        val ok = runCatching { cm.registerDefaultNetworkCallback(cb) }.isSuccess
+        online = EmbeddedTailnet.online()
+        onDispose { if (ok) runCatching { cm.unregisterNetworkCallback(cb) } }
+    }
+    return online
 }
 
 @Composable
@@ -146,7 +209,7 @@ fun TailnetDialog(onClose: () -> Unit) {
                     EmbeddedTailnet.Phase.OFF ->
                         TextButton(onClick = { EmbeddedTailnet.enabled = true }) { Text("Turn on") }
                     EmbeddedTailnet.Phase.UNAVAILABLE -> {}
-                    else -> TextButton(onClick = { startTailnetSignIn(act) }) { Text("Sign in (opens the browser)") }
+                    else -> TailnetSignInButton(act, compact = true)
                 }
                 if (phase != EmbeddedTailnet.Phase.OFF && phase != EmbeddedTailnet.Phase.UNAVAILABLE) {
                     TextButton(onClick = { EmbeddedTailnet.enabled = false }) { Text("Turn off (use only the Tailscale app)") }

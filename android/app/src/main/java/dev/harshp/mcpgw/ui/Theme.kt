@@ -13,6 +13,7 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
@@ -97,6 +98,20 @@ object Live {
     private val main = Handler(Looper.getMainLooper())
     fun bump() { if (Looper.myLooper() == Looper.getMainLooper()) tick++ else main.post { tick++ } }
 }
+
+/**
+ * 0.5.1: call this at the top of every composable that shows something Compose cannot see change
+ * (a permission, the battery exemption, saved data, the Tailscale node). It reads [Live.tick] in
+ * the CALLER's recompose scope, so that composable redraws on every bump.
+ *
+ * Why each composable needs it: with Kotlin 2.x (strong skipping) a composable whose parameters did
+ * not change is skipped when its parent redraws. NotificationsStep() and BackgroundStep() have no
+ * parameters, so they were never redrawn after Allow: the parent read the tick, the steps did not,
+ * and "Notifications are off" / "Battery optimisation is on" stayed on screen (0.5.0 bug).
+ */
+@Composable
+@ReadOnlyComposable
+fun liveTick(): Int = Live.tick
 
 fun nowSec(): Double = System.currentTimeMillis() / 1000.0
 

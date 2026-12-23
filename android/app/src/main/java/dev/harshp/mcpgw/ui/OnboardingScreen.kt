@@ -4,9 +4,11 @@ package dev.harshp.mcpgw.ui
 
 import android.Manifest
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -80,6 +82,7 @@ import dev.harshp.mcpgw.core.FoundComputer
 import dev.harshp.mcpgw.core.PairResult
 import dev.harshp.mcpgw.core.Pairing
 import dev.harshp.mcpgw.core.PasswordVault
+import dev.harshp.mcpgw.core.SetupLogic
 import dev.harshp.mcpgw.features.sudo.Infos
 import dev.harshp.mcpgw.features.sudo.WatchService
 import kotlinx.coroutines.Dispatchers
@@ -97,7 +100,9 @@ fun OnboardingScreen(nav: Nav, onDone: () -> Unit) {
             if (step > 0) IconButton(onClick = { step-- }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
             else Spacer(Modifier.size(48.dp))
             LinearProgressIndicator(progress = { (step + 1) / STEPS.toFloat() }, modifier = Modifier.weight(1f).padding(horizontal = 8.dp))
-            TextButton(onClick = onDone) { Text(if (step == STEPS - 1) "" else "Skip") }
+            // 0.5.1: the last step had an invisible but tappable "" button here.
+            val skip = SetupLogic.skipLabel(step, STEPS)
+            if (skip != null) TextButton(onClick = onDone) { Text(skip) } else Spacer(Modifier.size(48.dp))
         }
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(top = 12.dp)) {
             when (step) {
@@ -170,21 +175,58 @@ private fun WelcomeStep() {
 @Composable
 private fun NotificationsStep() {
     val ctx = LocalContext.current
-    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { Live.bump() }
+    val act = LocalActivity.current as Activity
+    liveTick() // 0.5.1: redraw after Allow / coming back from Settings (see liveTick)
+    val prefs = remember { ctx.getSharedPreferences("app", Context.MODE_PRIVATE) }
+    var askedAt by remember { mutableStateOf(0L) }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        // Answered faster than a person can: Android did not show its dialog (refused twice
+        // before), so the app's notification settings are the only way to turn them on.
+        val noDialog = SystemClock.elapsedRealtime() - askedAt < 400
+        if (!granted && noDialog && !rationale(act)) openNotificationSettings(ctx)
+        Live.bump()
+    }
     StepHeader(Icons.Filled.Notifications, "Notifications",
         "Requests arrive as a notification you can answer right away. There's also one quiet, permanent notification while the app watches your computers.")
     val ok = notificationsAllowed(ctx)
     StateCard(ok, "Notifications are on", "Notifications are off") {
-        if (!ok && Build.VERSION.SDK_INT >= 33) {
+        if (!ok) {
             Spacer(Modifier.height(12.dp))
-            Button(onClick = { launcher.launch(Manifest.permission.POST_NOTIFICATIONS) }) { Text("Allow notifications") }
+            Button(onClick = {
+                when (SetupLogic.notifyAction(false, Build.VERSION.SDK_INT, prefs.getBoolean("notif_asked", false), rationale(act))) {
+                    SetupLogic.NotifyAction.ASK -> {
+                        prefs.edit().putBoolean("notif_asked", true).apply()
+                        askedAt = SystemClock.elapsedRealtime()
+                        launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                    SetupLogic.NotifyAction.OPEN_SETTINGS -> openNotificationSettings(ctx)
+                    SetupLogic.NotifyAction.NONE -> Live.bump()
+                }
+            }) { Text("Allow notifications") }
+            TextButton(onClick = { openNotificationSettings(ctx) }) { Text("Open notification settings") }
         }
     }
+}
+
+private fun rationale(act: Activity): Boolean =
+    Build.VERSION.SDK_INT >= 33 && act.shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)
+
+private fun openNotificationSettings(ctx: Context) {
+    try {
+        ctx.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, ctx.packageName))
+    } catch (e: Exception) {
+        openAppDetails(ctx)
+    }
+}
+
+private fun openAppDetails(ctx: Context) {
+    runCatching { ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${ctx.packageName}"))) }
 }
 
 @Composable
 private fun BackgroundStep() {
     val ctx = LocalContext.current
+    liveTick() // 0.5.1: redraw after the system's "Stop optimising battery usage?" dialog
     StepHeader(Icons.Filled.Settings, "Keep running in the background",
         "A sudo request waits only about a minute. Android's battery optimisation can pause the app when the screen is off, " +
             "and then the request times out. Allowing the app to run unrestricted keeps the watcher (and its built-in Tailscale) alive. " +
@@ -203,6 +245,7 @@ private fun BackgroundStep() {
             Spacer(Modifier.height(6.dp))
             Text("Samsung: also check Settings > Apps > Gateway > Battery > Unrestricted.",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            TextButton(onClick = { openAppDetails(ctx) }) { Text("Open the app's settings") }
         }
     }
 }
@@ -229,7 +272,7 @@ private fun TailscaleStep() {
             EmbeddedTailnet.Phase.OFF -> Button(onClick = { EmbeddedTailnet.enabled = true }) { Text("Turn on") }
             EmbeddedTailnet.Phase.UNAVAILABLE -> Text("Not available on this phone; the Tailscale app is used instead.")
             else -> {
-                Button(onClick = { startTailnetSignIn(act) }) { Text("Sign in (opens the browser)") }
+                TailnetSignInButton(act)
                 Spacer(Modifier.height(6.dp))
                 Text("Come back here after signing in; it turns green when connected.", style = MaterialTheme.typography.bodySmall)
             }
@@ -294,6 +337,7 @@ private fun wirelessDebuggingOn(ctx: android.content.Context): Boolean =
 @Composable
 private fun DoneStep() {
     val ctx = LocalContext.current
+    liveTick()
     val n = DeviceStore.all(ctx).size
     StepHeader(Icons.Filled.Done, "All set",
         if (n > 0) "Watching $n computer${if (n == 1) "" else "s"}. Requests will pop up as notifications; the Home screen shows what's waiting."
