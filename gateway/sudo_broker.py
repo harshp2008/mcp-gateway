@@ -310,11 +310,11 @@ def pair_by_password(ip, password, phone):
     t = now()
     with _pair_lock:
         if t < _pair_locked_until:
-            return 429, {"ok": False, "error": "locked", "retry_after": int(_pair_locked_until - t)}
+            return 200, {"ok": False, "error": "locked", "retry_after": int(_pair_locked_until - t)}
     if not same_tailnet_owner(ip):
-        return 403, {"ok": False, "error": "not_your_tailnet"}
+        return 200, {"ok": False, "error": "not_your_tailnet"}
     if not password:
-        return 400, {"ok": False, "error": "password_needed"}
+        return 200, {"ok": False, "error": "password_needed"}
     ok, _ = BROKER.check_password(password)
     with _pair_lock:
         if not ok:
@@ -325,7 +325,7 @@ def pair_by_password(ip, password, phone):
                 _pair_fails.clear()
             log_event({"time": t, "cmd": f"[pairing refused: wrong password, from {ip}]", "how": "denied",
                        "exit_code": None})
-            return 401, {"ok": False, "error": "wrong_password", "tries_left": max(left, 0)}
+            return 200, {"ok": False, "error": "wrong_password", "tries_left": max(left, 0)}
         _pair_fails.clear()
     name = (phone or "phone")[:40]
     tok = secrets.token_urlsafe(32)

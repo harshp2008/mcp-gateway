@@ -20,6 +20,8 @@ import android.widget.Toast
 import dev.harshp.mcpgw.core.Device
 import dev.harshp.mcpgw.core.DeviceStore
 import dev.harshp.mcpgw.core.EmbeddedTailnet
+import dev.harshp.mcpgw.core.GatewayClient
+import org.json.JSONObject
 import dev.harshp.mcpgw.core.Pairing
 import dev.harshp.mcpgw.features.sudo.ApprovalActivity
 import dev.harshp.mcpgw.features.sudo.ComputerSettingsActivity
@@ -67,7 +69,8 @@ class MainActivity : Activity() {
         col.addView(devicesBox)
 
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(12), 0, 0) }
-        row.addView(button("Add computer") { showAddDialog(null) }, weighted())
+        row.addView(button("Pair") { showPasswordPair(null) }, weighted())
+        row.addView(button("Paste code") { showAddDialog(null) }, weighted())
         row.addView(button("Log") { openLog() }, weighted())
         row.addView(button("Refresh") { refreshInfo() }, weighted())
         col.addView(row)
@@ -185,6 +188,66 @@ class MainActivity : Activity() {
     private fun handlePairingLink(i: Intent?) {
         val data = i?.data ?: return
         if (data.scheme == Pairing.SCHEME) showAddDialog(data.toString())
+        if (data.scheme == "mcpgw-pair") showPasswordPair(data.host)
+    }
+
+    /**
+     * Pair by password (2026-12-23, Harsh's rule): over Tailscale, type the computer's name and its sudo
+     * password once. The computer checks the password with sudo and that the phone is the same Tailscale
+     * user, then hands back a token. The password is sent once and not kept by this screen.
+     */
+    private fun showPasswordPair(prefillHost: String?) {
+        val host = EditText(this).apply {
+            hint = "computer name, e.g. mylaptop.tailnet-name.ts.net"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            if (prefillHost != null) setText(prefillHost)
+        }
+        val pw = EditText(this).apply {
+            hint = "that computer's sudo password"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            importantForAutofill = android.view.View.IMPORTANT_FOR_AUTOFILL_NO
+        }
+        val box = column().apply {
+            addView(label("Pair over Tailscale: the computer checks its own sudo password.", 14f))
+            addView(host); addView(pw)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Pair a computer")
+            .setView(box)
+            .setPositiveButton("Pair") { _, _ ->
+                val h = host.text.toString().trim().removePrefix("http://").substringBefore('/').substringBefore(':')
+                val p = pw.text.toString()
+                pw.text.clear()
+                if (h.isEmpty() || p.isEmpty()) {
+                    Toast.makeText(this, "Type the computer name and its password", Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
+                }
+                Thread {
+                    val msg = try {
+                        val base = "http://$h:8768"
+                        val r = GatewayClient(base, "").post("/v1/pair",
+                            JSONObject().put("password", p).put("phone", Build.MODEL ?: "phone"), 30_000)
+                        if (r.optBoolean("ok") && r.optString("token").isNotEmpty()) {
+                            val name = r.optString("device").ifEmpty { h }
+                            DeviceStore.put(this, Device(name, base, r.optString("token")))
+                            "Paired with $name"
+                        } else when (r.optString("error")) {
+                            "wrong_password" -> "Wrong password (" + r.optInt("tries_left") + " tries left)"
+                            "locked" -> "Too many wrong passwords. Try again in " + (r.optInt("retry_after") / 60 + 1) + " min"
+                            "not_your_tailnet" -> "This phone is not signed in to the same Tailscale account"
+                            else -> "Pairing failed: " + r.optString("error")
+                        }
+                    } catch (e: Exception) {
+                        "Could not reach $h: ${e.message}"
+                    }
+                    runOnUiThread {
+                        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                        WatchService.start(this); render(); refreshInfo()
+                    }
+                }.start()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun showAddDialog(prefill: String?) {
