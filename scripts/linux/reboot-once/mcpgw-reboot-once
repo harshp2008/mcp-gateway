@@ -12,7 +12,16 @@ install -d -m 755 "$STATE"
 # Nothing on stdin (plain run from a terminal or /dev/null): no seal, the keyring just asks as before.
 CRED="$STATE/autologin-once.cred"
 rm -f "$CRED"
-if [ ! -t 0 ] && [ -x /usr/bin/systemd-creds ]; then
+# No usable TPM2 (or no systemd-creds): nothing is sealed and nothing is written; the keyring stays locked until
+# the phone re-sends the password, and apps wrapped by mcpgw-keyring-gate wait for that instead of prompting.
+TPM=no
+if [ -x /usr/bin/systemd-creds ] && /usr/bin/systemd-creds has-tpm2 >/dev/null 2>&1; then TPM=yes; fi
+if [ "${MCPGW_REBOOT_ONCE_NO_TPM:-}" = 1 ]; then TPM=no; fi
+if [ "$TPM" = no ]; then
+    logger -t mcpgw-reboot-once "no usable TPM2: password not sealed; keyring waits for the phone"
+    echo "mcpgw-reboot-once: no usable TPM2, keyring will wait for the phone" >&2
+fi
+if [ "$TPM" = yes ] && [ ! -t 0 ]; then
     python3 -I -c '
 import os, subprocess, sys
 pw = sys.stdin.buffer.readline().rstrip(b"\r\n")

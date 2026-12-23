@@ -11,7 +11,9 @@
  * younger than max_age seconds, and the user is the one in the autologin-user file. It always returns
  * PAM_IGNORE, so it can never make a login fail. The password is never written anywhere and is wiped after use.
  *
- * Options (for tests): flag=PATH cred=PATH user_file=PATH max_age=SECONDS name=CREDNAME
+ * Options (for tests; only root writes /etc/pam.d): flag=PATH cred=PATH user_file=PATH max_age=SECONDS
+ * name=CREDNAME owner_uid=N (who must own the credential, default 0) decrypt_cmd=PATH (run as PATH CRED instead of
+ * systemd-creds; prints the password).
  * Undo: remove its line from /etc/pam.d/gdm-autologin (scripts/linux/reboot-once/install.sh --uninstall-pam).
  */
 #define _GNU_SOURCE
@@ -56,12 +58,14 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
     const char *ufile = opt(argc, argv, "user_file", "/etc/mcpgw/autologin-user");
     const char *name = opt(argc, argv, "name", "mcpgw-autologin");
     long max_age = atol(opt(argc, argv, "max_age", "1800"));
+    uid_t owner = (uid_t)atol(opt(argc, argv, "owner_uid", "0"));
+    const char *dcmd = opt(argc, argv, "decrypt_cmd", NULL);
     struct stat st;
     const char *user = NULL;
 
     if (stat(flag, &st) != 0) return PAM_IGNORE;                 /* not a one-time auto-login boot */
     if (lstat(cred, &st) != 0) return PAM_IGNORE;                 /* nothing sealed */
-    if (!S_ISREG(st.st_mode) || st.st_uid != 0 || (st.st_mode & 077)) {
+    if (!S_ISREG(st.st_mode) || st.st_uid != owner || (st.st_mode & 077)) {
         pam_syslog(pamh, LOG_WARNING, "credential not a root-only file; ignored");
         unlink(cred);
         return PAM_IGNORE;
@@ -86,7 +90,8 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
         dup2(p[1], 1);
         char namearg[300];
         snprintf(namearg, sizeof namearg, "--name=%s", name);
-        execl("/usr/bin/systemd-creds", "systemd-creds", "decrypt", namearg, cred, "-", (char *)NULL);
+        if (dcmd) execl(dcmd, dcmd, cred, (char *)NULL);
+        else execl("/usr/bin/systemd-creds", "systemd-creds", "decrypt", namearg, cred, "-", (char *)NULL);
         _exit(127);
     }
     close(p[1]);

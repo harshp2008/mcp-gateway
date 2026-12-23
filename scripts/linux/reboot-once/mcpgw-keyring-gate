@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Make chosen autostart apps wait for the login keyring (fallback when the computer has no usable TPM2).
+
+  mcpgw-keyring-gate add NAME...      wrap ~/.config/autostart/NAME.desktop (copies /etc/xdg/autostart/NAME.desktop
+                                      there first if you only have the system one)
+  mcpgw-keyring-gate remove NAME...   put the original Exec line back
+  mcpgw-keyring-gate list             show which entries are wrapped
+
+Wrapping prefixes each Exec= line with mcpgw-wait-keyring and keeps the original in X-MCPGW-Orig-Exec=, so remove
+restores it exactly. Only user files under ~/.config/autostart are changed. Undo everything: remove with every name
+that list shows.
+"""
+import os
+import shutil
+import sys
+
+HOME = os.path.expanduser("~")
+AUTO = os.environ.get("MCPGW_AUTOSTART_DIR", os.path.join(HOME, ".config", "autostart"))
+SYS = os.environ.get("MCPGW_SYS_AUTOSTART_DIR", "/etc/xdg/autostart")
+WAIT = os.environ.get("MCPGW_WAIT_KEYRING", os.path.join(HOME, ".local", "bin", "mcpgw-wait-keyring"))
+ORIG = "X-MCPGW-Orig-Exec="
+
+
+def path_of(name):
+    name = name[:-8] if name.endswith(".desktop") else name
+    if "/" in name or not name:
+        sys.exit(f"bad name: {name!r}")
+    return os.path.join(AUTO, name + ".desktop"), os.path.join(SYS, name + ".desktop")
+
+
+def add(name):
+    p, sysp = path_of(name)
+    if not os.path.exists(p):
+        if not os.path.exists(sysp):
+            print(f"{name}: no autostart entry"); return 1
+        os.makedirs(AUTO, exist_ok=True)
+        shutil.copy2(sysp, p)
+    lines = open(p).read().splitlines()
+    if any(l.startswith(ORIG) for l in lines):
+        print(f"{name}: already waits for the keyring"); return 0
+    out, done = [], False
+    for l in lines:
+        if l.startswith("Exec=") and not done:
+            out += [ORIG + l[5:], f"Exec={WAIT} {l[5:]}"]; done = True
+        else:
+            out.append(l)
+    if not done:
+        print(f"{name}: no Exec line"); return 1
+    open(p, "w").write("\n".join(out) + "\n")
+    print(f"{name}: now waits for the keyring"); return 0
+
+
+def remove(name):
+    p, _ = path_of(name)
+    if not os.path.exists(p):
+        print(f"{name}: no autostart entry"); return 1
+    lines = open(p).read().splitlines()
+    orig = next((l[len(ORIG):] for l in lines if l.startswith(ORIG)), None)
+    if orig is None:
+        print(f"{name}: not wrapped"); return 0
+    out = []
+    for l in lines:
+        if l.startswith(ORIG):
+            continue
+        out.append("Exec=" + orig if l.startswith("Exec=") and WAIT in l else l)
+    open(p, "w").write("\n".join(out) + "\n")
+    print(f"{name}: back to normal"); return 0
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] not in ("add", "remove", "list"):
+        print(__doc__); return 2
+    if argv[1] == "list":
+        for f in sorted(os.listdir(AUTO)) if os.path.isdir(AUTO) else []:
+            if f.endswith(".desktop") and ORIG in open(os.path.join(AUTO, f)).read():
+                print(f[:-8])
+        return 0
+    fn = add if argv[1] == "add" else remove
+    return max([fn(n) for n in argv[2:]] or [0])
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
