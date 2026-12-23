@@ -1113,10 +1113,14 @@ def install_broker(ctx):
     ctx.sctl("daemon-reload")
     r = ctx.sctl("enable", "mcp-gateway-sudo.service")
     r2 = ctx.sctl("restart", "mcp-gateway-sudo.service")
-    if r.returncode == 0 and r2.returncode == 0:
+    import time
+    time.sleep(3)                    # it exits at once without a Tailscale address: look again after a moment
+    up = ctx.unit_state("mcp-gateway-sudo.service")[0] == "active"
+    if r.returncode == 0 and r2.returncode == 0 and up:
         ctx.did("sudo broker running (mcp-gateway-sudo); phones pair with it from the Gateway app")
     else:
-        ctx.later("the sudo broker did not start", "journalctl --user -u mcp-gateway-sudo -n 30")
+        ctx.later("the sudo broker does not stay up (it needs Tailscale running here)",
+                  "journalctl --user -u mcp-gateway-sudo -n 30")
     if not shutil.which("tailscale"):
         ctx.later("the phone reaches the broker over Tailscale, which is not installed here",
                   "curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up")
