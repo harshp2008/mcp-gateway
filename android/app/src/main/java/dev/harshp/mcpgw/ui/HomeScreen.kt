@@ -282,6 +282,8 @@ private fun ComputerRow(d: Device, onClick: () -> Unit) {
         supportingContent = {
             val line = when {
                 info?.bypassOn == true && !info.bypassReady -> "Bypass on, needs the password again"
+                // v0.4.1: a broker with the time limit says when bypass turns itself off
+                info?.bypassOn == true && info.bypassUntil != null -> "Bypass on, turns off at ${fmtClock(ctx, info.bypassUntil)}"
                 info?.bypassOn == true -> "Bypass on: sudo runs without asking"
                 info != null -> "Approval window ${windowLabel(info.cacheMinutes)}" +
                     (if (info.cached) " · open" + (if (info.cacheExpiresIn >= 0) ", ${fmtDuration(info.cacheExpiresIn)} left" else "") else "") +

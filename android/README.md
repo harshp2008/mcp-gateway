@@ -1,15 +1,28 @@
-# Gateway (Android companion app) v0.4.0
+# Gateway (Android companion app) v0.4.1
 
 Phone app for the MCP gateway: **approve or deny `sudo` on your computers from your phone.** Each
 laptop runs a small "sudo broker" HTTP API on its Tailscale address; the app watches every paired
 laptop and pops a heads-up notification when one wants sudo.
 
-Package `dev.harshp.mcpgw`, minSdk 29, targetSdk 34, version 0.4.0 (code 8).
+Package `dev.harshp.mcpgw`, minSdk 29, targetSdk 34, version 0.4.1 (code 9).
 
 > **Updating: always `adb install -r`, never uninstall.** Uninstalling wipes the pairings, the
 > saved passwords and the built-in Tailscale node. Every build is signed with the same key (below),
 > so `install -r` always works. If it ever says `INSTALL_FAILED_UPDATE_INCOMPATIBLE`, the APK was
 > signed with another key: fix the keystore, don't uninstall.
+
+**v0.4.1 (2026-12-23)**: bypass time limit (needs broker 0.1.1, `docs/SUDO.md` "Bypass time limit").
+- Each computer shows **"Bypass on, turns off at <local time>"** (home list and computer screen; the
+  phone's own 12/24-hour setting; "tomorrow ..." or a date when it is not today).
+- **Bypass length** chooser under the approval window: 30 min, 1 h, 2 h (default), 4 h, 8 h, 24 h
+  (`POST /v1/settings {"bypass_hours"}`). A length set another way shows as its own chip. The bypass
+  pop-up says how long it will stay on.
+- When the broker's timer turns bypass off (log entry `[bypass turned off: time limit]`, `how: timer`),
+  the watcher posts a quiet notification **"Bypass turned off on <computer>"** (within its 30 s log poll).
+  History shows such entries as "Time limit". The saved no-prompt bypass copy is then dropped or turned
+  into the fingerprint copy exactly as when bypass is turned off by hand.
+- Against an older broker (no `bypass.until`, no `bypass_hours` in `/v1/info`) all of this is hidden and
+  the app behaves as 0.4.0. No stored data changed: no migration step, pairings and saved passwords stay.
 
 **v0.4.0 (2026-12-23)**:
 - **One fingerprint prompt to turn on bypass.** 0.3.1 asked twice within seconds (once to prefill the
@@ -262,7 +275,7 @@ token was rejected.
 
 | Call | Reply |
 |---|---|
-| `GET /v1/info` | `{"device","version","bypass":{"on","ready","confirm_after"\|null,"arm_expires"\|null},"cache":{"minutes","cached","expires_in"}}`; `ready` = bypass on AND the broker holds the password |
+| `GET /v1/info` | `{"device","version","bypass":{"on","ready","confirm_after"\|null,"arm_expires"\|null,"until"\|null},"bypass_hours","cache":{"minutes","cached","expires_in"}}`; `ready` = bypass on AND the broker holds the password; `until` / `bypass_hours` since broker 0.1.1 (optional) |
 | `GET /v1/pending?wait=25` (long-poll) | `{"requests":[{"id","cmd","cwd","requested_at","expires_at","needs_password"}]}` |
 | `POST /v1/answer {"id","action":"approve"\|"deny","password"?}` | `{"ok", "error"?}`; `error:"wrong_password"` re-prompts |
 | `POST /v1/bypass {"action":"arm"}` | `{"confirm_after","arm_expires"}` |
@@ -272,7 +285,8 @@ token was rejected.
 | `POST /v1/bypass {"action":"off"}` | `{"ok":true}` |
 | `POST /v1/forget` | `{"ok":true}` (drop cached password = close the approval window) |
 | `POST /v1/settings {"cache_minutes"}` | `{"ok", "cache_minutes"}`; 0..1440, 0 = until turned off |
-| `GET /v1/log?limit=100` | `{"entries":[{"time","cmd","how","exit_code"\|null}]}`; `how`: phone, cached, bypass, denied, expired |
+| `POST /v1/settings {"bypass_hours"}` (broker 0.1.1) | `{"ok", "bypass_hours", "bypass_until"}`; 0.5..24, no "forever" |
+| `GET /v1/log?limit=100` | `{"entries":[{"time","cmd","how","exit_code"\|null}]}`; `how`: phone, cached, bypass, denied, expired, chat, timer (0.1.1) |
 
 A request whose `cmd` is `[reboot and log in once]` (or `action` is `reboot-once`) always needs a
 person on the phone, even with bypass on: the app never answers it automatically.
@@ -343,6 +357,12 @@ app/src/main/java/dev/harshp/mcpgw/
 
 A new feature gets its own package under `features/`, its own API class on top of
 `GatewayClient`, a `Route` in `ui/MainActivity.kt` and an entry on Home.
+
+## Known limits / untested in v0.4.1
+
+- Built and unit-tested on the laptop only (JSON parsing of old/new broker, length labels, the timeout
+  log entry); the screens and the "Bypass turned off" notification have not run on a phone yet.
+- The notification comes from the 30 s log poll, so it can be up to about 30 s after the end.
 
 ## Known limits / untested in v0.4.0
 

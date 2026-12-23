@@ -28,8 +28,8 @@ android {
         // 29: the built-in Tailscale library (tsbridge.aar) is built for API 29+.
         minSdk = 29
         targetSdk = 34
-        versionCode = 8
-        versionName = "0.4.0"
+        versionCode = 9
+        versionName = "0.4.1"
     }
 
     signingConfigs {

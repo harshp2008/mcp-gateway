@@ -8,7 +8,8 @@ second computer. Each step says what to run and what to look for. Nothing here c
    `mcp-gateway debug trace show`. Good: two different session ids, each used for all calls of its chat.
    Bad: one id for both chats (then rely on the popup + footer). Finish with `mcp-gateway debug trace off`.
 
-2. **Which apps send headers / accept the same server twice?** With the trace still on, connect once from each
+2. **Which apps send headers / accept the same server twice?** With the trace still on (and, from 0.1.5, a connect
+   window open: `mcp-gateway connect open`), connect once from each
    app you use (claude.ai, Claude Desktop, Claude Code, Gemini). In each "add custom connector" form, look for a
    header field. `debug trace show` lists "Headers seen" and the User-Agent per app. Note the answers in README.
 
