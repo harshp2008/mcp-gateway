@@ -442,7 +442,8 @@ fun ComputerFinder() {
             }
         }
         val r = result
-        if (r != null && found.isNotEmpty() && r.withoutHelper.isNotEmpty()) {
+        // Only once every answer is in: mid-search a slow computer is not yet "without the helper".
+        if (!searching && r != null && found.isNotEmpty() && r.withoutHelper.isNotEmpty()) {
             Text("Also on your tailnet, without the gateway helper: ${r.withoutHelper.distinct().joinToString(", ")}",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
