@@ -76,6 +76,7 @@ import dev.harshp.mcpgw.ui.Route
 import dev.harshp.mcpgw.ui.SectionTitle
 import dev.harshp.mcpgw.ui.StatusColors
 import dev.harshp.mcpgw.ui.StatusDot
+import dev.harshp.mcpgw.ui.fmtClock
 import dev.harshp.mcpgw.ui.fmtDuration
 import dev.harshp.mcpgw.ui.nowSec
 import dev.harshp.mcpgw.ui.windowLabel
@@ -214,6 +215,30 @@ fun ComputerScreen(nav: Nav, name: String) {
             }
             HorizontalDivider()
 
+            // ---- v0.4.1 bypass length (hidden for an older broker without the time limit)
+            if (info?.bypassHours != null) {
+                val hours = info.bypassHours
+                SectionTitle("Bypass length", Modifier.padding(start = 12.dp))
+                Text(
+                    "When you turn bypass on, $friendly turns it off by itself after this long. " +
+                        "A shorter length also shortens a bypass that is already on.",
+                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+                    // A length set elsewhere (e.g. 3 h through the API) is shown as its own chip.
+                    val choices = if (BypassLimit.CHOICES.any { it == hours }) BypassLimit.CHOICES else BypassLimit.CHOICES + hours
+                    choices.forEach { h ->
+                        FilterChip(
+                            selected = hours == h,
+                            onClick = { bg { a -> val r = a.setBypassHours(h); if (r.ok) "Bypass length: ${BypassLimit.label(h)}" else "Not changed: ${r.error}" } },
+                            label = { Text(BypassLimit.label(h)) },
+                        )
+                    }
+                }
+                HorizontalDivider()
+            }
+
             // ---- v0.4 per-chat approval (hidden for an older broker)
             if (info?.chatGrantHours != null) {
                 val hours = info.chatGrantHours
@@ -318,6 +343,7 @@ fun ComputerScreen(nav: Nav, name: String) {
                     Text(
                         when {
                             !on -> "Off"
+                            ready && info?.bypassUntil != null -> "Bypass on, turns off at ${fmtClock(ctx, info.bypassUntil)}"
                             ready -> "Bypass on: sudo runs without asking"
                             else -> "Bypass on, but the computer needs the password again (tap to fix)"
                         },
@@ -355,6 +381,7 @@ fun ComputerScreen(nav: Nav, name: String) {
 
     if (bypassDialog && info != null) BypassDialog(
         act = act as ComponentActivity, name = name, friendly = friendly, api = SudoApi(device.client()),
+        hours = info.bypassHours,
         onClose = { msg -> bypassDialog = false; if (msg != null) status = msg; Infos.refresh(ctx, name); Live.bump() },
     )
 
@@ -412,7 +439,7 @@ private enum class Phase { ARMING, COUNTDOWN, PASSWORD, SENDING }
  * [onClose] gets a status line (or null).
  */
 @Composable
-private fun BypassDialog(act: ComponentActivity, name: String, friendly: String, api: SudoApi, onClose: (String?) -> Unit) {
+private fun BypassDialog(act: ComponentActivity, name: String, friendly: String, api: SudoApi, hours: Double?, onClose: (String?) -> Unit) {
     var phase by remember { mutableStateOf(Phase.ARMING) }
     var confirmAfter by remember { mutableDoubleStateOf(0.0) }
     var armExpires by remember { mutableDoubleStateOf(0.0) }
@@ -495,7 +522,10 @@ private fun BypassDialog(act: ComponentActivity, name: String, friendly: String,
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    "Every sudo command on $friendly will run with no prompt at all until you turn it off. " +
+                    // v0.4.1: hours == null = older broker without the time limit (stays on until turned off)
+                    "Every sudo command on $friendly will run with no prompt at all " +
+                        (if (hours != null) "for ${BypassLimit.label(hours)}, then it turns itself off (or earlier, when you turn it off). "
+                            else "until you turn it off. ") +
                         "Anything (or anyone) with a shell there gets root. You only get a quiet notification afterwards.",
                     color = danger, style = MaterialTheme.typography.bodyMedium,
                 )

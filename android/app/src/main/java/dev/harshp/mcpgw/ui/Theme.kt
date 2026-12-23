@@ -22,7 +22,9 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import android.content.Context
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
@@ -123,4 +125,20 @@ fun windowLabel(minutes: Int): String = when (minutes) {
     0 -> "until you turn it off"
     in 1..59 -> "$minutes min"
     else -> if (minutes % 60 == 0) "${minutes / 60} h" else "$minutes min"
+}
+
+/**
+ * v0.4.1: a clock time in the phone's own zone and 12/24-hour setting ("14:05", "2:05 PM");
+ * "tomorrow 09:30" or "24 Dec 09:30" when it is not today. Used for "Bypass on, turns off at ...".
+ */
+fun fmtClock(ctx: Context, epochSec: Double): String {
+    val ms = (epochSec * 1000).toLong()
+    val time = android.text.format.DateFormat.getTimeFormat(ctx).format(Date(ms))
+    val day = Calendar.getInstance().apply { timeInMillis = ms }
+    val today = Calendar.getInstance()
+    val sameDay = { a: Calendar, b: Calendar -> a.get(Calendar.YEAR) == b.get(Calendar.YEAR) && a.get(Calendar.DAY_OF_YEAR) == b.get(Calendar.DAY_OF_YEAR) }
+    if (sameDay(day, today)) return time
+    val tomorrow = (today.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, 1) }
+    if (sameDay(day, tomorrow)) return "tomorrow $time"
+    return SimpleDateFormat("d MMM", Locale.getDefault()).format(Date(ms)) + " " + time
 }

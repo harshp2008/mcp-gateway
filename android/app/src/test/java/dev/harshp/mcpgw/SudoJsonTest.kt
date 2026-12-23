@@ -1,5 +1,7 @@
 package dev.harshp.mcpgw
 
+import dev.harshp.mcpgw.features.sudo.BypassLimit
+import dev.harshp.mcpgw.features.sudo.LogEntry
 import dev.harshp.mcpgw.features.sudo.SudoJson
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -49,6 +51,55 @@ class SudoJsonTest {
         assertEquals(2, new.chatGrantsActive)
         assertTrue(new.bypassOn)
         assertFalse(new.bypassReady)
+    }
+
+    // ---- v0.4.1 bypass time limit (broker 0.1.1)
+
+    @Test fun infoOldBrokerHasNoBypassLimit() {
+        // 0.1.0 broker: bypass on, no "until", no "bypass_hours" -> the app hides the length and the end
+        val old = SudoJson.info(JSONObject("""{"device":"d","version":"0.1.0","bypass":{"on":true,"ready":true,"confirm_after":null,"arm_expires":null},"cache":{"minutes":15,"cached":true,"expires_in":-1},"chat_grants":{"hours":12,"active":0}}"""))
+        assertTrue(old.bypassOn)
+        assertNull(old.bypassUntil)
+        assertNull(old.bypassHours)
+    }
+
+    @Test fun infoNewBrokerBypassOn() {
+        val n = SudoJson.info(JSONObject("""{"device":"d","version":"0.1.1","bypass":{"on":true,"ready":true,"until":1766600000.5},"bypass_hours":2.0,"cache":{"minutes":15}}"""))
+        assertEquals(1766600000.5, n.bypassUntil!!, 0.0)
+        assertEquals(2.0, n.bypassHours!!, 0.0)
+        // an integer from the broker parses too
+        val i = SudoJson.info(JSONObject("""{"bypass":{"on":true,"until":1766600000},"bypass_hours":24}"""))
+        assertEquals(24.0, i.bypassHours!!, 0.0)
+        assertEquals(1766600000.0, i.bypassUntil!!, 0.0)
+    }
+
+    @Test fun infoNewBrokerBypassOffHasNoEnd() {
+        val n = SudoJson.info(JSONObject("""{"bypass":{"on":false,"ready":false,"until":null},"bypass_hours":0.5}"""))
+        assertFalse(n.bypassOn)
+        assertNull(n.bypassUntil)
+        assertEquals(0.5, n.bypassHours!!, 0.0)
+        // a stale "until" with bypass off is ignored
+        assertNull(SudoJson.info(JSONObject("""{"bypass":{"on":false,"until":5},"bypass_hours":2}""")).bypassUntil)
+    }
+
+    @Test fun bypassLengthChoicesAndLabels() {
+        assertEquals(listOf(0.5, 1.0, 2.0, 4.0, 8.0, 24.0), BypassLimit.CHOICES)
+        assertTrue(BypassLimit.DEFAULT_HOURS in BypassLimit.CHOICES)
+        assertEquals(listOf("30 min", "1 h", "2 h", "4 h", "8 h", "24 h"), BypassLimit.CHOICES.map { BypassLimit.label(it) })
+        assertEquals("1 h 30 min", BypassLimit.label(1.5))
+        // every choice is inside the broker's range 0.5..24
+        assertTrue(BypassLimit.CHOICES.all { it in 0.5..24.0 })
+    }
+
+    @Test fun bypassTimeoutLogEntry() {
+        val l = SudoJson.log(JSONObject("""{"entries":[
+            {"time":9,"cmd":"[bypass turned off: time limit]","how":"timer","exit_code":null},
+            {"time":8,"cmd":"[bypass turned off]","how":"phone","exit_code":null},
+            {"time":7,"cmd":"[bypass time limit added: turns off in 2 h]","how":"timer","exit_code":null}
+        ]}"""))
+        assertEquals(listOf(true, false, false), l.map { BypassLimit.isTimeout(it) })
+        // a command that only looks like it, run under bypass, is not a timeout
+        assertFalse(BypassLimit.isTimeout(LogEntry(1.0, "[bypass turned off: time limit]", "bypass", 0)))
     }
 
     @Test fun answerBodyOnlySendsGrantFalseForApproveOnce() {

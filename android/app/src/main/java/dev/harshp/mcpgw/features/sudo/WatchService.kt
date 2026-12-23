@@ -17,6 +17,7 @@ import android.util.Log
 import dev.harshp.mcpgw.R
 import dev.harshp.mcpgw.core.Device
 import dev.harshp.mcpgw.core.DeviceStore
+import dev.harshp.mcpgw.core.Discovery
 import dev.harshp.mcpgw.core.EmbeddedTailnet
 import dev.harshp.mcpgw.core.Notifications
 import dev.harshp.mcpgw.core.PasswordVault
@@ -25,7 +26,8 @@ import dev.harshp.mcpgw.ui.MainActivity
 /**
  * Foreground service (type dataSync) that watches every paired computer:
  * - one long-poll loop on /v1/pending per computer -> heads-up notification per new request
- * - one /v1/log poll every 30 s per computer -> silent notification for each new "bypass" entry
+ * - one /v1/log poll every 30 s per computer -> silent notification for each new "bypass" entry,
+ *   and (v0.4.1) a quiet "Bypass turned off on <computer>" when the broker's time limit ended it
  * - v0.3.1: with bypass on, if the broker lost the password (restart: info.bypass.ready false) or a
  *   non-reboot request still needs it, the saved bypass copy is re-sent without asking (only while
  *   the phone is unlocked; retried on unlock). Reboot requests are never answered automatically.
@@ -269,6 +271,11 @@ class WatchService : Service() {
                         entries.filter { it.time > mark && (it.how == "bypass" || it.how == "chat") }
                             .sortedBy { it.time }
                             .forEach { notifyBypass(it) }
+                        // v0.4.1: the broker's time limit turned bypass off (an older broker never writes this).
+                        entries.filter { it.time > mark && BypassLimit.isTimeout(it) }
+                            .maxByOrNull { it.time }
+                            ?.let { quiet("Bypass turned off on ${Discovery.friendly(device.name)}",
+                                "The time limit ran out. sudo asks this phone again.") }
                     }
                     // First poll ever (mark < 0) only sets the baseline: no flood of old entries.
                     if (newest > mark) DeviceStore.setLogMark(ctx, device.name, newest)

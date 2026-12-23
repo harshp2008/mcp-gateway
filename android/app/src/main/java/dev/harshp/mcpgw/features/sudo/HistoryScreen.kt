@@ -60,6 +60,7 @@ private fun howLabel(how: String) = when (how) {
     "denied" -> "Denied"
     "expired" -> "Expired"
     "chat" -> "Chat allowed"
+    "timer" -> "Time limit"     // v0.4.1: bypass turned itself off (or got its limit after an update)
     else -> how
 }
 

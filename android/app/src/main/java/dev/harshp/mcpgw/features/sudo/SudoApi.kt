@@ -18,7 +18,33 @@ data class SudoInfo(
     val chatGrantHours: Int? = null,
     /** v0.4: live chat grants on this computer. null = older broker. */
     val chatGrantsActive: Int? = null,
+    /** v0.4.1: when bypass turns itself off (epoch s). null = bypass off, or an older broker without the time limit. */
+    val bypassUntil: Double? = null,
+    /** v0.4.1: bypass length setting in hours (0.5..24). null = older broker without the time limit. */
+    val bypassHours: Double? = null,
 )
+
+/** v0.4.1: bypass time limit (broker 0.1.1, docs/SUDO.md). Pure, so the unit tests can use it. */
+object BypassLimit {
+    /** Lengths offered next to the approval window; the broker accepts 0.5..24 h, default 2 h. */
+    val CHOICES = listOf(0.5, 1.0, 2.0, 4.0, 8.0, 24.0)
+    const val DEFAULT_HOURS = 2.0
+
+    /** The /v1/log entry the broker writes when the time limit turned bypass off. */
+    const val TIMEOUT_CMD = "[bypass turned off: time limit]"
+
+    /** 0.5 -> "30 min", 1 -> "1 h", 24 -> "24 h", 1.5 -> "1 h 30 min". */
+    fun label(hours: Double): String {
+        val min = Math.round(hours * 60).toInt()
+        return when {
+            min < 60 -> "$min min"
+            min % 60 == 0 -> "${min / 60} h"
+            else -> "${min / 60} h ${min % 60} min"
+        }
+    }
+
+    fun isTimeout(e: LogEntry): Boolean = e.how == "timer" && e.cmd == TIMEOUT_CMD
+}
 
 data class PendingRequest(
     val id: String,
@@ -101,6 +127,9 @@ object SudoJson {
             cacheExpiresIn = k.optInt("expires_in", 0),
             chatGrantHours = g?.intOrNull("hours"),
             chatGrantsActive = g?.intOrNull("active"),
+            // Only while on: an off bypass has no end (the broker sends null then).
+            bypassUntil = if (on) b.dbl("until") else null,
+            bypassHours = o.dbl("bypass_hours"),
         )
     }
 
@@ -198,6 +227,10 @@ class SudoApi(private val c: GatewayClient) {
     /** v0.4: per-chat approval length, 0..168 h; 0 = off (revokes every grant). */
     fun setChatGrantHours(hours: Int): AnswerResult =
         SudoJson.result(c.post("/v1/settings", JSONObject().put("chat_grant_hours", hours)))
+
+    /** v0.4.1: how long bypass stays on before it turns itself off, 0.5..24 h (broker 0.1.1+). */
+    fun setBypassHours(hours: Double): AnswerResult =
+        SudoJson.result(c.post("/v1/settings", JSONObject().put("bypass_hours", hours)))
 
     /** v0.4: live chat grants; null when the broker has no such endpoint (older broker). */
     fun grants(): Grants? = try {
