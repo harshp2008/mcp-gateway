@@ -367,6 +367,9 @@ def run_doctor(ctx):
     except SystemExit as e:
         if e.code not in (0, None):
             ctx.later("doctor found problems: run the fix line under each FAIL above", "mcp-gateway doctor")
+    except Exception as e:  # noqa: BLE001 - a broken check must not undo a finished setup
+        ctx.log("doctor crashed: " + traceback.format_exc())
+        ctx.later(f"the check itself failed ({type(e).__name__}: {e}); setup is done", "mcp-gateway doctor")
 
 
 def restart_gateway(ctx):

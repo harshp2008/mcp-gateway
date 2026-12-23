@@ -30,6 +30,8 @@ set -uo pipefail
 # Run on its own (piped, or downloaded without the rest of the repository): fetch the release and run
 # `mcp-gateway setup` from it. Everything here is in functions, so a download cut halfway runs nothing.
 b_say() { printf '%s\n' "$*"; }
+# Progress notes of a download: to the terminal (fd B_NOTES) when the installer's steps send stdout to the log.
+b_note() { if [ -n "${B_NOTES:-}" ]; then printf '%s\n' "$*" >&"$B_NOTES"; else printf '%s\n' "$*"; fi; }
 b_h() { awk -v b="${1:-0}" 'BEGIN { if (b >= 1048576) printf "%.1f MB", b/1048576; else if (b >= 1024) printf "%.0f KB", b/1024; else printf "%d B", b }'; }
 b_size() { if [ -f "$1" ]; then wc -c < "$1" | tr -d ' '; else echo 0; fi; }
 b_okurl() {   # https only; plain http only to this computer (tests)
@@ -77,12 +79,12 @@ b_fetch() {
       local el=$((SECONDS - t0)) rate=0
       [ "$el" -gt 0 ] && rate=$(( (now - have) / el ))
       if [ "$slow_said" = 0 ] && [ "$el" -ge "$slow_after" ] && [ "$rate" -lt "$slow_rate" ]; then
-        b_say ""
-        b_say "  GitHub is slow from here right now (about $(b_h "$rate")/s). The download keeps going and resumes by itself if it stops."
+        b_note ""
+        b_note "  GitHub is slow from here right now (about $(b_h "$rate")/s). The download keeps going and resumes by itself if it stops."
         slow_said=1
       fi
       if [ "$prog" = "-sS" ] && [ $((SECONDS - last_note)) -ge 15 ]; then
-        b_say "  ... $(b_h "$now") so far ($(b_h "$rate")/s)"
+        b_note "  ... $(b_h "$now") so far ($(b_h "$rate")/s)"
         last_note=$SECONDS
       fi
     done
@@ -93,7 +95,8 @@ b_fetch() {
       local el=$((SECONDS - started)) sz
       sz=$(b_size "$out")
       if [ -z "$quiet" ] && [ "$el" -ge 15 ]; then
-        b_say "  Downloaded $(b_h "$sz") in ${el}s (about $(b_h $((sz / (el > 0 ? el : 1)))/s)): GitHub was slow; that happens, nothing is wrong here."
+        local avg=$((sz / (el > 0 ? el : 1)))
+        b_note "  Downloaded $(b_h "$sz") in ${el}s (about $(b_h "$avg")/s): GitHub was slow; that happens, nothing is wrong here."
       fi
       return 0
     fi
@@ -119,12 +122,12 @@ b_fetch() {
     now=$(b_size "$part")
     if [ "$now" -gt "$have" ]; then fails=0; else fails=$((fails + 1)); fi   # progress made: not a wasted attempt
     if [ "$fails" -ge "$max" ] || [ "$total" -ge $((max * 6)) ]; then
-      b_say "  $what: gave up after $total attempts ($why)."
-      [ "$now" -gt 0 ] && b_say "  The $(b_h "$now") downloaded so far are kept; running the installer again resumes there."
+      b_note "  $what: gave up after $total attempts ($why)."
+      [ "$now" -gt 0 ] && b_note "  The $(b_h "$now") downloaded so far are kept; running the installer again resumes there."
       return 1
     fi
-    b_say ""
-    b_say "  $why at $(b_h "$now"). Trying again in ${wait_s}s (attempt $((total + 1))), resuming where it stopped ..."
+    b_note ""
+    b_note "  $why at $(b_h "$now"). Trying again in ${wait_s}s (attempt $((total + 1))), resuming where it stopped ..."
     sleep "$wait_s"
     wait_s=$((wait_s * 2)); [ "$wait_s" -gt "${MCPGW_DL_BACKOFF_MAX:-30}" ] && wait_s="${MCPGW_DL_BACKOFF_MAX:-30}"
   done
@@ -454,9 +457,14 @@ for r in json.load(sys.stdin):
         if f['os']=='linux' and f['arch']=='$GOARCH' and f['kind']=='archive':
             print(f['filename'], f['sha256']); sys.exit()") || return 1
     fn=${f% *}; sum=${f#* }
-    curl -fsSL "https://go.dev/dl/$fn" -o "$TMPD/$fn" || return 1
-    echo "$sum  $TMPD/$fn" | sha256sum -c - || return 1
-    tar -C "$HOME_DIR" -xzf "$TMPD/$fn" || return 1
+    local gc="${XDG_CACHE_HOME:-$HOME/.cache}/mcp-gateway/downloads"
+    mkdir -p "$gc" || return 1
+    b_note ""
+    b_note "      downloading Go ($fn, about 70 MB) ..."
+    b_fetch "https://go.dev/dl/$fn" "$gc/$fn" "Go ($fn)" || return 1
+    echo "$sum  $gc/$fn" | sha256sum -c - || { rm -f "$gc/$fn"; return 1; }
+    tar -C "$HOME_DIR" -xzf "$gc/$fn" || return 1
+    rm -f "$gc/$fn"
   fi
   GO="$HOME_DIR/go/bin/go"
   "$GO" version
@@ -495,11 +503,21 @@ install_dcg() {
   if [ -n "${MCPGW_DCG:-}" ]; then install -m 755 "$MCPGW_DCG" "$HOME_DIR/bin/dcg"; return; fi
   local t="$TMPD/dcg" b
   mkdir -p "$t"; b="https://github.com/Dicklesworthstone/destructive_command_guard/releases/download/$DCG_VERSION"
-  curl -fsSL "$b/dcg-$DCG_TARGET.tar.xz" -o "$t/dcg.tar.xz" || return 1
-  curl -fsSL "$b/dcg-$DCG_TARGET.tar.xz.sha256" -o "$t/dcg.sha256" || return 1
+  # Retries, stall detection and resume (b_fetch); kept in the download cache so a later run resumes it.
+  local dc="${XDG_CACHE_HOME:-$HOME/.cache}/mcp-gateway/downloads/dcg-$DCG_VERSION"
+  mkdir -p "$dc" || return 1
+  b_fetch "$b/dcg-$DCG_TARGET.tar.xz.sha256" "$t/dcg.sha256" "the command guard's checksum" quiet || return 1
+  if ! { [ -f "$dc/dcg.tar.xz" ] && [ "$(sha256sum "$dc/dcg.tar.xz" | cut -d' ' -f1)" = "$(cut -d' ' -f1 "$t/dcg.sha256")" ]; }; then
+    rm -f "$dc/dcg.tar.xz"
+    b_note ""
+    b_note "      downloading the command guard from GitHub ..."
+    b_fetch "$b/dcg-$DCG_TARGET.tar.xz" "$dc/dcg.tar.xz" "the command guard (dcg $DCG_VERSION)" || return 1
+  fi
+  cp "$dc/dcg.tar.xz" "$t/dcg.tar.xz" || return 1
   [ "$(sha256sum "$t/dcg.tar.xz" | cut -d' ' -f1)" = "$(cut -d' ' -f1 "$t/dcg.sha256")" ] || { echo "dcg checksum mismatch"; return 1; }
   tar -C "$t" -xJf "$t/dcg.tar.xz" || return 1
-  install -m 755 "$(find "$t" -type f -name dcg | head -1)" "$HOME_DIR/bin/dcg"
+  install -m 755 "$(find "$t" -type f -name dcg | head -1)" "$HOME_DIR/bin/dcg" || return 1
+  rm -f "$dc/dcg.tar.xz"; rmdir "$dc" 2>/dev/null || true
 }
 
 install_files() {
@@ -616,11 +634,14 @@ start_services() {
 }
 
 say "mcp-gateway installer, version $VERSION   (log: $LOG)"
+exec 3>&1; B_NOTES=3     # download notes reach the terminal even though each step's output goes to the log
+GO_STEP="Go toolchain"; BUILD_STEP="Building the gateway (patched mcpproxy)"
+if [ -n "${MCPGW_PROXYD:-}" ]; then GO_STEP="Go toolchain (not needed: the gateway is prebuilt)"; BUILD_STEP="Installing the prebuilt gateway"; fi
 # run_step runs each function in this shell, so the variables they set (GO, BACKUP, ...) persist.
 FIX="install the missing tools (e.g. sudo apt install git python3 curl tar)"; run_step "Checking required tools" check_tools
 FIX="check free disk space in $HOME_DIR"; run_step "Backing up the current install (trust, OAuth clients, keys)" backup_state
-FIX="check your internet connection, then re-run ./install.sh"; run_step "Go toolchain" go_toolchain
-FIX="re-run ./install.sh (the log shows the compiler error)"; run_step "Building the gateway (patched mcpproxy)" build_gateway
+FIX="check your internet connection, then re-run ./install.sh"; run_step "$GO_STEP" go_toolchain
+FIX="re-run ./install.sh (the log shows the compiler error)"; run_step "$BUILD_STEP" build_gateway
 FIX="check your internet connection, then re-run ./install.sh"; run_step "Command guard (dcg $DCG_VERSION)" install_dcg
 FIX="re-run ./install.sh"; run_step "Installing the CLI, approval popup and services" install_files
 FIX="mcp-gateway render   (shows the error)"; run_step "Configuring (name, backends, config)" configure

@@ -2967,7 +2967,7 @@ def cmd_doctor(args):
     if os.path.exists(exe):
         r = subprocess.run([exe, "-config", CFG, "-env-file", ENVF, "-check"], capture_output=True, text=True, timeout=30)
         try:
-            for c in json.loads(r.stdout or "[]"):
+            for c in (json.loads(r.stdout or "[]") or []):
                 if c["ok"]:
                     rec("ok", f"{c['name']}: {c['detail']}")
                 elif c["name"].startswith("backend "):      # "backend NAME cwd" / "backend NAME probe"
@@ -3014,7 +3014,7 @@ def cmd_doctor(args):
         sec("Tools (backends) and devices")
         r = subprocess.run([exe, "-config", CFG, "-env-file", ENVF, "-probe"], capture_output=True, text=True, timeout=120)
         try:
-            for b in json.loads(r.stdout or "[]"):
+            for b in (json.loads(r.stdout or "[]") or []):    # "null" when there is nothing to probe
                 what = ("device " if b["kind"] == "device" else "backend ") + b["name"]
                 if b["ok"]:
                     rec("ok", f"{what}: starts and answers ({b['ms']} ms)")
