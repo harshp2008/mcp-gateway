@@ -5,6 +5,14 @@ and an experiment record in `docs/experiments/`. The backlog at the end is not s
 
 ## 1. Install and update design (phone app and gateway)
 
+**Status (2026-12-23): built on branch `feat/app-install-update` (PR, not merged, not released).** Done: one version
+(0.5.0) with a versionCode that only goes up and `app.json`; the new private key with v3 rotation; `mcp-gateway app`
+(list / identify / install / update / pair / forget); the plug-in watcher in the updater service with laptop popups;
+the in-app updater on app.json with the mobile-data question and the 2027 note; docs. Left: try the rotated APK on
+one real phone before the release (no device was touched); adb on the TV box (`apt install adb`, not done); the hub
+website's Phones page (offers wait in `mcp-gateway app list` there for now). Record:
+`docs/experiments/2026-12-23_2243_app-install-update.md`.
+
 No Google developer registration. The main way to install the phone app, for everyone, is from a laptop over ADB
 (USB, or wireless debugging). The app gets a new private signing key through APK Signature Scheme v3 key rotation, so
 nobody has to uninstall; the updater's lineage support ships first (done in audit fix F6, 0.1.4). Gateway and app get

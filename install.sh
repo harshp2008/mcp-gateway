@@ -262,6 +262,8 @@ install_files() {
   # at its next update.
   install -m 644 "$REPO_DIR/gateway/updater.py" "$HOME_DIR/updater.py"
   install -m 644 "$REPO_DIR/gateway/platform_adapter.py" "$HOME_DIR/platform_adapter.py"
+  # The phone app over adb (`mcp-gateway app`, the updater's plug-in watcher) and the one version scheme.
+  for f in app_install.py apksig.py appversion.py; do install -m 644 "$REPO_DIR/gateway/$f" "$HOME_DIR/$f"; done
   printf '%s\n' "$VERSION" > "$HOME_DIR/VERSION.new" && chmod 644 "$HOME_DIR/VERSION.new" && mv -f "$HOME_DIR/VERSION.new" "$HOME_DIR/VERSION"
   mkdir -p "$HOME_DIR/app/tests" "$HOME_DIR/app/extension"
   cp -r "$REPO_DIR/tests/." "$HOME_DIR/app/tests/"

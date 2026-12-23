@@ -23,6 +23,11 @@ class UpdateJob : JobService() {
 
     override fun onStartJob(params: JobParameters): Boolean {
         val ctx = applicationContext
+        if (params.extras.getString("mode") == "wifi") {
+            // 0.5.0 "On Wi-Fi": the phone is on an unmetered network now; remind, the download starts on a tap.
+            params.extras.getString("version")?.let { UpdateNotices.onWifi(ctx, it) }
+            return false
+        }
         worker = Thread {
             try {
                 val r = Updater.checkBlocking(ctx)
@@ -60,6 +65,22 @@ object UpdateNotices {
             .setSmallIcon(R.drawable.ic_stat_gateway)
             .setContentTitle("Gateway $version is available")
             .setContentText("Tap to see what's new and update")
+            .setContentIntent(open).setAutoCancel(true).setOnlyAlertOnce(true)
+            .build())
+    }
+
+    /** 0.5.0: "On Wi-Fi" was chosen and the phone is on Wi-Fi now. */
+    fun onWifi(ctx: Context, version: String) {
+        val nm = ctx.getSystemService(NotificationManager::class.java)
+        Notifications.createUpdateChannel(nm)
+        val open = PendingIntent.getActivity(
+            ctx, ID_AVAILABLE, MainActivity.updatesIntent(ctx),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        nm.notify(ID_AVAILABLE, Notification.Builder(ctx, Notifications.CH_UPDATES)
+            .setSmallIcon(R.drawable.ic_stat_gateway)
+            .setContentTitle("On Wi-Fi now: update Gateway to $version")
+            .setContentText("Tap to download and install")
             .setContentIntent(open).setAutoCancel(true).setOnlyAlertOnce(true)
             .build())
     }
