@@ -160,6 +160,22 @@ object EmbeddedTailnet {
         }
     }
 
+    /**
+     * 0.5.2: the other nodes this node sees (names, IPs, OS, online, same user), for the computer
+     * list. Blocking (up to 3 s in the node); call off the main thread. Empty while not connected,
+     * and with an older tsbridge.aar that has no peers().
+     */
+    fun peers(): List<TailPeer> {
+        if (phase != Phase.CONNECTED) return emptyList()
+        val n = node ?: return emptyList()
+        return try {
+            TailPeer.parseList(n.peers())
+        } catch (e: Throwable) {
+            Log.w(TAG, "tailnet: no peer list (${e.javaClass.simpleName})")
+            emptyList()
+        }
+    }
+
     /** Last reason the node could not carry a connection (for error messages). */
     fun lastDialError(): String = status?.dialError.orEmpty()
 

@@ -5,9 +5,12 @@ import android.net.Uri
 import android.os.Build
 import android.util.Log
 import org.json.JSONObject
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
-/** A gateway computer seen on the tailnet (from some broker's /v1/hello?computers=1). */
-data class FoundComputer(val host: String, val name: String)
+/** A gateway computer seen on the tailnet (from some broker's /v1/hello?computers=1). [ip] is "" when unknown. */
+data class FoundComputer(val host: String, val name: String, val ip: String = "")
 
 sealed class PairResult {
     data class Ok(val device: String) : PairResult()
@@ -39,33 +42,65 @@ object Discovery {
     fun cleanHost(s: String) = s.trim().removePrefix("http://").removePrefix("mcpgw-pair://")
         .substringBefore('/').substringBefore('?').let { if (it.startsWith("[")) it else it.substringBefore(':') }
 
-    fun friendly(n: String) = n.replace('-', ' ').replace('_', ' ').replaceFirstChar { it.uppercase() }
+    fun friendly(n: String) = PairList.friendly(n)
 
     fun hostOf(d: Device): String = Uri.parse(d.baseUrl).host ?: ""
 
-    /** Blocking. Waits up to 15 s for the built-in Tailscale node, then asks every seed. */
-    fun find(ctx: Context): List<FoundComputer> {
+    /**
+     * Blocking; call off the main thread. Waits up to 15 s for the built-in Tailscale node to leave
+     * STARTING, then asks, all at once with short timeouts, every online computer of the same
+     * Tailscale user that the node sees, plus the seeds (0.5.2; before, only the seeds, which a
+     * fresh install does not have, so the list was always empty). Returns in about 20 s at most.
+     */
+    fun find(ctx: Context): PairList.Result {
         var w = 0
         while (EmbeddedTailnet.enabled && EmbeddedTailnet.phase == EmbeddedTailnet.Phase.STARTING && w < 30) {
             Thread.sleep(500); w++
         }
-        val found = LinkedHashMap<String, String>()
-        for (h in seeds(ctx)) {
-            try {
-                val r = GatewayClient("http://$h:$PORT", "").get("/v1/hello?computers=1", 20_000)
-                val arr = r.optJSONArray("computers")
-                if (arr != null) for (i in 0 until arr.length()) {
-                    val o = arr.optJSONObject(i) ?: continue
-                    val host = o.optString("host")
-                    if (host.isNotEmpty()) found[host] = o.optString("name").ifEmpty { host }
-                }
-                if (r.optString("service") == "mcpgw-sudo") found.putIfAbsent(h, r.optString("device", h))
-            } catch (e: Exception) {
-                Log.w("mcpgw", "hello failed: ${e.javaClass.simpleName}")
-            }
-        }
-        return found.map { (h, n) -> FoundComputer(h, n) }
+        val node = nodeState()
+        val peers = if (node == PairList.Node.CONNECTED) EmbeddedTailnet.peers() else emptyList()
+        val targets = PairList.targets(peers, seeds(ctx))
+        val answers = ask(targets)
+        val r = PairList.result(node, peers, answers)
+        Log.i("mcpgw", "find: node ${node.name.lowercase()}, ${peers.size} peers, ${targets.size} asked, " +
+            "${answers.values.count { it != null }} answered, ${r.computers.size} listed" +
+            if (r.why != PairList.Why.NONE) " (${r.why.name.lowercase()})" else "")
+        return r
     }
+
+    private fun nodeState(): PairList.Node = when (EmbeddedTailnet.phase) {
+        EmbeddedTailnet.Phase.OFF, EmbeddedTailnet.Phase.UNAVAILABLE -> PairList.Node.OFF
+        EmbeddedTailnet.Phase.CONNECTED -> PairList.Node.CONNECTED
+        EmbeddedTailnet.Phase.NEEDS_SIGN_IN -> PairList.Node.NEEDS_SIGN_IN
+        EmbeddedTailnet.Phase.NEEDS_APPROVAL -> PairList.Node.NEEDS_APPROVAL
+        EmbeddedTailnet.Phase.STARTING -> PairList.Node.STARTING
+        EmbeddedTailnet.Phase.FAILED -> PairList.Node.FAILED
+    }
+
+    /** /v1/hello?computers=1 on every target in parallel; null for a target that did not answer as a broker. */
+    private fun ask(targets: List<String>): Map<String, HelloReply?> {
+        if (targets.isEmpty()) return emptyMap()
+        val pool = Executors.newFixedThreadPool(minOf(8, targets.size)) { r -> Thread(r, "find").apply { isDaemon = true } }
+        return try {
+            val jobs = targets.map { h ->
+                Callable {
+                    try {
+                        HelloReply.parse(GatewayClient("http://${hostPart(h)}:$PORT", "", connectTimeoutMs = 3_000).get("/v1/hello?computers=1", 6_000))
+                    } catch (e: Exception) {
+                        Log.w("mcpgw", "hello failed: ${e.javaClass.simpleName}")
+                        null
+                    }
+                }
+            }
+            val done = pool.invokeAll(jobs, 15, TimeUnit.SECONDS)
+            targets.zip(done).associate { (h, f) -> h to (if (f.isCancelled) null else runCatching { f.get() }.getOrNull()) }
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    /** IPv6 needs brackets in a URL. */
+    private fun hostPart(h: String) = if (h.contains(':') && !h.startsWith("[")) "[$h]" else h
 
     /** Blocking. The password goes out once in the request body and is not kept here. */
     fun pair(ctx: Context, host: String, password: String): PairResult {

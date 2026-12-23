@@ -80,6 +80,7 @@ import dev.harshp.mcpgw.core.DeviceStore
 import dev.harshp.mcpgw.core.Discovery
 import dev.harshp.mcpgw.core.EmbeddedTailnet
 import dev.harshp.mcpgw.core.FoundComputer
+import dev.harshp.mcpgw.core.PairList
 import dev.harshp.mcpgw.core.PairResult
 import dev.harshp.mcpgw.core.Pairing
 import dev.harshp.mcpgw.core.PasswordVault
@@ -87,6 +88,7 @@ import dev.harshp.mcpgw.core.SetupLogic
 import dev.harshp.mcpgw.features.sudo.Infos
 import dev.harshp.mcpgw.features.sudo.WatchService
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 private const val STEPS = 7
@@ -347,8 +349,10 @@ private fun DoneStep() {
 }
 
 /**
- * Lists gateway computers found through the known seeds; tap one to pair with its password.
- * Used by onboarding and by Add a computer.
+ * Lists the user's gateway computers; tap one to pair with its password. Used by onboarding and
+ * by Add a computer. 0.5.2: the list comes from the built-in Tailscale node's peers (plus the old
+ * seeds), searches again by itself when the node becomes connected and, while nothing is found,
+ * every 15 s for a few minutes; an empty list says why. Typing a name stays as the fallback.
  */
 @Composable
 fun ComputerFinder() {
@@ -357,17 +361,26 @@ fun ComputerFinder() {
     @Suppress("UNUSED_VARIABLE") val t = Live.tick
     var search by remember { mutableIntStateOf(0) }
     var searching by remember { mutableStateOf(true) }
-    var found by remember { mutableStateOf<List<FoundComputer>>(emptyList()) }
+    var result by remember { mutableStateOf<PairList.Result?>(null) }
+    val found = result?.computers.orEmpty()
     var seed by remember { mutableStateOf("") }
     var target by remember { mutableStateOf<FoundComputer?>(null) }
     var manual by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(search) {
+    // Search again by itself once the node is connected (it may still be signing in or starting).
+    val connected = EmbeddedTailnet.phase == EmbeddedTailnet.Phase.CONNECTED
+    LaunchedEffect(search, connected) {
         searching = true
-        found = withContext(Dispatchers.IO) { Discovery.find(ctx) }
+        result = withContext(Dispatchers.IO) { Discovery.find(ctx) }
         searching = false
+        // Nothing yet and it may fill in (laptop waking, helper starting): look again quietly, up to 5 min.
+        var tries = 0
+        while (result?.let { PairList.retryLater(it) } == true && tries < 20) {
+            delay(15_000); tries++
+            result = withContext(Dispatchers.IO) { Discovery.find(ctx) }
+        }
     }
     val paired = DeviceStore.all(ctx).map { Discovery.hostOf(it) }.toSet()
 
@@ -412,7 +425,10 @@ fun ComputerFinder() {
                     Spacer(Modifier.width(14.dp))
                     Column(Modifier.weight(1f)) {
                         Text(Discovery.friendly(c.name), style = MaterialTheme.typography.titleMedium)
-                        Text(c.host, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        // The long MagicDNS name is detail: show its first label and the IP.
+                        Text(listOf(c.host.substringBefore('.').takeIf { !PairList.isIp(c.host) }, c.ip.ifEmpty { null })
+                            .filterNotNull().joinToString("  ·  ").ifEmpty { c.host },
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     if (isPaired) Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Filled.Check, null, tint = StatusColors.online); Spacer(Modifier.width(4.dp)); Text("Paired")
@@ -420,9 +436,15 @@ fun ComputerFinder() {
                 }
             }
         }
-        if (!searching && found.isEmpty()) {
-            Text("No computers found yet. Type one computer's Tailscale name (MagicDNS) or IP; the others are listed from it.",
-                style = MaterialTheme.typography.bodyMedium)
+        val r = result
+        if (r != null && found.isNotEmpty() && r.withoutHelper.isNotEmpty()) {
+            Text("Also on your tailnet, without the gateway helper: ${r.withoutHelper.distinct().joinToString(", ")}",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (!searching && r != null && found.isEmpty()) {
+            Text(PairList.message(r), style = MaterialTheme.typography.bodyMedium)
+            Text("Or type one computer's Tailscale name (MagicDNS) or IP; the others are listed from it.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             OutlinedTextField(
                 value = seed, onValueChange = { seed = it }, singleLine = true,
                 label = { Text("Computer name") }, placeholder = { Text("laptop.tail1234.ts.net") },
