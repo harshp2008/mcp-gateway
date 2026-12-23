@@ -139,6 +139,10 @@ class Compatibility(unittest.TestCase):
             r = h.cli("render", cli=cli)
             self.assertEqual(r.returncode, 0, r.stderr)
             out.append((h.rendered(), read(envf), h.settings()))
+        # The one intended difference: 0.1.4 changed the default multidevice.scope_idle_hours from 12 to 336.
+        self.assertIn("  scope_idle: 720m\n", out[0][0])
+        self.assertIn("  scope_idle: 20160m\n", out[1][0])
+        out[0] = (out[0][0].replace("  scope_idle: 720m\n", "  scope_idle: 20160m\n"),) + out[0][1:]
         self.assertEqual(out[0], out[1])
         self.assertNotIn("cwd:", out[1][0])
         self.assertNotIn("probe", out[1][0])
