@@ -178,6 +178,76 @@ def phones_fp(conf):
     return hashlib.sha256("\n".join(hs).encode()).hexdigest()
 
 
+
+# ---- login keyring after an auto-login (reboot-once) --------------------------------------
+# GDM's one-time auto-login has no password, so pam_gnome_keyring cannot unlock the "login"
+# keyring and GNOME asks for the password on first use. When the broker gets the password (the
+# phone re-sends it after a restart, or an approval carries it) and the keyring is locked, the
+# broker unlocks it through gnome-keyring's own D-Bus method UnlockWithMasterPassword over a
+# "plain" secret session on the user's session bus. The password never leaves this process
+# except into gnome-keyring-daemon (same user), which is what a normal login does via PAM.
+# Off switch: "unlock_keyring": false in sudo-broker.json.
+_SECRETS = "org.freedesktop.secrets"
+_LOGIN = "/org/freedesktop/secrets/collection/login"
+
+
+def _session_bus():
+    import gi
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Gio, GLib
+    return Gio, GLib, Gio.bus_get_sync(Gio.BusType.SESSION, None)
+
+
+def keyring_locked():
+    """True/False for the login keyring's Locked property; None if it can't be read."""
+    try:
+        Gio, GLib, bus = _session_bus()
+        r = bus.call_sync(_SECRETS, _LOGIN, "org.freedesktop.DBus.Properties", "Get",
+                          GLib.Variant("(ss)", ("org.freedesktop.Secret.Collection", "Locked")),
+                          GLib.VariantType("(v)"), Gio.DBusCallFlags.NONE, 5000, None)
+        return bool(r.unpack()[0])
+    except Exception:
+        return None
+
+
+def unlock_keyring(pw):
+    """Unlock the login keyring with the login password. Returns True when it is unlocked after."""
+    try:
+        Gio, GLib, bus = _session_bus()
+        r = bus.call_sync(_SECRETS, "/org/freedesktop/secrets", "org.freedesktop.Secret.Service",
+                          "OpenSession", GLib.Variant("(sv)", ("plain", GLib.Variant("s", ""))),
+                          GLib.VariantType("(vo)"), Gio.DBusCallFlags.NONE, 5000, None)
+        session = r.unpack()[1]
+        try:
+            secret = (session, b"", bytes(pw), "text/plain")
+            bus.call_sync(_SECRETS, "/org/freedesktop/secrets",
+                          "org.gnome.keyring.InternalUnsupportedGuiltRiddenInterface",
+                          "UnlockWithMasterPassword",
+                          GLib.Variant("(o(oayays))", (_LOGIN, secret)),
+                          None, Gio.DBusCallFlags.NONE, 10000, None)
+        finally:
+            try:
+                bus.call_sync(_SECRETS, session, "org.freedesktop.Secret.Session", "Close",
+                              None, None, Gio.DBusCallFlags.NONE, 5000, None)
+            except Exception:
+                pass
+        return keyring_locked() is False
+    except Exception:
+        return False
+
+
+def unlock_keyring_if_locked(pw):
+    try:
+        if keyring_locked() is not True:
+            return
+        ok = unlock_keyring(pw)
+        log_event({"time": now(), "cmd": "[login keyring unlocked after auto-login]" if ok
+                   else "[login keyring still locked: unlock failed]", "how": "keyring", "exit_code": None})
+    finally:
+        for i in range(len(pw)):
+            pw[i] = 0
+
+
 class Broker:
     def __init__(self):
         self.lock = threading.Condition()
@@ -224,6 +294,8 @@ class Broker:
     def remember(self, pw):
         self.forget()
         self._pw = bytearray(pw.encode())
+        if self.conf.get("unlock_keyring", True) and not os.environ.get("MCPGW_SUDO_TEST_OWNER_OK"):
+            threading.Thread(target=unlock_keyring_if_locked, args=(bytearray(self._pw),), daemon=True).start()
         self._pw_phones = frozenset(str(p.get("token_sha256", "")) for p in load_conf().get("phones", []))
         m = int(self.conf.get("cache_minutes", 15))
         self._pw_expires = float("inf") if m <= 0 else now() + 60 * m     # 0 = until turned off / restart
@@ -364,12 +436,15 @@ class Broker:
     # ---- requests ------------------------------------------------------------
     def _auto(self, req):
         """How a request may run with no phone answer: "bypass", "chat" (a live grant for its tag), or None.
-        reboot-once never runs on its own. Caller holds self.lock."""
+        Bypass covers reboot-once too (Harsh, 2026-12-24: "when bypass is on, no phone approval for
+        reboot"); a chat grant never does. Caller holds self.lock."""
         self._bypass_check()
-        if req["action"] == "reboot-once" or not self.cached():
+        if not self.cached():
             return None
         if self.bypass:
             return "bypass"
+        if req["action"] == "reboot-once":
+            return None
         if req.get("chat") and self.live_grant(req["chat"]):
             return "chat"
         return None
