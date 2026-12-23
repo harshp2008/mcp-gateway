@@ -177,6 +177,91 @@ asks $TA 'touch /tmp/should-not-exist-a6' sudo_run "expired grant asks again"
 api -X POST $U/v1/forget >/dev/null
 restart
 
+# 8: bypass time limit (2026-12-23): bypass turns itself off after bypass_hours
+# J EXPR: evaluates EXPR on the JSON read from stdin as d (t = now); prints the result
+J(){ python3 -I -c "import json,sys,time;t=time.time();d=json.load(sys.stdin);print($1)"; }
+STATEF="$T/home/sudo-broker.json"
+bon(){ api -X POST -d '{"action":"arm"}' $U/v1/bypass >/dev/null; sleep 2.2
+  api -X POST -d '{"action":"confirm","password":"testpw"}' $U/v1/bypass; }
+boff(){ api -X POST -d '{"action":"off"}' $U/v1/bypass >/dev/null; }
+stop(){ kill $SP 2>/dev/null; wait $SP 2>/dev/null; }
+start(){ env "$@" python3 -I "$REPO/gateway/sudo_broker.py" serve >> "$T/serve.log" 2>&1 & SP=$!; sleep 1.5; }
+[ "$(api $U/v1/info | J 'd["bypass_hours"] == 2 and d["bypass"]["until"] is None')" = True ] && ok "bypass_hours defaults to 2; no end while off" || bad "bypass default ($(api $U/v1/info))"
+badv=0; for v in 0.4 24.5 0 -1 true '"2"' null; do
+  R=$(api -X POST -d "{\"bypass_hours\":$v,\"cache_minutes\":15}" $U/v1/settings)
+  [ "$v" = null ] && { echo "$R" | grep -q '"ok": true' || badv=1; continue; }   # null = not set
+  echo "$R" | grep -q '"ok": false' || { badv=1; echo "  accepted bypass_hours=$v: $R"; }; done
+[ $badv = 0 ] && ok "bypass_hours: 0.4, 24.5, 0, -1, true, \"2\" refused (no forever)" || bad "bypass_hours bounds"
+api -X POST -d '{"bypass_hours":0.5}' $U/v1/settings | grep -q '"bypass_hours": 0.5' && \
+  api -X POST -d '{"bypass_hours":24}' $U/v1/settings | grep -q '"bypass_hours": 24' && \
+  api $U/v1/info | grep -q '"bypass_hours": 24' && ok "bypass_hours: 0.5 and 24 accepted, info reports it" || bad "bypass_hours edges"
+R=$(bon); [ "$(api $U/v1/info | J 'd["bypass"]["on"] and abs(d["bypass"]["until"] - t - 86400) < 15')" = True ] && \
+  echo "$R" | grep -q '"until"' && ok "bypass on: info.bypass.until = now + 24 h" || bad "until after on ($R / $(api $U/v1/info))"
+[ "$(J 'd["bypass_until"] is not None and d["bypass_on"]' < "$STATEF")" = True ] && ok "bypass_until persisted in the state file" || bad "until persisted"
+api -X POST -d '{"bypass_hours":0.5}' $U/v1/settings >/dev/null
+[ "$(api $U/v1/info | J 'abs(d["bypass"]["until"] - t - 1800) < 15')" = True ] && ok "a shorter length also shortens the running period" || bad "shorten ($(api $U/v1/info))"
+UB=$(api $U/v1/info | J 'd["bypass"]["until"]'); api -X POST -d '{"bypass_hours":4}' $U/v1/settings >/dev/null
+[ "$(api $U/v1/info | J "d['bypass']['until'] == $UB")" = True ] && ok "a longer length never extends the running period" || bad "no extend"
+api "$U/v1/log?limit=10" | grep -q 'bypass length set to 30 min' && api "$U/v1/log?limit=10" | grep -q 'bypass turned on for 24 h' && ok "length change and turn-on logged" || bad "length log"
+boff; api -X POST -d '{"bypass_hours":2}' $U/v1/settings >/dev/null
+[ "$(api $U/v1/info | J 'd["bypass"]["until"] is None')" = True ] && [ "$(J 'd["bypass_until"] is None' < "$STATEF")" = True ] && ok "bypass off clears the end" || bad "off clears until"
+
+# short periods: MCPGW_SUDO_TEST_BYPASS_SECONDS (honored only with MCPGW_SUDO_TEST_OWNER_OK=1)
+restart MCPGW_SUDO_TEST_BYPASS_SECONDS=4
+bon >/dev/null
+[ "$(api $U/v1/info | J '3 < d["bypass"]["until"] - t <= 4.5')" = True ] && ok "test period: 4 s" || bad "test period ($(api $U/v1/info))"
+B run -- 'echo in-bypass' 2>&1 | grep -q "approved by bypass" && ok "inside the period: runs without asking" || bad "bypass run in period"
+U1=$(J 'd["bypass_until"]' < "$STATEF"); stop; start MCPGW_SUDO_TEST_BYPASS_SECONDS=4
+U2=$(J 'd["bypass_until"]' < "$STATEF")
+[ "$U1" = "$U2" ] && [ "$(api $U/v1/info | J "d['bypass']['on'] and d['bypass']['until'] == $U1")" = True ] && ok "restart keeps the same end (no reset)" || bad "restart keeps until ($U1 / $U2)"
+api -X POST -d '{"password":"testpw"}' $U/v1/resupply >/dev/null
+sleep "$(python3 -I -c "import time;print(max(0, $U1 - time.time() + 1.0))")"
+# the timer (no request, no /v1/info) must have turned it off and written it down
+[ "$(J 'd["bypass_on"] is False and d["bypass_until"] is None' < "$STATEF")" = True ] && ok "timer turns bypass off with no request" || bad "timer off ($(cat $STATEF))"
+L=$(api "$U/v1/log?limit=10")
+echo "$L" | grep -q '"cmd": "\[bypass turned off: time limit\]", "how": "timer"' && ok "logged as [bypass turned off: time limit] (how: timer)" || bad "timeout log ($L)"
+( B run -- 'touch /tmp/should-not-exist-bt' > "$T/bt.out" 2>&1 ) & BG=$!; P=$(pend); ID=$(echo "$P" | pid_of)
+[ -n "$ID" ] && echo "$P" | grep -q '"needs_password": false' && ok "after the time limit sudo asks again (password back to the normal window)" || bad "asks after timeout ($P)"
+[ -n "$ID" ] && answer "$ID" deny >/dev/null; wait $BG
+bon >/dev/null; U3=$(api $U/v1/info | J 'd["bypass"]["until"]')
+[ "$(python3 -I -c "print($U3 > $U1 + 1)")" = True ] && [ "$(api $U/v1/info | J '3 < d["bypass"]["until"] - t <= 4.5')" = True ] && ok "turning it on again starts a new period" || bad "re-enable reset"
+# a request after the end of the new period asks again (timer or the per-request check, whichever comes first)
+sleep 4.2; B run -- 'echo late' > "$T/late.out" 2>&1 & BG=$!; P=$(pend); ID=$(echo "$P" | pid_of)
+[ -n "$ID" ] && ok "a request after the end is not auto-approved" || bad "late request ran ($(cat $T/late.out))"
+[ -n "$ID" ] && answer "$ID" deny >/dev/null; wait $BG
+# ran out while the broker was down: off at start, logged
+bon >/dev/null; stop; sleep 4.5; start MCPGW_SUDO_TEST_BYPASS_SECONDS=4
+[ "$(api $U/v1/info | J 'd["bypass"]["on"] is False')" = True ] && [ "$(J 'd["bypass_on"]' < "$STATEF")" = False ] && ok "period that ended while the broker was down: off at start" || bad "down past end"
+# old state file (bypass_on true, no bypass_until): the end becomes load time + bypass_hours
+stop
+python3 -I -c 'import json,sys;p=sys.argv[1];d=json.load(open(p));d["bypass_on"]=True;d.pop("bypass_until",None);d.pop("bypass_since",None);d["bypass_hours"]=2;json.dump(d,open(p,"w"))' "$STATEF"
+start
+[ "$(api $U/v1/info | J 'd["bypass"]["on"] and abs(d["bypass"]["until"] - t - 7200) < 15')" = True ] && \
+  [ "$(J 'd["bypass_until"] is not None' < "$STATEF")" = True ] && ok "old state file: end = load time + bypass_hours (2 h), persisted" || bad "migration ($(api $U/v1/info))"
+api "$U/v1/log?limit=5" | grep -q 'bypass time limit added: turns off in 2 h' && ok "migration logged" || bad "migration log"
+U4=$(J 'd["bypass_until"]' < "$STATEF"); restart
+[ "$(J 'd["bypass_until"]' < "$STATEF")" = "$U4" ] && ok "migrated end kept across another restart" || bad "migrated end reset"
+# the test-only env var is ignored outside test mode (no MCPGW_SUDO_TEST_OWNER_OK)
+[ "$(cd /tmp && env -u MCPGW_SUDO_TEST_OWNER_OK MCPGW_SUDO_TEST_BYPASS_SECONDS=4 MCPGW_HOME="$T/home2" python3 -I -c 'import importlib.util,sys;s=importlib.util.spec_from_file_location("b",sys.argv[1]);m=importlib.util.module_from_spec(s);s.loader.exec_module(m);print(m.Broker().bypass_seconds())' "$REPO/gateway/sudo_broker.py")" = 7200.0 ] && ok "MCPGW_SUDO_TEST_BYPASS_SECONDS ignored outside test mode" || bad "test env honored outside tests"
+# the per-request check alone (no timer thread in this process): an ended period never auto-approves
+cat > "$T/req_check.py" <<'EOF'
+import importlib.util, sys, time
+s = importlib.util.spec_from_file_location("b", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+b = m.Broker()
+b._pw, b._pw_expires = bytearray(b"x"), float("inf")
+b.bypass, b.bypass_since, b.bypass_until = True, time.time() - 10, time.time() + 60
+with b.lock:
+    first = b._auto({"action": "run"})
+    b.bypass_until = time.time() - 0.01
+    second = b._auto({"action": "run"})
+print(first, second, b.bypass, b._pw_expires != float("inf"))
+EOF
+[ "$(cd /tmp && MCPGW_HOME="$T/home3" python3 -I "$T/req_check.py" "$REPO/gateway/sudo_broker.py")" = "bypass None False True" ] && ok "every request checks the end (no timer needed); password back to the normal window" || bad "per-request check"
+boff
+grep -q testpw "$STATEF" "$T/home/logs/sudo.jsonl" "$T/serve.log" && bad "password stored (bypass limit)" || ok "bypass limit: no password in any file"
+api -X POST $U/v1/forget >/dev/null
+restart
+
 # 5: pairing by password (no token)
 api -X POST -d '{"cache_minutes":0}' $U/v1/settings | grep -q '"cache_minutes": 0' && api $U/v1/info | grep -q '"minutes": 0' && ok "approval window: until off" || bad "settings"
 api -X POST -d '{"cache_minutes":-3}' $U/v1/settings | grep -q '"ok": false' && ok "approval window: bad value refused" || bad "settings bad"
