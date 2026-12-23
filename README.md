@@ -63,6 +63,24 @@ latest release, or on the version the hub **pins**: hub first, devices follow, n
 
 How releases are made, what happens offline, and the trust model: [docs/UPDATES.md](docs/UPDATES.md).
 
+## Install the app
+
+The Android app (**Gateway**, package `dev.harshp.mcpgw`, Android 10+, arm64) approves `sudo` on your computers from
+the phone. See [android/README.md](android/README.md) for what it does.
+
+1. On the phone, open this repository's [GitHub Releases](https://github.com/harshp2008/mcp-gateway/releases) and
+   download `mcp-gateway-android-<version>.apk` (for example `mcp-gateway-android-0.4.0.apk`).
+2. Open the file. Android asks once to allow installs from that source (your browser or Files app): allow it, then
+   install.
+3. Optional, before installing, on a computer:
+   - `sha256sum mcp-gateway-android-<version>.apk` must equal the APK's line in the release's `SHA256SUMS`;
+   - `apksigner verify --print-certs mcp-gateway-android-<version>.apk` (Android SDK build-tools) must show
+     `Signer #1 certificate SHA-256 digest: 61c2d6f57e8da73418ed6f11b1c79591677a83fe93810511b50c96fabc2b63fa`.
+4. Later updates come through the app itself: menu > **Check for updates** (it also checks once a day, on Wi-Fi or
+   mobile data). It checks the SHA-256 against `SHA256SUMS`, that the new APK is signed with the same key and has a
+   higher version, then Android asks you to confirm. Pairings and saved passwords stay. Never uninstall to update:
+   that wipes them.
+
 ## Roles, with examples
 
 | Role | What it is | Example |

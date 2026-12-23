@@ -1,4 +1,4 @@
-# Status (newest record: 2026-12-23_1723_per-chat-sudo.md)
+# Status (newest record: 2026-12-23_1830_android-app-0.4.0.md)
 
 ## Done
 - [x] Website on the hub, default computer, relaxed mode, devices_probe, approvals from the website.
@@ -25,11 +25,16 @@
 - [x] On branch `feat/per-chat-sudo` (from `feat/sudo-approval`; not merged, not released, not deployed): per-chat
       sudo approval. The gateway tags each chat's calls in `_meta`; one phone approval lets that chat run sudo on that
       laptop for 12 h while the password is held (2026-12-23, Main laptop; docs/SUDO.md).
+- [x] On branch `feat/app-0.4` (from `feat/per-chat-sudo`; not merged, not released, not on the phone): app 0.4.0:
+      one fingerprint prompt for bypass, boot start + unlock re-send, GitHub self-update, per-chat approval UI,
+      optional wireless-debugging onboarding step, schema 3, 24 unit tests (2026-12-23, Main laptop).
 
 ## To do
 - [ ] Per-chat sudo: Harsh to pick (a) keep grants tied to the 15-min password window, (b) hold the password while a
       grant is live, or (c) a longer window in the app (record 2026-12-23_1723).
-- [ ] Per-chat sudo: app support for `chat`/`grant_hours` in pending, "Approve once", grants list and revoke.
+- [ ] App 0.4.0: install on the phone over 0.3.1 and test the untested list in record 2026-12-23_1830.
+- [ ] App releases: upload `mcp-gateway-android-<v>.apk` and its `SHA256SUMS` line by hand (android/README.md), or
+      decide to give the release workflow the signing key (moves the key off the laptop).
 - [ ] Per-chat sudo: release the gateway (hub + both laptops) and install the new broker + `sudo_mcp.py` on the laptops.
 - [ ] Investigate chats that get a new session id after a day or a restart and forget their computers (Harsh,
       2026-12-23); grants follow the same id.
@@ -49,6 +54,7 @@
       `/tmp/w11c-sandbox.eTsyKG` and `/tmp/w11c-sandbox.rI9txV` on the box; `claude auth login` on the old laptop.
 
 ## Bugs
+- App: `lintDebug --offline` fails (androidTest dependencies not in the offline cache); online it passes (2026-12-23).
 - A computer never reached since pairing has no tool list: a call to it is refused at once with the "offline" sentence,
   without the retry (noticed 2026-12-05, harmless).
 - `tests/unit_multidevice.py` fails one test when the shell has `MCP_LABEL` set (2026-12-20, test only).

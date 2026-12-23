@@ -1,15 +1,67 @@
-# Gateway (Android companion app) v0.3.1
+# Gateway (Android companion app) v0.4.0
 
 Phone app for the MCP gateway: **approve or deny `sudo` on your computers from your phone.** Each
 laptop runs a small "sudo broker" HTTP API on its Tailscale address; the app watches every paired
 laptop and pops a heads-up notification when one wants sudo.
 
-Package `dev.harshp.mcpgw`, minSdk 29, targetSdk 34, version 0.3.1 (code 7).
+Package `dev.harshp.mcpgw`, minSdk 29, targetSdk 34, version 0.4.0 (code 8).
 
 > **Updating: always `adb install -r`, never uninstall.** Uninstalling wipes the pairings, the
 > saved passwords and the built-in Tailscale node. Every build is signed with the same key (below),
 > so `install -r` always works. If it ever says `INSTALL_FAILED_UPDATE_INCOMPATIBLE`, the APK was
 > signed with another key: fix the keystore, don't uninstall.
+
+**v0.4.0 (2026-12-23)**:
+- **One fingerprint prompt to turn on bypass.** 0.3.1 asked twice within seconds (once to prefill the
+  password from the fingerprint copy, once more to re-encrypt the same password into it). Now the
+  prefill is the only prompt: if the computer accepts the prefilled password, the fingerprint copy is
+  kept as is; a typed or changed password goes into the no-prompt bypass copy only, and the
+  fingerprint copy is (re)created from it with one prompt when bypass is turned off
+  (`Approver.saveForBypass`). If bypass was turned off elsewhere, opening that computer's screen
+  does the same; the watcher drops the bypass copy by itself when "Remember" is off.
+- **Starts at phone boot and after updates** (it already had the receiver): `BOOT_COMPLETED` and
+  `MY_PACKAGE_REPLACED` start the watcher, which starts the built-in Tailscale node. Not
+  `LOCKED_BOOT_COMPLETED`: pairings, Tailscale keys and passwords are in credential-encrypted
+  storage, so nothing useful can run before the first unlock. The automatic password re-send waits
+  for an unlocked phone: the watcher listens for `USER_PRESENT` and `USER_UNLOCKED` and also tries
+  once when it starts on an unlocked phone. The watch notification stays on its low-importance
+  channel (`setOnlyAlertOnce`).
+- **Self-update from GitHub Releases** (Wi-Fi or mobile data): Home menu > Check for updates, plus a
+  daily background check (JobScheduler, any network, one quiet notification per new version; switch
+  in App updates). Source `releases/latest`, falling back to the newest of the last 15 releases that
+  carries `mcp-gateway-android-<version>.apk` (so a gateway-only release does not hide the app).
+  Download only on tap. Before installing: SHA-256 must match the APK's line in the release's
+  `SHA256SUMS` (no file or no line = refused), the APK's package must be this app's, its versionCode
+  higher, and its signing certificate(s) exactly the installed app's (read from PackageManager at
+  run time, nothing hardcoded). Then a PackageInstaller session with `USER_ACTION_REQUIRED`:
+  Android's own prompt is the confirmation. https only; every redirect must stay on `api.github.com`,
+  `github.com` or `*.githubusercontent.com`. The first time, the app sends you to Settings >
+  Install unknown apps for Gateway. Release notes are shown as plain text.
+- **Per-chat approval** (broker API in `docs/SUDO.md`): the approval screen, the notification and
+  the Home card show the asking chat's label and, when a yes would allow that chat, "Approving also
+  lets this chat run sudo ... for N h"; the approval screen has **Approve once** (`"grant": false`).
+  History shows the chat and "Chat allowed" runs; runs allowed by a chat get the same quiet
+  notification as bypass runs. Each computer has **Per-chat approval** (Off / 1 h / 4 h / 12 h /
+  24 h / 7 days, `chat_grant_hours`) and **Chats allowed** (`/v1/grants`, Revoke per chat, Revoke all
+  chats). The watcher's automatic bypass answer always sends `"grant": false`, so no chat is ever
+  allowed without a person. All of it is hidden against an older broker (no `chat_grants` in
+  `/v1/info`, no `chat` in requests).
+- **Optional onboarding step: Install builds without a cable** (Wireless debugging + `adb pair`,
+  wording from UScreen's pairing guide). Skippable; normal updates come through the updater.
+- **Saved-data schema 3** (`core/Migrations.kt`): 2 -> 3 is a no-op (new prefs file `updates`).
+  The steps now run on a small `Store` interface, so unit tests cover 0.3.0/0.3.1 -> 0.4.0.
+  Keystore aliases unchanged and pinned by a test.
+- **Unit tests** (new): `./gradlew testDebugUnitTest` runs `app/src/test` (migrations, broker JSON
+  old and new, update checks) on the JVM.
+- Release build (`assembleRelease`, not minified, same signing key) is what gets published as
+  `mcp-gateway-android-<version>.apk`.
+
+**Publishing an app release (manual for now).** The GitHub workflow can't sign the APK (the key
+stays on the laptop), so after the workflow has published a release:
+`./gradlew assembleRelease`, copy `app/build/outputs/apk/release/app-release.apk` to
+`mcp-gateway-android-<version>.apk`, `gh release upload vX.Y.Z mcp-gateway-android-<version>.apk`,
+then add its line to `SHA256SUMS` (download it, append `sha256sum mcp-gateway-android-<version>.apk`,
+`gh release upload vX.Y.Z SHA256SUMS --clobber`). Without the line the app refuses to install it.
 
 **v0.3.1 (2026-12-23)**:
 - **One signing key, forever.** `app/build.gradle.kts` signs debug and release builds with
@@ -270,7 +322,10 @@ app/src/main/java/dev/harshp/mcpgw/
   core/EmbeddedTailnet.kt     built-in Tailscale node (tsbridge.aar from clipsync-lab)
   core/DeviceStore.kt         paired computers (+ Pairing string parser)
   core/Discovery.kt           seeds, /v1/hello?computers=1 discovery, /v1/pair
-  core/PasswordVault.kt       Keystore AES-GCM + BiometricPrompt for saved passwords
+  core/PasswordVault.kt       Keystore AES-GCM + BiometricPrompt for saved passwords (VaultAliases: never change)
+  core/UpdateLogic.kt         v0.4 pure update rules (asset name, SHA256SUMS, versions, hosts, signer match)
+  core/Updater.kt             v0.4 GitHub check, download, verification, PackageInstaller session, daily job
+  features/update/            UpdateScreen, UpdateJob (+ notifications), InstallReceiver
   core/Notifications.kt       channel ids
   ui/Theme.kt                 Material 3 theme (dynamic colour + fallback), Live refresh tick, formatters
   ui/Components.kt            status dot, Tailscale chip/dialog, secure password dialog
@@ -287,6 +342,16 @@ app/src/main/java/dev/harshp/mcpgw/
 
 A new feature gets its own package under `features/`, its own API class on top of
 `GatewayClient`, a `Route` in `ui/MainActivity.kt` and an entry on Home.
+
+## Known limits / untested in v0.4.0
+
+- Built and unit-tested on the laptop only; **nothing of 0.4.0 has run on a phone yet**: not the
+  single-prompt bypass flow, boot start, the updater (no release carries an APK yet), the per-chat
+  screens against a live broker, or the onboarding step.
+- The self-update needs the repository's releases to be public (unauthenticated GitHub API, 60
+  requests per hour per IP).
+- Installing the 0.4.0 release build over a 0.3.1 debug build: same key and package, so it updates in
+  place; the app just stops being debuggable (`run-as` no longer works).
 
 ## Known limits / untested in v0.3.1
 
