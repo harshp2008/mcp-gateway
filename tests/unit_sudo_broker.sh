@@ -65,7 +65,13 @@ api -X POST -d '{"action":"confirm"}' $U/v1/bypass | grep -q password_needed && 
 api -X POST -d '{"action":"confirm","password":"nope"}' $U/v1/bypass | grep -q wrong_password && ok "bypass confirm with wrong password refused" || bad "bypass wrong pw"
 api -X POST -d '{"action":"confirm","password":"testpw"}' $U/v1/bypass | grep -q '"ok": true' && api $U/v1/info | grep -q '"ready": true' && ok "bypass on with password: ready" || bad "bypass right pw"
 B run -- 'echo quiet' 2>&1 | grep -q "approved by bypass" && ok "bypass runs with no prompt" || bad "bypass run"
+grep -q '"bypass_on": true' "$T/home/sudo-broker.json" && ok "bypass state persisted" || bad "bypass persisted"
+api -X POST $U/v1/forget >/dev/null
+( B run -- 'echo after-restart' > "$T/outr" 2>&1 ) & sleep 1
+api -X POST -d '{"password":"testpw"}' $U/v1/resupply | grep -q '"ok": true' && ok "resupply accepted" || bad "resupply"
+sleep 2; grep -q "approved by bypass" "$T/outr" && ok "waiting request runs after resupply" || bad "resupply run ($(cat $T/outr))"
 api -X POST -d '{"action":"off"}' $U/v1/bypass >/dev/null
+grep -q '"bypass_on": false' "$T/home/sudo-broker.json" && ok "bypass off persisted" || bad "bypass off persisted"
 api -X POST $U/v1/forget | grep -q true && api $U/v1/info | grep -q '"cached": false' && ok "forget drops the cache" || bad "forget"
 api "$U/v1/log?limit=10" | grep -q '"how": "denied"' && ok "log has entries" || bad "log"
 [ "$(stat -c %a $T/home/sudo.sock)" = 600 ] && ok "socket mode 600" || bad "socket mode"

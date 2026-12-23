@@ -115,7 +115,7 @@ class Broker:
         self.pending = {}            # id -> request dict
         self._pw = None              # bytearray, memory only
         self._pw_expires = 0.0
-        self.bypass = False
+        self.bypass = bool(load_conf().get("bypass_on", False))   # persisted; the password never is
         self.arm = None              # (confirm_after, arm_expires)
         self.conf = load_conf()
 
@@ -168,15 +168,19 @@ class Broker:
                "timeout": timeout, "caller": caller, "requested_at": now(),
                "expires_at": now() + REQUEST_TTL, "answer": None}
         with self.lock:
-            if self.bypass and self.cached():
+            if self.bypass and self.cached() and req["action"] != "reboot-once":
                 how = "bypass"
             else:
                 self.pending[req["id"]] = req
                 self.lock.notify_all()
                 while req["answer"] is None and now() < req["expires_at"]:
+                    if self.bypass and self.cached() and req["action"] != "reboot-once":
+                        break                                  # the phone re-sent the password
                     self.lock.wait(timeout=1.0)
                 self.pending.pop(req["id"], None)
                 ans = req["answer"]
+                if ans is None and self.bypass and self.cached() and req["action"] != "reboot-once":
+                    ans = "bypass"
                 if ans is None:
                     how = "expired"
                 elif ans == "deny":
@@ -257,6 +261,22 @@ class Broker:
                                              int(max(0, self._pw_expires - now()))) if c else 0},
                     "reboot_once_installed": os.path.exists(REBOOT_HELPER)}
 
+    def _persist_bypass(self, on):
+        conf = load_conf(); conf["bypass_on"] = bool(on); save_conf(conf); self.conf = conf
+
+    def resupply(self, password):
+        """After a restart with bypass on, the phone sends the password back (POST /v1/resupply)."""
+        ok, _ = self.check_password(password)
+        if not ok:
+            return {"ok": False, "error": "wrong_password"}
+        with self.lock:
+            self.remember(password)
+            if self.bypass:
+                self._pw_expires = float("inf")
+            self.lock.notify_all()
+        log_event({"time": now(), "cmd": "[password re-sent by the phone]", "how": "phone", "exit_code": None})
+        return {"ok": True}
+
     def bypass_action(self, action, password=""):
         # Harsh's rule (2026-12-23): bypass is never on without a working password. `confirm` must carry the
         # sudo password; it is checked with sudo and kept in memory for as long as bypass stays on.
@@ -282,10 +302,12 @@ class Broker:
                 self.remember(password)
                 self._pw_expires = float("inf")            # held while bypass is on
                 self.arm, self.bypass = None, True
+                self._persist_bypass(True)
                 log_event({"time": t, "cmd": "[bypass turned on]", "how": "phone", "exit_code": None})
                 return {"ok": True}
             if action == "off":
                 self.arm, self.bypass = None, False
+                self._persist_bypass(False)
                 m = int(self.conf.get("cache_minutes", 15))
                 if self._pw is not None and self._pw_expires == float("inf") and m > 0:
                     self._pw_expires = now() + 60 * m      # back to the normal approval window
@@ -554,6 +576,14 @@ class PhoneHandler(BaseHTTPRequestHandler):
             r = BROKER.bypass_action(body.get("action"), str(body.get("password") or ""))
             body.pop("password", None)
             return self._reply(200, r)
+        if p == "/v1/resupply":
+            with _pair_lock:
+                locked = now() < _pair_locked_until
+            if locked:
+                return self._reply(200, {"ok": False, "error": "locked"})
+            r = BROKER.resupply(str(body.get("password") or ""))
+            body.pop("password", None)
+            return self._reply(200, r)
         if p == "/v1/check":
             ok, r = check_with_lockout(self.client_address[0], str(body.get("password") or ""))
             body.pop("password", None)
@@ -658,6 +688,25 @@ def cmd_run(args):
     sys.exit(r["exit_code"])
 
 
+def cmd_self_update(args):
+    """Replace this file with gateway/sudo_broker.py from the clone's origin branch, then restart the service."""
+    repo = os.environ.get("MCPGW_SUDO_REPO", os.path.join(HOME, "Documents", "GITHUB PROJECTS", "mcp-gateway"))
+    branch = args[0] if args else "feat/sudo-approval"
+    subprocess.run(["git", "-C", repo, "fetch", "-q", "origin", branch], check=True, timeout=120)
+    new = subprocess.run(["git", "-C", repo, "--no-pager", "show", f"origin/{branch}:gateway/sudo_broker.py"],
+                         check=True, capture_output=True, timeout=60).stdout
+    compile(new, "sudo_broker.py", "exec")                       # refuse a broken file
+    me = os.path.realpath(__file__)
+    if open(me, "rb").read() == new:
+        print("already up to date"); return
+    tmp = me + ".new"
+    with open(tmp, "wb") as f:
+        f.write(new)
+    os.chmod(tmp, 0o755); os.replace(tmp, me)
+    subprocess.run(["systemctl", "--user", "restart", "mcp-gateway-sudo"], check=False, timeout=60)
+    print("updated and restarted")
+
+
 def cmd_pair(args):
     name = args[0] if args else "phone"
     tok = secrets.token_urlsafe(32)
@@ -681,6 +730,8 @@ def main():
         cmd_serve()
     elif c == "run":
         cmd_run(rest)
+    elif c == "self-update":
+        cmd_self_update(rest)
     elif c == "pair":
         cmd_pair(rest)
     elif c == "phones":
