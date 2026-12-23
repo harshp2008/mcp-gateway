@@ -191,7 +191,8 @@ Common cases:
 | `mcp-gateway connect devices [--qr]` / `whoami-config` | one connector URL per computer / device_whoami snippets |
 | `mcp-gateway devwatch status\|once`, `devwatch proxy ...`, `devwatch chrome` | activity hint; optional narrow proxy (off by default) |
 | `mcp-gateway debug trace on\|off\|show` | record what apps send for 24 h (hashed ids, header names, no secrets) |
-| `mcp-gateway backend list\|add NAME [--optional] [--hint TEXT] -- cmd args\|remove NAME` | MCP servers behind the gateway |
+| `mcp-gateway backend list\|add NAME [--optional] [--cwd DIR] [--hint TEXT] -- cmd args\|remove NAME` | MCP servers behind the gateway |
+| `mcp-gateway backend restart NAME` | apply one server's changed settings; the others and open chats keep working |
 | `mcp-gateway client add\|token\|remove NAME` | static tokens (Claude Code, scripts) |
 | `mcp-gateway trust list\|revoke SUBJECT\|add SUBJECT [DAYS]\|reset` | who skips the popup |
 | `mcp-gateway status\|restart\|logs\|render` | operations |
@@ -201,6 +202,13 @@ Common cases:
 Settings that have no command live in `~/.mcp-gateway/settings.json` (applied at the next `mcp-gateway restart`): `"oauth_client_mode": "dcr"` turns CIMD off; `"cimd_hosts": ["example.com"]` allows more identity-document hosts (default: claude.ai only); `"dcr_prune_days": 0` stops removing registered clients unused for 30 days.
 
 Multi-device settings (`"multidevice": {...}` on the hub; `mcp-gateway doctor` lists them with their current values): `enabled` (`"auto"` = on with 2+ paired devices, or `true`/`false`), `footer` (true), `picker_seconds` (60), `first_call` (a chat with no computer is always answered at once with a session code; `"popup"` also shows the popups meanwhile, `"code"` shows none), `code_seconds` (900: the code in a refusal; single use), `init_code_hours` (12: the code in the hub's instructions; single use, kept in `device-codes.json` as hashes across hub restarts), `sticky_hours` (4, 0 = off: how long the last computer of a sign-in is named as a suggestion; never chosen), `scope_idle_hours` (12), `watchdog` (true), `hint_high` (0.7), `hint_low` (0.3), `resume` (true: a chat keeps its computer across a hub restart), `hub_label`. Activity hint and proxy: `"devwatch": {"ai_hosts_extra": [...], "proxy": false, "proxy_port": 18799, "proxy_patterns": [...]}`.
+
+Per backend, also in `settings.json` (then `mcp-gateway backend restart NAME`):
+
+- `"cwd": "/folder"`: the folder the server runs in, for the server and for its parent process. The folder must exist.
+- `"probe": {"tool": "...", "arguments": {...}, "interval": "5m"}`: a cheap, read-only call that must succeed. If it fails, `gateway_status` shows the server DOWN with the error, even though its process started. The gateway makes this call by itself, without the approval checks, so never name a tool that changes anything.
+
+gortex is an optional preset that uses both: [docs/GORTEX.md](docs/GORTEX.md).
 
 ## Revoke access
 ```bash
@@ -244,6 +252,8 @@ Stops and removes the services, turns off only this gateway's Funnel paths, remo
 - `tests/live_hubweb.py`: a headless hub and three devices (ports 18795-18798): default computer, relaxed and strict mode, devices_probe (read-only, checked against a recording file server), the website through a stand-in for `tailscale serve` (refusals, forged posts, approvals, chats, settings, a computer joining with a website code). `--serve` keeps it running for a browser on port 18799.
 - `tests/unit_multidevice.py`, `tests/unit_proxy.py`, `tests/unit_windows.py`: activity hint scoring and its privacy schema, popup texts, CLI; the proxy against local fake HTTPS servers; the Windows installer text and generated scripts.
 - `tests/unit_remote_approver.py`: the approver's remote mode against a fake hub (trust recorded on the hub, never locally; refusal = approved once), the 32-bit ARM / prebuilt installer path, hub-only tailnet paths.
+- `tests/live_backends.py`: a real gateway, three fake servers (port 18811, throwaway home): `cwd` seen by the server and its parent, `backend restart` under open chats, a failing `probe` and its recovery.
+- `tests/unit_backends.py`: the CLI and installer side of `cwd`, `probe`, the gortex preset and `backend restart`; settings from 0.1.2 render exactly as before.
 - `tests/unit_versioning.py`: the update rule (no downgrade, pin, hub first), HTTPS-only, SHA256SUMS, archive checks, switch and automatic roll back, the per-OS adapter and its honest stubs.
 - `tests/live_versioning.py`: a real hub and two real devices with their real updaters (ports 18821-18823) against a local fake "GitHub Releases" server (port 18820), release files built by `scripts/release.sh`: boot while offline, outage and recovery, peer-triggered checks, bad checksum, roll back, pin, protocol refusal.
 - `tests/qr_selftest.py`: the built-in QR encoder (needs OpenCV).

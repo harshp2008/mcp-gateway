@@ -18,11 +18,14 @@ Claude Desktop / Code ─────────────┼──► mcppro
 - `gateway/approver.py`: the popups. "Approve & trust" writes the request's subject to `trusted.json`.
 - State in `~/.mcp-gateway`: `settings.json` (+`.bak`), `gateway.env` (+`.bak`, secrets, mode 600), `config.yaml` (generated), `trusted.json`, `oauth-clients.json`, `oauth-refresh.json` (hashes only), `oauth-signing-key.pem`, `backend-status.json`, `catalogs/`, `sessions/`, `pairing/`.
 
-## The patch (`patches/mcpproxy.patch`, 78 files)
+## The patch (`patches/mcpproxy.patch`, 107 files)
 
 | Area | Files | What the patch adds |
 |---|---|---|
 | Backend isolation | `gateway/gateway.go`, `gateway/conn.go`, `gateway/health.go`, `backend/*.go` | Backends start in parallel, each with a timeout. A failing backend is marked down instead of failing the session. One prober per down local backend (backoff 5 s to 5 min); computers have a heartbeat instead (below). `gateway_status` is answered locally. A dying child's last stderr line is kept. |
+| Backend folder | `config/config.go`, `backend/launch*.go`, `backend/stdio.go` | A backend's `cwd` is set on the process by a launcher (this same binary, run as `mcp-gateway-launch`) that starts the server as its child and stays, so the server and its parent are both in that folder. Without `cwd` the server is started as before. |
+| Backend restart | `gateway/restart.go`, `cmd/mcpproxyd/admin.go` | `POST /admin/backends/{name}/restart` (loopback only, no proxy headers, approvals token): re-reads the config and replaces that one backend in every session, which gets `tools/list_changed`. Upstream has no reload. |
+| Health probe | `gateway/probetool.go`, `gateway/health.go` | A backend's `probe` tool is called by the health check and on an interval; an error marks it DOWN with that text. |
 | Owner notices | `cmd/mcpproxyd/health.go`, `cmd/mcpproxyd/heartbeat.go` | `notify-send` on down/recovered. Approver heartbeat: a missing approver fails gated calls at once. |
 | Power loss | `internal/atomicfile`, `auth/authserver/{keys,store}.go`, `cmd/mcpproxyd/check.go`, `config/config.go` | Atomic writes. Damaged files set aside as `.corrupt-<time>`. Refresh tokens persisted. `-check` / `-probe` for `doctor`. `-env-file`. |
 | OAuth | `auth/authserver/{authorize,cimd,consent,server,token}.go`, `cmd/mcpproxyd/consent.go` | No IdP: every `/authorize` waits for the owner's popup. CIMD (URL client ids, allowlisted hosts, SSRF-safe fetch, cache). `iss` in responses. DCR pruning. CIMD subjects are per sign-in (`oauth:<url>#<id>`). |
