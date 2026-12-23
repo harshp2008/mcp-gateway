@@ -12,6 +12,9 @@ object UpdateLogic {
     const val LATEST_URL = "https://api.github.com/repos/harshp2008/mcp-gateway/releases/latest"
     const val LIST_URL = "https://api.github.com/repos/harshp2008/mcp-gateway/releases?per_page=15"
     const val SUMS_NAME = "SHA256SUMS"
+    /** 0.5.0: every release describes its APK in app.json (scripts/release.sh), listed in SHA256SUMS. */
+    const val APP_JSON = "app.json"
+    const val APP_ID = "dev.harshp.mcpgw"
     /** The APK is ~45 MB; anything far bigger is not ours. */
     const val MAX_APK_BYTES = 200L * 1024 * 1024
     const val MAX_NOTES_CHARS = 4000
@@ -29,7 +32,53 @@ object UpdateLogic {
         val apkUrl: String,
         val apkSize: Long,
         val sumsUrl: String?,
+        /** 0.5.0+: the release's app.json, null on older releases (then the versionName decides). */
+        val appJsonUrl: String? = null,
     )
+
+    /** app.json as scripts/release.sh writes it. */
+    data class AppMeta(
+        val version: String,
+        val versionCode: Long,
+        val asset: String,
+        val size: Long,
+        val sha256: String,
+        val signer: String,
+        val lineage: List<String>,
+        val schema: Int,
+    )
+
+    /**
+     * app.json of [r] (its bytes already checked against SHA256SUMS by the caller), or null when it does not describe
+     * exactly this release's APK: same app id, asset name, version, a SHA-256 and a positive versionCode.
+     */
+    fun parseAppJson(text: String, r: Release): AppMeta? = try {
+        val o = JSONObject(text)
+        val lineage = o.optJSONArray("lineage_sha256")?.let { a -> (0 until a.length()).map { a.optString(it).lowercase() } }.orEmpty()
+        val m = AppMeta(
+            version = o.optString("version"),
+            versionCode = o.optLong("version_code", -1),
+            asset = o.optString("asset"),
+            size = o.optLong("size", -1),
+            sha256 = o.optString("sha256").lowercase(),
+            signer = o.optString("signer_sha256").lowercase(),
+            lineage = lineage,
+            schema = o.optInt("data_schema", 0),
+        )
+        if (o.optString("app_id") != APP_ID || m.asset != r.apkName || m.version != r.version ||
+            m.versionCode <= 0 || !HEX64.matches(m.sha256)) null else m
+    } catch (e: Exception) {
+        null
+    }
+
+    /** Newer than the installed app: by versionCode when app.json is there (0.5.0+), else by versionName (0.4.x releases). */
+    fun isNewer(meta: AppMeta?, r: Release, ownCode: Long, ownName: String): Boolean =
+        if (meta != null) meta.versionCode > ownCode else compareVersions(r.version, ownName) > 0
+
+    /** The question before a download on mobile data. */
+    fun meteredQuestion(version: String, sizeBytes: Long): String =
+        "Gateway $version is ready" + (if (sizeBytes > 0) " (${(sizeBytes + 500_000) / 1_000_000} MB)" else "") +
+            ". You are on mobile data."
 
     /** Version of an asset named `mcp-gateway-android-<version>.apk`, else null. */
     fun apkVersion(assetName: String): String? = APK_RE.matchEntire(assetName)?.groupValues?.get(1)
@@ -58,12 +107,14 @@ object UpdateLogic {
         var apk: JSONObject? = null
         var version: String? = null
         var sums: String? = null
+        var appJson: String? = null
         for (i in 0 until assets.length()) {
             val a = assets.optJSONObject(i) ?: continue
             val name = a.optString("name")
             val url = a.optString("browser_download_url")
             if (!urlAllowed(url)) continue
             if (name == SUMS_NAME) sums = url
+            if (name == APP_JSON) appJson = url
             val v = apkVersion(name)
             if (v != null && (version == null || compareVersions(v, version) > 0)) { apk = a; version = v }
         }
@@ -78,6 +129,7 @@ object UpdateLogic {
             apkUrl = apk.optString("browser_download_url"),
             apkSize = apk.optLong("size", -1),
             sumsUrl = sums,
+            appJsonUrl = appJson,
         )
     }
 

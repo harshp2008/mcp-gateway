@@ -40,6 +40,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import dev.harshp.mcpgw.core.UpdateLogic
 import dev.harshp.mcpgw.core.Updater
 import dev.harshp.mcpgw.core.Updater.Phase
 import dev.harshp.mcpgw.ui.Live
@@ -112,7 +113,18 @@ fun UpdateScreen(nav: Nav) {
                             LinearProgressIndicator(progress = { s.progress }, modifier = Modifier.fillMaxWidth())
                         }
                         Phase.VERIFYING -> Text("Checking the file and its signature...", style = MaterialTheme.typography.bodyMedium)
-                        else -> Button(
+                        else -> if (s.askMetered) {
+                            // 0.5.0: mobile data: ask before ~40 MB
+                            Text(UpdateLogic.meteredQuestion(r.version, s.meta?.size ?: r.apkSize), style = MaterialTheme.typography.bodyMedium)
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Button(onClick = { Updater.downloadAndInstall(ctx, allowMetered = true) }) { Text("Update now") }
+                                FilledTonalButton(onClick = {
+                                    Updater.remindOnWifi(ctx, r.version)
+                                    s.askMetered = false
+                                    s.message = "Gateway will remind you when this phone is on Wi-Fi."
+                                }) { Text("On Wi-Fi") }
+                            }
+                        } else Button(
                             enabled = !busy && Updater.canInstall(ctx),
                             onClick = { Updater.downloadAndInstall(ctx) },
                             modifier = Modifier.fillMaxWidth().height(56.dp),
@@ -132,6 +144,19 @@ fun UpdateScreen(nav: Nav) {
                     color = if (s.phase == Phase.ERROR) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp))
             }
+            // 0.5.0: how updates reach this phone, and Android's 2027 rule for apps from unregistered developers.
+            SectionTitle("About updates", Modifier.padding(start = 12.dp))
+            Text(
+                "The easy way: plug this phone into a laptop that runs the gateway (USB or Wireless debugging). The " +
+                    "laptop updates the app by itself (mcp-gateway app update). This screen is the optional way to " +
+                    "update without a laptop.\n\nFrom 2027 Android asks for a one-time \"advanced flow\" on the " +
+                    "phone before an app from a developer that is not registered with Google can update itself. " +
+                    "Gateway is not registered (on purpose: no Play Store, no Google account needed). Updates from a " +
+                    "laptop over adb never need that step.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+            )
+            HorizontalDivider()
             ListItem(
                 headlineContent = { Text("Check once a day") },
                 supportingContent = { Text("Wi-Fi or mobile data. Only a small check; the app is downloaded when you tap Download.") },

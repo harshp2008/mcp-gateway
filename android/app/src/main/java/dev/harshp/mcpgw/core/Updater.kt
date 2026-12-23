@@ -10,7 +10,9 @@ import android.content.pm.PackageInfo
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.content.pm.Signature
+import android.net.ConnectivityManager
 import android.net.Uri
+import android.os.PersistableBundle
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -19,6 +21,7 @@ import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import dev.harshp.mcpgw.features.sudo.PendingStore
 import dev.harshp.mcpgw.features.update.InstallReceiver
 import dev.harshp.mcpgw.features.update.UpdateJob
 import org.json.JSONArray
@@ -50,6 +53,8 @@ object Updater {
     private const val TAG = "mcpgw.update"
     private const val PREFS = "updates"
     const val JOB_ID = 4108
+    /** 0.5.0: "On Wi-Fi": a one-off job that runs once the phone is on an unmetered network. */
+    const val WIFI_JOB_ID = 4111
     private const val DAY_MS = 24 * 60 * 60 * 1000L
     private val main = Handler(Looper.getMainLooper())
 
@@ -59,6 +64,10 @@ object Updater {
     object State {
         var phase by mutableStateOf(Phase.IDLE)
         var release by mutableStateOf<UpdateLogic.Release?>(null)
+        /** 0.5.0: the release's app.json (null on older releases). */
+        var meta by mutableStateOf<UpdateLogic.AppMeta?>(null)
+        /** 0.5.0: Download was tapped on mobile data: ask "Update now / On Wi-Fi" first. */
+        var askMetered by mutableStateOf(false)
         var message by mutableStateOf<String?>(null)
         var progress by mutableStateOf(0f)
     }
@@ -182,6 +191,39 @@ object Updater {
         }
     }
 
+    /**
+     * Blocking. app.json of [r], checked against the release's SHA256SUMS (a file not listed there is refused). null
+     * when the release has none (older than 0.5.0).
+     */
+    fun fetchMeta(r: UpdateLogic.Release): UpdateLogic.AppMeta? {
+        val url = r.appJsonUrl ?: return null
+        val sumsUrl = r.sumsUrl ?: throw SecurityException("The release has no SHA256SUMS file")
+        val want = UpdateLogic.sumFor(getText(sumsUrl, "application/octet-stream", 64 * 1024), UpdateLogic.APP_JSON)
+            ?: throw SecurityException("SHA256SUMS has no line for app.json")
+        val text = getText(url, "application/octet-stream", 64 * 1024)
+        val got = UpdateLogic.hex(MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8)))
+        if (got != want) throw SecurityException("app.json doesn't match SHA256SUMS")
+        return UpdateLogic.parseAppJson(text, r) ?: throw SecurityException("app.json doesn't describe this release's APK")
+    }
+
+    /** The active network costs money per byte (mobile data, a metered hotspot). */
+    fun isMetered(ctx: Context): Boolean =
+        runCatching { ctx.getSystemService(ConnectivityManager::class.java)?.isActiveNetworkMetered }.getOrNull() ?: false
+
+    /** "On Wi-Fi": remind (notification) once the phone is on an unmetered network. */
+    fun remindOnWifi(ctx: Context, version: String) {
+        val js = ctx.getSystemService(JobScheduler::class.java) ?: return
+        val job = JobInfo.Builder(WIFI_JOB_ID, ComponentName(ctx, UpdateJob::class.java))
+            .setRequiredNetworkType(JobInfo.NETWORK_TYPE_UNMETERED)
+            .setExtras(PersistableBundle().apply { putString("mode", "wifi"); putString("version", version) })
+            .setPersisted(true)
+            .build()
+        runCatching { js.schedule(job) }.onFailure { Log.w(TAG, "wifi reminder failed: ${it.javaClass.simpleName}") }
+    }
+
+    /** 0.5.0: a sudo request waiting on this phone: an app update would close it, so it waits. */
+    fun sudoWaiting(): Boolean = PendingStore.all().isNotEmpty()
+
     /** Blocking. The newest release that carries an app APK, or null. */
     fun fetchLatest(): UpdateLogic.Release? {
         val gh = "application/vnd.github+json"
@@ -195,7 +237,9 @@ object Updater {
     fun checkBlocking(ctx: Context): UpdateLogic.Release? {
         val r = fetchLatest()
         prefs(ctx).edit().putLong("last_check", System.currentTimeMillis()).apply()
-        return r?.takeIf { UpdateLogic.compareVersions(it.version, currentVersionName(ctx)) > 0 }
+        if (r == null) return null
+        val meta = fetchMeta(r)
+        return r.takeIf { UpdateLogic.isNewer(meta, it, currentVersionCode(ctx), currentVersionName(ctx)) }
     }
 
     /** "Check for updates" (UI). */
@@ -207,9 +251,12 @@ object Updater {
             try {
                 val r = fetchLatest()
                 prefs(app).edit().putLong("last_check", System.currentTimeMillis()).apply()
-                val newer = r != null && UpdateLogic.compareVersions(r.version, currentVersionName(app)) > 0
+                val meta = r?.let { fetchMeta(it) }
+                val newer = r != null && UpdateLogic.isNewer(meta, r, currentVersionCode(app), currentVersionName(app))
                 post {
                     State.release = r
+                    State.meta = meta
+                    State.askMetered = false
                     State.phase = if (newer) Phase.AVAILABLE else Phase.UP_TO_DATE
                     State.message = when {
                         r == null -> "No app release found on GitHub."
@@ -234,11 +281,25 @@ object Updater {
 
     fun cleanup(ctx: Context) { dir(ctx).listFiles()?.forEach { it.delete() } }
 
-    /** Download, verify (sum, package, version, signer), then hand to PackageInstaller. */
-    fun downloadAndInstall(ctx: Context) {
+    /**
+     * Download, verify (sum, app.json, package, version, signer), then hand to PackageInstaller. On mobile data it
+     * first asks ("Update now / On Wi-Fi") unless [allowMetered]. Never while a sudo request waits on this phone.
+     */
+    fun downloadAndInstall(ctx: Context, allowMetered: Boolean = false) {
         val r = State.release ?: return
         if (State.phase == Phase.DOWNLOADING || State.phase == Phase.VERIFYING || State.phase == Phase.INSTALLING) return
         val app = ctx.applicationContext
+        if (sudoWaiting()) {
+            State.phase = Phase.ERROR
+            State.message = "A sudo request is waiting on this phone. Answer it first, then update (the update would close it)."
+            return
+        }
+        if (!allowMetered && isMetered(app)) {
+            State.askMetered = true
+            return
+        }
+        State.askMetered = false
+        val meta = State.meta
         State.phase = Phase.DOWNLOADING; State.progress = 0f; State.message = null
         Thread {
             var file: File? = null
@@ -246,6 +307,7 @@ object Updater {
                 val sumsUrl = r.sumsUrl ?: throw SecurityException("The release has no SHA256SUMS file, so the APK can't be checked")
                 val expected = UpdateLogic.sumFor(getText(sumsUrl, "application/octet-stream", 64 * 1024), r.apkName)
                     ?: throw SecurityException("SHA256SUMS has no line for ${r.apkName}")
+                if (meta != null && meta.sha256 != expected) throw SecurityException("app.json and SHA256SUMS disagree about the APK")
                 cleanup(app)
                 val f = File(dir(app), "update.apk"); file = f
                 val got = download(r.apkUrl, f, r.apkSize)
@@ -255,8 +317,10 @@ object Updater {
                 if (info.packageName != app.packageName) throw SecurityException("The APK is for another app (${info.packageName})")
                 val own = currentVersionCode(app)
                 if (info.longVersionCode <= own) throw SecurityException("The APK is not newer (versionCode ${info.longVersionCode}, installed $own)")
+                if (meta != null && info.longVersionCode != meta.versionCode) throw SecurityException("The APK's versionCode is not the one app.json names")
                 if (!UpdateLogic.signersMatch(ownSigners(app), archiveSigners(info), archiveHistory(info)))
                     throw SecurityException("The APK is signed with a different key than this app")
+                if (sudoWaiting()) throw IOException("A sudo request arrived; answer it first, then update")
                 post { State.phase = Phase.INSTALLING; State.message = "Android will ask you to confirm the update." }
                 install(app, f, expected)
             } catch (e: Exception) {
