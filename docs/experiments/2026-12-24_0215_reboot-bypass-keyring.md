@@ -29,3 +29,15 @@ password prompts. Also the reboot action asked the phone although bypass was on.
 
 ## Undo
 `git revert` the two commits on this branch, then `mcp-gateway-sudo self-update main`.
+
+## Real reboot, Main laptop, 2026-12-24 02:16 IST
+- Started through the chat tool `reboot_and_log_in_once`: `exit code 0 (approved by bypass)`, no phone tap; log
+  `[reboot and log in once]` how=bypass.
+- Boot 08b5dcc4 at 02:16:24. `gdm-autologin` session opened 02:16:32 (gkr-pam still can't unlock, as expected).
+- Phone re-sent the password 02:17:14; broker logged `[login keyring unlocked after auto-login]` 0.34 s later;
+  `Locked=false`. AutomaticLoginEnable back to False, flag file gone.
+- Gap: the keyring stays locked for about 40 s after login, until the phone re-sends the password. An app that asks
+  the keyring in that window can still show a prompt.
+- Created ~/.local/share/cc-prompts/main-reboots.done.
+- Bug: the `reboot_and_log_in_once` tool description still says "always asks the owner's phone first, even in
+  bypass mode" (gateway/sudo_mcp.py); update it.
