@@ -848,6 +848,20 @@ def jittered(base):
     return base + random.uniform(-JITTER, JITTER) if JITTER else base
 
 
+def start_app_watch():
+    """The phone app's plug-in watcher (gateway/app_install.py) in a thread of this service, on computers with adb:
+    a plugged-in phone with an older Gateway app is updated, one without it gets an offer. settings.json
+    "app": {"watch": false} turns it off. Whatever happens there never stops the updater."""
+    try:
+        import app_install
+        t = app_install.start_watcher(log)
+        log("app-watch", state="on" if t else "off", note="" if t else "no adb here, or app.watch is false")
+        return t
+    except Exception as e:  # noqa: BLE001 - see above
+        log("app-watch-error", error=f"{type(e).__name__}: {e}")
+        return None
+
+
 def run():
     p = plat()
     p.os_arch()   # a stub platform stops here, with its plain sentence
@@ -857,6 +871,7 @@ def run():
         settle_approvers()
     except Exception as e:  # noqa: BLE001 - never stops the updater
         log("extra-approvers-error", error=f"{type(e).__name__}: {e}")
+    start_app_watch()
     s = settings()
     now = time.monotonic()
     startup_due, second_due = now, now + SECOND_CHECK

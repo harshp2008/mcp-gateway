@@ -722,7 +722,7 @@ def offer_path():
     return app_dir("offers.json")
 
 
-def post_offer(p):
+def post_offer(p, app=None):
     """Ask on this computer (approver popup) or wait in `app list` (headless): "Install Gateway on <model>?"."""
     with _state_lock:
         offers = load_json(offer_path(), {})
@@ -731,7 +731,8 @@ def post_offer(p):
             return cur["id"]
         oid = secrets.token_hex(6)
         offers[p["key"]] = {"id": oid, "model": p["model"], "hw": p.get("hw", ""), "serial": p["serial"],
-                            "at": utcnow(), "state": "waiting", "computer": computer_name()}
+                            "at": utcnow(), "state": "waiting", "computer": computer_name(),
+                            "version": (app or {}).get("version", ""), "size": (app or {}).get("size", 0)}
         write_atomic(offer_path(), json.dumps(offers, indent=2, sort_keys=True))
         return oid
 
@@ -844,7 +845,7 @@ class Watcher:
                 self.log("app-watch-failed", phone=p["model"], error=str(e), retry_in=f"{self.cooldown:g}s")
 
     def offer(self, p, app):
-        oid = post_offer(p)
+        oid = post_offer(p, app)
         self.waits[p["key"]] = (oid, p)
         self.log("app-watch", phone=p["model"], offer="install", version=app["version"])
 
@@ -921,6 +922,10 @@ def start_watcher(log):
     """From the updater service: the watcher in a daemon thread, when this computer has adb and the watcher is on.
     -> thread or None."""
     if not app_settings()["watch"] or os.environ.get("MCPGW_NO_APP_WATCH"):
+        return None
+    # Only the real install's updater watches phones: an updater started on a test home (tests/live_*.py run real
+    # updaters) must never touch a phone that happens to be plugged into this computer.
+    if os.path.realpath(home()) != os.path.realpath(os.path.expanduser("~/.mcp-gateway")):
         return None
     path = find_adb()
     if not path:

@@ -325,6 +325,66 @@ def answer(item, res):
     print(time.strftime("%F %T"), iid, item.get("tool") or item.get("rule"), res if isinstance(res, str) else ("APPROVED" if ok else "DENIED"), flush=True)
 
 
+# ---------------------------------------------------------------- the phone app's plug-in offers
+# The updater's plug-in watcher (gateway/app_install.py) writes HOME/app/offers.json when a phone WITHOUT the Gateway
+# app is plugged in: {key: {id, model, hw, serial, version, size, state: "waiting", ...}}. This shows one popup per
+# offer and writes the answer to HOME/app/answers/<id>.json: {"answer": "install" | "identify" | "later" | "timeout"}.
+# A popup closes by itself when its offer is gone (phone unplugged, answered elsewhere). Local approver only.
+APP_OFFERS = os.path.join(HOME_DIR, "app", "offers.json")
+
+
+def _offers():
+    try:
+        with open(APP_OFFERS) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def app_offers_once(shown, pop=None):
+    """Show every new waiting offer once. -> the answers written (for the tests)."""
+    written = []
+    for key, o in list(_offers().items()):
+        oid = str(o.get("id") or "")
+        if o.get("state") != "waiting" or not oid.isalnum() or oid in shown:
+            continue
+        shown.add(oid)
+        model = visible(o.get("model") or "a phone")[:60]
+        size = f" (about {int(o.get('size') or 0) / 1e6:.0f} MB)" if o.get("size") else ""
+        text = (f"A phone without the Gateway app is plugged into {this_computer()}:\n\n    {model}   serial "
+                f"{visible(o.get('hw') or o.get('serial') or '?')[:40]}\n\nInstall the Gateway app "
+                f"{visible(o.get('version') or '')[:30]}{size} on it? Nothing on the phone is removed.\n\n"
+                "Identify makes the phone show a notification and buzz, so you can check it is the right one.\n"
+                "Not now: no more questions for this phone for a day (mcp-gateway app install still works).")
+
+        def still(k=key, i=oid):
+            return (_offers().get(k) or {}).get("id") == i
+        res = (pop or popup()).ask(f"Install Gateway on {model}?", text, "Install", "Not now", extra="Identify",
+                                   timeout=600, still_pending=still)
+        ans = {"ok": "install", "extra": "identify", "cancel": "later", "timeout": "timeout"}.get(res)
+        if ans:
+            os.makedirs(os.path.join(HOME_DIR, "app", "answers"), mode=0o700, exist_ok=True)
+            write_atomic(os.path.join(HOME_DIR, "app", "answers", f"{oid}.json"), json.dumps({"answer": ans}))
+            written.append((oid, ans))
+            print(time.strftime("%F %T"), "phone app offer", model, ans, flush=True)
+    return written
+
+
+def app_offers_runner():
+    if REMOTE or IS_WINDOWS:
+        return
+    shown = set()
+    while True:
+        time.sleep(3)
+        if not can_show_popups():
+            continue
+        try:
+            app_offers_once(shown)
+        except Exception as e:  # noqa: BLE001 - never stops the approval popups
+            print("app offers:", e, file=sys.stderr, flush=True)
+
+
 # ---------------------------------------------------------------- the activity hint (multi-device)
 def devwatch_runner():
     """Keeps `mcp-gateway devwatch run` going (Linux, multi-device only). It exits by itself when there is
@@ -345,6 +405,7 @@ def devwatch_runner():
 def main():
     threading.Thread(target=heartbeat, daemon=True).start()
     threading.Thread(target=devwatch_runner, daemon=True).start()
+    threading.Thread(target=app_offers_runner, daemon=True).start()
     while True:
         if not can_show_popups() or not token():
             # no desktop session (or no token yet): wait; the gateway refuses gated requests clearly meanwhile

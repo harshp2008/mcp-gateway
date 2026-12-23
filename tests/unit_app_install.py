@@ -471,6 +471,67 @@ class Watch(Base):
         json.dump({"app": {"watch": False}}, open(os.path.join(self.home, "settings.json"), "w"))
         self.assertIsNone(self.ai.start_watcher(lambda *a, **k: None))
 
+    def test_never_watches_from_a_test_home(self):
+        # watch on, adb present, but MCPGW_HOME is not ~/.mcp-gateway: no watcher (live tests run real updaters)
+        self.assertTrue(self.ai.app_settings()["watch"])
+        self.assertIsNone(self.ai.start_watcher(lambda *a, **k: None))
+
+
+class Popups(Base):
+    """The approver shows the watcher's offers (gateway/approver.py app_offers_once) and the updater starts the
+    watcher (gateway/updater.py start_app_watch)."""
+
+    class Pop:
+        def __init__(self, res):
+            self.res, self.asked = res, []
+
+        def ask(self, title, text, ok, cancel, extra=None, timeout=0, still_pending=None):
+            self.asked.append((title, text, ok, cancel, extra, still_pending()))
+            return self.res
+
+    def approver(self):
+        import importlib, approver
+        importlib.reload(approver)          # it reads MCPGW_HOME when loaded
+        return approver
+
+    def test_offer_popup_writes_the_answer(self):
+        self.phones([phone()])
+        w = self.ai.Watcher(lambda *a, **k: None, self.ai.Adb())
+        w.handle(self.ai.phones(w.adb)[0])
+        ap = self.approver()
+        for res, want in (("extra", "identify"), ("ok", "install"), ("cancel", "later"), ("timeout", "timeout")):
+            oid = json.load(open(os.path.join(self.home, "app", "offers.json")))["R58N1"]["id"]
+            pop = self.Pop(res)
+            self.assertEqual(ap.app_offers_once(set(), pop), [(oid, want)])
+            title, text, ok, cancel, extra, still = pop.asked[0]
+            self.assertEqual((title, ok, cancel, extra, still), ("Install Gateway on SM-S911B?", "Install", "Not now", "Identify", True))
+            self.assertIn("serial R58N1", text)
+            self.assertIn("0.5.0 (about 0 MB)", text)
+            self.assertEqual(json.load(open(os.path.join(self.home, "app", "answers", f"{oid}.json"))), {"answer": want})
+        shown = set()
+        ap.app_offers_once(shown, self.Pop("ok"))
+        self.assertEqual(ap.app_offers_once(shown, self.Pop("ok")), [])     # once per offer
+
+    def test_offer_text_is_made_visible(self):
+        os.makedirs(os.path.join(self.home, "app"))
+        json.dump({"k": {"id": "abc123", "state": "waiting", "model": "Evil\u202eenohp", "hw": "x"},
+                   "bad": {"id": "../../x", "state": "waiting", "model": "m"}},
+                  open(os.path.join(self.home, "app", "offers.json"), "w"))
+        pop = self.Pop("cancel")
+        self.assertEqual(self.approver().app_offers_once(set(), pop), [("abc123", "later")])   # a bad id is skipped
+        self.assertIn("\\u202e", pop.asked[0][0])
+
+    def test_updater_starts_the_watcher(self):
+        import importlib, updater
+        importlib.reload(updater)
+        started = []
+        self.ai.start_watcher = lambda log: started.append(log) or "thread"
+        sys.modules["app_install"] = self.ai
+        self.assertEqual(updater.start_app_watch(), "thread")
+        self.ai.start_watcher = lambda log: (_ for _ in ()).throw(RuntimeError("boom"))
+        self.assertIsNone(updater.start_app_watch())        # never stops the updater
+        self.assertIn("app-watch-error", open(os.path.join(self.home, "logs", "updater.log")).read())
+
 
 @unittest.skipIf(not os.access(FAKE, os.X_OK), "fake adb not executable")
 class Cli(Base):
