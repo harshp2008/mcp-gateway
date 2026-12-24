@@ -17,6 +17,7 @@ import androidx.compose.material3.Card
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Arrangement
@@ -100,6 +101,10 @@ fun IconRow(
         if (trailing != null) { Spacer(Modifier.width(8.dp)); trailing() }
     }
 }
+
+/** A screen's content centred and at most 640 dp wide, so a tablet does not stretch its lines and buttons. */
+fun Modifier.readingWidth(): Modifier =
+    fillMaxWidth().wrapContentWidth(Alignment.CenterHorizontally).widthIn(max = 640.dp).fillMaxWidth()
 
 /** A screen's column of cards: centred and at most 640 dp wide, so a tablet does not stretch them. */
 @Composable

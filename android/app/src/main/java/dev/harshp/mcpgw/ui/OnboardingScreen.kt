@@ -105,7 +105,7 @@ fun OnboardingScreen(nav: Nav, onDone: () -> Unit) {
     @Suppress("UNUSED_VARIABLE") val t = Live.tick
     // 0.5.2: back from a finished Tailscale sign-in on the Tailscale step: go on to pairing.
     LaunchedEffect(t) { if (step == 3 && SignInReturn.takeAdvance()) step = 4 }
-    Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding().padding(horizontal = 16.dp)) {
+    Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding().readingWidth().padding(horizontal = 16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 8.dp)) {
             if (step > 0) IconButton(onClick = { step-- }, shapes = IconButtonDefaults.shapes()) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
             else Spacer(Modifier.size(48.dp))
@@ -501,7 +501,7 @@ fun AddComputerScreen(nav: Nav, code: String?) {
             IconButton(onClick = { nav.pop() }, shapes = IconButtonDefaults.shapes()) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
         })
     }) { pad ->
-        Column(Modifier.padding(pad).imePadding().verticalScroll(rememberScrollState()).padding(16.dp)) {
+        Column(Modifier.padding(pad).imePadding().verticalScroll(rememberScrollState()).readingWidth().padding(16.dp)) {
             ComputerFinder()
             SectionTitle("Or paste a pairing code")
             Text("Older brokers print mcpgw-sudo://HOST:8768?device=NAME&token=TOKEN.",

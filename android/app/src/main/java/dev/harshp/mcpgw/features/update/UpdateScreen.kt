@@ -31,6 +31,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import dev.harshp.mcpgw.ui.readingWidth
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -77,7 +78,7 @@ fun UpdateScreen(nav: Nav) {
             },
         )
     }) { pad ->
-        Column(Modifier.padding(pad).verticalScroll(rememberScrollState())) {
+        Column(Modifier.padding(pad).verticalScroll(rememberScrollState()).readingWidth()) {
             ListItem(
                 supportingContent = {
                     val last = Updater.lastCheck(ctx)
