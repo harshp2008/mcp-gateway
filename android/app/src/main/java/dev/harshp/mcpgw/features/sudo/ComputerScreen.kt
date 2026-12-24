@@ -31,8 +31,11 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LinearWavyProgressIndicator
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import dev.harshp.mcpgw.ui.DialogText
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -162,7 +165,7 @@ fun ComputerScreen(nav: Nav, name: String) {
 
     Scaffold(topBar = {
         TopAppBar(title = { Text(friendly) }, navigationIcon = {
-            IconButton(onClick = { nav.pop() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+            IconButton(onClick = { nav.pop() }, shapes = IconButtonDefaults.shapes()) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
         })
     }) { pad ->
         val saved = PasswordVault.has(ctx, name)
@@ -271,16 +274,16 @@ fun ComputerScreen(nav: Nav, name: String) {
     if (confirmRemove) AlertDialog(
         onDismissRequest = { confirmRemove = false },
         title = { Text("Remove $friendly?") },
-        text = { Text("The phone forgets this computer, its token and any saved password. Pair again to add it back.") },
+        text = { DialogText("The phone forgets this computer, its token and any saved password. Pair again to add it back.") },
         confirmButton = {
-            TextButton(onClick = {
+            TextButton(shapes = ButtonDefaults.shapes(), onClick = {
                 DeviceStore.remove(ctx, name); PasswordVault.forget(ctx, name); PendingStore.remove(name); Infos.map.remove(name)
                 WatchService.start(ctx)
                 Toast.makeText(ctx, "Removed", Toast.LENGTH_SHORT).show()
                 confirmRemove = false; nav.pop()
             }) { Text("Remove") }
         },
-        dismissButton = { TextButton(onClick = { confirmRemove = false }) { Text("Cancel") } },
+        dismissButton = { TextButton(onClick = { confirmRemove = false }, shapes = ButtonDefaults.shapes()) { Text("Cancel") } },
     )
 }
 
@@ -324,12 +327,12 @@ fun ComputerContent(
                     false -> state.error
                     null -> null
                 }
-                if (detail != null) Text(detail, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                if (detail != null) Text(detail, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant,
                     maxLines = 3, overflow = TextOverflow.Ellipsis)
             }
         }
         state.message?.let {
-            Text(it, style = MaterialTheme.typography.bodyMedium, color = colors.primary,
+            Text(it, style = MaterialTheme.typography.bodyLarge, color = colors.primary,
                 modifier = Modifier.padding(horizontal = 4.dp))
         }
 
@@ -347,12 +350,14 @@ fun ComputerContent(
                         state.passwordSaved -> "Saved, encrypted"
                         else -> "Not saved"
                     },
-                    style = MaterialTheme.typography.bodySmall,
+                    style = MaterialTheme.typography.bodyLarge,
                     color = if (state.passwordRejected) colors.error else colors.onSurfaceVariant,
                 )
                 Row {
-                    TextButton(enabled = info != null, onClick = setPassword) { Text(if (state.passwordSaved) "Change" else "Set") }
-                    if (state.passwordSaved) TextButton(onClick = forgetSaved) { Text("Forget") }
+                    TextButton(enabled = info != null, onClick = setPassword, shapes = ButtonDefaults.shapes()) {
+                        Text(if (state.passwordSaved) "Change" else "Set")
+                    }
+                    if (state.passwordSaved) TextButton(onClick = forgetSaved, shapes = ButtonDefaults.shapes()) { Text("Forget") }
                 }
             }
         }
@@ -363,10 +368,10 @@ fun ComputerContent(
                 trailing = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = colors.onSurfaceVariant) },
             ) {
                 Text("History", style = MaterialTheme.typography.titleMedium)
-                Text("Recent sudo uses here", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                Text("Recent sudo uses here", style = MaterialTheme.typography.bodyLarge, color = colors.onSurfaceVariant)
             }
         }
-        TextButton(onClick = remove, modifier = Modifier.fillMaxWidth()) {
+        TextButton(onClick = remove, shapes = ButtonDefaults.shapes(), modifier = Modifier.fillMaxWidth()) {
             Text("Remove this computer", color = colors.error)
         }
     }
@@ -478,7 +483,7 @@ private fun BypassDialog(
                 else "Never ask on $friendly?", color = danger)
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     "Every admin command from every chat on $friendly will run with no prompt at all " +
                         (if (hours != null) "for ${BypassLimit.label(hours)}, then it turns itself off (or earlier, when you pick Off). "
@@ -486,19 +491,19 @@ private fun BypassDialog(
                         "Anything (or anyone) with a shell there gets root. You only get a quiet notification afterwards." +
                         (if (running) "\n\nBypass is on now: this replaces the time that is left." else "") +
                         (if (hours == null) "\n\nNo limit: " + BypassLimit.noLimitWarning(friendly) else ""),
-                    color = danger, style = MaterialTheme.typography.bodyMedium,
+                    color = danger, style = MaterialTheme.typography.bodyLarge,
                 )
                 when (phase) {
-                    Phase.ARMING -> Text(error ?: "Starting...", style = MaterialTheme.typography.bodyMedium)
+                    Phase.ARMING -> Text(error ?: "Starting...", style = MaterialTheme.typography.bodyLarge)
                     Phase.COUNTDOWN -> {
                         val left = kotlin.math.ceil(confirmAfter - now).toInt().coerceAtLeast(0)
                         val total = 25.0
                         Text("Read the warning. Wait $left s", style = MaterialTheme.typography.titleMedium)
-                        LinearProgressIndicator(
+                        LinearWavyProgressIndicator(
                             progress = { (1 - (confirmAfter - now) / total).toFloat().coerceIn(0f, 1f) },
                             color = danger, modifier = Modifier.fillMaxWidth(),
                         )
-                        Text("Leaving this screen cancels it.", style = MaterialTheme.typography.bodySmall,
+                        Text("Leaving this screen cancels it.", style = MaterialTheme.typography.bodyLarge,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     Phase.PASSWORD, Phase.SENDING -> {
@@ -515,22 +520,23 @@ private fun BypassDialog(
                         RememberRow(rememberIt, canRemember) { rememberIt = it }
                     }
                 }
-                if (phase == Phase.COUNTDOWN && error != null) Text(error!!, color = danger, style = MaterialTheme.typography.bodySmall)
+                if (phase == Phase.COUNTDOWN && error != null) Text(error!!, color = danger, style = MaterialTheme.typography.bodyLarge)
             }
         },
         confirmButton = {
             val left = armExpires - now
             when {
-                phase == Phase.PASSWORD && left <= 0 -> TextButton(onClick = { armTry++ }) { Text("Start again") }
+                phase == Phase.PASSWORD && left <= 0 -> TextButton(onClick = { armTry++ }, shapes = ButtonDefaults.shapes()) { Text("Start again") }
                 else -> Button(
                     onClick = { confirm() },
+                    shapes = ButtonDefaults.shapes(),
                     enabled = phase == Phase.PASSWORD && pw.isNotEmpty(),
                     colors = ButtonDefaults.buttonColors(containerColor = danger, contentColor = MaterialTheme.colorScheme.onError),
                 ) { Text(if (phase == Phase.SENDING) "Checking..." else if (running) "Apply" else "Turn on") }
             }
         },
         dismissButton = {
-            TextButton(enabled = phase != Phase.SENDING, onClick = { close(null) }) { Text("Cancel") }
+            TextButton(enabled = phase != Phase.SENDING, shapes = ButtonDefaults.shapes(), onClick = { close(null) }) { Text("Cancel") }
         },
     )
 }

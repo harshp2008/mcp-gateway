@@ -1,4 +1,4 @@
-@file:OptIn(ExperimentalMaterial3Api::class)
+@file:OptIn(ExperimentalMaterial3Api::class, androidx.compose.material3.ExperimentalMaterial3ExpressiveApi::class)
 
 package dev.harshp.mcpgw.features.update
 
@@ -17,13 +17,17 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LoadingIndicator
+import androidx.compose.material3.LinearWavyProgressIndicator
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
@@ -63,24 +67,30 @@ fun UpdateScreen(nav: Nav) {
     Scaffold(topBar = {
         TopAppBar(
             title = { Text("App updates") },
-            navigationIcon = { IconButton(onClick = { nav.pop() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
-            actions = { IconButton(enabled = !busy, onClick = { Updater.check(ctx) }) { Icon(Icons.Filled.Refresh, "Check for updates") } },
+            navigationIcon = {
+                IconButton(onClick = { nav.pop() }, shapes = IconButtonDefaults.shapes()) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+            },
+            actions = {
+                IconButton(enabled = !busy, onClick = { Updater.check(ctx) }, shapes = IconButtonDefaults.shapes()) {
+                    Icon(Icons.Filled.Refresh, "Check for updates")
+                }
+            },
         )
     }) { pad ->
         Column(Modifier.padding(pad).verticalScroll(rememberScrollState())) {
             ListItem(
-                headlineContent = { Text("This app: $current") },
                 supportingContent = {
                     val last = Updater.lastCheck(ctx)
                     Text("Version code $code" + if (last > 0) " · checked ${fmtAgo(last / 1000.0)}" else "")
                 },
-            )
+            ) { Text("This app: $current") }
             HorizontalDivider()
 
             val r = s.release
             when (s.phase) {
                 Phase.CHECKING -> Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp); Spacer(Modifier.width(12.dp)); Text("Checking GitHub...")
+                    LoadingIndicator(Modifier.size(32.dp)); Spacer(Modifier.width(8.dp))
+                    Text("Checking GitHub...", style = MaterialTheme.typography.bodyLarge)
                 }
                 else -> {}
             }
@@ -88,37 +98,40 @@ fun UpdateScreen(nav: Nav) {
                     s.phase == Phase.INSTALLING || (s.phase == Phase.ERROR && r.version != current))) {
                 SectionTitle("Gateway ${r.version}", Modifier.padding(start = 12.dp))
                 if (r.notes.isNotBlank()) Text(
-                    r.notes, style = MaterialTheme.typography.bodyMedium,
+                    r.notes, style = MaterialTheme.typography.bodyLarge,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
                 )
                 Text(
                     r.apkName + (if (r.apkSize > 0) " · ${"%.1f".format(r.apkSize / 1_048_576.0)} MB" else ""),
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
                 )
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (!Updater.canInstall(ctx)) {
                         Text(
                             "Android asks once before an app may install updates: tap below, turn on " +
                                 "\"Allow from this source\" for Gateway, then come back.",
-                            style = MaterialTheme.typography.bodyMedium,
+                            style = MaterialTheme.typography.bodyLarge,
                         )
-                        FilledTonalButton(onClick = { runCatching { ctx.startActivity(Updater.installPermissionIntent(ctx)) } }) {
+                        FilledTonalButton(shapes = ButtonDefaults.shapes(),
+                            onClick = { runCatching { ctx.startActivity(Updater.installPermissionIntent(ctx)) } }) {
                             Text("Open the install setting")
                         }
                     }
                     when (s.phase) {
                         Phase.DOWNLOADING -> {
-                            Text("Downloading...", style = MaterialTheme.typography.bodyMedium)
-                            LinearProgressIndicator(progress = { s.progress }, modifier = Modifier.fillMaxWidth())
+                            Text("Downloading...", style = MaterialTheme.typography.bodyLarge)
+                            LinearWavyProgressIndicator(progress = { s.progress }, modifier = Modifier.fillMaxWidth())
                         }
-                        Phase.VERIFYING -> Text("Checking the file and its signature...", style = MaterialTheme.typography.bodyMedium)
+                        Phase.VERIFYING -> Text("Checking the file and its signature...", style = MaterialTheme.typography.bodyLarge)
                         else -> if (s.askMetered) {
                             // 0.5.0: mobile data: ask before ~40 MB
-                            Text(UpdateLogic.meteredQuestion(r.version, s.meta?.size ?: r.apkSize), style = MaterialTheme.typography.bodyMedium)
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Button(onClick = { Updater.downloadAndInstall(ctx, allowMetered = true) }) { Text("Update now") }
-                                FilledTonalButton(onClick = {
+                            Text(UpdateLogic.meteredQuestion(r.version, s.meta?.size ?: r.apkSize), style = MaterialTheme.typography.bodyLarge)
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(onClick = { Updater.downloadAndInstall(ctx, allowMetered = true) }, shapes = ButtonDefaults.shapes()) {
+                                    Text("Update now")
+                                }
+                                FilledTonalButton(shapes = ButtonDefaults.shapes(), onClick = {
                                     Updater.remindOnWifi(ctx, r.version)
                                     s.askMetered = false
                                     s.message = "Gateway will remind you when this phone is on Wi-Fi."
@@ -127,20 +140,20 @@ fun UpdateScreen(nav: Nav) {
                         } else Button(
                             enabled = !busy && Updater.canInstall(ctx),
                             onClick = { Updater.downloadAndInstall(ctx) },
-                            modifier = Modifier.fillMaxWidth().height(56.dp),
-                            shape = MaterialTheme.shapes.extraLarge,
-                        ) { Text("Download and install") }
+                            modifier = Modifier.fillMaxWidth().heightIn(min = ButtonDefaults.MediumContainerHeight),
+                            shapes = ButtonDefaults.shapes(),
+                        ) { Text("Download and install", style = MaterialTheme.typography.titleMedium) }
                     }
                     Text(
                         "Before installing, the app checks the file against the release's SHA256SUMS and that it is signed with " +
                             "the same key as this app. Android then asks you to confirm. Pairings and saved passwords stay.",
-                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
                 HorizontalDivider()
             }
             s.message?.let {
-                Text(it, style = MaterialTheme.typography.bodyMedium,
+                Text(it, style = MaterialTheme.typography.bodyLarge,
                     color = if (s.phase == Phase.ERROR) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp))
             }
@@ -153,15 +166,17 @@ fun UpdateScreen(nav: Nav) {
                     "phone before an app from a developer that is not registered with Google can update itself. " +
                     "Gateway is not registered (on purpose: no Play Store, no Google account needed). Updates from a " +
                     "laptop over adb never need that step.",
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
             )
             HorizontalDivider()
             ListItem(
-                headlineContent = { Text("Check once a day") },
-                supportingContent = { Text("Wi-Fi or mobile data. Only a small check; the app is downloaded when you tap Download.") },
+                supportingContent = {
+                    Text("Wi-Fi or mobile data. Only a small check; the app is downloaded when you tap Download.",
+                        style = MaterialTheme.typography.bodyLarge)
+                },
                 trailingContent = { Switch(checked = auto, onCheckedChange = { auto = it; Updater.setAutoCheck(ctx, it) }) },
-            )
+            ) { Text("Check once a day") }
             HorizontalDivider()
             Spacer(Modifier.height(24.dp))
         }

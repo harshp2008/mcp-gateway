@@ -76,16 +76,25 @@ class CardsUiTest {
         File(dir, "$name.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
     }
 
-    /** Lines of every text on screen; fails on any that needs more than three. */
-    private fun assertAtMostThreeLines() {
+    /** The layout of every text on screen. */
+    private fun layouts(): List<TextLayoutResult> {
         val texts = compose.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.Text), useUnmergedTree = true)
             .fetchSemanticsNodes()
         assertTrue("no text found", texts.size > 3)
-        for (n in texts) {
+        return texts.map { n ->
             val out = mutableListOf<TextLayoutResult>()
             n.config[SemanticsActions.GetTextLayoutResult].action!!.invoke(out)
-            val t = out.first()
-            assertTrue("${t.lineCount} lines: ${t.layoutInput.text}", t.lineCount <= 3)
+            out.first()
+        }
+    }
+
+    /** No text under 14 sp as drawn (0.7.1), and fails on any that needs more than three lines. */
+    private fun assertAtMostThreeLines(except: List<String> = emptyList()) {
+        for (t in layouts()) {
+            val s = t.layoutInput.text.text
+            val size = t.layoutInput.style.fontSize
+            assertTrue("$size: $s", size.isSp && size.value >= 14f)
+            if (except.none { s.startsWith(it) }) assertTrue("${t.lineCount} lines: $s", t.lineCount <= 3)
         }
     }
 
@@ -144,23 +153,29 @@ class CardsUiTest {
     }
 
     /** The settings' own explanations are paragraphs by design; every other line follows the three-line rule. */
-    private fun assertAtMostThreeLinesExceptHelp() {
-        val help = listOf("How long the laptop", "Every admin command", "Full bypass:", "After you approve one")
-        val texts = compose.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.Text), useUnmergedTree = true)
-            .fetchSemanticsNodes()
-        for (n in texts) {
-            val out = mutableListOf<TextLayoutResult>()
-            n.config[SemanticsActions.GetTextLayoutResult].action!!.invoke(out)
-            val t = out.first()
-            val s = t.layoutInput.text.text
-            if (help.none { s.startsWith(it) }) assertTrue("${t.lineCount} lines: $s", t.lineCount <= 3)
-        }
+    private fun assertAtMostThreeLinesExceptHelp() = assertAtMostThreeLines(
+        except = listOf("How long the laptop", "Every admin command", "Full bypass:", "After you approve one"))
+
+    // ------------------------------------------------------------------ Android's largest font size (2.0)
+
+    @Test @Config(fontScale = 2.0f) fun homeAtTheLargestFontSize() {
+        show(dark = false, home(listOf(
+            HomeComputer("main", "Main laptop", true, null, asking), HomeComputer("old", "OLD-LAPTOP", false, unreachable, null),
+        ), setup = listOf("Notifications are off")))
+        shot("phone-home-off-light-2x")
+        assertAtMostThreeLines()
+    }
+
+    @Test @Config(fontScale = 2.0f) fun homeWithBypassAtTheLargestFontSize() {
+        show(dark = true, home(laptops))
+        shot("phone-home-bypass-dark-2x")
+        assertAtMostThreeLines()
     }
 
     @Test fun homeWords() {
         assertEquals("Password held, 90 left", HomeText.password(info("""{"bypass":{"on":false},"cache":{"cached":true,"expires_in":90}}""")) { "$it" })
         assertEquals("No password held", HomeText.password(info("""{"bypass":{"on":false},"cache":{"cached":false}}""")) { "$it" })
-        assertEquals("Password held while bypass is on", HomeText.password(notAsking) { "$it" })
+        assertEquals("Password held during bypass", HomeText.password(notAsking) { "$it" })
         assertNull(HomeText.chats(notAsking))
         assertEquals("1 chat allowed without asking", HomeText.chats(info("""{"bypass":{"on":false},"chat_grants":{"hours":12,"active":1}}""")))
         assertEquals("No limit: until you turn it off", HomeText.bypass(

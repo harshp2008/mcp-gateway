@@ -6,8 +6,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
-import androidx.compose.ui.test.assertIsNotSelected
-import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -71,11 +71,11 @@ class SudoSettingsUiTest {
 
     @Test fun marksTheCurrentChoices() {
         show(off)
-        tag("remember:15").assertIsSelected()
-        tag("remember:0").assertIsNotSelected()
-        tag("noask:Off").assertIsSelected()
-        tag("noask:4 h").assertIsNotSelected()
-        tag("trust:12").assertIsSelected()
+        tag("remember:15").assertIsOn()
+        tag("remember:0").assertIsOff()
+        tag("noask:Off").assertIsOn()
+        tag("noask:4 h").assertIsOff()
+        tag("trust:12").assertIsOn()
         text("14 min left").assertExists()
         text("left, until").assertDoesNotExist()
     }
@@ -93,8 +93,8 @@ class SudoSettingsUiTest {
 
     @Test fun whileOnShowsTimeLeftAndHoldsThePassword() {
         show(on)
-        tag("noask:4 h").assertIsSelected()
-        tag("noask:Off").assertIsNotSelected()
+        tag("noask:4 h").assertIsOn()
+        tag("noask:Off").assertIsOff()
         text("1 h left, until 14:05").assertExists()
         text("Password held for as long as bypass is on.").assertExists()
         text("Forget now").assertDoesNotExist()
@@ -125,7 +125,7 @@ class SudoSettingsUiTest {
     @Test fun olderBrokerWithoutPerChatApprovalHidesIt() {
         show(info("""{"bypass":{"on":false},"cache":{"minutes":5}}"""))
         compose.onNodeWithText(SudoSettings.TRUST_TITLE).assertDoesNotExist()
-        tag("remember:5").assertIsSelected()       // a value an older app set keeps its chip
+        tag("remember:5").assertIsOn()             // a value an older app set keeps its button
         tag("noask:No limit").assertIsEnabled()
         tag("noask:4 h").assertDoesNotExist()      // broker 0.1.0 has no time limit
     }

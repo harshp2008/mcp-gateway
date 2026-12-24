@@ -1,4 +1,4 @@
-@file:OptIn(ExperimentalMaterial3Api::class)
+@file:OptIn(ExperimentalMaterial3Api::class, androidx.compose.material3.ExperimentalMaterial3ExpressiveApi::class)
 
 package dev.harshp.mcpgw.ui
 
@@ -29,7 +29,6 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -47,12 +46,18 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LoadingIndicator
+import androidx.compose.material3.LinearWavyProgressIndicator
+import androidx.compose.material3.MaterialShapes
+import androidx.compose.material3.toShape
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -100,14 +105,14 @@ fun OnboardingScreen(nav: Nav, onDone: () -> Unit) {
     @Suppress("UNUSED_VARIABLE") val t = Live.tick
     // 0.5.2: back from a finished Tailscale sign-in on the Tailscale step: go on to pairing.
     LaunchedEffect(t) { if (step == 3 && SignInReturn.takeAdvance()) step = 4 }
-    Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding().padding(horizontal = 20.dp)) {
+    Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding().padding(horizontal = 16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 8.dp)) {
-            if (step > 0) IconButton(onClick = { step-- }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+            if (step > 0) IconButton(onClick = { step-- }, shapes = IconButtonDefaults.shapes()) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
             else Spacer(Modifier.size(48.dp))
-            LinearProgressIndicator(progress = { (step + 1) / STEPS.toFloat() }, modifier = Modifier.weight(1f).padding(horizontal = 8.dp))
+            LinearWavyProgressIndicator(progress = { (step + 1) / STEPS.toFloat() }, modifier = Modifier.weight(1f).padding(horizontal = 8.dp))
             // 0.5.1: the last step had an invisible but tappable "" button here.
             val skip = SetupLogic.skipLabel(step, STEPS)
-            if (skip != null) TextButton(onClick = onDone) { Text(skip) } else Spacer(Modifier.size(48.dp))
+            if (skip != null) TextButton(onClick = onDone, shapes = ButtonDefaults.shapes()) { Text(skip) } else Spacer(Modifier.size(48.dp))
         }
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(top = 12.dp)) {
             when (step) {
@@ -123,8 +128,8 @@ fun OnboardingScreen(nav: Nav, onDone: () -> Unit) {
         Row(Modifier.fillMaxWidth().padding(vertical = 16.dp), horizontalArrangement = Arrangement.End) {
             Button(
                 onClick = { if (step < STEPS - 1) step++ else onDone() },
-                modifier = Modifier.height(56.dp),
-                shape = MaterialTheme.shapes.extraLarge,
+                modifier = Modifier.heightIn(min = ButtonDefaults.MediumContainerHeight),
+                shapes = ButtonDefaults.shapes(),
             ) {
                 Text(when (step) { 0 -> "Get started"; 5 -> "Skip / Next"; STEPS - 1 -> "Done"; else -> "Next" }, style = MaterialTheme.typography.titleMedium)
             }
@@ -134,16 +139,16 @@ fun OnboardingScreen(nav: Nav, onDone: () -> Unit) {
 
 @Composable
 private fun StepHeader(icon: ImageVector, title: String, body: String) {
-    Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primaryContainer, modifier = Modifier.size(72.dp)) {
+    Surface(shape = MaterialShapes.Cookie9Sided.toShape(), color = MaterialTheme.colorScheme.primaryContainer, modifier = Modifier.size(72.dp)) {
         Box(contentAlignment = Alignment.Center) {
             Icon(icon, null, Modifier.size(36.dp), tint = MaterialTheme.colorScheme.onPrimaryContainer)
         }
     }
-    Spacer(Modifier.height(20.dp))
+    Spacer(Modifier.height(16.dp))
     Text(title, style = MaterialTheme.typography.headlineMedium)
-    Spacer(Modifier.height(10.dp))
+    Spacer(Modifier.height(8.dp))
     Text(body, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    Spacer(Modifier.height(20.dp))
+    Spacer(Modifier.height(16.dp))
 }
 
 @Composable
@@ -152,13 +157,13 @@ private fun StateCard(ok: Boolean, okText: String, notOkText: String, content: @
         colors = CardDefaults.cardColors(
             containerColor = if (ok) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh
         ),
-        shape = MaterialTheme.shapes.large, modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(Modifier.padding(18.dp)) {
+        Column(Modifier.padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (ok) Icon(Icons.Filled.CheckCircle, null, tint = StatusColors.online)
                 else StatusDot(MaterialTheme.colorScheme.outline, 12)
-                Spacer(Modifier.width(10.dp))
+                Spacer(Modifier.width(12.dp))
                 Text(if (ok) okText else notOkText, style = MaterialTheme.typography.titleMedium)
             }
             content()
@@ -174,7 +179,7 @@ private fun WelcomeStep() {
             "You see the exact command and tap Approve or Deny. Your computers talk to the phone only over your Tailscale network.",
     )
     Text("Setup takes about a minute: notifications, background, Tailscale, then pair your computers.",
-        style = MaterialTheme.typography.bodyMedium)
+        style = MaterialTheme.typography.bodyLarge)
 }
 
 @Composable
@@ -197,7 +202,7 @@ private fun NotificationsStep() {
     StateCard(ok, "Notifications are on", "Notifications are off") {
         if (!ok) {
             Spacer(Modifier.height(12.dp))
-            Button(onClick = {
+            Button(shapes = ButtonDefaults.shapes(), onClick = {
                 when (SetupLogic.notifyAction(notificationsAllowed(ctx), Build.VERSION.SDK_INT)) {
                     SetupLogic.NotifyAction.ASK -> {
                         askedAt = SystemClock.elapsedRealtime()
@@ -207,7 +212,7 @@ private fun NotificationsStep() {
                     SetupLogic.NotifyAction.NONE -> Live.bump()
                 }
             }) { Text("Allow notifications") }
-            TextButton(onClick = { openNotificationSettings(ctx) }) { Text("Open notification settings") }
+            TextButton(onClick = { openNotificationSettings(ctx) }, shapes = ButtonDefaults.shapes()) { Text("Open notification settings") }
         }
     }
 }
@@ -239,17 +244,17 @@ private fun BackgroundStep() {
     StateCard(ok, "Runs in the background", "Battery optimisation is on") {
         if (!ok) {
             Spacer(Modifier.height(12.dp))
-            Button(onClick = {
+            Button(shapes = ButtonDefaults.shapes(), onClick = {
                 try {
                     ctx.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${ctx.packageName}")))
                 } catch (e: Exception) {
                     ctx.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
                 }
             }) { Text("Allow") }
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(8.dp))
             Text("Samsung: also check Settings > Apps > Gateway > Battery > Unrestricted.",
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            TextButton(onClick = { openAppDetails(ctx) }) { Text("Open the app's settings") }
+                style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            TextButton(onClick = { openAppDetails(ctx) }, shapes = ButtonDefaults.shapes()) { Text("Open the app's settings") }
         }
     }
 }
@@ -266,19 +271,20 @@ private fun TailscaleStep() {
         Spacer(Modifier.height(12.dp))
         when (phase) {
             EmbeddedTailnet.Phase.CONNECTED -> Text("Tip: in the Tailscale admin page (Machines), turn off key expiry for this phone.",
-                style = MaterialTheme.typography.bodySmall)
+                style = MaterialTheme.typography.bodyLarge)
             EmbeddedTailnet.Phase.NEEDS_APPROVAL -> Text(
                 "Signed in. Your tailnet asks for new devices to be approved: open the Tailscale admin page (Machines) on any device and approve this device. This screen turns green by itself once it is approved.",
-                style = MaterialTheme.typography.bodyMedium)
+                style = MaterialTheme.typography.bodyLarge)
             EmbeddedTailnet.Phase.STARTING -> Row(verticalAlignment = Alignment.CenterVertically) {
-                CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp); Spacer(Modifier.width(10.dp)); Text("Starting...")
+                LoadingIndicator(Modifier.size(32.dp)); Spacer(Modifier.width(8.dp)); Text("Starting...", style = MaterialTheme.typography.bodyLarge)
             }
-            EmbeddedTailnet.Phase.OFF -> Button(onClick = { EmbeddedTailnet.enabled = true }) { Text("Turn on") }
-            EmbeddedTailnet.Phase.UNAVAILABLE -> Text("Not available on this phone; the Tailscale app is used instead.")
+            EmbeddedTailnet.Phase.OFF -> Button(onClick = { EmbeddedTailnet.enabled = true }, shapes = ButtonDefaults.shapes()) { Text("Turn on") }
+            EmbeddedTailnet.Phase.UNAVAILABLE -> Text("Not available on this phone; the Tailscale app is used instead.",
+                style = MaterialTheme.typography.bodyLarge)
             else -> {
                 TailnetSignInButton(act)
-                Spacer(Modifier.height(6.dp))
-                Text("After you sign in, the app comes back here by itself and goes on to pairing.", style = MaterialTheme.typography.bodySmall)
+                Spacer(Modifier.height(8.dp))
+                Text("After you sign in, the app comes back here by itself and goes on to pairing.", style = MaterialTheme.typography.bodyLarge)
             }
         }
     }
@@ -315,19 +321,19 @@ private fun WirelessDebuggingStep() {
                 "4. The connect address is different: it is on the main Wireless debugging screen, under IP address & Port. " +
                 "Run: adb connect IP:PORT\n" +
                 "5. Install with adb install -r (never uninstall first: that wipes pairings and saved passwords).",
-            style = MaterialTheme.typography.bodyMedium,
+            style = MaterialTheme.typography.bodyLarge,
         )
         Spacer(Modifier.height(12.dp))
-        FilledTonalButton(onClick = {
+        FilledTonalButton(shapes = ButtonDefaults.shapes(), onClick = {
             try {
                 ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
             } catch (e: Exception) {
                 Toast.makeText(ctx, "Turn on Developer options first (tap Build number 7 times)", Toast.LENGTH_LONG).show()
             }
         }) { Text("Open Developer options") }
-        Spacer(Modifier.height(6.dp))
+        Spacer(Modifier.height(8.dp))
         Text("Wireless debugging turns itself off when the phone changes Wi-Fi network; turn it on again then.",
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -411,29 +417,28 @@ fun ComputerFinder() {
         }.start()
     }
 
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (searching) Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(4.dp)) {
-            CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-            Spacer(Modifier.width(12.dp))
-            Text("Looking for your computers...", style = MaterialTheme.typography.bodyMedium)
+            LoadingIndicator(Modifier.size(32.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Looking for your computers...", style = MaterialTheme.typography.bodyLarge)
         }
         found.forEach { c ->
             val isPaired = c.host in paired
             Card(
                 onClick = { if (!busy) { error = null; target = c } },
-                shape = MaterialTheme.shapes.large,
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Row(Modifier.padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                     StatusDot(if (isPaired) StatusColors.online else MaterialTheme.colorScheme.primary, 12)
-                    Spacer(Modifier.width(14.dp))
+                    Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
                         Text(Discovery.friendly(c.name), style = MaterialTheme.typography.titleMedium)
                         // The long MagicDNS name is detail: show its first label and the IP.
                         Text(listOf(c.host.substringBefore('.').takeIf { !PairList.isIp(c.host) }, c.ip.ifEmpty { null })
                             .filterNotNull().joinToString("  ·  ").ifEmpty { c.host },
-                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     if (isPaired) Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Filled.Check, null, tint = StatusColors.online); Spacer(Modifier.width(4.dp)); Text("Paired")
@@ -445,25 +450,26 @@ fun ComputerFinder() {
         // Only once every answer is in: mid-search a slow computer is not yet "without the helper".
         if (!searching && r != null && found.isNotEmpty() && r.withoutHelper.isNotEmpty()) {
             Text("Also on your tailnet, without the gateway helper: ${r.withoutHelper.distinct().joinToString(", ")}",
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         if (!searching && r != null && found.isEmpty()) {
-            Text(PairList.message(r), style = MaterialTheme.typography.bodyMedium)
+            Text(PairList.message(r), style = MaterialTheme.typography.bodyLarge)
             Text("Or type one computer's Tailscale name (MagicDNS) or IP; the others are listed from it.",
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
             OutlinedTextField(
                 value = seed, onValueChange = { seed = it }, singleLine = true,
                 label = { Text("Computer name") }, placeholder = { Text("laptop.tail1234.ts.net") },
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
                 modifier = Modifier.fillMaxWidth(),
             )
-            FilledTonalButton(enabled = seed.isNotBlank(), onClick = { Discovery.addSeed(ctx, seed); search++ }) { Text("Look there") }
+            FilledTonalButton(enabled = seed.isNotBlank(), shapes = ButtonDefaults.shapes(),
+                onClick = { Discovery.addSeed(ctx, seed); search++ }) { Text("Look there") }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(enabled = !searching, onClick = { search++ }) {
-                Icon(Icons.Filled.Refresh, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Search again")
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(enabled = !searching, onClick = { search++ }, shapes = ButtonDefaults.shapes()) {
+                Icon(Icons.Filled.Refresh, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Search again")
             }
-            TextButton(onClick = { error = null; manual = true }) { Text("Type a name") }
+            TextButton(onClick = { error = null; manual = true }, shapes = ButtonDefaults.shapes()) { Text("Type a name") }
         }
     }
 
@@ -492,21 +498,21 @@ fun AddComputerScreen(nav: Nav, code: String?) {
     var pasted by remember { mutableStateOf(code ?: "") }
     Scaffold(topBar = {
         TopAppBar(title = { Text("Add a computer") }, navigationIcon = {
-            IconButton(onClick = { nav.pop() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+            IconButton(onClick = { nav.pop() }, shapes = IconButtonDefaults.shapes()) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
         })
     }) { pad ->
         Column(Modifier.padding(pad).imePadding().verticalScroll(rememberScrollState()).padding(16.dp)) {
             ComputerFinder()
             SectionTitle("Or paste a pairing code")
             Text("Older brokers print mcpgw-sudo://HOST:8768?device=NAME&token=TOKEN.",
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(8.dp))
             OutlinedTextField(
                 value = pasted, onValueChange = { pasted = it }, label = { Text("Pairing code") },
                 keyboardOptions = KeyboardOptions(autoCorrectEnabled = false), modifier = Modifier.fillMaxWidth(),
             )
             Spacer(Modifier.height(8.dp))
-            FilledTonalButton(enabled = pasted.isNotBlank(), onClick = {
+            FilledTonalButton(enabled = pasted.isNotBlank(), shapes = ButtonDefaults.shapes(), onClick = {
                 try {
                     val d = Pairing.parse(pasted)
                     val replacing = DeviceStore.get(ctx, d.name) != null
