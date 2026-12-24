@@ -23,11 +23,14 @@ Tap a computer. Each setting is a card with a line of help under its name and th
 
 | Home, bypass on | The computer screen | The same, bypass on |
 | --- | --- | --- |
-| ![Home with bypass on](screenshots/0.7.0/phone-home-bypass-dark.png) | ![The three settings](screenshots/0.7.0/phone-settings-1-dark.png) | ![Bypass running](screenshots/0.7.0/phone-settings-bypass-dark.png) |
+| ![Home with bypass on](screenshots/0.7.1/phone-home-dark-default.png) | ![The three settings](screenshots/0.7.1/phone-computer-bypass-dark-default.png) | ![Bypass running](screenshots/0.7.1/phone-computer-bypass-status-dark-default.png) |
 
-More (phone and tablet size, light and dark): [screenshots/0.7.0/](screenshots/0.7.0/). They are taken on the tablet
-from a demo build against a throwaway broker, on an off-screen display at phone size (1080x2340, 450 dpi) and tablet
-size (2560x1600, 340 dpi).
+More (every screen at phone and tablet size, light and dark, default and largest font):
+[screenshots/0.7.1/](screenshots/0.7.1/). They are taken on the tablet from a demo build against a throwaway broker, on
+an off-screen display at phone size (1080x2340, 450 dpi) and tablet size (2560x1600, 340 dpi).
+
+Under **Trust a chat after one approval for**, the list of trusted chats says "No chat trusted yet on this computer."
+until the first approval (0.7.1; before, "No chat is allowed right now.").
 
 | In the app | Broker key | Choices | What it does |
 | --- | --- | --- | --- |

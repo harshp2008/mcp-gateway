@@ -43,6 +43,18 @@ recovery note: `docs/RELEASING.md`, "Signing key".
   with appops, so the updater no longer sends you to Settings.
 - No stored data changed: no migration step (schema stays 3), pairings and saved passwords stay.
 
+**0.7.1 (2026-12-25)**: readable text, and Material 3 Expressive.
+- **Sizes** (`ui/Theme.kt` `GatewayType`): the Material 3 type scale as it ships, with `bodySmall`, `labelMedium` and
+  `labelSmall` raised to 14 sp, so nothing is smaller. Titles 16 sp and up, card subtitles, body and help text
+  `bodyLarge` (16 sp), technical detail `bodyMedium` (14 sp). All in sp: Android's font size applies.
+- **Material 3 Expressive** (material3 1.5.0): `MaterialExpressiveTheme`, expressive motion, default shapes, filled
+  cards, toggle buttons for the single-choice settings, shape-morphing buttons, wavy progress, loading indicators,
+  the flexible large app bar. Colours are a full green scheme built from UScreen Pro's palette (no wallpaper colours).
+- **Empty lists** say why: "No chat trusted yet on this computer." and how one gets trusted; the same for History,
+  the computer list and the saved password. A failed read says so and retries instead of "Loading...".
+- `ThemeTest` checks the sizes and WCAG AA contrast in both themes; `CardsUiTest` checks at most three lines per
+  status line at font scale 1.0 and 2.0. No stored data changed, no broker change.
+
 **0.7.0 (2026-12-24)**: clear sudo settings ([docs/SUDO.md](../docs/SUDO.md#the-three-settings-in-the-gateway-app-app-070)).
 - Three settings on the computer screen, each with a line of help and the same text behind an (i): **Remember my
   password for** (15 min / 1 h / 12 h / Until restart), **Don't ask me for** (Off / 30 min / 1 h / 4 h / 24 h / No
@@ -54,7 +66,8 @@ recovery note: `docs/RELEASING.md`, "Signing key".
   (`ui/HomeScreen.kt` `HomeContent`, words in `features/sudo/HomeText.kt`) and the computer screen
   (`ComputerContent`). No status line wraps past three lines at 384 dp (`CardsUiTest`, which also renders both
   screens at phone size into `app/build/outputs/shots/`).
-- **Colours, shapes, type** (`ui/Theme.kt`) are UScreen Pro's: `android/app/src/main/java/com/uscreen/ui/Theme.kt`
+- **Colours, shapes, type** (`ui/Theme.kt`; 0.7.1 kept the colours and replaced the shapes and type, above) were
+  UScreen Pro's: `android/app/src/main/java/com/uscreen/ui/Theme.kt`
   (`DarkPalette`, `LightPalette`, `colorScheme()`, radii 4/6/8/12, its type scale), which mirrors
   `uscreen-pro-gui/src/index.css`. Primary `#34D399` dark, `#047857` light; surfaces `#0C1513`/`#141D1B` dark,
   `#F5FBF7`/`#ECF6F1` light. Fixed scheme: Material You's wallpaper colours are no longer used.
@@ -174,8 +187,8 @@ and checks only.
 **v0.3 (2026-12-23)**: new Jetpack Compose + Material 3 UI (Material You colours, edge-to-edge,
 big rounded cards), first-run onboarding, background reliability (battery exemption + watchdog
 alarm), password saved in the Android Keystore behind fingerprint / screen lock, and the
-per-computer approval-window setting. Libraries: Compose BOM 2025.09.00 (material3 1.3.2, the
-stable line; same BOM as UScreen and clipsync-lab, so it builds from the local Gradle cache),
+per-computer approval-window setting. Libraries: Compose BOM 2026.12.00 (material3 1.5.0, the first
+stable release with the Material 3 Expressive APIs),
 activity-compose 1.10.1, material-icons-core, and the built-in Tailscale node. Still no
 Firebase, no WorkManager, no androidx.biometric (framework `BiometricPrompt`), no OkHttp. The debug
 APK is ~44.7 MB (unminified Compose + the arm64 Tailscale library).
@@ -321,7 +334,7 @@ A tapped `mcpgw-sudo://` link opens that screen prefilled; nothing is saved unti
 
 ## Build and install
 
-Gradle 8.11.1 can't run on Java 25 (the laptop's default `java`), so point it at Java 21:
+Build with Java 21 (the laptop's default `java` is 25):
 
 ```
 cd android
@@ -332,9 +345,9 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk     # -r ALWAYS; never 
 Check the signature before installing (must print the cert above):
 `~/Android/Sdk/build-tools/35.0.0/apksigner verify --print-certs app/build/outputs/apk/debug/app-debug.apk`
 
-`local.properties` (`sdk.dir=/home/harsh/Android/Sdk`) is git-ignored. AGP 8.9.3, Kotlin 2.1.20
-and the Kotlin Compose plugin 2.1.20, same as UScreen, so it builds from the local Gradle cache
-(`--offline` works once the Compose BOM 2025.09.00 artifacts are cached, as they are on Main laptop).
+`local.properties` (`sdk.dir=/home/harsh/Android/Sdk`) is git-ignored. Gradle 9.5.1, AGP 9.3.3 (built-in Kotlin),
+Kotlin and the Compose compiler plugin 2.2.21, compileSdk 37.1 (SDK package `platforms;android-37.1`; Material 3
+1.5.0 needs it). minSdk and targetSdk did not move. `--offline` works once these artifacts are cached.
 
 ## API the app expects (sudo broker, port 8768, plain HTTP inside the tailnet)
 
@@ -465,7 +478,5 @@ A new feature gets its own package under `features/`, its own API class on top o
   35+, so it doesn't apply yet. Moving to targetSdk 35 needs a different service type (and
   BOOT_COMPLETED can no longer start `dataSync` there).
 - Clock skew between phone and laptop shifts the countdowns; the server is the judge.
-- Material 3 "Expressive" components (MaterialExpressiveTheme, button groups, shape morphing) are
-  only in the material3 1.5 alpha line; v0.3 stays on stable 1.3.2 and gets the look from shapes and
-  type. To switch: pin `androidx.compose.material3:material3:1.5.0-alpha04` (as UScreen does) and
-  wrap `GatewayTheme` in `MaterialExpressiveTheme`.
+- Material 3 Expressive is in since 0.7.1 (material3 1.5.0). Still to do for a full audit: the deviations listed in
+  [the 0.7.1 record](../docs/experiments/2026-12-25_0255_text-size.md).
