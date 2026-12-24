@@ -1,6 +1,9 @@
 # Status (newest record: 2026-12-24_1117_bypass-setting-release.md)
 
 ## Done
+- [x] 2026-12-24: outside UX audit of the command and hub website (record 2026-12-24_1630_ux-audit). Open from it:
+      a damaged `settings.json` is replaced even by `status`; `client remove` of a mistyped name says it worked; a
+      misspelt `--dry-run` with `--yes` uninstalls. Not fixed yet.
 - [x] **Release `v0.6.0` published** (2026-12-24): easy setup, "No limit" bypass, two-device fixes, full reboot-once
       installer. Hub and both laptops run it; both sudo brokers 0.1.2. Left: the phone app update and a look at the
       new app screens on a device (record 2026-12-24_1117).

@@ -292,6 +292,9 @@ Per backend, also in `settings.json` (then `mcp-gateway backend restart NAME`):
 gortex is an optional preset that uses both: [docs/GORTEX.md](docs/GORTEX.md).
 
 ## Revoke access
+`mcp-gateway client remove NAME` reports success even for a name that does not exist, so check with
+`mcp-gateway status` afterwards ([UX audit, B2](docs/ux-audit-2026-12-24.md)).
+
 ```bash
 mcp-gateway trust list
 mcp-gateway trust revoke client:<name>                    # a static-token client
@@ -300,6 +303,9 @@ mcp-gateway trust revoke 'oauth:https://claude.ai/...#<id>'  # one Claude sign-i
 ```
 
 ## Uninstall
+Type `--dry-run` exactly: unknown options are ignored, so a misspelt one with `--yes` uninstalls
+([UX audit, B3](docs/ux-audit-2026-12-24.md)).
+
 ```bash
 mcp-gateway uninstall --dry-run   # shows exactly what would happen
 mcp-gateway uninstall
