@@ -1,4 +1,4 @@
-@file:OptIn(ExperimentalMaterial3Api::class)
+@file:OptIn(ExperimentalMaterial3Api::class, androidx.compose.material3.ExperimentalMaterial3ExpressiveApi::class)
 
 package dev.harshp.mcpgw.features.sudo
 
@@ -17,7 +17,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -26,6 +27,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import dev.harshp.mcpgw.ui.readingWidth
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -50,6 +52,21 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+
+/** What History says when there is nothing to list (0.7.1). Pure, so the unit tests can use it. */
+object HistoryText {
+    /**
+     * [computers]: the ones being shown; [failed]: how many of them could not be read; [rows]: entries to list.
+     * null = say nothing (there is something to list, or nothing could be read).
+     */
+    fun empty(computers: List<String>, failed: Int, rows: Int): String? = when {
+        rows > 0 -> null
+        computers.isEmpty() -> "No computer paired yet, so there is no history."
+        failed == computers.size -> null
+        computers.size == 1 -> "No sudo use recorded on ${computers[0]} yet. Commands run through the gateway appear here."
+        else -> "No sudo use recorded yet. Commands run through the gateway appear here."
+    }
+}
 
 private data class HistoryRow(val computer: String, val e: LogEntry)
 
@@ -89,13 +106,15 @@ fun HistoryScreen(nav: Nav, only: String?) {
     Scaffold(topBar = {
         TopAppBar(
             title = { Text("History") },
-            navigationIcon = { IconButton(onClick = { nav.pop() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
-            actions = { IconButton(onClick = { reload++ }) { Icon(Icons.Filled.Refresh, "Refresh") } },
+            navigationIcon = {
+                IconButton(onClick = { nav.pop() }, shapes = IconButtonDefaults.shapes()) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+            },
+            actions = { IconButton(onClick = { reload++ }, shapes = IconButtonDefaults.shapes()) { Icon(Icons.Filled.Refresh, "Refresh") } },
         )
     }) { pad ->
         LazyColumn(
             contentPadding = PaddingValues(top = pad.calculateTopPadding(), bottom = pad.calculateBottomPadding() + 24.dp),
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.fillMaxSize().readingWidth(),
         ) {
             item {
                 Row(
@@ -111,19 +130,24 @@ fun HistoryScreen(nav: Nav, only: String?) {
             errors.filterKeys { filter == null || it == filter }.forEach { (n, msg) ->
                 item(key = "err/$n") {
                     Text("${Discovery.friendly(n)}: couldn't load ($msg)", color = MaterialTheme.colorScheme.error,
-                        style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+                        style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
                 }
             }
             val list = rows
             if (list == null) {
                 item {
                     Row(Modifier.padding(24.dp), verticalAlignment = Alignment.CenterVertically) {
-                        CircularProgressIndicator(); Spacer(Modifier.width(12.dp)); Text("Loading...")
+                        LoadingIndicator(); Spacer(Modifier.width(12.dp)); Text("Loading...", style = MaterialTheme.typography.bodyLarge)
                     }
                 }
             } else {
                 val shown = list.filter { filter == null || it.computer == filter }
-                if (shown.isEmpty()) item { Text("Nothing yet.", modifier = Modifier.padding(24.dp)) }
+                // Not when the log could not be read: the error line above says that, and "none" would read as lost.
+                val asked = devices.map { it.name }.filter { filter == null || it == filter }
+                val empty = HistoryText.empty(asked.map(Discovery::friendly), asked.count { it in errors }, shown.size)
+                if (empty != null) item {
+                    Text(empty, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(horizontal = 16.dp, vertical = 24.dp))
+                }
                 items(shown, key = { "${it.computer}/${it.e.time}/${it.e.cmd.hashCode()}" }) { row ->
                     val k = "${row.computer}/${row.e.time}"
                     val expanded = k in open
@@ -131,9 +155,6 @@ fun HistoryScreen(nav: Nav, only: String?) {
                     val bad = e.how == "denied" || e.how == "expired"
                     ListItem(
                         overlineContent = { Text(Discovery.friendly(row.computer)) },
-                        headlineContent = {
-                            Text(SudoSettings.historyText(e.cmd), fontFamily = Mono, maxLines = if (expanded) 20 else 1, overflow = TextOverflow.Ellipsis)
-                        },
                         supportingContent = {
                             Text(
                                 fmtAgo(e.time) + " · " + howLabel(e.how) + (e.exitCode?.let { " · exit $it" } ?: "") +
@@ -147,7 +168,9 @@ fun HistoryScreen(nav: Nav, only: String?) {
                             )
                         },
                         modifier = Modifier.clickable { open = if (expanded) open - k else open + k },
-                    )
+                    ) {
+                        Text(SudoSettings.historyText(e.cmd), fontFamily = Mono, maxLines = if (expanded) 20 else 2, overflow = TextOverflow.Ellipsis)
+                    }
                     HorizontalDivider()
                 }
             }

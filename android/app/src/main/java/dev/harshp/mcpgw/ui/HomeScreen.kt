@@ -10,7 +10,11 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.PowerManager
 import android.widget.Toast
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LargeFlexibleTopAppBar
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,7 +29,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.DateRange
-import androidx.compose.material.icons.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
@@ -43,7 +47,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LargeTopAppBar
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
@@ -95,6 +98,7 @@ fun HomeScreen(nav: Nav) {
     val pending = PendingStore.all()
     var menu by remember { mutableStateOf(false) }
     val scroll = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    val iconShapes = IconButtonDefaults.shapes()
 
     LaunchedEffect(Unit) { while (true) { Infos.refresh(ctx); delay(30_000) } }
 
@@ -107,11 +111,11 @@ fun HomeScreen(nav: Nav) {
     Scaffold(
         modifier = Modifier.nestedScroll(scroll.nestedScrollConnection),
         topBar = {
-            LargeTopAppBar(
+            LargeFlexibleTopAppBar(
                 title = { Text("Gateway") },
                 actions = {
-                    IconButton(onClick = { Infos.refresh(ctx); Live.bump() }) { Icon(Icons.Filled.Refresh, "Refresh") }
-                    IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, "More") }
+                    IconButton(onClick = { Infos.refresh(ctx); Live.bump() }, shapes = iconShapes) { Icon(Icons.Filled.Refresh, "Refresh") }
+                    IconButton(onClick = { menu = true }, shapes = iconShapes) { Icon(Icons.Filled.MoreVert, "More") }
                     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                         DropdownMenuItem(text = { Text("Run setup again") }, onClick = { menu = false; nav.push(Route.Onboarding) })
                         DropdownMenuItem(text = { Text("Add a computer") }, onClick = { menu = false; nav.push(Route.Add()) })
@@ -188,16 +192,16 @@ fun HomeContent(
         if (setup.isNotEmpty()) SectionCard {
             IconRow(
                 icon = { Icon(Icons.Filled.Warning, null, tint = StatusColors.warn) },
-                trailing = { TextButton(onClick = actions.fixSetup) { Text("Fix it") } },
+                trailing = { TextButton(onClick = actions.fixSetup, shapes = ButtonDefaults.shapes()) { Text("Fix it") } },
             ) {
                 Text("Finish setup", style = MaterialTheme.typography.titleMedium)
-                setup.forEach { Text(it, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant) }
+                setup.forEach { Text(it, style = MaterialTheme.typography.bodyLarge, color = colors.onSurfaceVariant) }
             }
         }
         if (update != null) SectionCard(onClick = actions.update) {
             IconRow(
                 icon = { Icon(Icons.Filled.Refresh, null, tint = colors.primary) },
-                trailing = { Icon(Icons.Filled.KeyboardArrowRight, null) },
+                trailing = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null) },
             ) { Text("Update available: $update", style = MaterialTheme.typography.titleMedium) }
         }
         if (waiting != null) {
@@ -208,48 +212,51 @@ fun HomeContent(
         val off = computers.filter { it.info?.bypassOn == true }
         val allAsk = computers.isNotEmpty() && computers.all { it.info != null && !it.info.bypassOn }
         // While a request waits above, the card only has something to say about bypass.
-        if (waiting == null || off.isNotEmpty() || allAsk) SectionCard(border = if (off.isEmpty()) colors.outlineVariant else colors.error) {
+        if (waiting == null || off.isNotEmpty() || allAsk) SectionCard {
             Text("Approvals", style = MaterialTheme.typography.titleSmall, color = colors.primary,
-                modifier = Modifier.padding(start = 16.dp, top = 12.dp))
+                // With a request above, the red "not asking" row follows the heading directly: keep them apart.
+                modifier = Modifier.padding(start = 16.dp, top = 12.dp, bottom = if (waiting == null) 0.dp else 8.dp))
             if (waiting == null) IconRow(icon = { Icon(Icons.Filled.Check, null, tint = StatusColors.online) }) {
                 Text("Nothing waiting", style = MaterialTheme.typography.titleMedium)
-                Text("Requests appear here and as a notification.", style = MaterialTheme.typography.bodySmall,
+                Text("Requests appear here and as a notification.", style = MaterialTheme.typography.bodyLarge,
                     color = colors.onSurfaceVariant)
             }
             off.forEachIndexed { i, c ->
                 if (i > 0 || waiting == null) HorizontalDivider(color = colors.outlineVariant)
+                // 0.7.1: a computer that is not asking is marked by the error container, not by a red outline.
                 IconRow(
-                    icon = { Icon(Icons.Filled.Warning, null, tint = colors.error) },
-                    modifier = Modifier.clickable { actions.open(c.name) }.testTag("bypass:${c.name}"),
-                    trailing = { Icon(Icons.Filled.KeyboardArrowRight, null, tint = colors.onSurfaceVariant) },
+                    icon = { Icon(Icons.Filled.Warning, null, tint = colors.onErrorContainer) },
+                    modifier = Modifier.background(colors.errorContainer).clickable { actions.open(c.name) }.testTag("bypass:${c.name}"),
+                    trailing = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = colors.onErrorContainer) },
                 ) {
-                    Text("${c.friendly} is not asking", style = MaterialTheme.typography.titleMedium, color = colors.error)
-                    Text(HomeText.bypass(c.info!!, now, ::fmtDuration, clock), style = MaterialTheme.typography.bodySmall)
+                    Text("${c.friendly} is not asking", style = MaterialTheme.typography.titleMedium, color = colors.onErrorContainer)
+                    Text(HomeText.bypass(c.info!!, now, ::fmtDuration, clock), style = MaterialTheme.typography.bodyLarge,
+                        color = colors.onErrorContainer)
                 }
             }
             if (allAsk) {
                 if (waiting == null) HorizontalDivider(color = colors.outlineVariant)
                 IconRow(icon = { Icon(Icons.Filled.Lock, null, tint = colors.primary) }) {
-                    Text("Bypass is off", style = MaterialTheme.typography.bodyMedium)
+                    Text("Bypass is off", style = MaterialTheme.typography.bodyLarge)
                 }
             }
         }
 
         SectionTitle("Computers")
-        if (computers.isEmpty()) Text("No computers paired yet.", style = MaterialTheme.typography.bodyMedium,
+        if (computers.isEmpty()) Text(HomeText.NO_COMPUTERS, style = MaterialTheme.typography.bodyLarge,
             color = colors.onSurfaceVariant)
         computers.forEach { c -> ComputerCard(c) { actions.open(c.name) } }
-        OutlinedButton(onClick = actions.add, modifier = Modifier.fillMaxWidth()) {
+        OutlinedButton(onClick = actions.add, shapes = ButtonDefaults.shapes(), modifier = Modifier.fillMaxWidth()) {
             Icon(Icons.Filled.Add, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Add a computer")
         }
 
         SectionCard(onClick = actions.history) {
             IconRow(
                 icon = { Icon(Icons.Filled.DateRange, null, tint = colors.primary) },
-                trailing = { Icon(Icons.Filled.KeyboardArrowRight, null, tint = colors.onSurfaceVariant) },
+                trailing = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = colors.onSurfaceVariant) },
             ) {
                 Text("Recent sudo uses", style = MaterialTheme.typography.titleMedium)
-                Text("Every computer, newest first", style = MaterialTheme.typography.bodySmall,
+                Text("Every computer, newest first", style = MaterialTheme.typography.bodyLarge,
                     color = colors.onSurfaceVariant)
             }
         }
@@ -264,19 +271,19 @@ private fun ComputerCard(c: HomeComputer, onClick: () -> Unit) {
             icon = {
                 StatusDot(when (c.online) { true -> StatusColors.online; false -> StatusColors.offline; null -> StatusColors.unknown }, 12)
             },
-            trailing = { Icon(Icons.Filled.KeyboardArrowRight, null, tint = colors.onSurfaceVariant) },
+            trailing = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = colors.onSurfaceVariant) },
         ) {
             Text(c.friendly, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(HomeText.connection(c.online), style = MaterialTheme.typography.bodySmall,
+            Text(HomeText.connection(c.online), style = MaterialTheme.typography.bodyLarge,
                 color = if (c.online == false) colors.error else colors.onSurfaceVariant)
             if (c.online == false) c.error?.let {
-                Text(it, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                Text(it, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
             } else c.info?.let { info ->
-                Text(HomeText.password(info, ::fmtDuration), style = MaterialTheme.typography.bodySmall,
+                Text(HomeText.password(info, ::fmtDuration), style = MaterialTheme.typography.bodyLarge,
                     color = colors.onSurfaceVariant)
                 HomeText.chats(info)?.let {
-                    Text(it, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                    Text(it, style = MaterialTheme.typography.bodyLarge, color = colors.onSurfaceVariant)
                 }
             }
         }
@@ -298,11 +305,10 @@ private fun RequestCard(device: String, r: PendingRequest) {
     }
     ElevatedCard(
         onClick = { act.startActivity(ApprovalActivity.intent(act, device, r)) },
-        shape = MaterialTheme.shapes.large,
         colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(Modifier.padding(18.dp)) {
+        Column(Modifier.padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(Discovery.friendly(device), style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.weight(1f))
@@ -310,15 +316,15 @@ private fun RequestCard(device: String, r: PendingRequest) {
                     color = if (left < 15) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onPrimaryContainer)
             }
             Spacer(Modifier.height(8.dp))
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), shape = MaterialTheme.shapes.medium) {
-                Text(r.cmd, fontFamily = Mono, style = MaterialTheme.typography.bodyMedium,
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                Text(r.cmd, fontFamily = Mono, style = MaterialTheme.typography.bodyLarge,
                     maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth().padding(12.dp))
             }
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(8.dp))
             r.chat?.let { chat ->
                 Text(
                     "Asked by $chat" + if (r.grants) ". Approve trusts it for ${r.grantHours}\u00a0h." else "",
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onPrimaryContainer,
                 )
             }
             Text(
@@ -327,17 +333,19 @@ private fun RequestCard(device: String, r: PendingRequest) {
                     saved -> "Uses your saved password (fingerprint)."
                     else -> "Needs the password: opens the approval screen."
                 },
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onPrimaryContainer,
+                style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onPrimaryContainer,
             )
-            Spacer(Modifier.height(10.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Spacer(Modifier.height(12.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(
                     enabled = !busy, onClick = { busy = true; Approver.send(act, device, r.id, false, null) { done(it, false) } },
+                    shapes = ButtonDefaults.shapes(),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                    modifier = Modifier.weight(1f).height(48.dp),
+                    modifier = Modifier.weight(1f).heightIn(min = ButtonDefaults.MediumContainerHeight),
                 ) { Text("Deny") }
                 Button(
                     enabled = !busy,
+                    shapes = ButtonDefaults.shapes(),
                     onClick = {
                         when {
                             r.isReboot -> act.startActivity(ApprovalActivity.intent(act, device, r))
@@ -346,7 +354,7 @@ private fun RequestCard(device: String, r: PendingRequest) {
                             else -> act.startActivity(ApprovalActivity.intent(act, device, r))
                         }
                     },
-                    modifier = Modifier.weight(1f).height(48.dp),
+                    modifier = Modifier.weight(1f).heightIn(min = ButtonDefaults.MediumContainerHeight),
                 ) {
                     if (saved) { Icon(Icons.Filled.Lock, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)) }
                     Text("Approve")

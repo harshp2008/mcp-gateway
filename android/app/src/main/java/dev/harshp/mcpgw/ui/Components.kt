@@ -1,3 +1,6 @@
+// LoadingIndicator is still marked experimental in material3 1.5.0.
+@file:OptIn(androidx.compose.material3.ExperimentalMaterial3ExpressiveApi::class)
+
 package dev.harshp.mcpgw.ui
 
 import android.app.Activity
@@ -14,9 +17,9 @@ import androidx.compose.material3.Card
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -38,7 +41,13 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.LoadingIndicator
+import androidx.compose.material3.ToggleButton
+import androidx.compose.material3.ToggleButtonDefaults
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -65,19 +74,16 @@ fun StatusDot(color: Color, size: Int = 10) {
     Box(Modifier.size(size.dp).background(color, CircleShape))
 }
 
-/** A calm card: a tonal surface with a hairline border and no shadow (UScreen's look). */
+/** An M3 filled card on the surfaceContainer tone (0.7.1: the default card shape, no outline). */
 @Composable
 fun SectionCard(
     modifier: Modifier = Modifier,
     onClick: (() -> Unit)? = null,
-    border: Color = MaterialTheme.colorScheme.outlineVariant,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
-    val stroke = BorderStroke(1.dp, border)
-    val shape = MaterialTheme.shapes.large
-    if (onClick == null) Card(modifier.fillMaxWidth(), shape, colors, border = stroke, content = content)
-    else Card(onClick, modifier.fillMaxWidth(), shape = shape, colors = colors, border = stroke, content = content)
+    val colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
+    if (onClick == null) Card(modifier.fillMaxWidth(), colors = colors, content = content)
+    else Card(onClick, modifier.fillMaxWidth(), colors = colors, content = content)
 }
 
 /** An icon or dot beside its text, centred on the text's height, with an optional control at the end. */
@@ -96,6 +102,10 @@ fun IconRow(
     }
 }
 
+/** A screen's content centred and at most 640 dp wide, so a tablet does not stretch its lines and buttons. */
+fun Modifier.readingWidth(): Modifier =
+    fillMaxWidth().wrapContentWidth(Alignment.CenterHorizontally).widthIn(max = 640.dp).fillMaxWidth()
+
 /** A screen's column of cards: centred and at most 640 dp wide, so a tablet does not stretch them. */
 @Composable
 fun CardColumn(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
@@ -105,6 +115,33 @@ fun CardColumn(modifier: Modifier = Modifier, content: @Composable ColumnScope.(
             verticalArrangement = Arrangement.spacedBy(12.dp), content = content,
         )
     }
+}
+
+/**
+ * One choice of a single-choice setting (0.7.1): an M3 Expressive toggle button, which morphs from round to square
+ * when chosen. [danger] paints the chosen one in the error colour. A screen reader reads it as a radio button.
+ */
+@Composable
+fun ChoiceButton(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    danger: Boolean = false,
+) {
+    val colors = MaterialTheme.colorScheme
+    ToggleButton(
+        checked = selected,
+        onCheckedChange = { onClick() },
+        enabled = enabled,
+        colors = ToggleButtonDefaults.colors(
+            containerColor = colors.surfaceContainerHighest, contentColor = colors.onSurfaceVariant,
+            checkedContainerColor = if (danger) colors.error else colors.primary,
+            checkedContentColor = if (danger) colors.onError else colors.onPrimary,
+        ),
+        modifier = modifier.semantics { role = Role.RadioButton },
+    ) { Text(label) }
 }
 
 @Composable
@@ -169,20 +206,20 @@ fun TailnetSignInButton(act: Activity, compact: Boolean = false) {
     val online = rememberOnline()
     if (EmbeddedTailnet.signingIn) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 8.dp)) {
-            CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-            Spacer(Modifier.width(10.dp))
-            Text("Getting the sign-in page...", style = MaterialTheme.typography.bodyMedium)
+            LoadingIndicator(Modifier.size(32.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Getting the sign-in page...", style = MaterialTheme.typography.bodyLarge)
         }
     } else if (compact) {
-        TextButton(onClick = { startTailnetSignIn(act) }) { Text("Sign in (opens the browser)") }
+        TextButton(onClick = { startTailnetSignIn(act) }, shapes = ButtonDefaults.shapes()) { Text("Sign in (opens the browser)") }
     } else {
-        Button(onClick = { startTailnetSignIn(act) }) { Text("Sign in (opens the browser)") }
+        Button(onClick = { startTailnetSignIn(act) }, shapes = ButtonDefaults.shapes()) { Text("Sign in (opens the browser)") }
     }
     if (!online) {
-        Spacer(Modifier.height(6.dp))
+        Spacer(Modifier.height(8.dp))
         Text("No internet connection: turn on Wi-Fi or mobile data first.",
-            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
-        TextButton(onClick = { openInternetSettings(act) }) { Text("Open Wi-Fi settings") }
+            style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.error)
+        TextButton(onClick = { openInternetSettings(act) }, shapes = ButtonDefaults.shapes()) { Text("Open Wi-Fi settings") }
     }
 }
 
@@ -223,9 +260,9 @@ fun TailnetDialog(onClose: () -> Unit) {
         AlertDialog(
             onDismissRequest = { confirmOut = false },
             title = { Text("Sign out?") },
-            text = { Text("Removes this phone's built-in node from your tailnet and forgets its keys. You can sign in again later.") },
-            confirmButton = { TextButton(onClick = { EmbeddedTailnet.signOut(); confirmOut = false; onClose() }) { Text("Sign out") } },
-            dismissButton = { TextButton(onClick = { confirmOut = false }) { Text("Cancel") } },
+            text = { DialogText("Removes this phone's built-in node from your tailnet and forgets its keys. You can sign in again later.") },
+            confirmButton = { TextButton(onClick = { EmbeddedTailnet.signOut(); confirmOut = false; onClose() }, shapes = ButtonDefaults.shapes()) { Text("Sign out") } },
+            dismissButton = { TextButton(onClick = { confirmOut = false }, shapes = ButtonDefaults.shapes()) { Text("Cancel") } },
         )
         return
     }
@@ -233,34 +270,34 @@ fun TailnetDialog(onClose: () -> Unit) {
         onDismissRequest = onClose,
         title = { Text("Tailscale (built in)") },
         text = {
-            Column {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     StatusDot(tailnetColor()); Spacer(Modifier.width(8.dp))
                     Text(EmbeddedTailnet.summary(), style = MaterialTheme.typography.bodyLarge)
                 }
                 val s = EmbeddedTailnet.status
-                if (s != null && s.keyExpiry > 0) Text("Key expires ${fmtTime(s.keyExpiry.toDouble())}", style = MaterialTheme.typography.bodySmall)
+                if (s != null && s.keyExpiry > 0) Text("Key expires ${fmtTime(s.keyExpiry.toDouble())}", style = MaterialTheme.typography.bodyMedium)
                 Spacer(Modifier.height(12.dp))
                 Text(
                     "The app runs its own Tailscale node, so sudo requests reach the phone even when the Tailscale app is off. " +
                         "If both are on, the built-in one is tried first.",
-                    style = MaterialTheme.typography.bodyMedium,
+                    style = MaterialTheme.typography.bodyLarge,
                 )
                 Spacer(Modifier.height(8.dp))
                 when (phase) {
                     EmbeddedTailnet.Phase.CONNECTED ->
-                        TextButton(onClick = { confirmOut = true }) { Text("Sign out and forget this phone") }
+                        TextButton(onClick = { confirmOut = true }, shapes = ButtonDefaults.shapes()) { Text("Sign out and forget this phone") }
                     EmbeddedTailnet.Phase.OFF ->
-                        TextButton(onClick = { EmbeddedTailnet.enabled = true }) { Text("Turn on") }
+                        TextButton(onClick = { EmbeddedTailnet.enabled = true }, shapes = ButtonDefaults.shapes()) { Text("Turn on") }
                     EmbeddedTailnet.Phase.UNAVAILABLE -> {}
                     else -> TailnetSignInButton(act, compact = true)
                 }
                 if (phase != EmbeddedTailnet.Phase.OFF && phase != EmbeddedTailnet.Phase.UNAVAILABLE) {
-                    TextButton(onClick = { EmbeddedTailnet.enabled = false }) { Text("Turn off (use only the Tailscale app)") }
+                    TextButton(onClick = { EmbeddedTailnet.enabled = false }, shapes = ButtonDefaults.shapes()) { Text("Turn off (use only the Tailscale app)") }
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onClose) { Text("Close") } },
+        confirmButton = { TextButton(onClick = onClose, shapes = ButtonDefaults.shapes()) { Text("Close") } },
     )
 }
 
@@ -290,8 +327,8 @@ fun PasswordDialog(
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
         title = { Text(title) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(message, style = MaterialTheme.typography.bodyMedium)
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(message, style = MaterialTheme.typography.bodyLarge)
                 if (askHost) OutlinedTextField(
                     value = host, onValueChange = { host = it }, singleLine = true,
                     label = { Text("Computer name") },
@@ -313,12 +350,14 @@ fun PasswordDialog(
             }
         },
         confirmButton = {
-            Button(enabled = !busy && pw.isNotEmpty() && (!askHost || host.isNotBlank()), onClick = {
+            Button(enabled = !busy && pw.isNotEmpty() && (!askHost || host.isNotBlank()), shapes = ButtonDefaults.shapes(), onClick = {
                 val p = pw; pw = ""
                 onSubmit(host, p, rememberIt && canRemember)
             }) { Text(if (busy) "Checking..." else confirmLabel) }
         },
-        dismissButton = { TextButton(enabled = !busy, onClick = { pw = ""; onDismiss() }) { Text("Cancel") } },
+        dismissButton = {
+            TextButton(enabled = !busy, shapes = ButtonDefaults.shapes(), onClick = { pw = ""; onDismiss() }) { Text("Cancel") }
+        },
     )
 }
 
@@ -326,14 +365,21 @@ fun PasswordDialog(
 fun RememberRow(checked: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.weight(1f)) {
-            Text("Remember for this computer", style = MaterialTheme.typography.bodyLarge)
+            Text("Remember for this computer", style = MaterialTheme.typography.titleMedium)
             Text(
                 if (enabled) "Saved encrypted in the phone's keystore; unlocked by fingerprint or screen lock."
                 else "Set a screen lock on the phone to use this.",
-                style = MaterialTheme.typography.bodySmall,
+                style = MaterialTheme.typography.bodyLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
+        Spacer(Modifier.width(8.dp))
         Switch(checked = checked && enabled, enabled = enabled, onCheckedChange = onChange)
     }
+}
+
+/** A dialog's paragraph: 16 sp (a dialog would give it 14), and it scrolls when a large font does not fit. */
+@Composable
+fun DialogText(text: String) {
+    Text(text, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.verticalScroll(rememberScrollState()))
 }

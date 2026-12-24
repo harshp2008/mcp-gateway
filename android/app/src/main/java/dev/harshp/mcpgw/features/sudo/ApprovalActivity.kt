@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import dev.harshp.mcpgw.ui.readingWidth
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -32,7 +33,8 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.LinearWavyProgressIndicator
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -179,7 +181,7 @@ class ApprovalActivity : ComponentActivity() {
         LaunchedEffect(Unit) { if (answerNow && (!needsPw || hasSaved)) approve() }
 
         Column(
-            Modifier.fillMaxSize().safeDrawingPadding().imePadding().verticalScroll(rememberScrollState()).padding(20.dp),
+            Modifier.fillMaxSize().safeDrawingPadding().imePadding().verticalScroll(rememberScrollState()).readingWidth().padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Text(if (reboot) "Reboot request" else "sudo request", style = MaterialTheme.typography.labelLarge,
@@ -188,20 +190,19 @@ class ApprovalActivity : ComponentActivity() {
             if (reboot) Text(
                 "Approving restarts ${Discovery.friendly(device)} and logs it in once without the password. " +
                     "Anything unsaved there is lost.",
-                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.error,
             )
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHighest),
-                shape = MaterialTheme.shapes.large,
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Column(Modifier.padding(18.dp)) {
+                Column(Modifier.padding(16.dp)) {
                     Text("Command", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Spacer(Modifier.height(6.dp))
+                    Spacer(Modifier.height(8.dp))
                     Text(cmd, fontFamily = Mono, style = MaterialTheme.typography.bodyLarge)
                     if (cwd.isNotEmpty()) {
-                        Spacer(Modifier.height(10.dp))
-                        Text("in $cwd", fontFamily = Mono, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Spacer(Modifier.height(8.dp))
+                        Text("in $cwd", fontFamily = Mono, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }
@@ -212,7 +213,7 @@ class ApprovalActivity : ComponentActivity() {
                     if (grantHours > 0) Text(
                         "Approving also lets this chat run sudo on ${Discovery.friendly(device)} for $grantHours h without asking. " +
                             "Other chats still ask.",
-                        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
@@ -220,12 +221,12 @@ class ApprovalActivity : ComponentActivity() {
                 Column {
                     Text(
                         if (expired) "Expired" else "Expires in ${left.toInt()} s",
-                        style = MaterialTheme.typography.bodyMedium,
+                        style = MaterialTheme.typography.bodyLarge,
                         color = if (expired || left < 15) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     if (total > 0) {
-                        Spacer(Modifier.height(6.dp))
-                        LinearProgressIndicator(
+                        Spacer(Modifier.height(8.dp))
+                        LinearWavyProgressIndicator(
                             progress = { (left / total).toFloat().coerceIn(0f, 1f) },
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -235,16 +236,16 @@ class ApprovalActivity : ComponentActivity() {
             when {
                 !needsPw -> Text(
                     "This computer still has your password: just approve.",
-                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 hasSaved -> Text(
                     "Your saved password is unlocked with fingerprint or screen lock and sent to $device.",
-                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 else -> {
                     OutlinedTextField(
                         value = typed.value, onValueChange = { typed.value = it }, singleLine = true,
-                        label = { Text("Password for $device") },
+                        label = { Text("Password for ${Discovery.friendly(device)}") },
                         visualTransformation = PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
                         enabled = enabled,
@@ -254,13 +255,12 @@ class ApprovalActivity : ComponentActivity() {
                 }
             }
             status?.let {
-                Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+                Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyLarge)
             }
             Spacer(Modifier.height(4.dp))
             Button(
-                onClick = { approve() }, enabled = enabled,
-                modifier = Modifier.fillMaxWidth().height(64.dp),
-                shape = MaterialTheme.shapes.extraLarge,
+                onClick = { approve() }, enabled = enabled, shapes = ButtonDefaults.shapes(),
+                modifier = Modifier.fillMaxWidth().heightIn(min = ButtonDefaults.MediumContainerHeight),
             ) {
                 Icon(if (needsPw && hasSaved) Icons.Filled.Lock else Icons.Filled.Check, null, Modifier.size(22.dp))
                 Spacer(Modifier.width(10.dp))
@@ -268,25 +268,25 @@ class ApprovalActivity : ComponentActivity() {
                     style = MaterialTheme.typography.titleMedium)
             }
             if (grantHours > 0) {
-                TextButton(onClick = { approve(grant = false) }, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
+                TextButton(onClick = { approve(grant = false) }, enabled = enabled, shapes = ButtonDefaults.shapes(),
+                    modifier = Modifier.fillMaxWidth()) {
                     Text("Approve once (only this command)")
                 }
             }
             OutlinedButton(
-                onClick = { deny() }, enabled = enabled,
-                modifier = Modifier.fillMaxWidth().height(56.dp),
-                shape = MaterialTheme.shapes.extraLarge,
+                onClick = { deny() }, enabled = enabled, shapes = ButtonDefaults.shapes(),
+                modifier = Modifier.fillMaxWidth().heightIn(min = ButtonDefaults.MediumContainerHeight),
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
             ) {
                 Icon(Icons.Filled.Close, null); Spacer(Modifier.width(8.dp)); Text("Deny")
             }
             if (needsPw && hasSaved) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(onClick = { hasSaved = false }) { Text("Type the password instead") }
+                    TextButton(onClick = { hasSaved = false }, shapes = ButtonDefaults.shapes()) { Text("Type the password instead") }
                 }
             }
             if (gone || expired) {
-                TextButton(onClick = { finish() }, modifier = Modifier.fillMaxWidth()) { Text("Close") }
+                TextButton(onClick = { finish() }, shapes = ButtonDefaults.shapes(), modifier = Modifier.fillMaxWidth()) { Text("Close") }
             }
         }
     }

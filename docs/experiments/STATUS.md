@@ -1,6 +1,8 @@
-# Status (newest record: 2026-12-24_2222_sudo-settings.md)
+# Status (newest record: 2026-12-25_0255_text-size.md)
 
 ## Done
+- [x] On branch `gateway-text-size` (app 0.7.1): readable text (16 sp body, nothing under 14 sp), Material 3 Expressive,
+      empty lists that say why (record 2026-12-25_0255). Release follows in the same run.
 - [x] **Release `v0.7.0` published** (2026-12-24): the Gateway app's three sudo settings renamed and explained, card
       screens in UScreen Pro's green, the shown bypass length is the running one, sudo broker 0.1.3 (an expired
       password stays expired). App 0.7.0 installed on the tablet (record 2026-12-24_2222).

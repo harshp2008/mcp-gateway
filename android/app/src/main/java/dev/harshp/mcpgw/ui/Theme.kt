@@ -3,8 +3,9 @@ package dev.harshp.mcpgw.ui
 import android.os.Handler
 import android.os.Looper
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialExpressiveTheme
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MotionScheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
@@ -18,8 +19,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import android.content.Context
 import java.text.SimpleDateFormat
@@ -27,79 +26,89 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
-// Harsh's signature look, taken from UScreen Pro (0.7.0): emerald on green-tinted surfaces, small corners, no
-// gradients or elevation shadows. Colours: UScreen android/app/src/main/java/com/uscreen/ui/Theme.kt (DarkPalette,
-// LightPalette and colorScheme()), which mirrors uscreen-pro-gui/src/index.css. A fixed scheme: the wallpaper-based
-// Material You colours used before 0.7.0 turned the app blue.
-private val LightScheme = lightColorScheme(
+// Material 3 Expressive with Harsh's green (UScreen Pro's emerald) as the brand colour, where the baseline is purple.
+// Colours started from UScreen android/app/src/main/java/com/uscreen/ui/Theme.kt (DarkPalette, LightPalette), which
+// mirrors uscreen-pro-gui/src/index.css; 0.7.1 fills every M3 role, so no component falls back to the baseline purple.
+// Fixed scheme: the wallpaper-based Material You colours used before 0.7.0 turned the app blue. ThemeTest checks
+// the text/background pairs against WCAG AA.
+internal val LightScheme = lightColorScheme(
     primary = Color(0xFF047857), onPrimary = Color(0xFFFFFFFF),
     primaryContainer = Color(0xFFDCEDE3), onPrimaryContainer = Color(0xFF0B2A1D),
-    secondary = Color(0xFF0B2A1D), onSecondary = Color(0xFFFFFFFF),
+    inversePrimary = Color(0xFF34D399),
+    secondary = Color(0xFF3F6353), onSecondary = Color(0xFFFFFFFF),
     secondaryContainer = Color(0xFFC9EBD9), onSecondaryContainer = Color(0xFF0B2A1D),
     tertiary = Color(0xFF1B6B3A), onTertiary = Color(0xFFFFFFFF),
     tertiaryContainer = Color(0xFFC9EBD9), onTertiaryContainer = Color(0xFF0B2A1D),
     background = Color(0xFFF5FBF7), onBackground = Color(0xFF141D1B),
     surface = Color(0xFFF5FBF7), onSurface = Color(0xFF141D1B),
     surfaceVariant = Color(0xFFD4E7E0), onSurfaceVariant = Color(0xFF3A4A45),
+    surfaceTint = Color(0xFF047857),
+    inverseSurface = Color(0xFF29332F), inverseOnSurface = Color(0xFFECF6F1),
+    surfaceBright = Color(0xFFF5FBF7), surfaceDim = Color(0xFFD4E0DA),
     surfaceContainerLowest = Color(0xFFFFFFFF), surfaceContainerLow = Color(0xFFECF6F1),
-    surfaceContainer = Color(0xFFE6F0EC), surfaceContainerHigh = Color(0xFFDDEBE5),
+    surfaceContainer = Color(0xFFE6F0EC), surfaceContainerHigh = Color(0xFFE0EDE7),
     surfaceContainerHighest = Color(0xFFD4E7E0),
-    outline = Color(0xFF6B7C75), outlineVariant = Color(0xFFB8CBC4),
+    outline = Color(0xFF6B7C75), outlineVariant = Color(0xFFB8CBC4), scrim = Color(0xFF000000),
     error = Color(0xFFBA1A1A), onError = Color(0xFFFFFFFF),
     errorContainer = Color(0xFFFFDAD6), onErrorContainer = Color(0xFF410002),
+    primaryFixed = Color(0xFFC9EBD9), primaryFixedDim = Color(0xFF34D399),
+    onPrimaryFixed = Color(0xFF00210F), onPrimaryFixedVariant = Color(0xFF00503A),
+    secondaryFixed = Color(0xFFCFE9DB), secondaryFixedDim = Color(0xFFB3CDBF),
+    onSecondaryFixed = Color(0xFF0B2A1D), onSecondaryFixedVariant = Color(0xFF2F4A3C),
+    tertiaryFixed = Color(0xFFC9EBD9), tertiaryFixedDim = Color(0xFF8FD6A3),
+    onTertiaryFixed = Color(0xFF00210F), onTertiaryFixedVariant = Color(0xFF1B5E34),
 )
-private val DarkScheme = darkColorScheme(
+internal val DarkScheme = darkColorScheme(
     primary = Color(0xFF34D399), onPrimary = Color(0xFF00382A),
     primaryContainer = Color(0xFF183F2C), onPrimaryContainer = Color(0xFFCFE9DB),
-    secondary = Color(0xFFCFE9DB), onSecondary = Color(0xFF0B2A1D),
+    inversePrimary = Color(0xFF047857),
+    secondary = Color(0xFFB3CDBF), onSecondary = Color(0xFF0B2A1D),
     secondaryContainer = Color(0xFF2F4A3C), onSecondaryContainer = Color(0xFFCFE9DB),
     tertiary = Color(0xFF8FD6A3), onTertiary = Color(0xFF0B2A1D),
     tertiaryContainer = Color(0xFF2F4A3C), onTertiaryContainer = Color(0xFFCFE9DB),
     background = Color(0xFF0C1513), onBackground = Color(0xFFDBE5E0),
     surface = Color(0xFF0C1513), onSurface = Color(0xFFDBE5E0),
     surfaceVariant = Color(0xFF3A4A45), onSurfaceVariant = Color(0xFFB8CBC4),
-    surfaceContainerLowest = Color(0xFF0C1513), surfaceContainerLow = Color(0xFF141D1B),
+    surfaceTint = Color(0xFF34D399),
+    inverseSurface = Color(0xFFDBE5E0), inverseOnSurface = Color(0xFF29332F),
+    surfaceBright = Color(0xFF323D39), surfaceDim = Color(0xFF0C1513),
+    surfaceContainerLowest = Color(0xFF07100E), surfaceContainerLow = Color(0xFF141D1B),
     surfaceContainer = Color(0xFF18211F), surfaceContainerHigh = Color(0xFF232E2B),
-    surfaceContainerHighest = Color(0xFF3A4A45),
-    outline = Color(0xFF85968F), outlineVariant = Color(0xFF3A4A45),
+    surfaceContainerHighest = Color(0xFF2E3A36),
+    outline = Color(0xFF85968F), outlineVariant = Color(0xFF3A4A45), scrim = Color(0xFF000000),
     error = Color(0xFFFFB4AB), onError = Color(0xFF690005),
     errorContainer = Color(0xFF93000A), onErrorContainer = Color(0xFFFFDAD6),
+    primaryFixed = Color(0xFFC9EBD9), primaryFixedDim = Color(0xFF34D399),
+    onPrimaryFixed = Color(0xFF00210F), onPrimaryFixedVariant = Color(0xFF00503A),
+    secondaryFixed = Color(0xFFCFE9DB), secondaryFixedDim = Color(0xFFB3CDBF),
+    onSecondaryFixed = Color(0xFF0B2A1D), onSecondaryFixedVariant = Color(0xFF2F4A3C),
+    tertiaryFixed = Color(0xFFC9EBD9), tertiaryFixedDim = Color(0xFF8FD6A3),
+    onTertiaryFixed = Color(0xFF00210F), onTertiaryFixedVariant = Color(0xFF1B5E34),
 )
 
-// UScreen's radius scale (4, 6, 8, 12).
-private val GatewayShapes = Shapes(
-    extraSmall = RoundedCornerShape(4.dp),
-    small = RoundedCornerShape(6.dp),
-    medium = RoundedCornerShape(8.dp),
-    large = RoundedCornerShape(12.dp),
-    extraLarge = RoundedCornerShape(12.dp),
-)
-
-// UScreen's type: the system sans (Roboto), medium-weight titles, its compact size scale.
-private val GatewayType = Typography().let { t ->
-    fun TextStyle.sans(size: Int, weight: FontWeight, line: Int) =
-        copy(fontSize = size.sp, fontWeight = weight, lineHeight = line.sp)
+/**
+ * The M3 type scale as it ships (bodyLarge 16, bodyMedium 14, titleMedium 16, labelLarge 14, ...), with one change:
+ * the three roles below 14 sp (bodySmall, labelMedium, labelSmall) are raised to 14, so no text in the app, not even
+ * one a component picks itself (a text field's floating label, an overline), is smaller than 14 sp. All sizes are sp,
+ * so Android's font size setting applies. Which role where: card subtitles, body and help text use bodyLarge; only
+ * technical detail (an address, a version, an error string) uses bodyMedium.
+ */
+internal val GatewayType = Typography().let { t ->
+    fun TextStyle.floor() = copy(fontSize = 14.sp, lineHeight = 20.sp)
     t.copy(
-        headlineSmall = t.headlineSmall.copy(fontWeight = FontWeight.Medium),
-        headlineMedium = t.headlineMedium.copy(fontWeight = FontWeight.Medium),
-        titleLarge = t.titleLarge.sans(20, FontWeight.Medium, 28),
-        titleMedium = t.titleMedium.sans(14, FontWeight.Medium, 20),
-        titleSmall = t.titleSmall.sans(12, FontWeight.Medium, 16),
-        bodyLarge = t.bodyLarge.sans(14, FontWeight.Normal, 20),
-        bodyMedium = t.bodyMedium.sans(12, FontWeight.Normal, 16),
-        bodySmall = t.bodySmall.sans(11, FontWeight.Normal, 16),
-        labelLarge = t.labelLarge.sans(12, FontWeight.Medium, 16),
-        labelMedium = t.labelMedium.sans(11, FontWeight.Medium, 16),
-        labelSmall = t.labelSmall.sans(10, FontWeight.Medium, 14),
+        bodySmall = t.bodySmall.floor(), labelMedium = t.labelMedium.floor(), labelSmall = t.labelSmall.floor(),
+        bodySmallEmphasized = t.bodySmallEmphasized.floor(), labelMediumEmphasized = t.labelMediumEmphasized.floor(),
+        labelSmallEmphasized = t.labelSmallEmphasized.floor(),
     )
 }
 
 val Mono = FontFamily.Monospace
 
+/** Expressive motion (springs) and the M3 Expressive shape scale, both as they ship. */
 @Composable
 fun GatewayTheme(dark: Boolean = isSystemInDarkTheme(), content: @Composable () -> Unit) {
-    MaterialTheme(colorScheme = if (dark) DarkScheme else LightScheme, typography = GatewayType,
-        shapes = GatewayShapes, content = content)
+    MaterialExpressiveTheme(colorScheme = if (dark) DarkScheme else LightScheme, motionScheme = MotionScheme.expressive(),
+        shapes = Shapes(), typography = GatewayType, content = content)
 }
 
 /** Status colours, from the same palette (UScreen's success and warning tones). */
@@ -178,6 +187,6 @@ fun fmtClock(ctx: Context, epochSec: Double): String {
     val sameDay = { a: Calendar, b: Calendar -> a.get(Calendar.YEAR) == b.get(Calendar.YEAR) && a.get(Calendar.DAY_OF_YEAR) == b.get(Calendar.DAY_OF_YEAR) }
     if (sameDay(day, today)) return time
     val tomorrow = (today.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, 1) }
-    if (sameDay(day, tomorrow)) return "tomorrow $time"
+    if (sameDay(day, tomorrow)) return "tomorrow\u00a0$time"     // the day and the time stay on one line
     return SimpleDateFormat("d MMM", Locale.getDefault()).format(Date(ms)) + " " + time
 }
