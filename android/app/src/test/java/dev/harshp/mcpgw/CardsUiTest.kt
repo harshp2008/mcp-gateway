@@ -112,6 +112,15 @@ class CardsUiTest {
         shot("phone-home-off-light")
     }
 
+    @Test fun aWaitingRequestLeavesNoEmptyApprovalsCard() {
+        // one computer offline, so there is nothing to say about bypass either
+        show(dark = true) {
+            HomeContent(listOf(HomeComputer("old", "OLD-LAPTOP", false, "timeout", null)), emptyList(), update = null,
+                now = 1000.0, clock = { "" }, actions = HomeActions(), waiting = {})
+        }
+        compose.onNodeWithText("Approvals").assertDoesNotExist()
+    }
+
     @Test fun computerScreen() {
         show(dark = true) {
             ComputerContent(

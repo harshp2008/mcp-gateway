@@ -207,7 +207,8 @@ fun HomeContent(
 
         val off = computers.filter { it.info?.bypassOn == true }
         val allAsk = computers.isNotEmpty() && computers.all { it.info != null && !it.info.bypassOn }
-        SectionCard(border = if (off.isEmpty()) colors.outlineVariant else colors.error) {
+        // While a request waits above, the card only has something to say about bypass.
+        if (waiting == null || off.isNotEmpty() || allAsk) SectionCard(border = if (off.isEmpty()) colors.outlineVariant else colors.error) {
             Text("Approvals", style = MaterialTheme.typography.titleSmall, color = colors.primary,
                 modifier = Modifier.padding(start = 16.dp, top = 12.dp))
             if (waiting == null) IconRow(icon = { Icon(Icons.Filled.Check, null, tint = StatusColors.online) }) {
@@ -215,8 +216,8 @@ fun HomeContent(
                 Text("Requests appear here and as a notification.", style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceVariant)
             }
-            off.forEach { c ->
-                HorizontalDivider(color = colors.outlineVariant)
+            off.forEachIndexed { i, c ->
+                if (i > 0 || waiting == null) HorizontalDivider(color = colors.outlineVariant)
                 IconRow(
                     icon = { Icon(Icons.Filled.Warning, null, tint = colors.error) },
                     modifier = Modifier.clickable { actions.open(c.name) }.testTag("bypass:${c.name}"),
@@ -227,7 +228,7 @@ fun HomeContent(
                 }
             }
             if (allAsk) {
-                HorizontalDivider(color = colors.outlineVariant)
+                if (waiting == null) HorizontalDivider(color = colors.outlineVariant)
                 IconRow(icon = { Icon(Icons.Filled.Lock, null, tint = colors.primary) }) {
                     Text("Bypass is off", style = MaterialTheme.typography.bodyMedium)
                 }
@@ -316,7 +317,7 @@ private fun RequestCard(device: String, r: PendingRequest) {
             Spacer(Modifier.height(6.dp))
             r.chat?.let { chat ->
                 Text(
-                    "Asked by $chat" + if (r.grants) ". Approve allows this chat for ${r.grantHours} h." else "",
+                    "Asked by $chat" + if (r.grants) ". Approve trusts it for ${r.grantHours}\u00a0h." else "",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onPrimaryContainer,
                 )
             }
