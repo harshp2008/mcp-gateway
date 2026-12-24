@@ -1,6 +1,9 @@
-# Status (newest record: 2026-12-24_0150_easy-setup.md)
+# Status (newest record: 2026-12-24_1117_bypass-setting-release.md)
 
 ## Done
+- [x] **Release `v0.6.0` published** (2026-12-24): easy setup, "No limit" bypass, two-device fixes, full reboot-once
+      installer. Hub and both laptops run it; both sudo brokers 0.1.2. Left: the phone app update and a look at the
+      new app screens on a device (record 2026-12-24_1117).
 - [x] Website on the hub, default computer, relaxed mode, devices_probe, approvals from the website.
 - [x] Versioning and automatic updates merged into `main` (PR 1, `365f58b`).
 - [x] Two test races fixed (test code only); gate green: 5 `-race` suite runs in a row.
