@@ -1,0 +1,13 @@
+[
+  ["Name of this hub", "\r"],
+  ["How should Claude.ai / Gemini on the web reach it?", "\u001b[B\r"],
+  ["Should the hub have tools of its own?", "\r"],
+  ["How may apps sign in (OAuth)?", "\r"],
+  ["Keep the connect window on?", "\r"],
+  ["Where should approval popups appear", "\r"],
+  ["Keep the hub up to date by itself?", "\r"],
+  ["Go ahead with these answers?", "\r"],
+  ["Check everything now (mcp-gateway doctor)?", "\r"],
+  ["Add a laptop now?", "\u001b[B\r"],
+  ["DONE: hub setup", ""]
+]

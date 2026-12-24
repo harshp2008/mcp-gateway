@@ -291,7 +291,7 @@ for arch in "${list[@]}"; do
   mkdir -p "$tree/bin"
   for f in VERSION install.sh install.ps1 README.md LICENSE; do cp -p "$REPO_DIR/$f" "$tree/"; done
   printf '%s\n' "$VERSION" > "$tree/VERSION"
-  for d in gateway templates extension tests docs patches; do
+  for d in gateway templates extension tests docs patches scripts/linux; do
     mkdir -p "$tree/$d"
     git -C "$REPO_DIR" ls-files -z "$d" | while IFS= read -r -d '' f; do
       mkdir -p "$tree/$(dirname "$f")"; cp -p "$REPO_DIR/$f" "$tree/$f"

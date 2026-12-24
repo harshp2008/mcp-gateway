@@ -1,0 +1,15 @@
+[
+  ["Name of this computer", "\r"],
+  ["How chats should show it", "\r"],
+  ["Which hub should this computer join?", "\r"],
+  ["Hub address", "http://127.0.0.1:18765\r"],
+  ["The hub's one-time pairing code", "\r"],
+  ["Pairing code (like ABCD-EFGH)", "{CODE}\r"],
+  ["Tools on this computer", "\r"],
+  ["approval popups on this computer?", "3"],
+  ["Install the sudo broker?", "y\r"],
+  ["Keep this computer up to date by itself?", "\r"],
+  ["Go ahead with these answers?", "\r"],
+  ["Check everything now (mcp-gateway doctor)?", "\r"],
+  ["DONE: laptop setup", ""]
+]

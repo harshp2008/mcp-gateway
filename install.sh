@@ -1,17 +1,267 @@
 #!/usr/bin/env bash
-# Installs (or upgrades in place) the MCP gateway for the current user. No root needed.
+# The mcp-gateway installer. Two ways to run it:
 #
+#   curl -fsSL https://raw.githubusercontent.com/harshp2008/mcp-gateway/main/install.sh | bash
+#   curl -fsSL .../install.sh | bash -s -- laptop --hub rk3188-box --code ABCD-EFGH     (answers: mcp-gateway setup --help)
+#       BOOTSTRAP: downloads the latest release for this computer (x86-64 or 32-bit ARM Linux) with retries, resume
+#       and a progress bar, checks its SHA-256, then runs `mcp-gateway setup` from it (asks: hub, laptop or app).
+#       Its own options: --version X.Y.Z (that release), --bootstrap (force this mode). Everything else goes to setup.
+#       Slow GitHub: MCPGW_DL_ATTEMPTS (default 8), MCPGW_MIRROR=https://... (the archive from there; SHA256SUMS is
+#       always read from GitHub), GITHUB_TOKEN (higher API limit). Downloads are kept in ~/.cache/mcp-gateway and
+#       resumed by the next run.
+#
+#   ./install.sh  (inside a clone or an unpacked release)   installs or upgrades THESE files, as before:
 #   ./install.sh                                   asks what this computer is (standalone / hub / device)
 #   ./install.sh --role standalone [--name NAME]   this computer is the gateway AND the computer it controls
 #   ./install.sh --role hub [--name NAME]          an always-on computer that fronts your other computers
 #   ./install.sh --role node --hub URL --code CODE a computer controlled through a hub (URL + code: `mcp-gateway pair`)
 #   ./install.sh --yes                             no questions (closes and reopens Claude Desktop without asking!)
 #   ./install.sh --uninstall [--dry-run] [--yes] [--keep-data]
+#   ./install.sh --from-setup ...                  used by `mcp-gateway setup`: install only, it asks the rest
 # If gortex is installed it is offered as a backend (question, default no; never with --yes).
 # More: --url URL  --no-desktop  --no-funnel  --no-open-terminal  --no-backends
 # Running it again upgrades in place and keeps trust, OAuth clients and the signing key (backed up first,
 # restored automatically if the upgrade fails). Full log: ~/.mcp-gateway/logs/install-<time>.log
+# This line works in any sh, so `curl ... | sh` says what to do instead of failing on bash syntax:
+if [ -z "${BASH_VERSION:-}" ]; then echo "Please run this with bash:  curl -fsSL https://raw.githubusercontent.com/harshp2008/mcp-gateway/main/install.sh | bash" >&2; exit 1; fi
 set -uo pipefail
+
+# ------------------------------------------------------------------ bootstrap (curl ... | bash)
+# Run on its own (piped, or downloaded without the rest of the repository): fetch the release and run
+# `mcp-gateway setup` from it. Everything here is in functions, so a download cut halfway runs nothing.
+b_say() { printf '%s\n' "$*"; }
+# Progress notes of a download: to the terminal (fd B_NOTES) when the installer's steps send stdout to the log.
+b_note() { if [ -n "${B_NOTES:-}" ]; then printf '%s\n' "$*" >&"$B_NOTES"; else printf '%s\n' "$*"; fi; }
+b_h() { awk -v b="${1:-0}" 'BEGIN { if (b >= 1048576) printf "%.1f MB", b/1048576; else if (b >= 1024) printf "%.0f KB", b/1024; else printf "%d B", b }'; }
+b_size() { if [ -f "$1" ]; then wc -c < "$1" | tr -d ' '; else echo 0; fi; }
+b_okurl() {   # https only; plain http only to this computer (tests)
+  case "$1" in
+    https://*) return 0;;
+    http://127.0.0.1|http://127.0.0.1[:/]*|http://localhost|http://localhost[:/]*) return 0;;
+    *) return 1;;
+  esac
+}
+b_stop() {    # b_stop "what happened" "next step"...
+  b_say ""
+  b_say "Install stopped: $1"
+  shift
+  for l in "$@"; do b_say "  $l"; done
+  return 1
+}
+
+# b_fetch URL OUT WHAT [quiet]: download with a progress bar (on a terminal), stall detection, retries with backoff
+# and resume (OUT.part is kept between attempts and between runs). Plain words for slow or broken connections.
+b_fetch() {
+  local url="$1" out="$2" what="$3" quiet="${4:-}" part="$2.part"
+  local max="${MCPGW_DL_ATTEMPTS:-8}" stall_s="${MCPGW_DL_STALL_SECONDS:-30}" stall_b="${MCPGW_DL_STALL_BYTES:-1024}"
+  local ct="${MCPGW_DL_CONNECT_TIMEOUT:-20}" slow_after="${MCPGW_DL_SLOW_AFTER:-20}" slow_rate="${MCPGW_DL_SLOW_RATE:-102400}"
+  local fails=0 total=0 rc code have now t0 pid why wait_s=2 slow_said=0 started=$SECONDS last_note
+  local prog="-sS"
+  if [ -z "$quiet" ] && [ -t 2 ]; then prog="--progress-bar"; fi
+  [ -n "$quiet" ] || b_say "Downloading $what ..."
+  while :; do
+    total=$((total + 1))
+    have=$(b_size "$part")
+    local resume=()
+    [ "$have" -gt 0 ] && resume=(-C -)
+    t0=$SECONDS; last_note=$SECONDS
+    local c=(curl "$prog" -L --fail --connect-timeout "$ct" --speed-limit "$stall_b" --speed-time "$stall_s"
+             --proto '=https,http' -H 'User-Agent: mcp-gateway-installer' ${resume[@]+"${resume[@]}"}
+             -o "$part" -w '%{http_code}' "$url")
+    : > "$part.err"
+    if [ "$prog" = "-sS" ]; then "${c[@]}" > "$part.code" 2> "$part.err" &
+    else "${c[@]}" > "$part.code" & fi     # the progress bar goes to the terminal
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+      sleep 1
+      [ -n "$quiet" ] && continue
+      now=$(b_size "$part")
+      local el=$((SECONDS - t0)) rate=0
+      [ "$el" -gt 0 ] && rate=$(( (now - have) / el ))
+      if [ "$slow_said" = 0 ] && [ "$el" -ge "$slow_after" ] && [ "$rate" -lt "$slow_rate" ]; then
+        b_note ""
+        b_note "  GitHub is slow from here right now (about $(b_h "$rate")/s). The download keeps going and resumes by itself if it stops."
+        slow_said=1
+      fi
+      if [ "$prog" = "-sS" ] && [ $((SECONDS - last_note)) -ge 15 ]; then
+        b_note "  ... $(b_h "$now") so far ($(b_h "$rate")/s)"
+        last_note=$SECONDS
+      fi
+    done
+    wait "$pid"; rc=$?
+    code=$(tr -dc '0-9' < "$part.code" 2>/dev/null | cut -c1-3)
+    if [ "$rc" = 0 ]; then
+      mv -f "$part" "$out"; rm -f "$part.code" "$part.err"
+      local el=$((SECONDS - started)) sz
+      sz=$(b_size "$out")
+      if [ -z "$quiet" ] && [ "$el" -ge 15 ]; then
+        local avg=$((sz / (el > 0 ? el : 1)))
+        b_note "  Downloaded $(b_h "$sz") in ${el}s (about $(b_h "$avg")/s): GitHub was slow; that happens, nothing is wrong here."
+      fi
+      return 0
+    fi
+    case "$rc" in
+      33) rm -f "$part"; why="the server cannot resume a download";;
+      22)
+        case "$code" in
+          416) mv -f "$part" "$out"; rm -f "$part.code" "$part.err"; return 0;;   # already complete: the checksum decides
+          404) b_say "  $what: not found (HTTP 404) at $url"; return 1;;
+          408|425|429|500|502|503|504) why="GitHub answered HTTP $code";;
+          403) if grep -qi 'rate limit' "$part" 2>/dev/null; then b_say "  $what: GitHub's rate limit (HTTP 403). Wait a few minutes or set GITHUB_TOKEN."; else b_say "  $what: refused (HTTP 403) at $url"; fi; rm -f "$part"; return 1;;
+          *) b_say "  $what: HTTP ${code:-error} at $url"; return 1;;
+        esac;;
+      28) why="the download stalled (under $(b_h "$stall_b")/s for ${stall_s}s)";;
+      18) why="the connection dropped";;
+      16|52|55|56|92) why="the connection broke";;
+      6) why="the name could not be looked up (no internet, or DNS trouble)";;
+      7) why="could not connect";;
+      35) why="the secure connection failed to start";;
+      60|77) b_say "  $what: the server's certificate could not be checked (curl $rc). Is the date right, are CA certificates installed (sudo apt install ca-certificates)?"; return 1;;
+      *) why="curl error $rc$(tail -c 200 "$part.err" 2>/dev/null | tr '\n' ' ' | sed 's/^/: /')";;
+    esac
+    now=$(b_size "$part")
+    if [ "$now" -gt "$have" ]; then fails=0; else fails=$((fails + 1)); fi   # progress made: not a wasted attempt
+    if [ "$fails" -ge "$max" ] || [ "$total" -ge $((max * 6)) ]; then
+      b_note "  $what: gave up after $total attempts ($why)."
+      [ "$now" -gt 0 ] && b_note "  The $(b_h "$now") downloaded so far are kept; running the installer again resumes there."
+      return 1
+    fi
+    b_note ""
+    b_note "  $why at $(b_h "$now"). Trying again in ${wait_s}s (attempt $((total + 1))), resuming where it stopped ..."
+    sleep "$wait_s"
+    wait_s=$((wait_s * 2)); [ "$wait_s" -gt "${MCPGW_DL_BACKOFF_MAX:-30}" ] && wait_s="${MCPGW_DL_BACKOFF_MAX:-30}"
+  done
+}
+
+# The newest release's version: GitHub's API, else the releases/latest redirect (no API limit).
+b_latest() {
+  local api="$1" web="$2" repo="$3" tmp v n
+  tmp=$(mktemp)
+  for n in 1 2 3; do
+    local auth=()
+    [ -n "${GITHUB_TOKEN:-}" ] && auth=(-H "Authorization: Bearer $GITHUB_TOKEN")
+    if curl -sS -L --connect-timeout 15 --max-time 40 -H 'Accept: application/vnd.github+json' \
+         -H 'User-Agent: mcp-gateway-installer' ${auth[@]+"${auth[@]}"} -o "$tmp" "$api/repos/$repo/releases/latest" 2>/dev/null; then
+      v=$(python3 -I -c 'import json,sys
+try: print(json.load(open(sys.argv[1])).get("tag_name") or "")
+except Exception: print("")' "$tmp")
+      if [ -n "$v" ]; then rm -f "$tmp"; printf '%s\n' "$v"; return 0; fi
+      if grep -qi 'rate limit' "$tmp"; then b_say "  GitHub's API rate limit was reached; asking the release page instead ..." >&2; break; fi
+    fi
+    sleep "$n"
+  done
+  rm -f "$tmp"
+  for n in 1 2 3; do
+    v=$(curl -sS -L --connect-timeout 15 --max-time 40 -o /dev/null -w '%{url_effective}' "$web/$repo/releases/latest" 2>/dev/null)
+    case "$v" in */releases/tag/*) printf '%s\n' "${v##*/releases/tag/}"; return 0;; esac
+    sleep "$n"
+  done
+  return 1
+}
+
+mcpgw_bootstrap() {
+  local repo="${MCPGW_REPO:-harshp2008/mcp-gateway}" ver="${MCPGW_VERSION:-}" args=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --bootstrap) shift;;
+      --version|--release) ver="${2:-}"; shift; [ $# -gt 0 ] && shift;;
+      --version=*|--release=*) ver="${1#*=}"; shift;;
+      *) args+=("$1"); shift;;
+    esac
+  done
+  local api="${MCPGW_API_BASE:-https://api.github.com}" web="${MCPGW_WEB_BASE:-https://github.com}"
+  local dl="${MCPGW_RELEASE_BASE:-$web/$repo/releases/download}" mirror="${MCPGW_MIRROR:-}" arch t
+  for t in "$api" "$web" "$dl" ${mirror:+"$mirror"}; do
+    b_okurl "$t" || { b_stop "$t is not an https:// address" "Downloads are https only."; return 1; }
+  done
+  b_say "mcp-gateway installer"
+  for t in curl tar gzip python3; do
+    command -v "$t" >/dev/null 2>&1 || { b_stop "'$t' is missing on this computer" "Install it, e.g.:  sudo apt install curl tar gzip python3   then run this again."; return 1; }
+  done
+  command -v sha256sum >/dev/null 2>&1 || { b_stop "'sha256sum' is missing" "sudo apt install coreutils"; return 1; }
+  [ "$(uname -s)" = Linux ] || { b_stop "this is $(uname -s): only Linux has a release so far" "Windows and macOS are not built yet (README, Supported systems)."; return 1; }
+  case "${MCPGW_ARCH:-$(uname -m)}" in
+    x86_64|amd64) arch=amd64;;
+    armv7l|armv6l|armv7|armhf) arch=armv7;;
+    aarch64|arm64) b_stop "64-bit ARM has no prebuilt release yet" \
+        "Install from the source instead (needs git, about 5 minutes with Go downloaded for you):" \
+        "  git clone https://github.com/$repo && cd mcp-gateway && ./install.sh"; return 1;;
+    *) b_stop "this CPU ($(uname -m)) has no release" "Supported: x86-64 and 32-bit ARM (armv7) Linux."; return 1;;
+  esac
+  if [ -z "$ver" ]; then
+    b_say "Finding the latest release ..."
+    ver=$(b_latest "$api" "$web" "$repo") || { b_stop "could not ask GitHub which release is the latest" \
+        "Check the internet connection, then run this again. Or name one:  ... | bash -s -- --version 0.6.0"; return 1; }
+  fi
+  ver="${ver#v}"
+  printf '%s' "$ver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' || { b_stop "'$ver' is not a release version" "Use one listed at $web/$repo/releases"; return 1; }
+  local asset="mcp-gateway-$ver-linux-$arch.tar.gz"
+  local cache="${XDG_CACHE_HOME:-$HOME/.cache}/mcp-gateway/downloads/v$ver"
+  mkdir -p "$cache" || { b_stop "cannot write $cache" "Check the free space and permissions of your home folder."; return 1; }
+  b_say "Release $ver for linux-$arch"
+  rm -f "$cache/SHA256SUMS"
+  b_fetch "$dl/v$ver/SHA256SUMS" "$cache/SHA256SUMS" "the checksums" quiet || { b_stop "could not download the release's checksums" \
+      "Check the internet connection, then run this again (finished downloads are kept)."; return 1; }
+  local want got
+  want=$(awk -v f="$asset" '$2 == f || $2 == "*" f { print $1 }' "$cache/SHA256SUMS" | head -1)
+  [ -n "$want" ] || { b_stop "release $ver has no file for linux-$arch" "See $web/$repo/releases/tag/v$ver"; return 1; }
+  local src="$dl/v$ver/$asset"
+  [ -n "$mirror" ] && { src="${mirror%/}/v$ver/$asset"; b_say "Archive from the mirror ${mirror%/} (checked against GitHub's SHA256SUMS)"; }
+  local tries
+  for tries in 1 2; do
+    if [ -f "$cache/$asset" ] && [ "$(sha256sum "$cache/$asset" | cut -d' ' -f1)" = "$want" ]; then
+      b_say "Downloaded and checked: $asset ($(b_h "$(b_size "$cache/$asset")"), SHA-256 ok)"
+      break
+    fi
+    if [ -f "$cache/$asset" ]; then
+      b_say "  The file does not match the release's checksum; downloading it again from the start."
+      rm -f "$cache/$asset" "$cache/$asset.part"
+    fi
+    b_fetch "$src" "$cache/$asset" "$asset" || { b_stop "the download did not finish" \
+        "Run the same command again: it resumes where it stopped." \
+        "Slow or blocked GitHub: set MCPGW_MIRROR to a copy of the release files, or download $asset by hand" \
+        "from $web/$repo/releases/tag/v$ver, unpack it and run ./install.sh in it."; return 1; }
+    got=$(sha256sum "$cache/$asset" | cut -d' ' -f1)
+    if [ "$got" = "$want" ]; then b_say "Checked: SHA-256 matches the release."; break; fi
+    if [ "$tries" = 2 ]; then
+      rm -f "$cache/$asset"
+      b_stop "the downloaded file does not match the release's SHA-256 (twice). Nothing was installed." \
+        "Try again later or from another network; report it if it keeps happening."
+      return 1
+    fi
+  done
+  local work tree rc
+  work=$(mktemp -d "${TMPDIR:-/tmp}/mcpgw-bootstrap.XXXXXX") || return 1
+  tar -C "$work" -xzf "$cache/$asset" || { rm -rf "$work"; b_stop "could not unpack $asset" "Check the free space in ${TMPDIR:-/tmp}."; return 1; }
+  tree="$work/mcp-gateway-$ver-linux-$arch"
+  [ -f "$tree/bin/mcp-gateway" ] && [ -f "$tree/install.sh" ] || { rm -rf "$work"; b_stop "the archive does not hold mcp-gateway" "Report this release."; return 1; }
+  local input=/dev/null
+  { : < /dev/tty; } 2>/dev/null && input=/dev/tty
+  if grep -q 'def cmd_setup' "$tree/bin/mcp-gateway"; then
+    b_say ""
+    python3 -I "$tree/bin/mcp-gateway" setup ${args[@]+"${args[@]}"} < "$input"; rc=$?
+  else
+    # Before 0.6.0 there was no `setup`: its installer takes --role, not setup's answers.
+    local old=()
+    case "${args[0]:-}" in
+      hub) old=(--role hub);;
+      --*) old=(${args[@]+"${args[@]}"});;
+    esac
+    b_say "Release $ver is older than 'mcp-gateway setup': running its installer (it asks what this computer is)."
+    b_say "Once it has updated itself to a newer release, 'mcp-gateway setup' does the rest."
+    bash "$tree/install.sh" ${old[@]+"${old[@]}"} < "$input"; rc=$?
+  fi
+  rm -rf "$work"
+  if [ "$rc" = 0 ] || [ "$rc" = 3 ]; then rm -rf "$cache"; fi    # installed: the download is not needed any more
+  return "$rc"
+}
+
+_mcpgw_self="${BASH_SOURCE[0]:-}"
+_mcpgw_boot=0
+if [ -z "$_mcpgw_self" ] || [ ! -f "$_mcpgw_self" ] || [ ! -f "$(dirname "$_mcpgw_self")/bin/mcp-gateway" ]; then _mcpgw_boot=1; fi
+for _a in "$@"; do [ "$_a" = --bootstrap ] && _mcpgw_boot=1; done
+if [ "$_mcpgw_boot" = 1 ]; then mcpgw_bootstrap "$@"; exit $?; fi
+unset _mcpgw_self _mcpgw_boot _a
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEFAULT_HOME="$HOME/.mcp-gateway"
@@ -25,7 +275,7 @@ VERSION=$(tr -d ' \n\r' < "$REPO_DIR/VERSION" 2>/dev/null || true)
 GO_LDFLAGS="-X github.com/hoophq/mcpproxy/gateway.Version=$VERSION"
 # A release archive ships its gateway prebuilt (bin/mcpproxyd next to this script): nothing to build.
 if [ -z "${MCPGW_PROXYD:-}" ] && [ -x "$REPO_DIR/bin/mcpproxyd" ]; then MCPGW_PROXYD="$REPO_DIR/bin/mcpproxyd"; fi
-NAME=""; URL=""; ROLE=""; HUB=""; CODE=""; BACKENDS=1; YES=0; DESKTOP=1; FUNNEL=1; OPENTERM=1
+NAME=""; URL=""; ROLE=""; HUB=""; CODE=""; BACKENDS=1; YES=0; DESKTOP=1; FUNNEL=1; OPENTERM=1; FROM_SETUP=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --name) NAME="${2:-}"; shift 2;;
@@ -39,7 +289,10 @@ while [ $# -gt 0 ]; do
     --no-desktop) DESKTOP=0; shift;;
     --no-funnel) FUNNEL=0; shift;;
     --no-open-terminal) OPENTERM=0; shift;;
-    -h|--help) sed -n 2,14p "$0"; exit 0;;
+    # `mcp-gateway setup` runs the install steps only and asks everything else itself (no questions here,
+    # no Funnel/tailnet/join/Claude Desktop steps, no summary).
+    --from-setup) FROM_SETUP=1; shift;;
+    -h|--help) sed -n 2,27p "$0"; exit 0;;
     *) echo "unknown option: $1   (see: ./install.sh --help)"; exit 1;;
   esac
 done
@@ -109,7 +362,7 @@ run_step() {
 # gortex (code search) is an optional backend: offered when it is on PATH, added only on a typed "y".
 # Never with --yes, never with --no-backends, never without a terminal to ask on.
 offer_gortex() {
-  [ "$BACKENDS" = 1 ] && [ "$YES" = 0 ] || return 0
+  [ "$BACKENDS" = 1 ] && [ "$YES" = 0 ] && [ "${FROM_SETUP:-0}" = 0 ] || return 0
   command -v gortex >/dev/null 2>&1 || return 0
   { : < /dev/tty; } 2>/dev/null || return 0
   python3 -I -c 'import json,sys; sys.exit(0 if "gortex" in json.load(open(sys.argv[1])).get("backends",{}) else 1)' \
@@ -135,7 +388,7 @@ try: print(json.load(open(sys.argv[1])).get("role","standalone"))
 except Exception: print("")' "$HOME_DIR/settings.json")
 if [ -n "$EXISTING_ROLE" ]; then
   say "Upgrading the existing install in place (role: $EXISTING_ROLE). Trust, OAuth clients and keys are kept."
-elif [ -z "$ROLE" ] && [ "$YES" = 0 ] && [ -r /dev/tty ]; then
+elif [ -z "$ROLE" ] && [ "$YES" = 0 ] && [ "$FROM_SETUP" = 0 ] && [ -r /dev/tty ]; then
   say "What is this computer?"
   say "  1) Standalone: the gateway and the computer it controls are the same   (most people)"
   say "  2) Hub: an always-on computer (Pi, old laptop, server) that fronts your other computers"
@@ -204,9 +457,14 @@ for r in json.load(sys.stdin):
         if f['os']=='linux' and f['arch']=='$GOARCH' and f['kind']=='archive':
             print(f['filename'], f['sha256']); sys.exit()") || return 1
     fn=${f% *}; sum=${f#* }
-    curl -fsSL "https://go.dev/dl/$fn" -o "$TMPD/$fn" || return 1
-    echo "$sum  $TMPD/$fn" | sha256sum -c - || return 1
-    tar -C "$HOME_DIR" -xzf "$TMPD/$fn" || return 1
+    local gc="${XDG_CACHE_HOME:-$HOME/.cache}/mcp-gateway/downloads"
+    mkdir -p "$gc" || return 1
+    b_note ""
+    b_note "      downloading Go ($fn, about 70 MB) ..."
+    b_fetch "https://go.dev/dl/$fn" "$gc/$fn" "Go ($fn)" || return 1
+    echo "$sum  $gc/$fn" | sha256sum -c - || { rm -f "$gc/$fn"; return 1; }
+    tar -C "$HOME_DIR" -xzf "$gc/$fn" || return 1
+    rm -f "$gc/$fn"
   fi
   GO="$HOME_DIR/go/bin/go"
   "$GO" version
@@ -245,11 +503,21 @@ install_dcg() {
   if [ -n "${MCPGW_DCG:-}" ]; then install -m 755 "$MCPGW_DCG" "$HOME_DIR/bin/dcg"; return; fi
   local t="$TMPD/dcg" b
   mkdir -p "$t"; b="https://github.com/Dicklesworthstone/destructive_command_guard/releases/download/$DCG_VERSION"
-  curl -fsSL "$b/dcg-$DCG_TARGET.tar.xz" -o "$t/dcg.tar.xz" || return 1
-  curl -fsSL "$b/dcg-$DCG_TARGET.tar.xz.sha256" -o "$t/dcg.sha256" || return 1
+  # Retries, stall detection and resume (b_fetch); kept in the download cache so a later run resumes it.
+  local dc="${XDG_CACHE_HOME:-$HOME/.cache}/mcp-gateway/downloads/dcg-$DCG_VERSION"
+  mkdir -p "$dc" || return 1
+  b_fetch "$b/dcg-$DCG_TARGET.tar.xz.sha256" "$t/dcg.sha256" "the command guard's checksum" quiet || return 1
+  if ! { [ -f "$dc/dcg.tar.xz" ] && [ "$(sha256sum "$dc/dcg.tar.xz" | cut -d' ' -f1)" = "$(cut -d' ' -f1 "$t/dcg.sha256")" ]; }; then
+    rm -f "$dc/dcg.tar.xz"
+    b_note ""
+    b_note "      downloading the command guard from GitHub ..."
+    b_fetch "$b/dcg-$DCG_TARGET.tar.xz" "$dc/dcg.tar.xz" "the command guard (dcg $DCG_VERSION)" || return 1
+  fi
+  cp "$dc/dcg.tar.xz" "$t/dcg.tar.xz" || return 1
   [ "$(sha256sum "$t/dcg.tar.xz" | cut -d' ' -f1)" = "$(cut -d' ' -f1 "$t/dcg.sha256")" ] || { echo "dcg checksum mismatch"; return 1; }
   tar -C "$t" -xJf "$t/dcg.tar.xz" || return 1
-  install -m 755 "$(find "$t" -type f -name dcg | head -1)" "$HOME_DIR/bin/dcg"
+  install -m 755 "$(find "$t" -type f -name dcg | head -1)" "$HOME_DIR/bin/dcg" || return 1
+  rm -f "$dc/dcg.tar.xz"; rmdir "$dc" 2>/dev/null || true
 }
 
 install_files() {
@@ -264,6 +532,19 @@ install_files() {
   install -m 644 "$REPO_DIR/gateway/platform_adapter.py" "$HOME_DIR/platform_adapter.py"
   # The phone app over adb (`mcp-gateway app`, the updater's plug-in watcher) and the one version scheme.
   for f in app_install.py apksig.py appversion.py; do install -m 644 "$REPO_DIR/gateway/$f" "$HOME_DIR/$f"; done
+  # `mcp-gateway setup` (easysetup.py + tui.py) and the files it installs on request: the sudo broker, its
+  # service template and the opt-in reboot-once helper. After the first update the CLI reads them from the
+  # version folder instead (current/gateway/, current/templates/, current/scripts/linux/).
+  for f in easysetup.py tui.py sudo_broker.py sudo_mcp.py; do
+    if [ -f "$REPO_DIR/gateway/$f" ]; then install -m 644 "$REPO_DIR/gateway/$f" "$HOME_DIR/$f"; fi
+  done
+  mkdir -p "$HOME_DIR/app/templates"
+  cp "$REPO_DIR/templates/"*.service "$HOME_DIR/app/templates/"
+  if [ -d "$REPO_DIR/scripts/linux/reboot-once" ]; then
+    mkdir -p "$HOME_DIR/app/reboot-once"
+    cp "$REPO_DIR/scripts/linux/reboot-once/"* "$HOME_DIR/app/reboot-once/"
+    chmod 755 "$HOME_DIR/app/reboot-once/install.sh" "$HOME_DIR/app/reboot-once/mcpgw-reboot-once" "$HOME_DIR/app/reboot-once/mcpgw-autologin-reset"
+  fi
   printf '%s\n' "$VERSION" > "$HOME_DIR/VERSION.new" && chmod 644 "$HOME_DIR/VERSION.new" && mv -f "$HOME_DIR/VERSION.new" "$HOME_DIR/VERSION"
   mkdir -p "$HOME_DIR/app/tests" "$HOME_DIR/app/extension"
   cp -r "$REPO_DIR/tests/." "$HOME_DIR/app/tests/"
@@ -353,11 +634,14 @@ start_services() {
 }
 
 say "mcp-gateway installer, version $VERSION   (log: $LOG)"
+exec 3>&1; B_NOTES=3     # download notes reach the terminal even though each step's output goes to the log
+GO_STEP="Go toolchain"; BUILD_STEP="Building the gateway (patched mcpproxy)"
+if [ -n "${MCPGW_PROXYD:-}" ]; then GO_STEP="Go toolchain (not needed: the gateway is prebuilt)"; BUILD_STEP="Installing the prebuilt gateway"; fi
 # run_step runs each function in this shell, so the variables they set (GO, BACKUP, ...) persist.
 FIX="install the missing tools (e.g. sudo apt install git python3 curl tar)"; run_step "Checking required tools" check_tools
 FIX="check free disk space in $HOME_DIR"; run_step "Backing up the current install (trust, OAuth clients, keys)" backup_state
-FIX="check your internet connection, then re-run ./install.sh"; run_step "Go toolchain" go_toolchain
-FIX="re-run ./install.sh (the log shows the compiler error)"; run_step "Building the gateway (patched mcpproxy)" build_gateway
+FIX="check your internet connection, then re-run ./install.sh"; run_step "$GO_STEP" go_toolchain
+FIX="re-run ./install.sh (the log shows the compiler error)"; run_step "$BUILD_STEP" build_gateway
 FIX="check your internet connection, then re-run ./install.sh"; run_step "Command guard (dcg $DCG_VERSION)" install_dcg
 FIX="re-run ./install.sh"; run_step "Installing the CLI, approval popup and services" install_files
 FIX="mcp-gateway render   (shows the error)"; run_step "Configuring (name, backends, config)" configure
@@ -366,6 +650,11 @@ BACKUP_KEPT="$BACKUP"; BACKUP=""   # past this point nothing is rolled back
 offer_gortex
 
 # ------------------------------------------------------------------ optional, interactive parts
+if [ "$FROM_SETUP" = 1 ]; then
+  [ -n "${BACKUP_KEPT:-}" ] && log "backup kept at $BACKUP_KEPT"
+  say "Installed mcp-gateway $VERSION."
+  exit 0
+fi
 PUBLIC=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("public_url",""))' "$HOME_DIR/settings.json")
 if [ "$FUNNEL" = 1 ] && [ "$SERVICES" = 1 ] && [ -z "$PUBLIC" ] && [ "$ROLE" != node ]; then
   say ""
