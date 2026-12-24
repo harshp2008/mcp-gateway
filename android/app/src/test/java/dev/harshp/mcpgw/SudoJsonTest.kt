@@ -82,13 +82,10 @@ class SudoJsonTest {
         assertNull(SudoJson.info(JSONObject("""{"bypass":{"on":false,"until":5},"bypass_hours":2}""")).bypassUntil)
     }
 
-    @Test fun bypassLengthChoicesAndLabels() {
-        assertEquals(listOf(0.5, 1.0, 2.0, 4.0, 8.0, 24.0), BypassLimit.CHOICES)
-        assertTrue(BypassLimit.DEFAULT_HOURS in BypassLimit.CHOICES)
-        assertEquals(listOf("30 min", "1 h", "2 h", "4 h", "8 h", "24 h"), BypassLimit.CHOICES.map { BypassLimit.label(it) })
+    @Test fun bypassLengthLabels() {
+        assertEquals(listOf("30 min", "1 h", "2 h", "4 h", "8 h", "24 h"), listOf(0.5, 1.0, 2.0, 4.0, 8.0, 24.0).map { BypassLimit.label(it) })
         assertEquals("1 h 30 min", BypassLimit.label(1.5))
-        // every choice is inside the broker's range 0.5..24
-        assertTrue(BypassLimit.CHOICES.all { it in 0.5..24.0 })
+        assertEquals("No limit", BypassLimit.label(null))
     }
 
     // ---- 0.6.0 "No limit" (broker 0.1.2)
@@ -106,29 +103,6 @@ class SudoJsonTest {
         assertTrue(timed.bypassNoLimitOk)
         assertFalse(timed.bypassNoLimit)
         assertEquals(2.0, timed.bypassHours!!, 0.0)
-    }
-
-    @Test fun noLimitIsHiddenForOlderBrokers() {
-        // broker 0.1.1: a time limit but no "No limit"
-        val v011 = info("""{"bypass":{"on":false},"bypass_hours":2.0}""")
-        assertFalse(v011.bypassNoLimitOk)
-        assertEquals(BypassLimit.CHOICES, BypassLimit.choices(v011))
-        // broker 0.1.0: no time limit at all, so no chooser
-        assertTrue(BypassLimit.choices(info("""{"bypass":{"on":false}}""")).isEmpty())
-    }
-
-    @Test fun chooserWithNoLimit() {
-        val two = info("""{"bypass_hours":2,"bypass_no_limit":true}""")
-        assertEquals(BypassLimit.CHOICES + null, BypassLimit.choices(two))
-        assertTrue(BypassLimit.selected(two, 2.0))
-        assertFalse(BypassLimit.selected(two, null))
-        val none = info(newNoLimitOn)
-        assertEquals(BypassLimit.CHOICES + null, BypassLimit.choices(none))
-        assertTrue(BypassLimit.selected(none, null))
-        assertFalse(BypassLimit.selected(none, 2.0))
-        // a length set through the API keeps its own chip, before No limit
-        assertEquals(BypassLimit.CHOICES + 3.0 + null, BypassLimit.choices(info("""{"bypass_hours":3,"bypass_no_limit":true}""")))
-        assertEquals("No limit", BypassLimit.label(null))
     }
 
     @Test fun noLimitSettingBody() {

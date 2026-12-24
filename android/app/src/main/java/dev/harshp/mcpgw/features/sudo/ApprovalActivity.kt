@@ -61,7 +61,7 @@ import kotlinx.coroutines.delay
 
 /**
  * One sudo request: computer, exact command, cwd, countdown; Approve / Deny.
- * - needs_password false (inside the computer's approval window): one-tap Approve.
+ * - needs_password false (the computer still holds the password): one-tap Approve.
  * - needs_password true + saved password: Approve unlocks it with fingerprint / screen lock.
  * - needs_password true, nothing saved: password field + "Remember for this computer".
  * FLAG_SECURE: no screenshots or recents thumbnail. The typed password lives only in Compose
@@ -234,7 +234,7 @@ class ApprovalActivity : ComponentActivity() {
             }
             when {
                 !needsPw -> Text(
-                    "Inside this computer's approval window: no password needed, just approve.",
+                    "This computer still has your password: just approve.",
                     style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 hasSaved -> Text(

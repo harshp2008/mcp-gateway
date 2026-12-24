@@ -529,6 +529,12 @@ settings(cache_minutes=0, bypass_hours="none"); bypass_on(); later(30 * 24 * H)
 say(auto() == "bypass" and on(), "full (until restart + no limit): still runs without asking after 30 days", cache())
 call("/v1/bypass", {"action": "off"})
 
+# app 0.7.0 picking a longer time while bypass is on: store the length, then confirm -> a new period of that length
+settings(bypass_hours=1); bypass_on(); later(30 * MIN); settings(bypass_hours=24); bypass_on()
+say(call("/v1/info")["bypass"]["until"] == clock[0] + 24 * H, "a longer time picked while on starts a new period of that length",
+    call("/v1/info")["bypass"])
+call("/v1/bypass", {"action": "off"})
+
 # a restart under bypass: the phone re-sends the password and it is held again for the rest of the period
 settings(cache_minutes=15, bypass_hours=4); bypass_on()
 m.BROKER = m.Broker()

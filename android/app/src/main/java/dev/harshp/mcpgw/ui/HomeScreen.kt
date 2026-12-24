@@ -243,7 +243,7 @@ private fun RequestCard(device: String, r: PendingRequest) {
             }
             Text(
                 when {
-                    !r.needsPassword -> "Inside the approval window: one tap, no password."
+                    !r.needsPassword -> "The computer still has your password: one tap."
                     saved -> "Uses your saved password (fingerprint)."
                     else -> "Needs the password: opens the approval screen."
                 },
@@ -292,8 +292,8 @@ private fun ComputerRow(d: Device, onClick: () -> Unit) {
             val line = when {
                 // time left and end time, or "no limit" (BypassLimit.status)
                 info?.bypassOn == true -> BypassLimit.status(info, now, ::fmtDuration) { fmtClock(ctx, it) }
-                info != null -> "Approval window ${windowLabel(info.cacheMinutes)}" +
-                    (if (info.cached) " · open" + (if (info.cacheExpiresIn >= 0) ", ${fmtDuration(info.cacheExpiresIn)} left" else "") else "") +
+                info != null -> "Password remembered ${windowLabel(info.cacheMinutes)}" +
+                    (if (info.cached) " · held now" + (if (info.cacheExpiresIn >= 0) ", ${fmtDuration(info.cacheExpiresIn)} left" else "") else "") +
                     ((info.chatGrantsActive ?: 0).takeIf { it > 0 }?.let { " · $it chat" + (if (it == 1) "" else "s") + " allowed" } ?: "")
                 online == false -> "Offline: ${Infos.error(d.name) ?: "?"}"
                 else -> "Checking..."

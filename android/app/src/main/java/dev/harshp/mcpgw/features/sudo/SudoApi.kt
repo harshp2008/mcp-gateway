@@ -30,31 +30,12 @@ data class SudoInfo(
 
 /** v0.4.1: bypass time limit (broker 0.1.1, docs/SUDO.md). Pure, so the unit tests can use it. */
 object BypassLimit {
-    /** Lengths offered next to the approval window; the broker accepts 0.5..24 h, default 2 h. */
-    val CHOICES = listOf(0.5, 1.0, 2.0, 4.0, 8.0, 24.0)
-    const val DEFAULT_HOURS = 2.0
-
     /** 0.6.0: how "No limit" is written in `bypass_hours` (the choice itself is `null` in the app). */
     const val NO_LIMIT = "none"
 
-    /** Shown before "No limit" is chosen, and in the turn-on pop-up while it is the setting. */
+    /** Shown in the turn-on pop-up when "No limit" is chosen. */
     fun noLimitWarning(computer: String): String =
         "Anything running as you on $computer gets sudo with no tap until you turn bypass off."
-
-    /**
-     * The chips of the length chooser, `null` = No limit. Empty = the broker has no time limit at all. A length
-     * set elsewhere (e.g. 3 h through the API) is shown as its own chip.
-     */
-    fun choices(info: SudoInfo): List<Double?> {
-        val h = info.bypassHours
-        if (h == null && !info.bypassNoLimit) return emptyList()
-        val lengths = if (h == null || CHOICES.any { it == h }) CHOICES else CHOICES + h
-        return if (info.bypassNoLimitOk) lengths + null else lengths
-    }
-
-    /** Is [choice] (null = No limit) the current setting? */
-    fun selected(info: SudoInfo, choice: Double?): Boolean =
-        if (choice == null) info.bypassNoLimit else info.bypassHours == choice
 
     /**
      * The bypass line on the computer screen and the home list: time left and end time while on, "no limit" when
@@ -272,7 +253,7 @@ class SudoApi(private val c: GatewayClient) {
 
     fun forget(): Boolean = c.post("/v1/forget").optBoolean("ok", false)
 
-    /** Approval window in minutes: 0..1440, 0 = until turned off. */
+    /** "Remember my password for", in minutes: 0..1440, 0 = until restart (`cache_minutes`). */
     fun setWindow(minutes: Int): AnswerResult = SudoJson.result(c.post("/v1/settings", JSONObject().put("cache_minutes", minutes)))
 
     /** v0.4: per-chat approval length, 0..168 h; 0 = off (revokes every grant). */

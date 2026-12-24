@@ -132,7 +132,7 @@ fun HistoryScreen(nav: Nav, only: String?) {
                     ListItem(
                         overlineContent = { Text(Discovery.friendly(row.computer)) },
                         headlineContent = {
-                            Text(e.cmd, fontFamily = Mono, maxLines = if (expanded) 20 else 1, overflow = TextOverflow.Ellipsis)
+                            Text(SudoSettings.historyText(e.cmd), fontFamily = Mono, maxLines = if (expanded) 20 else 1, overflow = TextOverflow.Ellipsis)
                         },
                         supportingContent = {
                             Text(
