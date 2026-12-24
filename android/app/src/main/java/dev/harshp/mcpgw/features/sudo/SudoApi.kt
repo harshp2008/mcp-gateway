@@ -20,8 +20,12 @@ data class SudoInfo(
     val chatGrantsActive: Int? = null,
     /** v0.4.1: when bypass turns itself off (epoch s). null = bypass off, or an older broker without the time limit. */
     val bypassUntil: Double? = null,
-    /** v0.4.1: bypass length setting in hours (0.5..24). null = older broker without the time limit. */
+    /** v0.4.1: bypass length setting in hours (0.5..24). null = older broker without the time limit, or [bypassNoLimit]. */
     val bypassHours: Double? = null,
+    /** 0.6.0: the broker accepts "No limit" (broker 0.1.2+). false = older broker: the choice is hidden. */
+    val bypassNoLimitOk: Boolean = false,
+    /** 0.6.0: the length setting is "No limit". */
+    val bypassNoLimit: Boolean = false,
 )
 
 /** v0.4.1: bypass time limit (broker 0.1.1, docs/SUDO.md). Pure, so the unit tests can use it. */
@@ -30,11 +34,53 @@ object BypassLimit {
     val CHOICES = listOf(0.5, 1.0, 2.0, 4.0, 8.0, 24.0)
     const val DEFAULT_HOURS = 2.0
 
+    /** 0.6.0: how "No limit" is written in `bypass_hours` (the choice itself is `null` in the app). */
+    const val NO_LIMIT = "none"
+
+    /** Shown before "No limit" is chosen, and in the turn-on pop-up while it is the setting. */
+    fun noLimitWarning(computer: String): String =
+        "Anything running as you on $computer gets sudo with no tap until you turn bypass off."
+
+    /**
+     * The chips of the length chooser, `null` = No limit. Empty = the broker has no time limit at all. A length
+     * set elsewhere (e.g. 3 h through the API) is shown as its own chip.
+     */
+    fun choices(info: SudoInfo): List<Double?> {
+        val h = info.bypassHours
+        if (h == null && !info.bypassNoLimit) return emptyList()
+        val lengths = if (h == null || CHOICES.any { it == h }) CHOICES else CHOICES + h
+        return if (info.bypassNoLimitOk) lengths + null else lengths
+    }
+
+    /** Is [choice] (null = No limit) the current setting? */
+    fun selected(info: SudoInfo, choice: Double?): Boolean =
+        if (choice == null) info.bypassNoLimit else info.bypassHours == choice
+
+    /**
+     * The bypass line on the computer screen and the home list: time left and end time while on, "no limit" when
+     * there is none. An older broker says neither. [duration] and [clock] format seconds left and an epoch time.
+     */
+    fun status(info: SudoInfo?, now: Double, duration: (Int) -> String, clock: (Double) -> String): String {
+        if (info?.bypassOn != true) return "Off"
+        val until = info.bypassUntil
+        val time = when {
+            until != null -> "${duration(kotlin.math.ceil(until - now).toInt().coerceAtLeast(0))} left, turns off at ${clock(until)}"
+            info.bypassNoLimitOk -> "no limit"
+            else -> null
+        }
+        return when {
+            !info.bypassReady -> "Bypass on" + (time?.let { " ($it)" } ?: "") + ", needs the password again"
+            time != null -> "Bypass on, $time"
+            else -> "Bypass on: sudo runs without asking"
+        }
+    }
+
     /** The /v1/log entry the broker writes when the time limit turned bypass off. */
     const val TIMEOUT_CMD = "[bypass turned off: time limit]"
 
-    /** 0.5 -> "30 min", 1 -> "1 h", 24 -> "24 h", 1.5 -> "1 h 30 min". */
-    fun label(hours: Double): String {
+    /** 0.5 -> "30 min", 1 -> "1 h", 24 -> "24 h", 1.5 -> "1 h 30 min", null -> "No limit". */
+    fun label(hours: Double?): String {
+        if (hours == null) return "No limit"
         val min = Math.round(hours * 60).toInt()
         return when {
             min < 60 -> "$min min"
@@ -129,7 +175,9 @@ object SudoJson {
             chatGrantsActive = g?.intOrNull("active"),
             // Only while on: an off bypass has no end (the broker sends null then).
             bypassUntil = if (on) b.dbl("until") else null,
-            bypassHours = o.dbl("bypass_hours"),
+            bypassHours = (o.opt("bypass_hours") as? Number)?.toDouble(),
+            bypassNoLimitOk = o.optBoolean("bypass_no_limit", false),
+            bypassNoLimit = o.opt("bypass_hours") == BypassLimit.NO_LIMIT,
         )
     }
 
@@ -172,6 +220,9 @@ object SudoJson {
         val list = (0 until arr.length()).mapNotNull { grant(arr.optJSONObject(it)) }
         return Grants(list.sortedBy { it.expires }, o.intOrNull("hours") ?: 0)
     }
+
+    /** POST /v1/settings body for the bypass length; null = No limit. */
+    fun bypassHoursBody(hours: Double?): JSONObject = JSONObject().put("bypass_hours", hours ?: BypassLimit.NO_LIMIT)
 
     /** POST /v1/answer body. `grant: false` is sent only for "Approve once"; never the default. */
     fun answerBody(id: String, approve: Boolean, password: String?, grant: Boolean?): JSONObject {
@@ -228,9 +279,9 @@ class SudoApi(private val c: GatewayClient) {
     fun setChatGrantHours(hours: Int): AnswerResult =
         SudoJson.result(c.post("/v1/settings", JSONObject().put("chat_grant_hours", hours)))
 
-    /** v0.4.1: how long bypass stays on before it turns itself off, 0.5..24 h (broker 0.1.1+). */
-    fun setBypassHours(hours: Double): AnswerResult =
-        SudoJson.result(c.post("/v1/settings", JSONObject().put("bypass_hours", hours)))
+    /** v0.4.1: how long bypass stays on before it turns itself off, 0.5..24 h (broker 0.1.1+); null = No limit (0.1.2+). */
+    fun setBypassHours(hours: Double?): AnswerResult =
+        SudoJson.result(c.post("/v1/settings", SudoJson.bypassHoursBody(hours)))
 
     /** v0.4: live chat grants; null when the broker has no such endpoint (older broker). */
     fun grants(): Grants? = try {

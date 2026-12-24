@@ -105,11 +105,20 @@ fun ComputerScreen(nav: Nav, name: String) {
     val friendly = Discovery.friendly(name)
     var status by remember { mutableStateOf<String?>(null) }
     var confirmRemove by remember { mutableStateOf(false) }
+    var confirmNoLimit by remember { mutableStateOf(false) }
+    var now by remember { mutableDoubleStateOf(nowSec()) }
     var bypassDialog by remember { mutableStateOf(false) }
     var pwMode by remember { mutableStateOf<PwMode?>(null) }
     var pwBusy by remember { mutableStateOf(false) }
     var pwError by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(Unit) { Infos.refresh(ctx, name) }
+    // While this screen is in front, look again every 10 s: another phone (or the time limit) may have changed it.
+    LaunchedEffect(Unit) {
+        while (true) {
+            if ((act as ComponentActivity).lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) Infos.refresh(ctx, name)
+            now = nowSec()
+            delay(10_000)
+        }
+    }
     // v0.4: live chat grants (null = not loaded yet, or an older broker without /v1/grants).
     var grants by remember { mutableStateOf<Grants?>(null) }
     var grantsReload by remember { mutableIntStateOf(0) }
@@ -216,22 +225,24 @@ fun ComputerScreen(nav: Nav, name: String) {
             HorizontalDivider()
 
             // ---- v0.4.1 bypass length (hidden for an older broker without the time limit)
-            if (info?.bypassHours != null) {
-                val hours = info.bypassHours
+            val choices = info?.let { BypassLimit.choices(it) }.orEmpty()
+            if (info != null && choices.isNotEmpty()) {
                 SectionTitle("Bypass length", Modifier.padding(start = 12.dp))
                 Text(
-                    "When you turn bypass on, $friendly turns it off by itself after this long. " +
-                        "A shorter length also shortens a bypass that is already on.",
+                    "When you turn bypass on, $friendly turns it off by itself after this long" +
+                        (if (info.bypassNoLimitOk) " (with No limit it stays on until you turn it off). " else ". ") +
+                        "A shorter length also shortens a bypass that is already on; a longer one applies the next time.",
                     style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 16.dp),
                 )
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
-                    // A length set elsewhere (e.g. 3 h through the API) is shown as its own chip.
-                    val choices = if (BypassLimit.CHOICES.any { it == hours }) BypassLimit.CHOICES else BypassLimit.CHOICES + hours
                     choices.forEach { h ->
                         FilterChip(
-                            selected = hours == h,
-                            onClick = { bg { a -> val r = a.setBypassHours(h); if (r.ok) "Bypass length: ${BypassLimit.label(h)}" else "Not changed: ${r.error}" } },
+                            selected = BypassLimit.selected(info, h),
+                            onClick = {
+                                if (h == null) { if (!info.bypassNoLimit) confirmNoLimit = true }
+                                else bg { a -> val r = a.setBypassHours(h); if (r.ok) "Bypass length: ${BypassLimit.label(h)}" else "Not changed: ${r.error}" }
+                            },
                             label = { Text(BypassLimit.label(h)) },
                         )
                     }
@@ -245,7 +256,7 @@ fun ComputerScreen(nav: Nav, name: String) {
                 SectionTitle("Per-chat approval", Modifier.padding(start = 12.dp))
                 Text(
                     "After you approve a request from an AI chat, that same chat can run sudo on $friendly without asking " +
-                        "for this long. Other chats still ask. Reboots always ask.",
+                        "for this long. Other chats still ask. This never covers a reboot.",
                     style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 16.dp),
                 )
@@ -341,12 +352,8 @@ fun ComputerScreen(nav: Nav, name: String) {
                 headlineContent = { Text("Bypass all permissions") },
                 supportingContent = {
                     Text(
-                        when {
-                            !on -> "Off"
-                            ready && info?.bypassUntil != null -> "Bypass on, turns off at ${fmtClock(ctx, info.bypassUntil)}"
-                            ready -> "Bypass on: sudo runs without asking"
-                            else -> "Bypass on, but the computer needs the password again (tap to fix)"
-                        },
+                        BypassLimit.status(info, now, ::fmtDuration) { fmtClock(ctx, it) } +
+                            (if (on && !ready) " (tap to fix)" else ""),
                         color = if (on) danger else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 },
@@ -381,7 +388,7 @@ fun ComputerScreen(nav: Nav, name: String) {
 
     if (bypassDialog && info != null) BypassDialog(
         act = act as ComponentActivity, name = name, friendly = friendly, api = SudoApi(device.client()),
-        hours = info.bypassHours,
+        hours = info.bypassHours, noLimit = info.bypassNoLimit,
         onClose = { msg -> bypassDialog = false; if (msg != null) status = msg; Infos.refresh(ctx, name); Live.bump() },
     )
 
@@ -413,6 +420,20 @@ fun ComputerScreen(nav: Nav, name: String) {
         )
     }
 
+    if (confirmNoLimit) AlertDialog(
+        onDismissRequest = { confirmNoLimit = false },
+        icon = { Icon(Icons.Filled.Warning, null, tint = MaterialTheme.colorScheme.error) },
+        title = { Text("No time limit for bypass?") },
+        text = { Text(BypassLimit.noLimitWarning(friendly)) },
+        confirmButton = {
+            TextButton(onClick = {
+                confirmNoLimit = false
+                bg { a -> val r = a.setBypassHours(null); if (r.ok) "Bypass length: No limit" else "Not changed: ${r.error}" }
+            }) { Text("Use no limit", color = MaterialTheme.colorScheme.error) }
+        },
+        dismissButton = { TextButton(onClick = { confirmNoLimit = false }) { Text("Cancel") } },
+    )
+
     if (confirmRemove) AlertDialog(
         onDismissRequest = { confirmRemove = false },
         title = { Text("Remove $friendly?") },
@@ -439,7 +460,10 @@ private enum class Phase { ARMING, COUNTDOWN, PASSWORD, SENDING }
  * [onClose] gets a status line (or null).
  */
 @Composable
-private fun BypassDialog(act: ComponentActivity, name: String, friendly: String, api: SudoApi, hours: Double?, onClose: (String?) -> Unit) {
+private fun BypassDialog(
+    act: ComponentActivity, name: String, friendly: String, api: SudoApi, hours: Double?, noLimit: Boolean,
+    onClose: (String?) -> Unit,
+) {
     var phase by remember { mutableStateOf(Phase.ARMING) }
     var confirmAfter by remember { mutableDoubleStateOf(0.0) }
     var armExpires by remember { mutableDoubleStateOf(0.0) }
@@ -522,11 +546,12 @@ private fun BypassDialog(act: ComponentActivity, name: String, friendly: String,
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    // v0.4.1: hours == null = older broker without the time limit (stays on until turned off)
+                    // v0.4.1: hours == null = no time limit (chosen, or an older broker without one)
                     "Every sudo command on $friendly will run with no prompt at all " +
                         (if (hours != null) "for ${BypassLimit.label(hours)}, then it turns itself off (or earlier, when you turn it off). "
                             else "until you turn it off. ") +
-                        "Anything (or anyone) with a shell there gets root. You only get a quiet notification afterwards.",
+                        "Anything (or anyone) with a shell there gets root. You only get a quiet notification afterwards." +
+                        (if (noLimit) "\n\nNo limit: " + BypassLimit.noLimitWarning(friendly) else ""),
                     color = danger, style = MaterialTheme.typography.bodyMedium,
                 )
                 when (phase) {
