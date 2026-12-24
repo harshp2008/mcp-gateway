@@ -92,6 +92,15 @@ python3 -I "$G" list | grep -qx app && ok "gate list shows it" || bad "list"
 python3 -I "$G" remove app >/dev/null; cmp -s "$T/app.orig" "$T/auto/app.desktop" && ok "gate remove restores the file exactly" || bad "remove ($(diff $T/app.orig $T/auto/app.desktop))"
 python3 -I "$G" add sysapp >/dev/null; grep -q '^Exec=/opt/w/mcpgw-wait-keyring sysapp$' "$T/auto/sysapp.desktop" && cmp -s <(printf '[Desktop Entry]\nName=Sys\nExec=sysapp\n') "$T/sys/sysapp.desktop" && ok "system entry copied to the user dir, system file untouched" || bad "sys entry"
 python3 -I "$G" add ../etc/passwd 2>&1 | grep -q "bad name" && ok "gate refuses a path as a name" || bad "path name"
+mkdir -p "$T/dsys" "$T/duser"; printf '[D-BUS Service]\nName=org.example.Svc\nExec=/usr/libexec/svc --x\n' > "$T/dsys/org.example.Svc.service"
+export MCPGW_DBUS_SYS_DIR="$T/dsys" MCPGW_DBUS_USER_DIR="$T/duser"
+python3 -I "$G" add-dbus org.example.Svc >/dev/null; grep -q '^Exec=/usr/bin/env MCPGW_WAIT_KEYRING_MAX=100 /opt/w/mcpgw-wait-keyring /usr/libexec/svc --x$' "$T/duser/org.example.Svc.service" && grep -q '^Name=org.example.Svc$' "$T/duser/org.example.Svc.service" && ok "gate add-dbus writes a waiting user copy" || bad "add-dbus"
+python3 -I "$G" list | grep -qx dbus:org.example.Svc && ok "gate list shows the D-Bus copy" || bad "list dbus"
+printf 'mine\n' > "$T/duser/org.other.service"; printf '[D-BUS Service]\nName=org.other\nExec=o\n' > "$T/dsys/org.other.service"
+python3 -I "$G" add-dbus org.other | grep -q "left alone" && [ "$(cat $T/duser/org.other.service)" = mine ] && ok "gate never overwrites a user copy it didn't write" || bad "dbus overwrite"
+python3 -I "$G" remove-dbus org.other >/dev/null; [ -f "$T/duser/org.other.service" ] && ok "gate remove-dbus leaves other copies" || bad "dbus remove other"
+python3 -I "$G" remove-dbus org.example.Svc >/dev/null; [ ! -e "$T/duser/org.example.Svc.service" ] && ok "gate remove-dbus deletes its copy" || bad "remove-dbus"
+unset MCPGW_DBUS_SYS_DIR MCPGW_DBUS_USER_DIR
 unset MCPGW_AUTOSTART_DIR MCPGW_SYS_AUTOSTART_DIR MCPGW_WAIT_KEYRING
 
 # ---- 4. helper shell checks ---------------------------------------------------------------------
