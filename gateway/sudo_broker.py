@@ -68,6 +68,7 @@ CONF = os.path.join(STATE, "sudo-broker.json")
 LOG = os.path.join(STATE, "logs", "sudo.jsonl")
 PORT = int(os.environ.get("MCPGW_SUDO_PORT", "8768"))
 REQUEST_TTL = 120          # seconds a request waits for the phone
+KEYRING_REQUEST_TTL = 600  # the "unlock the login keyring" request after a no-TPM auto-login waits longer
 ARM_DELAY, ARM_WINDOW = int(os.environ.get("MCPGW_SUDO_ARM_DELAY", "25")), 120
 REBOOT_HELPER = "/usr/local/sbin/mcpgw-reboot-once"
 _TESTING = os.environ.get("MCPGW_SUDO_TEST_OWNER_OK") == "1"     # tests only (tests/unit_sudo_broker.sh)
@@ -178,6 +179,119 @@ def phones_fp(conf):
     return hashlib.sha256("\n".join(hs).encode()).hexdigest()
 
 
+
+# ---- login keyring after an auto-login (reboot-once) --------------------------------------
+# GDM's one-time auto-login has no password, so pam_gnome_keyring cannot unlock the "login"
+# keyring and GNOME asks for the password on first use. When the broker gets the password (the
+# phone re-sends it after a restart, or an approval carries it) and the keyring is locked, the
+# broker unlocks it through gnome-keyring's own D-Bus method UnlockWithMasterPassword over a
+# "plain" secret session on the user's session bus. The password never leaves this process
+# except into gnome-keyring-daemon (same user), which is what a normal login does via PAM.
+# Off switch: "unlock_keyring": false in sudo-broker.json.
+_SECRETS = "org.freedesktop.secrets"
+# Written by mcpgw-autologin-reset (root, on /run, so it is gone at the next boot) once a one-time auto-login was
+# used. The in-session unlock runs only when it exists: on a normal boot the owner types the password at the login
+# screen, and the broker must not unlock (or even start) the keyring before that.
+AUTOLOGIN_USED = "/run/mcpgw/autologin-used"
+_LOGIN = "/org/freedesktop/secrets/collection/login"
+
+
+def _session_bus():
+    import gi
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Gio, GLib
+    return Gio, GLib, Gio.bus_get_sync(Gio.BusType.SESSION, None)
+
+
+def keyring_locked():
+    """True/False for the login keyring's Locked property; None if it can't be read."""
+    try:
+        Gio, GLib, bus = _session_bus()
+        r = bus.call_sync(_SECRETS, _LOGIN, "org.freedesktop.DBus.Properties", "Get",
+                          GLib.Variant("(ss)", ("org.freedesktop.Secret.Collection", "Locked")),
+                          GLib.VariantType("(v)"), Gio.DBusCallFlags.NONE, 5000, None)
+        return bool(r.unpack()[0])
+    except Exception:
+        return None
+
+
+def unlock_keyring(pw):
+    """Unlock the login keyring with the login password. Returns True when it is unlocked after."""
+    try:
+        Gio, GLib, bus = _session_bus()
+        r = bus.call_sync(_SECRETS, "/org/freedesktop/secrets", "org.freedesktop.Secret.Service",
+                          "OpenSession", GLib.Variant("(sv)", ("plain", GLib.Variant("s", ""))),
+                          GLib.VariantType("(vo)"), Gio.DBusCallFlags.NONE, 5000, None)
+        session = r.unpack()[1]
+        try:
+            secret = (session, b"", bytes(pw), "text/plain")
+            bus.call_sync(_SECRETS, "/org/freedesktop/secrets",
+                          "org.gnome.keyring.InternalUnsupportedGuiltRiddenInterface",
+                          "UnlockWithMasterPassword",
+                          GLib.Variant("(o(oayays))", (_LOGIN, secret)),
+                          None, Gio.DBusCallFlags.NONE, 10000, None)
+        finally:
+            try:
+                bus.call_sync(_SECRETS, session, "org.freedesktop.Secret.Session", "Close",
+                              None, None, Gio.DBusCallFlags.NONE, 5000, None)
+            except Exception:
+                pass
+        return keyring_locked() is False
+    except Exception:
+        return False
+
+
+def _secrets_running():
+    try:
+        Gio, GLib, bus = _session_bus()
+        r = bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner",
+                          GLib.Variant("(s)", (_SECRETS,)), GLib.VariantType("(b)"), Gio.DBusCallFlags.NONE, 3000, None)
+        return bool(r.unpack()[0])
+    except Exception:
+        return False
+
+
+def close_leftover_prompts():
+    """Backstop after the keyring was unlocked behind GNOME's back: an "Authentication required" prompt that an
+    app opened while it was still locked stays on screen, though it is no longer needed. End this user's
+    gcr-prompter so it closes; the app that asked gets "dismissed" and asks again on its next use, when the
+    keyring is open. Returns how many were closed."""
+    n, me = 0, os.getuid()
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            if os.stat(f"/proc/{pid}").st_uid != me:
+                continue
+            if open(f"/proc/{pid}/comm").read().strip() != "gcr-prompter":
+                continue
+            os.kill(int(pid), 15)
+            n += 1
+        except Exception:
+            continue
+    return n
+
+
+def unlock_keyring_if_locked(pw):
+    try:
+        if not os.path.exists(AUTOLOGIN_USED) or not _secrets_running():
+            return
+        if keyring_locked() is not True:
+            return
+        ok = unlock_keyring(pw)
+        log_event({"time": now(), "cmd": "[login keyring unlocked after auto-login]" if ok
+                   else "[login keyring still locked: unlock failed]", "how": "keyring", "exit_code": None})
+        if ok:
+            time.sleep(0.5)
+            closed = close_leftover_prompts()
+            if closed:
+                log_event({"time": now(), "cmd": f"[closed {closed} leftover keyring prompt(s)]", "how": "keyring",
+                           "exit_code": None})
+    finally:
+        for i in range(len(pw)):
+            pw[i] = 0
+
+
 class Broker:
     def __init__(self):
         self.lock = threading.Condition()
@@ -224,6 +338,8 @@ class Broker:
     def remember(self, pw):
         self.forget()
         self._pw = bytearray(pw.encode())
+        if self.conf.get("unlock_keyring", True) and not os.environ.get("MCPGW_SUDO_TEST_OWNER_OK"):
+            threading.Thread(target=unlock_keyring_if_locked, args=(bytearray(self._pw),), daemon=True).start()
         self._pw_phones = frozenset(str(p.get("token_sha256", "")) for p in load_conf().get("phones", []))
         m = int(self.conf.get("cache_minutes", 15))
         self._pw_expires = float("inf") if m <= 0 else now() + 60 * m     # 0 = until turned off / restart
@@ -338,12 +454,14 @@ class Broker:
                      "expires": self._expiry(g)} for g in self._live_grants()]
 
     # ---- sudo -------------------------------------------------------------
-    def _sudo(self, argv, pw, cwd=None, timeout=600):
+    def _sudo(self, argv, pw, cwd=None, timeout=600, pass_on=False):
+        """Run argv under sudo with the password on stdin. pass_on=True sends the password a second time, for the
+        command itself (only the reboot-once helper, which seals it to the TPM for the one auto-login)."""
         p = subprocess.Popen(["sudo", "-S", "-k", "-p", ""] + argv, stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd or HOME)
         try:
             data = pw.encode() if isinstance(pw, str) else bytes(pw)
-            out, err = p.communicate(data + b"\n", timeout=timeout)
+            out, err = p.communicate(data + b"\n" + (data + b"\n" if pass_on else b""), timeout=timeout)
         except subprocess.TimeoutExpired:
             p.kill(); out, err = p.communicate()
             return 124, out, err + b"\n[mcpgw-sudo] timed out\n"
@@ -354,22 +472,67 @@ class Broker:
         return rc == 0, err.decode(errors="replace")
 
     def execute(self, req, pw):
+        if req["action"] == "keyring":
+            # nothing to run as root: the approval already checked and stored the password, and remember()
+            # started the keyring unlock
+            return {"exit_code": 0, "stdout": "", "stderr": ""}
         argv = (["--", REBOOT_HELPER] if req["action"] == "reboot-once"
                 else ["--", "/bin/bash", "-c", req["cmd"]])
-        rc, out, err = self._sudo(argv, pw, cwd=req["cwd"], timeout=req["timeout"])
+        seal = req["action"] == "reboot-once" and self.conf.get("seal_for_autologin", True)
+        rc, out, err = self._sudo(argv, pw, cwd=req["cwd"], timeout=req["timeout"], pass_on=seal)
         return {"exit_code": rc,
                 "stdout": out[-MAX_OUT:].decode(errors="replace"),
                 "stderr": err[-MAX_OUT:].decode(errors="replace")}
 
+    # ---- after a one-time auto-login ---------------------------------------------
+    def autologin_watch(self):
+        """In the first 10 minutes after boot, wait for the reset service's marker (a one-time auto-login was
+        used). Then make sure the login keyring gets unlocked: with the password already held, unlock it now;
+        without it (no TPM, nothing sealed, bypass off so the phone sent nothing), put a request on the phone,
+        "[unlock the login keyring after the auto-login]", whose approval carries the password. If the keyring is
+        already unlocked (the TPM path worked), do nothing."""
+        if _TESTING and not os.environ.get("MCPGW_SUDO_TEST_AUTOLOGIN_MARKER"):
+            return
+        marker = os.environ.get("MCPGW_SUDO_TEST_AUTOLOGIN_MARKER") if _TESTING else AUTOLOGIN_USED
+        try:
+            up = float(open("/proc/uptime").read().split()[0])
+        except Exception:
+            up = 0.0
+        if not _TESTING and up > 600:
+            return
+        for _ in range(300):
+            if os.path.exists(marker):
+                break
+            time.sleep(2)
+        else:
+            return
+        time.sleep(1)
+        if not _TESTING and (not _secrets_running() or keyring_locked() is not True):
+            return
+        with self.lock:
+            held = bytearray(self._pw) if self.cached() else None
+        if held is not None:
+            if not _TESTING:
+                unlock_keyring_if_locked(held)
+            return
+        log_event({"time": now(), "cmd": "[login keyring locked after the auto-login: asking the phone]",
+                   "how": "keyring", "exit_code": None})
+        self.submit("", HOME, 30, "keyring", "broker (auto-login keyring)")
+
     # ---- requests ------------------------------------------------------------
     def _auto(self, req):
         """How a request may run with no phone answer: "bypass", "chat" (a live grant for its tag), or None.
-        reboot-once never runs on its own. Caller holds self.lock."""
+        Bypass covers reboot-once too (Harsh, 2026-12-24: "when bypass is on, no phone approval for
+        reboot"); a chat grant never does. Caller holds self.lock."""
         self._bypass_check()
-        if req["action"] == "reboot-once" or not self.cached():
+        if not self.cached():
             return None
+        if req["action"] == "keyring":
+            return "cached"
         if self.bypass:
             return "bypass"
+        if req["action"] == "reboot-once":
+            return None
         if req.get("chat") and self.live_grant(req["chat"]):
             return "chat"
         return None
@@ -377,7 +540,7 @@ class Broker:
     def submit(self, cmd, cwd, timeout, action, caller, chat=None, chat_label=None):
         req = {"id": uuid.uuid4().hex[:16], "cmd": cmd, "cwd": cwd, "action": action,
                "timeout": timeout, "caller": caller, "requested_at": now(),
-               "expires_at": now() + REQUEST_TTL, "answer": None,
+               "expires_at": now() + (KEYRING_REQUEST_TTL if action == "keyring" else REQUEST_TTL), "answer": None,
                "chat": chat, "chat_label": chat_label if chat else None}
         with self.lock:
             auto = self._auto(req)
@@ -419,7 +582,11 @@ class Broker:
 
     @staticmethod
     def _shown(req):
-        return "[reboot and log in once]" if req["action"] == "reboot-once" else visible(req["cmd"])
+        if req["action"] == "reboot-once":
+            return "[reboot and log in once]"
+        if req["action"] == "keyring":
+            return "[unlock the login keyring after the auto-login]"
+        return visible(req["cmd"])
 
     def phone_may_use_cache(self, phone):
         """A cached-password approval only from a phone paired when the password was supplied.
@@ -1037,6 +1204,7 @@ def cmd_serve():
     phone.daemon_threads = True
     threading.Thread(target=local.serve_forever, daemon=True).start()
     threading.Thread(target=BROKER.bypass_timer, daemon=True, name="bypass-timer").start()
+    threading.Thread(target=BROKER.autologin_watch, daemon=True, name="autologin-watch").start()
     print(f"mcpgw-sudo {VERSION}: socket {SOCK}, phone API http://{bind}:{PORT}", flush=True)
     phone.serve_forever()
 

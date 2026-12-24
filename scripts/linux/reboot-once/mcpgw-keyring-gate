@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Make chosen autostart apps wait for the login keyring (fallback when the computer has no usable TPM2).
+
+  mcpgw-keyring-gate add NAME...      wrap ~/.config/autostart/NAME.desktop (copies /etc/xdg/autostart/NAME.desktop
+                                      there first if you only have the system one)
+  mcpgw-keyring-gate remove NAME...   put the original Exec line back
+  mcpgw-keyring-gate list             show which entries are wrapped
+  mcpgw-keyring-gate add-dbus NAME... make a D-Bus-started service wait too (e.g. org.gnome.OnlineAccounts):
+                                      writes ~/.local/share/dbus-1/services/NAME.service, which the session bus
+                                      prefers over /usr/share/dbus-1/services/NAME.service
+  mcpgw-keyring-gate remove-dbus NAME... delete that user copy again (only one this tool wrote)
+
+Wrapping prefixes each Exec= line with mcpgw-wait-keyring and keeps the original in X-MCPGW-Orig-Exec=, so remove
+restores it exactly. Only user files under ~/.config/autostart are changed. Undo everything: remove with every name
+that list shows.
+"""
+import os
+import shutil
+import sys
+
+HOME = os.path.expanduser("~")
+AUTO = os.environ.get("MCPGW_AUTOSTART_DIR", os.path.join(HOME, ".config", "autostart"))
+DBUS_USER = os.environ.get("MCPGW_DBUS_USER_DIR", os.path.join(HOME, ".local", "share", "dbus-1", "services"))
+DBUS_SYS = os.environ.get("MCPGW_DBUS_SYS_DIR", "/usr/share/dbus-1/services")
+MARK = "# written by mcpgw-keyring-gate"
+SYS = os.environ.get("MCPGW_SYS_AUTOSTART_DIR", "/etc/xdg/autostart")
+WAIT = os.environ.get("MCPGW_WAIT_KEYRING", os.path.join(HOME, ".local", "bin", "mcpgw-wait-keyring"))
+ORIG = "X-MCPGW-Orig-Exec="
+
+
+def path_of(name):
+    name = name[:-8] if name.endswith(".desktop") else name
+    if "/" in name or not name:
+        sys.exit(f"bad name: {name!r}")
+    return os.path.join(AUTO, name + ".desktop"), os.path.join(SYS, name + ".desktop")
+
+
+def add(name):
+    p, sysp = path_of(name)
+    if not os.path.exists(p):
+        if not os.path.exists(sysp):
+            print(f"{name}: no autostart entry"); return 1
+        os.makedirs(AUTO, exist_ok=True)
+        shutil.copy2(sysp, p)
+    lines = open(p).read().splitlines()
+    if any(l.startswith(ORIG) for l in lines):
+        print(f"{name}: already waits for the keyring"); return 0
+    out, done = [], False
+    for l in lines:
+        if l.startswith("Exec=") and not done:
+            out += [ORIG + l[5:], f"Exec={WAIT} {l[5:]}"]; done = True
+        else:
+            out.append(l)
+    if not done:
+        print(f"{name}: no Exec line"); return 1
+    open(p, "w").write("\n".join(out) + "\n")
+    print(f"{name}: now waits for the keyring"); return 0
+
+
+def remove(name):
+    p, _ = path_of(name)
+    if not os.path.exists(p):
+        print(f"{name}: no autostart entry"); return 1
+    lines = open(p).read().splitlines()
+    orig = next((l[len(ORIG):] for l in lines if l.startswith(ORIG)), None)
+    if orig is None:
+        print(f"{name}: not wrapped"); return 0
+    out = []
+    for l in lines:
+        if l.startswith(ORIG):
+            continue
+        out.append("Exec=" + orig if l.startswith("Exec=") and WAIT in l else l)
+    open(p, "w").write("\n".join(out) + "\n")
+    print(f"{name}: back to normal"); return 0
+
+
+def add_dbus(name):
+    if "/" in name or not name:
+        sys.exit(f"bad name: {name!r}")
+    src, dst = os.path.join(DBUS_SYS, name + ".service"), os.path.join(DBUS_USER, name + ".service")
+    if not os.path.exists(src):
+        print(f"{name}: no D-Bus service file"); return 1
+    if os.path.exists(dst):
+        print(f"{name}: " + ("already waits for the keyring" if MARK in open(dst).read() else "a user copy exists already; left alone"))
+        return 0
+    out = [MARK + " (mcp-gateway, waits for the login keyring after a one-time auto-login)"]
+    for l in open(src).read().splitlines():
+        # the session bus gives an activation 120 s; the wait stops at 100 s
+        out.append(f"Exec=/usr/bin/env MCPGW_WAIT_KEYRING_MAX=100 {WAIT} {l[5:]}" if l.startswith("Exec=") else l)
+    os.makedirs(DBUS_USER, exist_ok=True)
+    open(dst, "w").write("\n".join(out) + "\n")
+    print(f"{name}: now waits for the keyring"); return 0
+
+
+def remove_dbus(name):
+    dst = os.path.join(DBUS_USER, name + ".service")
+    if not os.path.exists(dst) or MARK not in open(dst).read():
+        print(f"{name}: no copy of ours"); return 0
+    os.remove(dst); print(f"{name}: back to normal"); return 0
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] not in ("add", "remove", "list", "add-dbus", "remove-dbus"):
+        print(__doc__); return 2
+    if argv[1] == "list":
+        for f in sorted(os.listdir(AUTO)) if os.path.isdir(AUTO) else []:
+            if f.endswith(".desktop") and ORIG in open(os.path.join(AUTO, f)).read():
+                print(f[:-8])
+        for f in sorted(os.listdir(DBUS_USER)) if os.path.isdir(DBUS_USER) else []:
+            if f.endswith(".service") and MARK in open(os.path.join(DBUS_USER, f)).read():
+                print("dbus:" + f[:-8])
+        return 0
+    fn = {"add": add, "remove": remove, "add-dbus": add_dbus, "remove-dbus": remove_dbus}[argv[1]]
+    return max([fn(n) for n in argv[2:]] or [0])
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

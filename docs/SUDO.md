@@ -32,11 +32,55 @@ Found in the 2026-12-23 security audit (`docs/experiments/2026-12-23_1833_securi
   the password was given) close the easy shortcuts, not this. Treat "same user" as "can do what you can do". The
   real fix (broker as a system service with root-owned code and state, secrets out of the user's reach) is on the
   roadmap, not done.
-- **Bypass approves everything.** With bypass on, every `sudo_run` command runs without the phone, **including
-  `/usr/local/sbin/mcpgw-reboot-once` run as a plain command** (only the dedicated reboot action keeps asking), editing
-  `/etc/gdm3/custom.conf`, adding users, anything root can do. "Never auto-approved" means "never through the reboot
-  action", not "root cannot do it". Keep bypass for short, deliberate windows and turn it off afterwards. Since
+- **Bypass approves everything.** With bypass on, every `sudo_run` command runs without the phone, **including the
+  reboot-and-log-in-once action** (since 2026-12-24, owner's call), editing `/etc/gdm3/custom.conf`, adding users,
+  anything root can do. A per-chat grant never covers the reboot action. Keep bypass for short, deliberate windows and turn it off afterwards. Since
   broker 0.1.1 it also turns itself off after `bypass_hours` (default 2 h), see below.
+
+## Reboot under bypass, and the login keyring (2026-12-24)
+
+- **Bypass covers reboot-once.** With bypass on, `reboot_and_log_in_once` runs with no phone tap and is logged as
+  `[reboot and log in once]` with `"how": "bypass"`. A per-chat grant still never covers it.
+  Undo: revert commit "bypass covers reboot-once" (one `if` in `Broker._auto`).
+- **The login keyring unlocks inside the one-time auto-login (no prompts).** GDM's auto-login has no password, so
+  `pam_gnome_keyring` alone cannot unlock the "login" keyring and apps that start right after login show
+  "Authentication required" (seen twice on Main laptop, 2026-12-24). The fix has three parts:
+  1. When the reboot action runs, the broker sends the password a second time on the helper's stdin (never argv).
+     `mcpgw-reboot-once` seals it to this machine's TPM2 with `systemd-creds encrypt --with-key=tpm2` into
+     `/var/lib/mcpgw/autologin-once.cred` (root, 0600). Setting `seal_for_autologin` (default true).
+  2. `pam_mcpgw_autologin.so` sits in `/etc/pam.d/gdm-autologin`, right before `pam_gnome_keyring.so` in the auth
+     stack. At the one auto-login it decrypts the credential once, deletes it, and sets `PAM_AUTHTOK`, so
+     `pam_gnome_keyring` unlocks the keyring exactly as on a password login. It acts only when the one-boot flag
+     exists, the file is root-only, under 30 minutes old and the user is the one in `/etc/mcpgw/autologin-user`. It
+     always returns `PAM_IGNORE`, so it can never make a login fail.
+  3. Fallback (in-session): when the phone re-sends the password and the keyring is still locked, the broker
+     unlocks it over D-Bus (`UnlockWithMasterPassword`). Off switch: `unlock_keyring` false.
+- **No TPM2?** `mcpgw-reboot-once` checks `systemd-creds has-tpm2`; without it nothing is sealed or written, and the
+  keyring waits for the phone (about 40 s). To stop apps prompting in that time, wrap their autostart entries:
+  `mcpgw-keyring-gate add NAME` (makes them start through `mcpgw-wait-keyring`, which waits for the unlock, at most
+  120 s and only in the first 10 minutes after boot); `mcpgw-keyring-gate remove NAME` puts them back exactly.
+- **No TPM2, in more detail (after test 2, 2026-12-24 09:52 IST).** GNOME starts some background services itself, not
+  from autostart; GNOME Online Accounts (your Google account) asked the locked keyring 3 s after login. So:
+  `mcpgw-keyring-gate add-dbus org.gnome.OnlineAccounts` writes a user copy of its D-Bus service file
+  (`~/.local/share/dbus-1/services/`, preferred by the session bus) that starts it through `mcpgw-wait-keyring`
+  (at most 100 s; the bus allows 120). `remove-dbus` deletes that copy. And the phone: with bypass off it holds no
+  password it can send unasked, so after the auto-login the broker puts `[unlock the login keyring after the
+  auto-login]` on the phone (waits 10 minutes); approving it sends the password and the keyring unlocks. With
+  bypass on, the app answers it by itself.
+- **Backstop:** whenever the broker unlocks the keyring after an auto-login, it closes any keyring prompt still on
+  screen (ends this user's `gcr-prompter`, logged as `[closed N leftover keyring prompt(s)]`). The app that asked
+  gets "dismissed" and asks again on its next use, when the keyring is open.
+- **The pkexec line** in the journal after login is Ubuntu's update notifier checking the package lock
+  (`/usr/lib/update-notifier/package-system-locked`); polkit allows it with no prompt, so it never shows a window.
+- **Security trade-off.** For one reboot, the password is on disk encrypted to this laptop's TPM chip, readable only by
+  root on this same machine. Someone with root here could already read it in other ways; someone who takes the disk
+  out cannot decrypt it on another machine. It is deleted at the login, by the reset service, if the reboot fails, or
+  when older than 30 minutes. It never goes on a command line, into a log or into a plain file.
+- **Undo:** `sudo /root/mcpgw-backups-20261224/revert.sh` (puts back gdm-autologin, common-auth, sudo and both helpers
+  from the backups, removes the module and any credential), or remove the one `pam_mcpgw_autologin.so` line.
+- **Howdy:** the stale `pam_howdy.so` lines (the `.so` is missing, so PAM logged "faulty module" on every login and
+  sudo) were removed from `/etc/pam.d/common-auth` and `/etc/pam.d/sudo` on 2026-12-24 with the owner's yes; the
+  `pam_python.so /lib/security/howdy/pam.py` line was kept. Backups and revert as above.
 
 ## Bypass time limit (broker 0.1.1, app 0.4.1)
 
@@ -61,7 +105,7 @@ The owner agreed (2026-12-23): bypass must not stay on by accident. It now turns
   turned on, so the end becomes **load time + `bypass_hours`** (2 h by default), persisted, and logged as
   `[bypass time limit added: turns off in 2 h]` (`"how": "timer"`). So after `self-update`, a bypass that was
   already on stays on for at most `bypass_hours` more.
-- **Unchanged:** reboot-once is never auto-approved, per-chat grants work as before, the password is never stored,
+- **Unchanged (at 0.1.1):** reboot-once was never auto-approved (bypass covers it since 2026-12-24), per-chat grants work as before, the password is never stored,
   confirm still needs the 25 s countdown and the password.
 - **API:** `GET /v1/info` has `bypass.until` (Unix seconds while on, `null` while off) and top-level `bypass_hours`.
   The confirm answer is `{"ok": true, "until": T}`. `POST /v1/settings` answers also carry `bypass_hours` and
