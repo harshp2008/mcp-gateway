@@ -43,6 +43,16 @@ recovery note: `docs/RELEASING.md`, "Signing key".
   with appops, so the updater no longer sends you to Settings.
 - No stored data changed: no migration step (schema stays 3), pairings and saved passwords stay.
 
+**0.7.0 (2026-12-24)**: clear sudo settings ([docs/SUDO.md](../docs/SUDO.md#the-three-settings-in-the-gateway-app-app-070)).
+- Three settings on the computer screen, each with a line of help and the same text behind an (i): **Remember my
+  password for** (15 min / 1 h / 12 h / Until restart), **Don't ask me for** (Off / 30 min / 1 h / 4 h / 24 h / No
+  limit) and **Trust a chat after one approval for**.
+- "Don't ask me for" replaces the bypass switch and the Bypass length chooser. Off is instant, a shorter time applies
+  at once, turning on or a longer time goes through the warning, the 25 s countdown and the password.
+- History names these changes the same way. Same broker API and keys, no stored data changed (schema stays 3).
+- UI tests on the JVM: `app/src/test/.../SudoSettingsUiTest.kt` (Robolectric and Compose's test rule; the first run
+  downloads Robolectric's Android jar).
+
 **0.6.0 (2026-12-24)**: "No limit" for bypass, and two devices on one computer (needs broker 0.1.2).
 - The **Bypass length** chooser has **No limit**; choosing it asks first ("Anything running as you on <computer>
   gets sudo with no tap until you turn bypass off."). The turn-on pop-up repeats it while No limit is set.
@@ -239,11 +249,12 @@ untested. Licences: `NOTICE` and `app/src/main/assets/third_party_licenses.txt`.
   paired goes straight to Home, which shows a **Finish setup** card while notifications, the
   battery exemption or the Tailscale sign-in are missing.
 - **Home**: Tailscale status chip (tap: sign in / sign out / turn off), "Waiting for you" cards
-  with the command, a countdown and Approve / Deny, the Computers list (online dot, approval window
-  and whether it is open, BYPASS ON in red, "password saved on this phone"), Add a computer.
+  with the command, a countdown and Approve / Deny, the Computers list (online dot, how long the
+  password is remembered and whether it is held, bypass in red with the time left, "password saved on
+  this phone"), Add a computer.
 - **Approval screen** (from the notification or a card): computer, exact command in a monospace
   card, cwd, countdown bar, big Approve, Deny.
-  - `needs_password: false` (inside the computer's approval window): one-tap Approve.
+  - `needs_password: false` (the computer still holds the password): one-tap Approve.
   - `needs_password: true` and a saved password: **Approve with fingerprint** (fingerprint, face or
     screen lock unlocks the saved password, which is sent in the answer). "Type the password
     instead" is there too. If the computer says `wrong_password`, the saved copy is dropped.
@@ -251,15 +262,16 @@ untested. Licences: `NOTICE` and `app/src/main/assets/third_party_licenses.txt`.
     (default on when the phone has a screen lock). After a successful approve, one more
     fingerprint / screen-lock prompt saves it.
 - **Computer screen** (tap a computer):
-  - **Approval window**: 5 min / 15 min (broker default) / 1 hour / Until I turn it off
-    (`POST /v1/settings {"cache_minutes": 5|15|60|0}`). Inside the window sudo **still asks the
-    phone for every command**, but `needs_password` is false, so it is a one-tap Approve. "Close the
-    window now" calls `/v1/forget`.
+  - **Remember my password for**: 15 min (broker default) / 1 h / 12 h / Until restart
+    (`POST /v1/settings {"cache_minutes": 15|60|720|0}`). While it is held sudo **still asks the phone
+    for every command**, but `needs_password` is false, so it is a one-tap Approve. "Forget now"
+    calls `/v1/forget`.
+  - **Don't ask me for** (bypass): a time -> `arm` -> red warning + countdown (server's
+    `confirm_after`, ~25 s) -> `POST /v1/settings {"bypass_hours"}` then `confirm`. Bypass means **no
+    prompt at all**; each use shows only a quiet notification (from the log). Off is instant.
+  - **Trust a chat after one approval for** (`chat_grant_hours`) and the chats allowed, with Revoke.
   - **Password on this phone**: saved or not; Forget saved password.
-  - **Bypass all permissions** (red): switch -> `arm` -> red warning + countdown (server's
-    `confirm_after`, ~25 s) -> "Turn on bypass" -> `confirm`. Bypass means **no prompt at all**; each
-    use shows only a quiet notification (from the log). Off is instant.
-  - View log, Remove this computer (also forgets its saved password).
+  - History, Remove this computer (also forgets its saved password).
 - **Log screen**: last 50 events (`phone` / `cached` / `bypass` / `denied` / `expired`, exit code).
 - **Background**:
   - Foreground service `WatchService` (type `dataSync`, START_STICKY, persistent low-importance

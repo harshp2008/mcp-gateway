@@ -322,10 +322,17 @@ Stops and removes the services, turns off only this gateway's Funnel paths, remo
 - CIMD documents are fetched only from allowlisted hosts (default claude.ai), over https, never from private/loopback/Tailscale addresses, no redirects, at most 64 KiB.
 - Device links (hub to node) use the Tailscale network only (`tailscale serve`, port 8766), never Funnel. A hub also serves its approvals API there (bearer token), so a headless hub can be approved from your PC; never over Funnel.
 - WhatsApp sends are not filtered by dcg.
-- **Sudo from the phone** (optional, [docs/SUDO.md](docs/SUDO.md)): every command asks your phone, unless you turn
-  bypass on. Bypass turns itself off after 2 h by default; you can pick 30 min to 24 h, or **No limit** (0.6.0), with
-  which anything running as you gets sudo with no tap until you turn it off. Bypass also covers "reboot and log in
-  once". A phone and a tablet paired to the same computer share one bypass state.
+- **Sudo from the phone** (optional, [docs/SUDO.md](docs/SUDO.md)): every command asks your phone, unless you say
+  otherwise in the Gateway app. Its three settings (0.7.0):
+  - **Remember my password for** 15 min / 1 h / 12 h / Until restart: how long the laptop keeps the password in
+    memory, so a yes is one tap. It never asks you less often.
+  - **Don't ask me for** Off / 30 min / 1 h / 4 h / 24 h / No limit (bypass): every admin command from every chat runs
+    with no tap. It turns itself off when the time is up; with **No limit**, anything running as you gets sudo until
+    you pick Off. It also covers "reboot and log in once".
+  - **Trust a chat after one approval for** 12 h by default (or Off): later commands from that chat run without asking.
+    Never covers a reboot.
+
+  A phone and a tablet paired to the same computer share these settings.
 - Secrets live in `~/.mcp-gateway/gateway.env` (mode 600). Never commit it.
 
 ## Tests
@@ -344,7 +351,8 @@ Stops and removes the services, turns off only this gateway's Funnel paths, remo
 - `tests/live_versioning.py`: a real hub and two real devices with their real updaters (ports 18821-18823) against a local fake "GitHub Releases" server (port 18820), release files built by `scripts/release.sh`: boot while offline, outage and recovery, peer-triggered checks, bad checksum, roll back, pin, protocol refusal.
 - `tests/unit_setup.py`: `mcp-gateway setup`: answers files, every question without a terminal, the arrow-key menu and checklist through a real pty, hub discovery, hub and laptop setup in a throwaway home run twice.
 - `tests/unit_bootstrap.py`: the one-line installer against a local fake GitHub that is slow, cuts, stalls, refuses ranges, rate-limits or serves a wrong file.
-- `tests/unit_sudo_broker.sh`: the sudo broker against a fake `sudo`: approvals, bypass and its time limit (also "No limit"), per-chat grants, two paired phones.
+- `tests/unit_sudo_broker.sh`: the sudo broker against a fake `sudo`: approvals, bypass and its time limit (also "No limit"), per-chat grants, two paired phones, and the three settings together on a fake clock (the password is held for a whole bypass).
+- `android/`: `./gradlew testDebugUnitTest` runs the app's logic tests and the Compose UI tests of the three sudo settings (Robolectric, no device); `./gradlew lintDebug` is Android lint.
 - `tests/unit_reboot_once_login.sh`: the login-keyring module through libpam, the waiter and the gate. `tests/live_reboot_once_install.sh`: the reboot-once installer and `--remove` in a throwaway container (needs docker).
 - `tests/qr_selftest.py`: the built-in QR encoder (needs OpenCV).
 - `tests/oauth-test.py`: OAuth + consent against an already running *test* gateway (`MCPGW_TEST_URL`, `MCPGW_HOME`); it changes trust entries, so never point it at the live one.
