@@ -64,7 +64,7 @@ import sys, threading, time, unicodedata, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "0.1.2"          # 0.1.1: bypass time limit; 0.1.2: no-limit choice, several phones
+VERSION = "0.1.3"          # 0.1.1: bypass time limit; 0.1.2: no-limit, several phones; 0.1.3: expired stays expired
 HOME = os.path.expanduser("~")
 STATE = os.environ.get("MCPGW_HOME", os.path.join(HOME, ".mcp-gateway"))
 SOCK = os.path.join(STATE, "sudo.sock")
@@ -1159,7 +1159,7 @@ class PhoneHandler(BaseHTTPRequestHandler):
                     BROKER._bypass_check()
                 if gh == 0:
                     BROKER.revoke_grants()       # off means off: turning it on again revives nothing
-                if m is not None and BROKER._pw is not None:
+                if m is not None and BROKER.cached():      # cached() first: an expired password stays forgotten
                     BROKER._pw_expires = float("inf") if (m <= 0 or BROKER.bypass) else now() + 60 * m
                 out = {"ok": True, "cache_minutes": int(BROKER.conf.get("cache_minutes", 15)),
                        "chat_grant_hours": BROKER.grant_hours(), "bypass_hours": BROKER.bypass_hours_wire(),
