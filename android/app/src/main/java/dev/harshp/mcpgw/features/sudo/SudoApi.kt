@@ -105,7 +105,7 @@ data class PendingRequest(
     /** v0.4: hours a yes allows this chat for (0 = no grant would be made); null = older broker. */
     val grantHours: Int? = null,
 ) {
-    /** "Reboot and log in once": ALWAYS answered by a person on the phone, never automatically. */
+    /** "Reboot and log in once": the app never answers it by itself (with bypass on, the broker runs it). */
     val isReboot: Boolean get() = action == "reboot-once" || cmd.startsWith(REBOOT_CMD)
 
     /** Approving would also allow this chat for [grantHours] (so "Approve once" makes sense). */

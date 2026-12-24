@@ -43,6 +43,14 @@ recovery note: `docs/RELEASING.md`, "Signing key".
   with appops, so the updater no longer sends you to Settings.
 - No stored data changed: no migration step (schema stays 3), pairings and saved passwords stay.
 
+**0.6.0 (2026-12-24)**: "No limit" for bypass, and two devices on one computer (needs broker 0.1.2).
+- The **Bypass length** chooser has **No limit**; choosing it asks first ("Anything running as you on <computer>
+  gets sudo with no tap until you turn bypass off."). The turn-on pop-up repeats it while No limit is set.
+- While bypass is on, the computer screen and home list show **"1 h 12 min left, turns off at 14:05"**, or
+  **"Bypass on, no limit"**. The computer screen looks again every 10 s, so a change made on another device shows.
+- A notification that another device answered is cleared within seconds.
+- Against an older broker the No limit chip is hidden.
+
 **v0.4.1 (2026-12-23)**: bypass time limit (needs broker 0.1.1, `docs/SUDO.md` "Bypass time limit").
 - Each computer shows **"Bypass on, turns off at <local time>"** (home list and computer screen; the
   phone's own 12/24-hour setting; "tomorrow ..." or a date when it is not today).
@@ -325,11 +333,11 @@ token was rejected.
 | `POST /v1/bypass {"action":"off"}` | `{"ok":true}` |
 | `POST /v1/forget` | `{"ok":true}` (drop cached password = close the approval window) |
 | `POST /v1/settings {"cache_minutes"}` | `{"ok", "cache_minutes"}`; 0..1440, 0 = until turned off |
-| `POST /v1/settings {"bypass_hours"}` (broker 0.1.1) | `{"ok", "bypass_hours", "bypass_until"}`; 0.5..24, no "forever" |
+| `POST /v1/settings {"bypass_hours"}` (broker 0.1.1) | `{"ok", "bypass_hours", "bypass_until"}`; 0.5..24, or `"none"` = no limit (broker 0.1.2, announced by `bypass_no_limit` in `/v1/info`) |
 | `GET /v1/log?limit=100` | `{"entries":[{"time","cmd","how","exit_code"\|null}]}`; `how`: phone, cached, bypass, denied, expired, chat, timer (0.1.1) |
 
-A request whose `cmd` is `[reboot and log in once]` (or `action` is `reboot-once`) always needs a
-person on the phone, even with bypass on: the app never answers it automatically.
+The app never answers a `[reboot and log in once]` request (`action` `reboot-once`) by itself. With bypass on, the
+broker runs it without asking.
 
 Notes for the broker side:
 - A non-2xx reply with a JSON body that has `"error"` is passed to the app as `{"ok":false,"error":...}`.

@@ -13,9 +13,9 @@ one on the phone (Gateway app). Pieces:
 
 Security rules, short form (the module docstring of `sudo_broker.py` has the full list): the password is never
 written to disk, a log, a command line, the environment or an answer; it is held in memory for the approval window
-(`cache_minutes`) and dropped on a wrong password, on `/v1/forget`, on bypass off and on restart. `sudo -k` on every
-run. The phone needs a bearer token (only its SHA-256 is stored) and a tailnet address. The `reboot-once` *action*
-always asks, even in bypass mode (but see bypass below: that rule covers the action, not the helper run as a command).
+(`cache_minutes`; while bypass is on, until it goes off) and dropped when `sudo` refuses it, on `/v1/forget` and on
+restart. `sudo -k` on every run. The phone needs a bearer token (only its SHA-256 is stored) and a tailnet address.
+The `reboot-once` action asks the phone, except while bypass is on; a per-chat grant never covers it.
 
 ## What it does NOT protect against (read this)
 
@@ -34,11 +34,18 @@ Found in the 2026-12-23 security audit (`docs/experiments/2026-12-23_1833_securi
   roadmap, not done.
 - **Bypass approves everything.** With bypass on, every `sudo_run` command runs without the phone, **including the
   reboot-and-log-in-once action** (since 2026-12-24, owner's call), editing `/etc/gdm3/custom.conf`, adding users,
-  anything root can do. A per-chat grant never covers the reboot action. Keep bypass for short, deliberate windows and turn it off afterwards. Since
-  broker 0.1.1 it also turns itself off after `bypass_hours` (default 2 h), see below.
+  anything root can do. A per-chat grant never covers the reboot action. Keep bypass for short, deliberate windows and
+  turn it off afterwards. Since broker 0.1.1 it also turns itself off after `bypass_hours` (default 2 h), unless you
+  chose **No limit** (broker 0.1.2), see below.
 
 ## Reboot under bypass, and the login keyring (2026-12-24)
 
+- **Install:** `sudo scripts/linux/reboot-once/install.sh USER` (or `mcp-gateway setup laptop`). It installs the root
+  helpers and the reset service, builds `pam_mcpgw_autologin.so` and adds its line to `/etc/pam.d/gdm-autologin`
+  (needs `gcc` and `libpam0g-dev`; without them it says so and installs the rest), puts `mcpgw-wait-keyring` and
+  `mcpgw-keyring-gate` in the user's `~/.local/bin`, and makes GNOME Online Accounts wait for the keyring.
+- **Remove:** `sudo scripts/linux/reboot-once/install.sh --remove` undoes all of it, including entries you wrapped
+  with `mcpgw-keyring-gate`. Tested in a throwaway container: `tests/live_reboot_once_install.sh`.
 - **Bypass covers reboot-once.** With bypass on, `reboot_and_log_in_once` runs with no phone tap and is logged as
   `[reboot and log in once]` with `"how": "bypass"`. A per-chat grant still never covers it.
   Undo: revert commit "bypass covers reboot-once" (one `if` in `Broker._auto`).
@@ -82,13 +89,24 @@ Found in the 2026-12-23 security audit (`docs/experiments/2026-12-23_1833_securi
   sudo) were removed from `/etc/pam.d/common-auth` and `/etc/pam.d/sudo` on 2026-12-24 with the owner's yes; the
   `pam_python.so /lib/security/howdy/pam.py` line was kept. Backups and revert as above.
 
-## Bypass time limit (broker 0.1.1, app 0.4.1)
+## Bypass time limit (broker 0.1.1, app 0.4.1; "No limit" in broker 0.1.2, app 0.6.0)
 
-The owner agreed (2026-12-23): bypass must not stay on by accident. It now turns itself off.
+The owner agreed (2026-12-23): bypass must not stay on by accident, so it turns itself off. On 2026-12-24 he asked
+for the limit to be a setting that can also be switched off.
 
-- **Length:** `bypass_hours`, default **2**, allowed **0.5 to 24** (no "forever" value; 0, negative, over 24,
-  booleans and strings are refused). Set it with `POST /v1/settings {"bypass_hours": 4}`; the app offers 30 min,
-  1 h, 2 h, 4 h, 8 h and 24 h next to the approval window.
+- **Length:** `bypass_hours`, default **2**, allowed **0.5 to 24**, or the string **`"none"`** = no limit (0, negative,
+  over 24, booleans and any other string are refused; JSON `null` means "not set"). Set it with
+  `POST /v1/settings {"bypass_hours": 4}`; the app offers 30 min, 1 h, 2 h, 4 h, 8 h, 24 h and **No limit** next to
+  the approval window, and asks before choosing No limit.
+- **No limit, the trade-off:** anything running as you gets sudo with no tap until you turn bypass off. The timer
+  never ends it and a broker restart keeps it on (the phone re-sends the password, as with a timed bypass). Choose it
+  only when you want to leave a machine working and will remember to turn it off.
+- **Undo No limit:** tap a length in the app (or `POST /v1/settings {"bypass_hours": 2}`). A running no-limit period
+  then ends that long after it was turned on (at once if that is already past). Turning bypass off ends it at once.
+  Choosing No limit while a timed bypass runs does not extend it; it applies from the next time you turn bypass on.
+- **Older versions:** app 0.4.1 to 0.5.x hides its length chooser while the setting is No limit and says bypass stays
+  on until turned off (true). The new app hides No limit against a broker without `bypass_no_limit`. A downgraded
+  broker (0.1.1) reads `"none"` as the default and gives a running period a 2 h end.
 - **When it ends:** confirming bypass stores `bypass_until` = now + `bypass_hours` (and `bypass_since` = now) in
   `~/.mcp-gateway/sudo-broker.json`. **Turning bypass on again starts a new period** (also when it was still on).
   Turning it off clears both.
@@ -107,7 +125,8 @@ The owner agreed (2026-12-23): bypass must not stay on by accident. It now turns
   already on stays on for at most `bypass_hours` more.
 - **Unchanged (at 0.1.1):** reboot-once was never auto-approved (bypass covers it since 2026-12-24), per-chat grants work as before, the password is never stored,
   confirm still needs the 25 s countdown and the password.
-- **API:** `GET /v1/info` has `bypass.until` (Unix seconds while on, `null` while off) and top-level `bypass_hours`.
+- **API:** `GET /v1/info` has `bypass.until` (Unix seconds while on with a limit, `null` while off or with no limit),
+  top-level `bypass_hours` (a number or `"none"`) and `bypass_no_limit: true` (this broker accepts `"none"`).
   The confirm answer is `{"ok": true, "until": T}`. `POST /v1/settings` answers also carry `bypass_hours` and
   `bypass_until`. An older app ignores the new fields; the app hides the length chooser and the end time against an
   older broker that lacks them.
@@ -116,6 +135,22 @@ The owner agreed (2026-12-23): bypass must not stay on by accident. It now turns
 - **Same-user limit still applies:** a process running as you can edit `sudo-broker.json` (for example push
   `bypass_until` out) and restart the broker. The limit protects against forgetting bypass, not against code that
   already runs as you.
+
+## Two phones on one computer (phone and tablet, broker 0.1.2)
+
+Every paired device has its own token; the broker has **one** bypass state, password cache and request list.
+
+- Both devices are shown each request. **The first answer wins**; the second is told the request is gone
+  (`error: "expired"`), so a late deny cannot undo an approve. The other device's long poll returns at once, so its
+  notification goes away.
+- Both show the same bypass state and end time; either can turn it off, which also cancels the other's countdown.
+  Each device has its own 25 s countdown.
+- Both may re-send the password at the same moment; both are accepted and the keyring is unlocked once.
+- A wrong password typed on one device drops the held password only when it is that same password (it changed on the
+  computer). Another device's old saved password does not cancel it.
+- While bypass is on, an answer never creates a per-chat grant (app 0.3.1 answers by itself without saying
+  "approve once").
+- Known limit: two devices with the **same model name** share one pairing entry; pairing the second unpairs the first.
 
 ## Per-chat approval
 
@@ -177,7 +212,7 @@ All endpoints need the bearer token, as before.
 | `POST /v1/answer` | Body may carry `"grant": false` to approve once only (default: grant when the request has a tag). A successful approval that made a grant answers `{"ok": true, "chat_grant": {"id", "chat", "expires"}}`. |
 | `GET /v1/grants` | `{"grants": [{"id", "chat", "created", "expires"}], "hours": 12}`: live grants only. Times are Unix seconds. |
 | `POST /v1/grants/revoke` | `{"id": "<grant id>"}` revokes one (`{"ok": false, "error": "not_found"}` if unknown); `{"all": true}` revokes all. Answers `{"ok": true, "revoked": N}`. |
-| `POST /v1/settings` | Takes `cache_minutes` and/or `chat_grant_hours` (integers; booleans refused), and since 0.1.1 `bypass_hours` (number 0.5..24). Answers `{"ok": true, "cache_minutes": M, "chat_grant_hours": H, "bypass_hours": B, "bypass_until": T or null}`. All missing: `{"ok": false, "error": "nothing to set"}`. |
+| `POST /v1/settings` | Takes `cache_minutes` and/or `chat_grant_hours` (integers; booleans refused), and since 0.1.1 `bypass_hours` (number 0.5..24, or `"none"` since 0.1.2). Answers `{"ok": true, "cache_minutes": M, "chat_grant_hours": H, "bypass_hours": B, "bypass_until": T or null}`. All missing: `{"ok": false, "error": "nothing to set"}`. |
 | `GET /v1/info` | New `chat_grants: {"hours": H, "active": N}`. |
 | `GET /v1/log` | Entries have `chat` (label or `null`). `how` can now be `"chat"`, and since 0.1.1 `"timer"` (bypass time limit). |
 | `POST /v1/forget` | Also revokes every grant. |

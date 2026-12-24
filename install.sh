@@ -542,7 +542,9 @@ install_files() {
   cp "$REPO_DIR/templates/"*.service "$HOME_DIR/app/templates/"
   if [ -d "$REPO_DIR/scripts/linux/reboot-once" ]; then
     mkdir -p "$HOME_DIR/app/reboot-once"
-    cp "$REPO_DIR/scripts/linux/reboot-once/"* "$HOME_DIR/app/reboot-once/"
+    for f in "$REPO_DIR/scripts/linux/reboot-once/"*; do      # files only: a checkout may hold __pycache__
+      if [ -f "$f" ]; then cp "$f" "$HOME_DIR/app/reboot-once/"; fi
+    done
     chmod 755 "$HOME_DIR/app/reboot-once/install.sh" "$HOME_DIR/app/reboot-once/mcpgw-reboot-once" "$HOME_DIR/app/reboot-once/mcpgw-autologin-reset"
   fi
   printf '%s\n' "$VERSION" > "$HOME_DIR/VERSION.new" && chmod 644 "$HOME_DIR/VERSION.new" && mv -f "$HOME_DIR/VERSION.new" "$HOME_DIR/VERSION"

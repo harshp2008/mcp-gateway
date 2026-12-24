@@ -1145,7 +1145,7 @@ def install_reboot_once(ctx, how):
         ctx.ui.say("  Asking your phone to approve it (the request waits up to 2 minutes) ...")
         r = ctx.run([BROKER_WRAPPER, "run", "--"] + cmd, capture=True, timeout=180)
     if r.returncode == 0 and os.path.exists(REBOOT_HELPER):
-        ctx.did("'reboot and log in once' installed (a chat asks for it; you approve on the phone each time)")
+        ctx.did("'reboot and log in once' installed (a chat asks for it; you approve on the phone, unless bypass is on)")
     else:
         ctx.later("'reboot and log in once' was not installed", shown)
 
