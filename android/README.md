@@ -56,13 +56,13 @@ recovery note: `docs/RELEASING.md`, "Signing key".
 **0.6.0 (2026-12-24)**: "No limit" for bypass, and two devices on one computer (needs broker 0.1.2).
 - The **Bypass length** chooser has **No limit**; choosing it asks first ("Anything running as you on <computer>
   gets sudo with no tap until you turn bypass off."). The turn-on pop-up repeats it while No limit is set.
-- While bypass is on, the computer screen and home list show **"1 h 12 min left, turns off at 14:05"**, or
+- While bypass is on, the computer screen and home list show **"1 h 12 min left, until 14:05"**, or
   **"Bypass on, no limit"**. The computer screen looks again every 10 s, so a change made on another device shows.
 - A notification that another device answered is cleared within seconds.
 - Against an older broker the No limit chip is hidden.
 
 **v0.4.1 (2026-12-23)**: bypass time limit (needs broker 0.1.1, `docs/SUDO.md` "Bypass time limit").
-- Each computer shows **"Bypass on, turns off at <local time>"** (home list and computer screen; the
+- Each computer shows **"Bypass on, ... left, until <local time>"** (home list and computer screen; the
   phone's own 12/24-hour setting; "tomorrow ..." or a date when it is not today).
 - **Bypass length** chooser under the approval window: 30 min, 1 h, 2 h (default), 4 h, 8 h, 24 h
   (`POST /v1/settings {"bypass_hours"}`). A length set another way shows as its own chip. The bypass

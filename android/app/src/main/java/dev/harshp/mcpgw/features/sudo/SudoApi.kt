@@ -45,7 +45,7 @@ object BypassLimit {
         if (info?.bypassOn != true) return "Off"
         val until = info.bypassUntil
         val time = when {
-            until != null -> "${duration(kotlin.math.ceil(until - now).toInt().coerceAtLeast(0))} left, turns off at ${clock(until)}"
+            until != null -> "${duration(kotlin.math.ceil(until - now).toInt().coerceAtLeast(0))} left, until ${clock(until)}"
             info.bypassNoLimitOk -> "no limit"
             else -> null
         }

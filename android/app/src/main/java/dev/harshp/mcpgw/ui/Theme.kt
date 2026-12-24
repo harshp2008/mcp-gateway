@@ -168,7 +168,7 @@ fun windowLabel(minutes: Int): String = when (minutes) {
 
 /**
  * v0.4.1: a clock time in the phone's own zone and 12/24-hour setting ("14:05", "2:05 PM");
- * "tomorrow 09:30" or "24 Dec 09:30" when it is not today. Used for "Bypass on, turns off at ...".
+ * "tomorrow 09:30" or "24 Dec 09:30" when it is not today. Used for "Bypass on, 1 h left, until ...".
  */
 fun fmtClock(ctx: Context, epochSec: Double): String {
     val ms = (epochSec * 1000).toLong()

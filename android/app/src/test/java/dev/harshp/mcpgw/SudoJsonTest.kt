@@ -119,15 +119,15 @@ class SudoJsonTest {
         assertEquals("Off", line("""{"bypass":{"on":false},"bypass_hours":"none","bypass_no_limit":true}"""))
         assertEquals("Bypass on, no limit", line(newNoLimitOn))
         val timed = """{"bypass":{"on":true,"ready":true,"until":1600.5},"bypass_hours":2,"bypass_no_limit":true}"""
-        assertEquals("Bypass on, 601s left, turns off at @1600", line(timed))
-        assertEquals("Bypass on, 0s left, turns off at @1600", line(timed, 2000.0))
+        assertEquals("Bypass on, 601s left, until @1600", line(timed))
+        assertEquals("Bypass on, 0s left, until @1600", line(timed, 2000.0))
         // a running timed period while the setting is already No limit still shows its end
-        assertEquals("Bypass on, 100s left, turns off at @1100",
+        assertEquals("Bypass on, 100s left, until @1100",
             line("""{"bypass":{"on":true,"ready":true,"until":1100},"bypass_hours":"none","bypass_no_limit":true}"""))
         // password lost (broker restart)
         assertEquals("Bypass on (no limit), needs the password again",
             line("""{"bypass":{"on":true,"ready":false},"bypass_no_limit":true,"bypass_hours":"none"}"""))
-        assertEquals("Bypass on (600s left, turns off at @1600), needs the password again",
+        assertEquals("Bypass on (600s left, until @1600), needs the password again",
             line("""{"bypass":{"on":true,"ready":false,"until":1600},"bypass_hours":2}"""))
         // broker 0.1.0: neither an end nor "no limit"
         assertEquals("Bypass on: sudo runs without asking", line("""{"bypass":{"on":true,"ready":true}}"""))

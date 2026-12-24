@@ -77,7 +77,7 @@ class SudoSettingsUiTest {
         tag("noask:4 h").assertIsNotSelected()
         tag("trust:12").assertIsSelected()
         text("14 min left").assertExists()
-        text("turns off at").assertDoesNotExist()
+        text("left, until").assertDoesNotExist()
     }
 
     @Test fun tapsReachTheActions() {
@@ -95,7 +95,7 @@ class SudoSettingsUiTest {
         show(on)
         tag("noask:4 h").assertIsSelected()
         tag("noask:Off").assertIsNotSelected()
-        text("1 h left, turns off at 14:05").assertExists()
+        text("1 h left, until 14:05").assertExists()
         text("Password held for as long as bypass is on.").assertExists()
         text("Forget now").assertDoesNotExist()
         compose.onNodeWithText(SudoSettings.NOASK_EXAMPLE).assertExists()

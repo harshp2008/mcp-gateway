@@ -100,7 +100,13 @@ private fun SettingHeader(title: String, help: String) {
         )
         TooltipBox(
             positionProvider = TooltipDefaults.rememberRichTooltipPositionProvider(),
-            tooltip = { RichTooltip(title = { Text(title) }) { Text(help) } },
+            tooltip = {
+                // a step lighter than the cards behind it, so it reads as on top (dark theme has no visible shadow)
+                RichTooltip(
+                    title = { Text(title) },
+                    colors = TooltipDefaults.richTooltipColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHighest),
+                ) { Text(help) }
+            },
             state = tip,
         ) {
             IconButton(onClick = { scope.launch { tip.show() } }) {
