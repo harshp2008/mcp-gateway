@@ -1,4 +1,4 @@
-# Gateway (Android companion app) v0.5.0
+# Gateway (Android companion app)
 
 Phone app for the MCP gateway: **approve or deny `sudo` on your computers from your phone.** Each
 laptop runs a small "sudo broker" HTTP API on its Tailscale address; the app watches every paired
