@@ -50,6 +50,14 @@ recovery note: `docs/RELEASING.md`, "Signing key".
 - "Don't ask me for" replaces the bypass switch and the Bypass length chooser. Off is instant, a shorter time applies
   at once, turning on or a longer time goes through the warning, the 25 s countdown and the password.
 - History names these changes the same way. Same broker API and keys, no stored data changed (schema stays 3).
+- **Cards** (`ui/Components.kt` `SectionCard`, `IconRow`, `CardColumn`; column at most 640 dp): Home
+  (`ui/HomeScreen.kt` `HomeContent`, words in `features/sudo/HomeText.kt`) and the computer screen
+  (`ComputerContent`). No status line wraps past three lines at 384 dp (`CardsUiTest`, which also renders both
+  screens at phone size into `app/build/outputs/shots/`).
+- **Colours, shapes, type** (`ui/Theme.kt`) are UScreen Pro's: `android/app/src/main/java/com/uscreen/ui/Theme.kt`
+  (`DarkPalette`, `LightPalette`, `colorScheme()`, radii 4/6/8/12, its type scale), which mirrors
+  `uscreen-pro-gui/src/index.css`. Primary `#34D399` dark, `#047857` light; surfaces `#0C1513`/`#141D1B` dark,
+  `#F5FBF7`/`#ECF6F1` light. Fixed scheme: Material You's wallpaper colours are no longer used.
 - UI tests on the JVM: `app/src/test/.../SudoSettingsUiTest.kt` (Robolectric and Compose's test rule; the first run
   downloads Robolectric's Android jar).
 
@@ -343,7 +351,7 @@ token was rejected.
 | `POST /v1/check {"password"}` | `{"ok":true}` or `{"ok":false,"error":"wrong_password","tries_left"}` / `"locked"` |
 | `POST /v1/resupply {"password"}` | same answers as check; on success the broker holds the password again (bypass ready) |
 | `POST /v1/bypass {"action":"off"}` | `{"ok":true}` |
-| `POST /v1/forget` | `{"ok":true}` (drop cached password = close the approval window) |
+| `POST /v1/forget` | `{"ok":true}` (drop the held password now) |
 | `POST /v1/settings {"cache_minutes"}` | `{"ok", "cache_minutes"}`; 0..1440, 0 = until turned off |
 | `POST /v1/settings {"bypass_hours"}` (broker 0.1.1) | `{"ok", "bypass_hours", "bypass_until"}`; 0.5..24, or `"none"` = no limit (broker 0.1.2, announced by `bypass_no_limit` in `/v1/info`) |
 | `GET /v1/log?limit=100` | `{"entries":[{"time","cmd","how","exit_code"\|null}]}`; `how`: phone, cached, bypass, denied, expired, chat, timer (0.1.1) |
@@ -403,7 +411,7 @@ app/src/main/java/dev/harshp/mcpgw/
   core/Updater.kt             v0.4 GitHub check, download, verification, PackageInstaller session, daily job
   features/update/            UpdateScreen, UpdateJob (+ notifications), InstallReceiver
   core/Notifications.kt       channel ids
-  ui/Theme.kt                 Material 3 theme (dynamic colour + fallback), Live refresh tick, formatters
+  ui/Theme.kt                 Material 3 theme (UScreen Pro colours, shapes, type), Live refresh tick, formatters
   ui/Components.kt            status dot, Tailscale chip/dialog, secure password dialog
   ui/MainActivity.kt          Compose host + tiny back stack (Route / Nav)
   ui/HomeScreen.kt            Home (requests, computers, setup card)

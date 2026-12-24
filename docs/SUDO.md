@@ -19,7 +19,15 @@ The `reboot-once` action asks the phone, except while bypass is on; a per-chat g
 
 ## The three settings in the Gateway app (app 0.7.0)
 
-Tap a computer. Each setting has one line of help under it and the same text behind an (i) button.
+Tap a computer. Each setting is a card with a line of help under its name and the same text behind an (i) button.
+
+| Home, bypass on | The computer screen | The same, bypass on |
+| --- | --- | --- |
+| ![Home with bypass on](screenshots/0.7.0/phone-home-bypass-dark.png) | ![The three settings](screenshots/0.7.0/phone-settings-1-dark.png) | ![Bypass running](screenshots/0.7.0/phone-settings-bypass-dark.png) |
+
+More (phone and tablet size, light and dark): [screenshots/0.7.0/](screenshots/0.7.0/). They are taken on the tablet
+from a demo build against a throwaway broker, on an off-screen display at phone size (1080x2340, 450 dpi) and tablet
+size (2560x1600, 340 dpi).
 
 | In the app | Broker key | Choices | What it does |
 | --- | --- | --- | --- |
@@ -40,7 +48,9 @@ The two combinations the owner asked for:
   forgets it; the phone re-sends it while bypass is on.
 - **Choosing while it is on:** Off is instant. A **shorter** time applies at once and is counted from when bypass was
   turned on (off right away if that has passed). A **longer** time or No limit shows the warning again, with the 25 s
-  countdown and the password, and starts a new period then.
+  countdown and the password, and starts a new period then. The chosen chip and the time left are always those of
+  the bypass that is running: a longer length set some other way (an older app, a cancelled pop-up) does not change
+  what the screen shows until bypass is turned on again (broker 0.1.3).
 - The one disk exception to "never saved to disk" is not this setting: "reboot and log in once" seals the password to
   the TPM for the one auto-login (below).
 - "Remember my password for" does not cover the copy **the phone** keeps (Password on this phone), which is its own
@@ -150,7 +160,9 @@ for the limit to be a setting that can also be switched off.
   until turned off), and the log gets `[bypass turned off: time limit]` with `"how": "timer"`.
 - **Changing the length while bypass is on:** a shorter length also shortens the running period (end = when it was
   turned on + the new length; if that is already past, it turns off at once). A longer length never extends it: a new
-  `confirm` (or off and on again) does. App 0.7.0 runs that `confirm` when you pick a longer time.
+  `confirm` (or off and on again) does, so a bypass is never made longer without the password. App 0.7.0 runs that
+  `confirm` when you pick a longer time. While on, `/v1/info` gives the **running** length as `bypass_hours` (broker
+  0.1.3), so no screen shows a length other than the one in effect.
 - **Expired stays expired (broker 0.1.3):** changing `cache_minutes` only touches a password that is still held. Until
   0.1.3 it could bring back one whose time had run out and, with "until restart", keep it until a restart.
 - **State files from before 0.1.1** (`bypass_on: true` and no `bypass_until`): the broker cannot know when bypass was
