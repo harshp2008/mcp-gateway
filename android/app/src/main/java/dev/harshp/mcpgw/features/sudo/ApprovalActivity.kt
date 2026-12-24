@@ -187,7 +187,7 @@ class ApprovalActivity : ComponentActivity() {
             Text(Discovery.friendly(device), style = MaterialTheme.typography.headlineMedium)
             if (reboot) Text(
                 "Approving restarts ${Discovery.friendly(device)} and logs it in once without the password. " +
-                    "Anything unsaved there is lost. This always needs you, even with bypass on.",
+                    "Anything unsaved there is lost.",
                 style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error,
             )
             Card(

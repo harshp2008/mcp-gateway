@@ -25,7 +25,7 @@ over ADB from a laptop never need it. Check that adb works on the TV box hub.
 
 ## 2. Easy setup for all three roles
 
-**Status (2026-12-24): built on branch `feat/easy-setup` (PR, not merged, not released; drafted as 0.6.0).** Done:
+**Status (2026-12-24): merged (PR 16), released in 0.6.0.** Done:
 `mcp-gateway setup hub|laptop|app` (gateway/easysetup.py, gateway/tui.py: arrow-key menus and checklists through
 /dev/tty, numbered fallback, `--yes`, flags, answers files, no-terminal defaults, re-runnable), the one-line
 bootstrap in install.sh (progress, stall detection, resumed retries, slow-GitHub messages, SHA-256), doctor in

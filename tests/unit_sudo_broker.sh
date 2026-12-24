@@ -10,11 +10,12 @@ cat > "$T/bin/sudo" <<'EOF'
 # fake sudo: accepts -S -k -p X, reads one line, password must be "testpw"
 while [ $# -gt 0 ]; do case "$1" in -S|-k) shift;; -p) shift 2;; --) shift; break;; *) break;; esac; done
 IFS= read -r pw
-if [ "$pw" != "testpw" ]; then echo "sudo: 1 incorrect password attempt" >&2; exit 1; fi
+want=testpw; [ -f "$FAKE_SUDO_PW" ] && want="$(cat "$FAKE_SUDO_PW")"
+if [ "$pw" != "$want" ]; then echo "sudo: 1 incorrect password attempt" >&2; exit 1; fi
 exec "$@"
 EOF
 chmod +x "$T/bin/sudo"
-export PATH="$T/bin:$PATH" MCPGW_HOME="$T/home" MCPGW_SUDO_BIND=127.0.0.1 MCPGW_SUDO_PORT=18768 MCPGW_SUDO_TEST_OWNER_OK=1 MCPGW_SUDO_ARM_DELAY=2
+export PATH="$T/bin:$PATH" MCPGW_HOME="$T/home" MCPGW_SUDO_BIND=127.0.0.1 MCPGW_SUDO_PORT=18768 MCPGW_SUDO_TEST_OWNER_OK=1 MCPGW_SUDO_ARM_DELAY=2 FAKE_SUDO_PW="$T/pw"
 B(){ python3 -I "$REPO/gateway/sudo_broker.py" "$@"; }
 fails=0; ok(){ echo "PASS $1"; }; bad(){ echo "FAIL $1"; fails=$((fails+1)); }
 TOK=$(B pair testphone | sed -n 's/.*token=//p')
@@ -333,6 +334,128 @@ api -X POST -d '{"password":"testpw"}' $U/v1/check | grep -q locked && ok "locko
 api -X POST -d '{"action":"arm"}' $U/v1/bypass >/dev/null; sleep 2.2
 api -X POST -d '{"action":"confirm","password":"testpw"}' $U/v1/bypass | grep -q locked && ok "bypass confirm refused while locked" || bad "bypass while locked"
 grep -q -e testpw -e guess1 "$T/home/logs/sudo.jsonl" "$T/serve.log" "$T/home/sudo-broker.json" && bad "password leaked (audit)" || ok "audit: no password in any file"
+
+# 9: bypass "No limit" (2026-12-24): bypass_hours "none" = the timer never ends bypass
+restart
+api -X POST -d '{"bypass_hours":2}' $U/v1/settings >/dev/null
+badv=0; for v in '"never"' '"None"' '""' '[]' '{}' false; do
+  R=$(api -X POST -d "{\"bypass_hours\":$v}" $U/v1/settings)
+  echo "$R" | grep -q '"ok": false' || { badv=1; echo "  accepted bypass_hours=$v: $R"; }; done
+[ $badv = 0 ] && ok "no limit: other strings, lists, objects and false are refused" || bad "no-limit bad values"
+[ "$(api $U/v1/info | J 'd["bypass_no_limit"] is True and d["bypass_hours"] == 2')" = True ] && ok "info says this broker offers no limit; default stays a number" || bad "no-limit capability ($(api $U/v1/info))"
+R=$(api -X POST -d '{"bypass_hours":"none"}' $U/v1/settings)
+echo "$R" | grep -q '"bypass_hours": "none"' && [ "$(J 'd["bypass_hours"]' < "$STATEF")" = none ] && ok "bypass_hours \"none\" accepted and persisted" || bad "set none ($R)"
+api "$U/v1/log?limit=3" | grep -q 'bypass length set to no limit' && ok "no limit: length change logged" || bad "none length log"
+restart MCPGW_SUDO_TEST_BYPASS_SECONDS=2
+R=$(bon)
+echo "$R" | grep -q '"until": null' && [ "$(api $U/v1/info | J 'd["bypass"]["on"] and d["bypass"]["until"] is None and d["bypass_hours"] == "none"')" = True ] && ok "no limit: on with no end" || bad "none on ($R / $(api $U/v1/info))"
+api "$U/v1/log?limit=3" | grep -q 'bypass turned on with no limit' && ok "no limit: turn-on logged" || bad "none on log"
+sleep 3
+[ "$(api $U/v1/info | J 'd["bypass"]["on"]')" = True ] && B run -- 'echo still' 2>&1 | grep -q "approved by bypass" && ok "no limit: the timer never ends bypass" || bad "none timer"
+restart MCPGW_SUDO_TEST_BYPASS_SECONDS=2
+[ "$(api $U/v1/info | J 'd["bypass"]["on"] and d["bypass"]["until"] is None and not d["bypass"]["ready"]')" = True ] && \
+  [ "$(J 'd["bypass_on"] is True and d["bypass_until"] is None' < "$STATEF")" = True ] && ok "no limit: a restart keeps bypass on with no end" || bad "none restart ($(cat $STATEF))"
+api -X POST -d '{"password":"testpw"}' $U/v1/resupply >/dev/null
+B run -- 'echo back' 2>&1 | grep -q "approved by bypass" && ok "no limit: runs again after the phone re-sends the password" || bad "none resupply run"
+restart
+api -X POST -d '{"password":"testpw"}' $U/v1/resupply >/dev/null
+api -X POST -d '{"bypass_hours":4}' $U/v1/settings >/dev/null
+[ "$(api $U/v1/info | J 'd["bypass"]["until"] is not None and abs(d["bypass"]["until"] - t - 14400) < 60')" = True ] && ok "no limit -> 4 h while on: the running period gets an end" || bad "none to 4h ($(api $U/v1/info))"
+UN=$(api $U/v1/info | J 'd["bypass"]["until"]'); api -X POST -d '{"bypass_hours":"none"}' $U/v1/settings >/dev/null
+[ "$(api $U/v1/info | J "d['bypass']['until'] == $UN")" = True ] && ok "4 h -> no limit while on: the running end is kept (never extends)" || bad "4h to none ($(api $U/v1/info))"
+boff
+[ "$(J 'd["bypass_until"] is None and d["bypass_since"] is None and d["bypass_hours"] == "none"' < "$STATEF")" = True ] && ok "no limit: off clears the period, keeps the setting" || bad "none off ($(cat $STATEF))"
+stop
+python3 -I -c 'import json,sys;p=sys.argv[1];d=json.load(open(p));d["bypass_on"]=True;d.pop("bypass_until",None);d.pop("bypass_since",None);json.dump(d,open(p,"w"))' "$STATEF"
+start
+[ "$(api $U/v1/info | J 'd["bypass"]["until"] is not None and abs(d["bypass"]["until"] - t - 7200) < 60')" = True ] && ok "a state file with no period start still gets the 2 h limit" || bad "none migration ($(api $U/v1/info))"
+boff; api -X POST -d '{"bypass_hours":2}' $U/v1/settings >/dev/null
+
+# 10: two paired phones (phone + tablet) on one computer
+api -X POST $U/v1/forget >/dev/null
+TB_TOK=$(B pair tablet | sed -n 's/.*token=//p'); H2="Authorization: Bearer $TB_TOK"
+api2(){ curl -s -H "$H2" "$@"; }
+pend2(){ api2 "$U/v1/pending?wait=5"; }
+restart
+api -X POST -d '{"password":"testpw"}' $U/v1/resupply >/dev/null
+: > "$T/ran"
+( B run -- "echo once >> $T/ran" >/dev/null 2>&1 ) & BG=$!
+ID=$(pend | pid_of); ID2=$(pend2 | pid_of)
+[ -n "$ID" ] && [ "$ID" = "$ID2" ] && ok "two phones: both are shown the same request" || bad "both see ($ID / $ID2)"
+R=$(answer "$ID" approve); wait $BG
+R2=$(api2 -X POST -d "{\"id\":\"$ID\",\"action\":\"deny\"}" $U/v1/answer)
+echo "$R" | grep -q '"ok": true' && echo "$R2" | grep -q '"expired"' && [ "$(wc -l < "$T/ran")" = 1 ] && ok "two phones: the second answer is told it is gone; ran once" || bad "second answer ($R / $R2)"
+S=$(date +%s%N); P=$(api2 "$U/v1/pending?wait=10"); E=$(( ($(date +%s%N) - S) / 1000000 ))
+[ -z "$(echo "$P" | pid_of)" ] && [ "$E" -lt 3000 ] && ok "two phones: the other phone's next poll returns at once (notification cleared)" || bad "early return (${E} ms: $P)"
+S=$(date +%s%N); api2 "$U/v1/pending?wait=2" >/dev/null; E=$(( ($(date +%s%N) - S) / 1000000 ))
+[ "$E" -ge 1800 ] && ok "two phones: after that the long poll waits again" || bad "long poll spins (${E} ms)"
+# both approve with the password at the same moment
+api -X POST $U/v1/forget >/dev/null; : > "$T/ran"
+( B run -- "echo once >> $T/ran" >/dev/null 2>&1 ) & BG=$!; ID=$(pend | pid_of)
+answer "$ID" approve ',"password":"testpw"' > "$T/a1" & A1=$!
+api2 -X POST -d "{\"id\":\"$ID\",\"action\":\"approve\",\"password\":\"testpw\"}" $U/v1/answer > "$T/a2" & A2=$!
+wait $A1 $A2 $BG
+[ "$(cat "$T/a1" "$T/a2" | grep -o '"ok": true' | wc -l)" = 1 ] && grep -q expired "$T/a1" "$T/a2" && [ "$(wc -l < "$T/ran")" = 1 ] && ok "two phones approving at once: one wins, the command runs once" || bad "double approve ($(cat $T/a1 $T/a2))"
+# both re-send the password at the same moment
+api -X POST $U/v1/forget >/dev/null
+api -X POST -d '{"password":"testpw"}' $U/v1/resupply > "$T/a1" & A1=$!
+api2 -X POST -d '{"password":"testpw"}' $U/v1/resupply > "$T/a2" & A2=$!
+wait $A1 $A2
+grep -q '"ok": true' "$T/a1" && grep -q '"ok": true' "$T/a2" && [ "$(api $U/v1/info | J 'd["cache"]["cached"]')" = True ] && ok "two phones re-sending the password at once: both accepted, held once" || bad "double resupply ($(cat $T/a1 $T/a2))"
+# one bypass state, seen by both; each phone has its own countdown
+api -X POST -d '{"action":"arm"}' $U/v1/bypass >/dev/null; sleep 2.2
+api2 -X POST -d '{"action":"arm"}' $U/v1/bypass >/dev/null
+[ "$(api2 $U/v1/info | J 'd["bypass"]["confirm_after"] > t')" = True ] && [ "$(api $U/v1/info | J 'd["bypass"]["confirm_after"] <= t')" = True ] && ok "two phones: each sees its own countdown" || bad "arm per phone"
+R=$(api -X POST -d '{"action":"confirm","password":"testpw"}' $U/v1/bypass)
+echo "$R" | grep -q '"ok": true' && ok "two phones: the second phone's arm does not restart the first's countdown" || bad "arm overwrite ($R)"
+[ "$(api2 $U/v1/info | J 'd["bypass"]["on"] and d["bypass"]["ready"]')" = True ] && [ "$(api2 $U/v1/info | J 'd["bypass"]["until"]')" = "$(api $U/v1/info | J 'd["bypass"]["until"]')" ] && ok "two phones: both show bypass on with the same end" || bad "shared bypass state"
+api2 -X POST -d '{"action":"off"}' $U/v1/bypass >/dev/null
+[ "$(api $U/v1/info | J 'd["bypass"]["on"] is False')" = True ] && ok "two phones: either one turns bypass off for both" || bad "shared off"
+api2 -X POST -d '{"action":"arm"}' $U/v1/bypass >/dev/null; boff; sleep 2.2
+api2 -X POST -d '{"action":"confirm","password":"testpw"}' $U/v1/bypass | grep -q not_armed && ok "two phones: turning bypass off also cancels the other's countdown" || bad "off keeps arm"
+# an old app answering by itself under bypass (password, no grant:false) makes no chat grant
+api -X POST -d '{"all":true}' $U/v1/grants/revoke >/dev/null
+api -X POST -d '{"cache_minutes":15}' $U/v1/settings >/dev/null
+bon >/dev/null; restart
+( MC $TA 'echo old-app' > "$T/oa" 2>&1 ) & BG=$!; P=$(pend); ID=$(echo "$P" | pid_of)
+echo "$P" | grep -q '"grant_hours": 0' && ok "under bypass the request offers no chat grant" || bad "grant offered under bypass ($P)"
+R=$(answer "$ID" approve ',"password":"testpw"'); wait $BG
+grep -q old-app "$T/oa" && ! echo "$R" | grep -q chat_grant && api $U/v1/grants | grep -q '"grants": \[\]' && ok "old app's answer under bypass leaves no grant behind" || bad "grant under bypass ($R)"
+[ "$(api $U/v1/info | J 'd["cache"]["expires_in"]')" = -1 ] && ok "password from an approval under bypass is held while bypass is on" || bad "expiry under bypass ($(api $U/v1/info))"
+api -X POST -d '{"cache_minutes":5}' $U/v1/settings >/dev/null
+[ "$(api $U/v1/info | J 'd["cache"]["expires_in"]')" = -1 ] && ok "changing the approval window during bypass keeps the password" || bad "window during bypass"
+boff
+[ "$(api $U/v1/info | J '0 < d["cache"]["expires_in"] <= 300')" = True ] && ok "after bypass off the normal window applies" || bad "window after off"
+# one phone's wrong (old) password must not cancel the other's good one
+( B run -- 'true' >/dev/null 2>&1 ) & BG=$!; ID=$(pend | pid_of)
+api2 -X POST -d "{\"id\":\"$ID\",\"action\":\"approve\",\"password\":\"stale\"}" $U/v1/answer | grep -q wrong_password && \
+  [ "$(api $U/v1/info | J 'd["cache"]["cached"]')" = True ] && ok "a different wrong password keeps the held one" || bad "wrong password dropped the cache"
+echo newpw > "$T/pw"                                    # the computer's password changed
+api2 -X POST -d "{\"id\":\"$ID\",\"action\":\"approve\",\"password\":\"testpw\"}" $U/v1/answer | grep -q wrong_password && \
+  [ "$(api $U/v1/info | J 'd["cache"]["cached"]')" = False ] && ok "the held password, once refused, is dropped" || bad "stale held password kept"
+echo testpw > "$T/pw"; answer "$ID" deny >/dev/null; wait $BG
+# first answer wins even before the waiting request has picked it up (no threads racing: called directly)
+cat > "$T/race.py" <<'EOF'
+import importlib.util, sys, time
+s = importlib.util.spec_from_file_location("b", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+b = m.Broker()
+b._pw, b._pw_expires, b._pw_phones = bytearray(b"x"), float("inf"), frozenset({"p1", "p2"})
+b.pending["r"] = {"id": "r", "cmd": "true", "cwd": "/", "action": "run", "answer": None, "chat": None,
+                  "chat_label": None, "requested_at": time.time(), "expires_at": time.time() + 60}
+a = b.answer("r", "approve", "", phone="p1")
+d = b.answer("r", "deny", "", phone="p2")
+print(a.get("ok"), d.get("error"), b.pending["r"]["answer"], b.pending_view("p2"))
+EOF
+R=$(cd /tmp && MCPGW_HOME="$T/home4" python3 -I "$T/race.py" "$REPO/gateway/sudo_broker.py")
+[ "$R" = "True expired cached []" ] && ok "a late deny cannot undo an approve (and the other phone no longer sees it)" || bad "race ($R)"
+# two phones pairing at the same moment both stay paired
+curl -s -X POST -d '{"password":"testpw","phone":"SM-A"}' $U/v1/pair > "$T/a1" & A1=$!
+curl -s -X POST -d '{"password":"testpw","phone":"SM-X"}' $U/v1/pair > "$T/a2" & A2=$!
+wait $A1 $A2; c=0
+for f in a1 a2; do k=$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1])).get("token",""))' "$T/$f")
+  [ -n "$k" ] && [ "$(curl -s -o /dev/null -w %{http_code} -H "Authorization: Bearer $k" $U/v1/info)" = 200 ] && c=$((c+1)); done
+[ $c = 2 ] && ok "two phones pairing at once: both stay paired" || bad "pair race ($c of 2)"
+grep -q -e testpw -e newpw "$STATEF" "$T/home/logs/sudo.jsonl" "$T/serve.log" && bad "password leaked (two phones)" || ok "two phones: no password in any file"
 kill $SP 2>/dev/null; wait $SP 2>/dev/null
 [ "$fails" = 0 ] && rm -rf -- "$T" || { echo "kept $T"; cat "$T/serve.log"; }
 echo "fails=$fails"; exit $fails

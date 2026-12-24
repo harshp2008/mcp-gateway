@@ -31,16 +31,20 @@ Security rules (docs/SUDO.md has the full list):
     than ask. It can rewrite this file and the user unit (both user-owned), restart the service
     and capture the password at the next approval; it can read every file the user owns (e.g.
     the hub approval token in ~/.mcp-gateway/remote-approvers/). Bypass auto-approves EVERY
-    command, including running /usr/local/sbin/mcpgw-reboot-once as a plain command: only the
-    dedicated reboot-once action keeps asking. Treat "same user" as "can do what the owner can".
+    command, the reboot-once action included (since 2026-12-24); a per-chat grant never covers
+    the reboot action. Treat "same user" as "can do what the owner can".
   - Phone: bearer token (32 random bytes, only its SHA-256 kept), HTTP bound to the Tailscale
     address only, requests from outside 100.64.0.0/10 refused. Bypass ON/OFF is kept in
     sudo-broker.json ("bypass_on"), the password never is: after a restart nothing runs on its
     own until the phone re-sends the password (POST /v1/resupply).
   - Bypass time limit (2026-12-23): bypass turns itself off `bypass_hours` after it was turned on
-    (default 2, 0.5..24, no "forever"). The end ("bypass_until") is persisted, so a restart keeps
-    the same end; every request, /v1/info and a timer thread check it, and the turn-off is logged
-    as "[bypass turned off: time limit]". Turning bypass on again starts a new period.
+    (default 2, 0.5..24). Since 2026-12-24 the owner may set "none" (no limit): then only turning
+    it off ends bypass. The end ("bypass_until") is persisted, so a restart keeps the same end;
+    every request, /v1/info and a timer thread check it, and the turn-off is logged as
+    "[bypass turned off: time limit]". Turning bypass on again starts a new period.
+  - Several phones (2026-12-24): one bypass state for all of them; the first answer to a request
+    wins; each phone arms its own countdown; no chat grant is made by an answer given while bypass
+    is on; a wrong typed password drops the held one only when it is the same password.
   - Security audit 2026-12-23: the serving process is made non-dumpable (prctl PR_SET_DUMPABLE 0,
     core limit 0), so another process of the same user (a chat's shell) cannot read the password
     out of its memory with ptrace or /proc/PID/mem, and no core dump can hold it. Every password
@@ -60,7 +64,7 @@ import sys, threading, time, unicodedata, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "0.1.1"          # 0.1.1: bypass time limit
+VERSION = "0.1.2"          # 0.1.1: bypass time limit; 0.1.2: no-limit choice, several phones
 HOME = os.path.expanduser("~")
 STATE = os.environ.get("MCPGW_HOME", os.path.join(HOME, ".mcp-gateway"))
 SOCK = os.path.join(STATE, "sudo.sock")
@@ -79,9 +83,11 @@ TAILNET4 = ipaddress.ip_network("100.64.0.0/10")
 TAILNET6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
 DEFAULT_GRANT_HOURS = 12
 MAX_GRANT_HOURS = 168
-# Bypass time limit (2026-12-23, Harsh agreed): bypass turns itself off after `bypass_hours` (no "forever").
+# Bypass time limit (2026-12-23, Harsh agreed): bypass turns itself off after `bypass_hours`.
+# 2026-12-24, Harsh ("make it a setting"): the value "none" means no limit.
 DEFAULT_BYPASS_HOURS = 2
 MIN_BYPASS_HOURS, MAX_BYPASS_HOURS = 0.5, 24
+NO_LIMIT = "none"
 BYPASS_TIMEOUT_CMD = "[bypass turned off: time limit]"
 CHAT_TAG_RE = re.compile(r"[0-9a-f]{32}")      # what the gateway makes (gateway/chattag.go)
 
@@ -272,21 +278,25 @@ def close_leftover_prompts():
     return n
 
 
+_keyring_lock = threading.Lock()      # two phones re-sending the password at once unlock it once
+
+
 def unlock_keyring_if_locked(pw):
     try:
-        if not os.path.exists(AUTOLOGIN_USED) or not _secrets_running():
-            return
-        if keyring_locked() is not True:
-            return
-        ok = unlock_keyring(pw)
-        log_event({"time": now(), "cmd": "[login keyring unlocked after auto-login]" if ok
-                   else "[login keyring still locked: unlock failed]", "how": "keyring", "exit_code": None})
-        if ok:
-            time.sleep(0.5)
-            closed = close_leftover_prompts()
-            if closed:
-                log_event({"time": now(), "cmd": f"[closed {closed} leftover keyring prompt(s)]", "how": "keyring",
-                           "exit_code": None})
+        with _keyring_lock:
+            if not os.path.exists(AUTOLOGIN_USED) or not _secrets_running():
+                return
+            if keyring_locked() is not True:
+                return
+            ok = unlock_keyring(pw)
+            log_event({"time": now(), "cmd": "[login keyring unlocked after auto-login]" if ok
+                       else "[login keyring still locked: unlock failed]", "how": "keyring", "exit_code": None})
+            if ok:
+                time.sleep(0.5)
+                closed = close_leftover_prompts()
+                if closed:
+                    log_event({"time": now(), "cmd": f"[closed {closed} leftover keyring prompt(s)]",
+                               "how": "keyring", "exit_code": None})
     finally:
         for i in range(len(pw)):
             pw[i] = 0
@@ -305,15 +315,20 @@ class Broker:
         # was turned on (a shorter bypass_hours setting also shortens the running period).
         self.bypass_until = self._num(self.conf.get("bypass_until"))
         self.bypass_since = self._num(self.conf.get("bypass_since"))
-        self.arm = None              # (confirm_after, arm_expires)
+        self.arms = {}               # phone -> (confirm_after, arm_expires): each phone has its own countdown
+        self._told = {}              # phone -> ids in the last /v1/pending answer it got
         with self.lock:
-            if self.bypass and self.bypass_until is None:
+            # No end is right only for a period turned on with "no limit" (that one has a bypass_since).
+            unlimited = self.bypass_hours() is None and self.bypass_since is not None
+            if self.bypass and self.bypass_until is None and not unlimited:
                 # State file from before the time limit (bypass_on true, no bypass_until): the limit starts
                 # now, at load time, not at the unknown moment bypass was turned on (docs/SUDO.md).
                 t = now()
-                self.bypass_since, self.bypass_until = t, t + self.bypass_seconds()
+                secs = self.bypass_seconds()
+                text = self._hours_text() if secs is not None else self._hours_text(float(DEFAULT_BYPASS_HOURS))
+                self.bypass_since, self.bypass_until = t, t + (secs or 3600.0 * DEFAULT_BYPASS_HOURS)
                 self._persist_bypass(True)
-                log_event({"time": t, "cmd": f"[bypass time limit added: turns off in {self._hours_text()}]",
+                log_event({"time": t, "cmd": f"[bypass time limit added: turns off in {text}]",
                            "how": "timer", "exit_code": None})
             self._bypass_check()     # broker was down past the end: off now, logged
         # per-chat grants: [{id, tag_sha256, label, created, expires, phones_fp}] (persisted, no tag, no password)
@@ -342,7 +357,8 @@ class Broker:
             threading.Thread(target=unlock_keyring_if_locked, args=(bytearray(self._pw),), daemon=True).start()
         self._pw_phones = frozenset(str(p.get("token_sha256", "")) for p in load_conf().get("phones", []))
         m = int(self.conf.get("cache_minutes", 15))
-        self._pw_expires = float("inf") if m <= 0 else now() + 60 * m     # 0 = until turned off / restart
+        # held while bypass is on; else 0 = until turned off / restart
+        self._pw_expires = float("inf") if (m <= 0 or self.bypass) else now() + 60 * m
 
     # ---- bypass time limit (callers hold self.lock, except in __init__) -------------
     @staticmethod
@@ -350,17 +366,31 @@ class Broker:
         return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
     def bypass_hours(self):
-        h = self._num(self.conf.get("bypass_hours"))
+        """The length setting in hours, or None for no limit."""
+        v = self.conf.get("bypass_hours")
+        if v == NO_LIMIT:
+            return None
+        h = self._num(v)
         if h is None:
             return float(DEFAULT_BYPASS_HOURS)
         return max(MIN_BYPASS_HOURS, min(h, MAX_BYPASS_HOURS))
 
+    def bypass_hours_wire(self):
+        h = self.bypass_hours()
+        return NO_LIMIT if h is None else h
+
     def bypass_seconds(self):
+        """Length of a bypass period turned on now, or None for no limit."""
+        h = self.bypass_hours()
+        if h is None:
+            return None
         t = os.environ.get("MCPGW_SUDO_TEST_BYPASS_SECONDS") if _TESTING else None
-        return float(t) if t else 3600.0 * self.bypass_hours()
+        return float(t) if t else 3600.0 * h
 
     def _hours_text(self, h=None):
         h = self.bypass_hours() if h is None else h
+        if h is None:
+            return "no limit"
         return f"{int(round(h * 60))} min" if h < 1 else (f"{int(h)} h" if h == int(h) else f"{h:g} h")
 
     def _bypass_check(self):
@@ -368,7 +398,8 @@ class Broker:
         Returns True when it just turned off."""
         if not self.bypass or self.bypass_until is None or now() < self.bypass_until:
             return False
-        self.arm, self.bypass = None, False
+        self.arms.clear()
+        self.bypass = False
         self._persist_bypass(False)
         self._back_to_window()
         log_event({"time": now(), "cmd": BYPASS_TIMEOUT_CMD, "how": "timer", "exit_code": None})
@@ -600,9 +631,12 @@ class Broker:
         if action == "approve" and password:
             checked, _ = self.check_password(password)     # outside the lock (takes ~1 s)
         with self.lock:
+            self._bypass_check()
             req = self.pending.get(rid)
-            if req is None or now() >= req["expires_at"]:
+            # the first answer wins: a second phone is told the request is gone (apps know "expired")
+            if req is None or now() >= req["expires_at"] or req["answer"] is not None:
                 return {"ok": False, "error": "expired"}
+            self._told.get(phone, set()).discard(rid)     # this phone already knows
             if action == "deny":
                 req["answer"] = "deny"
                 self.lock.notify_all()
@@ -612,7 +646,10 @@ class Broker:
             how = "cached"
             if password:
                 if not checked:
-                    self.forget()
+                    # drop the held password only when it is the one just refused (it changed on the
+                    # computer); another phone's typo or old saved password must not cancel it
+                    if self._pw is not None and hmac.compare_digest(bytes(self._pw), password.encode()):
+                        self.forget()
                     return {"ok": False, "error": "wrong_password"}
                 self.remember(password)
                 how = "phone"
@@ -620,7 +657,9 @@ class Broker:
                 return {"ok": False, "error": "password_needed"}
             req["answer"] = how
             out = {"ok": True}
-            if grant and req.get("chat") and req["action"] != "reboot-once":
+            # No grant while bypass is on: such an answer is the app re-sending the password by itself (app
+            # 0.3.1 does not send grant:false), and a grant would outlive bypass.
+            if grant and not self.bypass and req.get("chat") and req["action"] != "reboot-once":
                 g = self.add_grant(req["chat"], req["chat_label"])
                 if g:
                     out["chat_grant"] = {"id": g["id"], "chat": g["label"], "expires": g["expires"]}
@@ -632,30 +671,39 @@ class Broker:
     def pending_view(self, phone=None):
         with self.lock:
             c = self.cached() and self.phone_may_use_cache(phone)
-            hours = self.grant_hours()
+            hours = 0 if self.bypass else self.grant_hours()
             return [{"id": r["id"], "cmd": self._shown(r), "cwd": r["cwd"],
                      "requested_at": r["requested_at"], "expires_at": r["expires_at"],
                      "needs_password": not c, "chat": r.get("chat_label"),
                      "grant_hours": hours if (r.get("chat") and r["action"] != "reboot-once") else 0}
-                    for r in self.pending.values() if now() < r["expires_at"]]
+                    for r in self.pending.values() if now() < r["expires_at"] and r["answer"] is None]
 
     def wait_pending(self, wait, phone=None):
+        """Long poll. Returns at once when something waits, and also when what this phone was last told
+        about is gone (another phone answered it), so it can take its notification down."""
         end = now() + max(0, min(wait, 30))
         with self.lock:
-            while not any(now() < r["expires_at"] for r in self.pending.values()) and now() < end:
+            while now() < end:
+                live = {r["id"] for r in self.pending.values() if now() < r["expires_at"] and r["answer"] is None}
+                if live or self._told.get(phone):
+                    break
                 self.lock.wait(timeout=min(1.0, max(0.05, end - now())))
-        return self.pending_view(phone)
+            view = self.pending_view(phone)
+            self._told[phone] = {r["id"] for r in view}
+        return view
 
-    def info(self):
+    def info(self, phone=None):
         with self.lock:
             self._bypass_check()
             c = self.cached()
+            arm = self.arms.get(phone)
             return {"device": device_name(), "version": VERSION,
                     "bypass": {"on": self.bypass, "ready": bool(self.bypass and c),
-                               "confirm_after": self.arm[0] if self.arm else None,
-                               "arm_expires": self.arm[1] if self.arm else None,
+                               "confirm_after": arm[0] if arm else None,
+                               "arm_expires": arm[1] if arm else None,
                                "until": self.bypass_until if self.bypass else None},
-                    "bypass_hours": self.bypass_hours(),
+                    "bypass_hours": self.bypass_hours_wire(),
+                    "bypass_no_limit": True,          # this broker accepts bypass_hours "none"
                     "cache": {"minutes": int(self.conf.get("cache_minutes", 15)), "cached": c,
                               "expires_in": (-1 if self._pw_expires == float("inf") else
                                              int(max(0, self._pw_expires - now()))) if c else 0},
@@ -683,13 +731,14 @@ class Broker:
         log_event({"time": now(), "cmd": "[password re-sent by the phone]", "how": "phone", "exit_code": None})
         return {"ok": True}
 
-    def bypass_action(self, action, password=""):
+    def bypass_action(self, action, password="", phone=None):
         # Harsh's rule (2026-12-23): bypass is never on without a working password. `confirm` must carry the
         # sudo password; it is checked with sudo and kept in memory for as long as bypass stays on.
         ok_pw = None
         if action == "confirm":
             with self.lock:
-                armed = bool(self.arm) and self.arm[0] <= now() <= self.arm[1]
+                arm = self.arms.get(phone)
+                armed = bool(arm) and arm[0] <= now() <= arm[1]
             if not armed:
                 return {"ok": False, "error": "not_armed_or_too_early"}
             if not password:
@@ -698,25 +747,29 @@ class Broker:
         with self.lock:
             t = now()
             if action == "arm":
-                self.arm = (t + ARM_DELAY, t + ARM_WINDOW)
-                return {"confirm_after": self.arm[0], "arm_expires": self.arm[1]}
+                arm = self.arms[phone] = (t + ARM_DELAY, t + ARM_WINDOW)
+                return {"confirm_after": arm[0], "arm_expires": arm[1]}
             if action == "confirm":
-                if not self.arm or t < self.arm[0] or t > self.arm[1]:
+                arm = self.arms.get(phone)
+                if not arm or t < arm[0] or t > arm[1]:
                     return {"ok": False, "error": "not_armed_or_too_early"}
                 if not ok_pw:
                     return {"ok": False, "error": "wrong_password"}
                 self.remember(password)
                 self._pw_expires = float("inf")            # held while bypass is on
-                self.arm, self.bypass = None, True
+                self.arms.pop(phone, None)
+                self.bypass = True
                 # every turn-on starts a new period (also when it was already on)
-                self.bypass_since, self.bypass_until = t, t + self.bypass_seconds()
+                secs = self.bypass_seconds()
+                self.bypass_since, self.bypass_until = t, None if secs is None else t + secs
                 self._persist_bypass(True)
                 self.lock.notify_all()                     # wakes the timer for the new end
-                log_event({"time": t, "cmd": f"[bypass turned on for {self._hours_text()}]", "how": "phone",
-                           "exit_code": None})
+                length = "with no limit" if secs is None else f"for {self._hours_text()}"
+                log_event({"time": t, "cmd": f"[bypass turned on {length}]", "how": "phone", "exit_code": None})
                 return {"ok": True, "until": self.bypass_until}
             if action == "off":
-                self.arm, self.bypass = None, False
+                self.arms.clear()
+                self.bypass = False
                 self._persist_bypass(False)
                 self._back_to_window()
                 self.lock.notify_all()
@@ -886,12 +939,12 @@ def pair_by_password(ip, password, phone):
         _pair_fails.clear()
     name = (phone or "phone")[:40]
     tok = secrets.token_urlsafe(32)
-    conf = load_conf()
-    conf["phones"] = [p for p in conf["phones"] if p.get("name") != name]
-    conf["phones"].append({"name": name, "token_sha256": hashlib.sha256(tok.encode()).hexdigest(),
-                           "added": int(t), "how": "password", "from": ip})
-    save_conf(conf)
-    with BROKER.lock:
+    with BROKER.lock:                          # two phones pairing at once must both stay paired
+        conf = load_conf()
+        conf["phones"] = [p for p in conf["phones"] if p.get("name") != name]
+        conf["phones"].append({"name": name, "token_sha256": hashlib.sha256(tok.encode()).hexdigest(),
+                               "added": int(t), "how": "password", "from": ip})
+        save_conf(conf)
         BROKER.revoke_grants()                 # pairing changed: every per-chat approval ends
     log_event({"time": t, "cmd": f"[phone paired: {name}]", "how": "phone", "exit_code": None})
     return 200, {"ok": True, "token": tok, "device": device_name()}
@@ -999,7 +1052,7 @@ class PhoneHandler(BaseHTTPRequestHandler):
             return
         u = urlparse(self.path); q = parse_qs(u.query)
         if u.path == "/v1/info":
-            return self._reply(200, BROKER.info())
+            return self._reply(200, BROKER.info(self.phone))
         if u.path == "/v1/pending":
             wait = float(q.get("wait", ["0"])[0] or 0)
             return self._reply(200, {"requests": BROKER.wait_pending(wait, self.phone)})
@@ -1052,7 +1105,7 @@ class PhoneHandler(BaseHTTPRequestHandler):
             return self._reply(200, r)
         if p == "/v1/bypass":
             pw = str(body.get("password") or "") if body.get("action") == "confirm" else ""
-            r = guarded_password_call(pw, lambda: BROKER.bypass_action(body.get("action"), pw))
+            r = guarded_password_call(pw, lambda: BROKER.bypass_action(body.get("action"), pw, phone=self.phone))
             pw = None
             body.pop("password", None)
             return self._reply(200, r)
@@ -1071,15 +1124,16 @@ class PhoneHandler(BaseHTTPRequestHandler):
         if p == "/v1/settings":
             # cache_minutes: minutes the password stays cached after an approval (0 = until turned off)
             # chat_grant_hours: how long one approval lets the same chat run without asking (0 = off)
-            # bypass_hours: how long bypass stays on before it turns itself off (0.5..24, no "forever")
+            # bypass_hours: how long bypass stays on before it turns itself off (0.5..24, or "none" = no limit;
+            # JSON null means "not set")
             m, gh, bh = body.get("cache_minutes"), body.get("chat_grant_hours"), body.get("bypass_hours")
             isint = lambda v: isinstance(v, int) and not isinstance(v, bool)
             isnum = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
             if m is None and gh is None and bh is None:
                 return self._reply(200, {"ok": False, "error": "nothing to set"})
-            if bh is not None and (not isnum(bh) or not (MIN_BYPASS_HOURS <= bh <= MAX_BYPASS_HOURS)):
-                return self._reply(200, {"ok": False,
-                                         "error": f"bypass_hours must be {MIN_BYPASS_HOURS:g}..{MAX_BYPASS_HOURS:g}"})
+            if bh is not None and bh != NO_LIMIT and (not isnum(bh) or not (MIN_BYPASS_HOURS <= bh <= MAX_BYPASS_HOURS)):
+                return self._reply(200, {"ok": False, "error": f"bypass_hours must be {MIN_BYPASS_HOURS:g}.."
+                                                               f"{MAX_BYPASS_HOURS:g} or \"{NO_LIMIT}\""})
             if m is not None and (not isint(m) or m < 0 or m > 24 * 60):
                 return self._reply(200, {"ok": False, "error": "cache_minutes must be 0..1440"})
             if gh is not None and (not isint(gh) or gh < 0 or gh > MAX_GRANT_HOURS):
@@ -1093,10 +1147,12 @@ class PhoneHandler(BaseHTTPRequestHandler):
                 if bh is not None:
                     conf["bypass_hours"] = bh
                 save_conf(conf); BROKER.conf = conf
-                if bh is not None and BROKER.bypass and BROKER.bypass_since and BROKER.bypass_until:
-                    # a shorter length also shortens the running period; a longer one never extends it
-                    end = BROKER.bypass_since + BROKER.bypass_seconds()
-                    if end < BROKER.bypass_until:
+                if bh is not None and BROKER.bypass and BROKER.bypass_since:
+                    # a shorter length also shortens the running period (a period with no limit too); a longer
+                    # one, or no limit, never extends it
+                    secs = BROKER.bypass_seconds()
+                    end = None if secs is None else BROKER.bypass_since + secs
+                    if end is not None and (BROKER.bypass_until is None or end < BROKER.bypass_until):
                         BROKER.bypass_until = end
                         BROKER._persist_bypass(True)
                         BROKER.lock.notify_all()
@@ -1104,11 +1160,11 @@ class PhoneHandler(BaseHTTPRequestHandler):
                 if gh == 0:
                     BROKER.revoke_grants()       # off means off: turning it on again revives nothing
                 if m is not None and BROKER._pw is not None:
-                    BROKER._pw_expires = float("inf") if m <= 0 else now() + 60 * m
+                    BROKER._pw_expires = float("inf") if (m <= 0 or BROKER.bypass) else now() + 60 * m
                 out = {"ok": True, "cache_minutes": int(BROKER.conf.get("cache_minutes", 15)),
-                       "chat_grant_hours": BROKER.grant_hours(), "bypass_hours": BROKER.bypass_hours(),
+                       "chat_grant_hours": BROKER.grant_hours(), "bypass_hours": BROKER.bypass_hours_wire(),
                        "bypass_until": BROKER.bypass_until if BROKER.bypass else None}
-                bh_text = BROKER._hours_text(float(bh)) if bh is not None else ""
+                bh_text = BROKER._hours_text() if bh is not None else ""
             if m is not None:
                 log_event({"time": now(), "cmd": f"[approval window set to {m or 'until off'} min]", "how": "phone",
                            "exit_code": None})

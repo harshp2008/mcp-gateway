@@ -2866,7 +2866,7 @@ def doctor_optional(s, rec, mine):
             rec("warn", "the sudo broker runs, but chats cannot reach it (no 'sudo' tool server)",
                 "mcp-gateway setup laptop")
         if os.path.exists("/usr/local/sbin/mcpgw-reboot-once"):
-            rec("ok", "'reboot and log in once' installed (asked on the phone every time)")
+            rec("ok", "'reboot and log in once' installed (asked on the phone, unless bypass is on)")
         else:
             rec("ok", "'reboot and log in once' not installed (optional: mcp-gateway setup laptop)")
     else:

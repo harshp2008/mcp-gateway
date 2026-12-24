@@ -43,9 +43,10 @@ TOOLS = [
         "name": "reboot_and_log_in_once",
         "description": (
             "Reboot this computer and log the owner in automatically ONCE, so the desktop (and its apps) come "
-            "back without anyone at the keyboard. A normal boot still asks for the password. Always asks the "
-            "owner's phone first, even in bypass mode. Only use it when the user asked for a reboot. Your "
-            "connection to this computer drops for about a minute."),
+            "back without anyone at the keyboard. A normal boot still asks for the password. The owner approves "
+            "it on their phone, unless they turned bypass on: then it runs at once. An earlier approval of this "
+            "chat never covers it. Only use it when the user asked for a reboot. Your connection to this "
+            "computer drops for about a minute."),
         "inputSchema": {"type": "object", "properties": {}},
     },
 ]
@@ -88,7 +89,7 @@ def call(name, args, meta=None):
         cwd = args.get("cwd") if isinstance(args.get("cwd"), str) else os.path.expanduser("~")
         r = ask({"action": "run", "cmd": cmd, "cwd": cwd, "timeout": t, **chat}, TTL + t + 30)
     elif name == "reboot_and_log_in_once":
-        r = ask({"action": "reboot-once", **chat}, TTL + 60)       # the broker never auto-approves this one
+        r = ask({"action": "reboot-once", **chat}, TTL + 60)       # bypass covers it, a chat grant never does
     else:
         return f"unknown tool {name}", True
     if "error" in r:

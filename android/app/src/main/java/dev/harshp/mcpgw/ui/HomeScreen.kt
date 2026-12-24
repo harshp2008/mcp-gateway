@@ -76,6 +76,7 @@ import dev.harshp.mcpgw.core.PasswordVault
 import dev.harshp.mcpgw.core.Updater
 import dev.harshp.mcpgw.features.sudo.ApprovalActivity
 import dev.harshp.mcpgw.features.sudo.Approver
+import dev.harshp.mcpgw.features.sudo.BypassLimit
 import dev.harshp.mcpgw.features.sudo.Infos
 import dev.harshp.mcpgw.features.sudo.PendingRequest
 import dev.harshp.mcpgw.features.sudo.PendingStore
@@ -282,15 +283,15 @@ private fun ComputerRow(d: Device, onClick: () -> Unit) {
     val online = Infos.online(d.name)
     val info = Infos.map[d.name]?.getOrNull()
     val bad = info?.bypassOn == true || online == false
+    var now by remember { mutableDoubleStateOf(nowSec()) }        // for the bypass time left
+    LaunchedEffect(info?.bypassOn) { while (info?.bypassOn == true) { now = nowSec(); delay(15_000) } }
     ListItem(
         leadingContent = { StatusDot(when (online) { true -> StatusColors.online; false -> StatusColors.offline; null -> StatusColors.unknown }, 12) },
         headlineContent = { Text(Discovery.friendly(d.name)) },
         supportingContent = {
             val line = when {
-                info?.bypassOn == true && !info.bypassReady -> "Bypass on, needs the password again"
-                // v0.4.1: a broker with the time limit says when bypass turns itself off
-                info?.bypassOn == true && info.bypassUntil != null -> "Bypass on, turns off at ${fmtClock(ctx, info.bypassUntil)}"
-                info?.bypassOn == true -> "Bypass on: sudo runs without asking"
+                // time left and end time, or "no limit" (BypassLimit.status)
+                info?.bypassOn == true -> BypassLimit.status(info, now, ::fmtDuration) { fmtClock(ctx, it) }
                 info != null -> "Approval window ${windowLabel(info.cacheMinutes)}" +
                     (if (info.cached) " · open" + (if (info.cacheExpiresIn >= 0) ", ${fmtDuration(info.cacheExpiresIn)} left" else "") else "") +
                     ((info.chatGrantsActive ?: 0).takeIf { it > 0 }?.let { " · $it chat" + (if (it == 1) "" else "s") + " allowed" } ?: "")

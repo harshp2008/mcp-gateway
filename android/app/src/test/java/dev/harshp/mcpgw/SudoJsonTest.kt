@@ -91,6 +91,74 @@ class SudoJsonTest {
         assertTrue(BypassLimit.CHOICES.all { it in 0.5..24.0 })
     }
 
+    // ---- 0.6.0 "No limit" (broker 0.1.2)
+
+    private fun info(json: String) = SudoJson.info(JSONObject(json))
+    private val newNoLimitOn = """{"bypass":{"on":true,"ready":true,"until":null},"bypass_hours":"none","bypass_no_limit":true}"""
+
+    @Test fun infoNoLimit() {
+        val n = info(newNoLimitOn)
+        assertTrue(n.bypassNoLimit)
+        assertTrue(n.bypassNoLimitOk)
+        assertNull(n.bypassHours)
+        assertNull(n.bypassUntil)
+        val timed = info("""{"bypass":{"on":false},"bypass_hours":2.0,"bypass_no_limit":true}""")
+        assertTrue(timed.bypassNoLimitOk)
+        assertFalse(timed.bypassNoLimit)
+        assertEquals(2.0, timed.bypassHours!!, 0.0)
+    }
+
+    @Test fun noLimitIsHiddenForOlderBrokers() {
+        // broker 0.1.1: a time limit but no "No limit"
+        val v011 = info("""{"bypass":{"on":false},"bypass_hours":2.0}""")
+        assertFalse(v011.bypassNoLimitOk)
+        assertEquals(BypassLimit.CHOICES, BypassLimit.choices(v011))
+        // broker 0.1.0: no time limit at all, so no chooser
+        assertTrue(BypassLimit.choices(info("""{"bypass":{"on":false}}""")).isEmpty())
+    }
+
+    @Test fun chooserWithNoLimit() {
+        val two = info("""{"bypass_hours":2,"bypass_no_limit":true}""")
+        assertEquals(BypassLimit.CHOICES + null, BypassLimit.choices(two))
+        assertTrue(BypassLimit.selected(two, 2.0))
+        assertFalse(BypassLimit.selected(two, null))
+        val none = info(newNoLimitOn)
+        assertEquals(BypassLimit.CHOICES + null, BypassLimit.choices(none))
+        assertTrue(BypassLimit.selected(none, null))
+        assertFalse(BypassLimit.selected(none, 2.0))
+        // a length set through the API keeps its own chip, before No limit
+        assertEquals(BypassLimit.CHOICES + 3.0 + null, BypassLimit.choices(info("""{"bypass_hours":3,"bypass_no_limit":true}""")))
+        assertEquals("No limit", BypassLimit.label(null))
+    }
+
+    @Test fun noLimitSettingBody() {
+        assertEquals("none", SudoJson.bypassHoursBody(null).get("bypass_hours"))
+        assertEquals(4.0, SudoJson.bypassHoursBody(4.0).getDouble("bypass_hours"), 0.0)
+        assertTrue(BypassLimit.noLimitWarning("Main").contains("with no tap until you turn bypass off"))
+    }
+
+    @Test fun bypassStatusLine() {
+        val dur = { s: Int -> "${s}s" }
+        val clock = { t: Double -> "@${t.toLong()}" }
+        fun line(json: String, now: Double = 1000.0) = BypassLimit.status(info(json), now, dur, clock)
+        assertEquals("Off", BypassLimit.status(null, 0.0, dur, clock))
+        assertEquals("Off", line("""{"bypass":{"on":false},"bypass_hours":"none","bypass_no_limit":true}"""))
+        assertEquals("Bypass on, no limit", line(newNoLimitOn))
+        val timed = """{"bypass":{"on":true,"ready":true,"until":1600.5},"bypass_hours":2,"bypass_no_limit":true}"""
+        assertEquals("Bypass on, 601s left, turns off at @1600", line(timed))
+        assertEquals("Bypass on, 0s left, turns off at @1600", line(timed, 2000.0))
+        // a running timed period while the setting is already No limit still shows its end
+        assertEquals("Bypass on, 100s left, turns off at @1100",
+            line("""{"bypass":{"on":true,"ready":true,"until":1100},"bypass_hours":"none","bypass_no_limit":true}"""))
+        // password lost (broker restart)
+        assertEquals("Bypass on (no limit), needs the password again",
+            line("""{"bypass":{"on":true,"ready":false},"bypass_no_limit":true,"bypass_hours":"none"}"""))
+        assertEquals("Bypass on (600s left, turns off at @1600), needs the password again",
+            line("""{"bypass":{"on":true,"ready":false,"until":1600},"bypass_hours":2}"""))
+        // broker 0.1.0: neither an end nor "no limit"
+        assertEquals("Bypass on: sudo runs without asking", line("""{"bypass":{"on":true,"ready":true}}"""))
+    }
+
     @Test fun bypassTimeoutLogEntry() {
         val l = SudoJson.log(JSONObject("""{"entries":[
             {"time":9,"cmd":"[bypass turned off: time limit]","how":"timer","exit_code":null},

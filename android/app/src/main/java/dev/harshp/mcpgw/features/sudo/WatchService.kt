@@ -236,7 +236,9 @@ class WatchService : Service() {
             val auto = HashSet<String>()
             while (running) {
                 try {
-                    val reqs = api.pending(25)
+                    // With something on screen, ask without waiting: another phone's answer (or an older
+                    // broker's long poll) must not leave a notification up for half a minute.
+                    val reqs = api.pending(if (seen.isEmpty()) 25 else 0)
                     if (!running) break
                     PendingStore.setStatus(device.name, true)
                     backoff = 1_000L

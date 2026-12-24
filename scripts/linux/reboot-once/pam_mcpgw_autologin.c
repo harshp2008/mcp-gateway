@@ -14,7 +14,7 @@
  * Options (for tests; only root writes /etc/pam.d): flag=PATH cred=PATH user_file=PATH max_age=SECONDS
  * name=CREDNAME owner_uid=N (who must own the credential, default 0) decrypt_cmd=PATH (run as PATH CRED instead of
  * systemd-creds; prints the password).
- * Undo: remove its line from /etc/pam.d/gdm-autologin (scripts/linux/reboot-once/install.sh --uninstall-pam).
+ * Undo: remove its line from /etc/pam.d/gdm-autologin (scripts/linux/reboot-once/install.sh --remove).
  */
 #define _GNU_SOURCE
 #define PAM_SM_AUTH
