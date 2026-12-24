@@ -379,6 +379,16 @@ class Broker:
         h = self.bypass_hours()
         return NO_LIMIT if h is None else h
 
+    def shown_bypass_hours(self):
+        """`bypass_hours` as /v1/info gives it. While bypass is on it is the length of the period that is running,
+        so no screen shows a length other than the one in effect (a longer length set meanwhile is kept and used
+        by the next turn-on, which needs the password)."""
+        if not self.bypass or self.bypass_since is None:
+            return self.bypass_hours_wire()
+        if self.bypass_until is None:
+            return NO_LIMIT
+        return round((self.bypass_until - self.bypass_since) / 3600.0, 4)
+
     def bypass_seconds(self):
         """Length of a bypass period turned on now, or None for no limit."""
         h = self.bypass_hours()
@@ -702,7 +712,7 @@ class Broker:
                                "confirm_after": arm[0] if arm else None,
                                "arm_expires": arm[1] if arm else None,
                                "until": self.bypass_until if self.bypass else None},
-                    "bypass_hours": self.bypass_hours_wire(),
+                    "bypass_hours": self.shown_bypass_hours(),
                     "bypass_no_limit": True,          # this broker accepts bypass_hours "none"
                     "cache": {"minutes": int(self.conf.get("cache_minutes", 15)), "cached": c,
                               "expires_in": (-1 if self._pw_expires == float("inf") else

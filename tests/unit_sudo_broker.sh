@@ -203,6 +203,17 @@ api -X POST -d '{"bypass_hours":0.5}' $U/v1/settings >/dev/null
 [ "$(api $U/v1/info | J 'abs(d["bypass"]["until"] - t - 1800) < 15')" = True ] && ok "a shorter length also shortens the running period" || bad "shorten ($(api $U/v1/info))"
 UB=$(api $U/v1/info | J 'd["bypass"]["until"]'); api -X POST -d '{"bypass_hours":4}' $U/v1/settings >/dev/null
 [ "$(api $U/v1/info | J "d['bypass']['until'] == $UB")" = True ] && ok "a longer length never extends the running period" || bad "no extend"
+# /v1/info shows the running length while on, so a screen never shows a length other than the one in effect
+[ "$(api $U/v1/info | J 'd["bypass_hours"] == 0.5')" = True ] && ok "while on, info shows the running length (30 min), not the longer one just set" || bad "shown length ($(api $U/v1/info))"
+api -X POST -d '{"bypass_hours":"none"}' $U/v1/settings >/dev/null
+[ "$(api $U/v1/info | J "d['bypass_hours'] == 0.5 and d['bypass']['until'] == $UB")" = True ] && ok "No limit set while on: still shown as 30 min with the same end" || bad "shown length none ($(api $U/v1/info))"
+bon >/dev/null
+[ "$(api $U/v1/info | J 'd["bypass_hours"] == "none" and d["bypass"]["until"] is None')" = True ] && ok "turning it on again (password) applies No limit to the running bypass" || bad "apply none ($(api $U/v1/info))"
+api -X POST -d '{"bypass_hours":4}' $U/v1/settings >/dev/null
+[ "$(api $U/v1/info | J 'd["bypass_hours"] == 4 and abs(d["bypass"]["until"] - t - 14400) < 15')" = True ] && ok "a length set on a running no-limit bypass applies at once and is shown" || bad "limit a no-limit ($(api $U/v1/info))"
+api -X POST -d '{"bypass_hours":24}' $U/v1/settings >/dev/null; boff
+[ "$(api $U/v1/info | J 'd["bypass_hours"] == 24')" = True ] && ok "after off, info shows the length the next turn-on uses (24 h)" || bad "stored after off ($(api $U/v1/info))"
+api -X POST -d '{"bypass_hours":0.5}' $U/v1/settings >/dev/null; bon >/dev/null
 api "$U/v1/log?limit=10" | grep -q 'bypass length set to 30 min' && api "$U/v1/log?limit=10" | grep -q 'bypass turned on for 24 h' && ok "length change and turn-on logged" || bad "length log"
 boff; api -X POST -d '{"bypass_hours":2}' $U/v1/settings >/dev/null
 [ "$(api $U/v1/info | J 'd["bypass"]["until"] is None')" = True ] && [ "$(J 'd["bypass_until"] is None' < "$STATEF")" = True ] && ok "bypass off clears the end" || bad "off clears until"
