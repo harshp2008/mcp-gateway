@@ -168,7 +168,7 @@ fun HistoryScreen(nav: Nav, only: String?) {
                         },
                         modifier = Modifier.clickable { open = if (expanded) open - k else open + k },
                     ) {
-                        Text(SudoSettings.historyText(e.cmd), fontFamily = Mono, maxLines = if (expanded) 20 else 1, overflow = TextOverflow.Ellipsis)
+                        Text(SudoSettings.historyText(e.cmd), fontFamily = Mono, maxLines = if (expanded) 20 else 2, overflow = TextOverflow.Ellipsis)
                     }
                     HorizontalDivider()
                 }

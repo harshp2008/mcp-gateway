@@ -167,6 +167,24 @@ class CardsUiTest {
         assertAtMostThreeLines()
     }
 
+    @Test @Config(fontScale = 2.0f) fun computerWithBypassAtTheLargestFontSize() {
+        show(dark = false) {
+            ComputerContent(
+                ComputerState("Main laptop", true, info = notAsking, grants = Grants(listOf(ChatGrant("a", "claude-ai #3f9a1c", 500.0, 8200.0)), 12)),
+                now = 1000.0, clock = { "01:01" },
+            )
+        }
+        assertAtMostThreeLinesExceptHelp()
+    }
+
+    @Test @Config(fontScale = 2.0f) fun computerWithoutTrustedChatsAtTheLargestFontSize() {
+        show(dark = true) {
+            ComputerContent(ComputerState("OLD-LAPTOP", true, info = asking, grants = Grants(emptyList(), 12)),
+                now = 1000.0, clock = { "01:01" })
+        }
+        assertAtMostThreeLinesExceptHelp()
+    }
+
     @Test @Config(fontScale = 2.0f) fun homeWithBypassAtTheLargestFontSize() {
         show(dark = true, home(laptops))
         shot("phone-home-bypass-dark-2x")

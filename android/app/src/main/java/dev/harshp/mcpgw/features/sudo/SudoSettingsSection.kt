@@ -132,6 +132,7 @@ private fun Note(text: String) {
 private fun Choices(content: @Composable () -> Unit) {
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),     // wrapped rows must not touch at large font sizes
         modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
     ) { content() }
 }
@@ -150,9 +151,9 @@ private fun RememberSetting(info: SudoInfo?, actions: SudoSettingsActions) {
     if (info == null) return
     val line = when {
         !info.cached -> "No password held: the next sudo needs it typed."
-        info.bypassOn -> "Password held for as long as bypass is on."
-        info.cacheExpiresIn >= 0 -> "Password held now, ${fmtDuration(info.cacheExpiresIn)} left."
-        else -> "Password held now, until restart."
+        info.bypassOn -> "Password held during bypass."
+        info.cacheExpiresIn >= 0 -> "Password held, ${fmtDuration(info.cacheExpiresIn)} left."
+        else -> "Password held until restart."
     }
     ListItem(
         colors = onCard(),
@@ -192,7 +193,7 @@ private fun NoAskSetting(info: SudoInfo?, now: Double, clock: (Double) -> String
                 style = MaterialTheme.typography.titleMedium, color = colors.onErrorContainer,
             )
             if (SudoSettings.hasTimeLimit(info)) Text(
-                "A shorter time counts from when it was turned on. A longer one asks for the password and starts now.",
+                "Shorter counts from the start; longer needs password.",
                 style = MaterialTheme.typography.bodyLarge, color = colors.onErrorContainer,
             )
         }

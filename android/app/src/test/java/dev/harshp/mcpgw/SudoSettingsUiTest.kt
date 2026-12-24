@@ -118,7 +118,7 @@ class SudoSettingsUiTest {
         tag("noask:4 h").assertIsOn()
         tag("noask:Off").assertIsOff()
         text("1 h left, until 14:05").assertExists()
-        text("Password held for as long as bypass is on.").assertExists()
+        text("Password held during bypass.").assertExists()
         text("Forget now").assertDoesNotExist()
         compose.onNodeWithText(SudoSettings.NOASK_EXAMPLE).assertExists()
     }
