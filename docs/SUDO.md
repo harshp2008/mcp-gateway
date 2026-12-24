@@ -59,6 +59,19 @@ Found in the 2026-12-23 security audit (`docs/experiments/2026-12-23_1833_securi
   keyring waits for the phone (about 40 s). To stop apps prompting in that time, wrap their autostart entries:
   `mcpgw-keyring-gate add NAME` (makes them start through `mcpgw-wait-keyring`, which waits for the unlock, at most
   120 s and only in the first 10 minutes after boot); `mcpgw-keyring-gate remove NAME` puts them back exactly.
+- **No TPM2, in more detail (after test 2, 2026-12-24 09:52 IST).** GNOME starts some background services itself, not
+  from autostart; GNOME Online Accounts (your Google account) asked the locked keyring 3 s after login. So:
+  `mcpgw-keyring-gate add-dbus org.gnome.OnlineAccounts` writes a user copy of its D-Bus service file
+  (`~/.local/share/dbus-1/services/`, preferred by the session bus) that starts it through `mcpgw-wait-keyring`
+  (at most 100 s; the bus allows 120). `remove-dbus` deletes that copy. And the phone: with bypass off it holds no
+  password it can send unasked, so after the auto-login the broker puts `[unlock the login keyring after the
+  auto-login]` on the phone (waits 10 minutes); approving it sends the password and the keyring unlocks. With
+  bypass on, the app answers it by itself.
+- **Backstop:** whenever the broker unlocks the keyring after an auto-login, it closes any keyring prompt still on
+  screen (ends this user's `gcr-prompter`, logged as `[closed N leftover keyring prompt(s)]`). The app that asked
+  gets "dismissed" and asks again on its next use, when the keyring is open.
+- **The pkexec line** in the journal after login is Ubuntu's update notifier checking the package lock
+  (`/usr/lib/update-notifier/package-system-locked`); polkit allows it with no prompt, so it never shows a window.
 - **Security trade-off.** For one reboot, the password is on disk encrypted to this laptop's TPM chip, readable only by
   root on this same machine. Someone with root here could already read it in other ways; someone who takes the disk
   out cannot decrypt it on another machine. It is deleted at the login, by the reset service, if the reboot fails, or

@@ -59,3 +59,15 @@ Owner's yes (02:29 IST): "install the gateway login module in gdm-autologin and 
   session opened, `gkr-pam: unlocked login keyring`. No gcr-prompter process, `Locked=false`, no "faulty module"
   lines, auto-login turned back off 02:34:12, credential gone.
 - Waiting on the owner to confirm he saw no prompt on screen.
+
+## Test 1: plain reboot (02:37 IST, Main laptop)
+Stopped at the GDM password screen (only the greeter session c1 on seat0), nothing sealed. Bug found: the phone's
+re-send at 02:38:08 made the broker start and unlock the keyring before login. Fixed: the in-session unlock needs
+/run/mcpgw/autologin-used (written by the reset service) and a running Secret Service.
+
+## Test 2: no-TPM fallback, simulated (09:52 IST, Main laptop): FAILED, fixed
+Switch /etc/mcpgw/reboot-once-no-tpm; helper logged "no usable TPM2". Auto-login 09:52:42 (gkr-pam no password).
+Keyring watch: goa-daemon (GNOME Online Accounts, Google account) asked at uptime ~9 s, gcr-prompter showed 2
+prompts (6 prompt calls). Wrapped autostart apps waited as designed. Phone sent no password until the owner turned
+bypass on at 09:55:40 (unlock 0.02 s later). Fixes: GOA D-Bus wait (add-dbus), phone keyring request after the
+auto-login, leftover-prompt backstop. Tests fails=0. Retest pending.
