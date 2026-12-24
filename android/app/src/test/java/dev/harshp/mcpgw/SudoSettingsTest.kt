@@ -120,4 +120,10 @@ class SudoSettingsTest {
         assertEquals("[bypass turned on for 4 h]", SudoSettings.historyText("[bypass turned on for 4 h]"))
         assertEquals("echo [approval window set to 5 min]", SudoSettings.historyText("echo [approval window set to 5 min]"))
     }
+
+    @Test fun historyShowsLengthsAsTheChipsDo() {
+        assertEquals("[remember my password for: 12 h]", SudoSettings.historyText("[approval window set to 720 min]"))
+        assertEquals("[remember my password for: 15 min]", SudoSettings.historyText("[approval window set to 15 min]"))
+        assertEquals("[chat trust revoked (2)]", SudoSettings.historyText("[per-chat approval revoked (2)]"))
+    }
 }

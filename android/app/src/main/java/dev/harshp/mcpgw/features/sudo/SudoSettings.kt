@@ -123,11 +123,16 @@ object SudoSettings {
         "[per-chat approval set to " to "[trust a chat for: ",
     )
 
+    private const val REVOKED = "[per-chat approval revoked ("
+
     /** The broker's log lines about these settings, in the app's words (old entries and old brokers included). */
     fun historyText(cmd: String): String {
+        if (cmd.startsWith(REVOKED)) return "[chat trust revoked (" + cmd.removePrefix(REVOKED)
         val (old, new) = OLD_WORDS.firstOrNull { cmd.startsWith(it.first) && cmd.endsWith("]") } ?: return cmd
         var value = cmd.removePrefix(old).removeSuffix("]")
         if (value == "until off min") value = "until restart"      // the broker writes this for 0
+        // the broker writes minutes: "720 min" reads as the chip does, "12 h"
+        value.removeSuffix(" min").toIntOrNull()?.let { if (value.endsWith(" min")) value = rememberLabel(it) }
         return "$new$value]"
     }
 }
