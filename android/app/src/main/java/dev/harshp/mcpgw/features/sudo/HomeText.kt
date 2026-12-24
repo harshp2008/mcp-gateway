@@ -5,6 +5,9 @@ package dev.harshp.mcpgw.features.sudo
  * phone; the rest is on the computer's own screen. Pure, so the unit tests can use it.
  */
 object HomeText {
+    /** 0.7.1: an empty list says why it is empty, so it cannot read as data lost in an update. */
+    const val NO_COMPUTERS = "No computer paired yet on this phone. Add one below."
+
     fun connection(online: Boolean?): String = when (online) {
         true -> "Connected"
         false -> "Offline"

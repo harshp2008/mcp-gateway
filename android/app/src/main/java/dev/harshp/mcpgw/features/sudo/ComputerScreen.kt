@@ -114,9 +114,16 @@ fun ComputerScreen(nav: Nav, name: String) {
     var grants by remember { mutableStateOf<Grants?>(null) }
     var grantsReload by remember { mutableIntStateOf(0) }
     val grantsSupported = info?.chatGrantHours != null
+    // 0.7.1: a failed read is tried again (it used to say "Loading..." until something else changed).
+    var grantsFailed by remember { mutableStateOf(false) }
     LaunchedEffect(grantsSupported, info?.chatGrantsActive, info?.chatGrantHours, grantsReload) {
-        if (!grantsSupported) { grants = null; return@LaunchedEffect }
-        grants = withContext(Dispatchers.IO) { runCatching { SudoApi(device.client()).grants() }.getOrNull() }
+        if (!grantsSupported) { grants = null; grantsFailed = false; return@LaunchedEffect }
+        while (true) {
+            val read = withContext(Dispatchers.IO) { runCatching { SudoApi(device.client()).grants() }.getOrNull() }
+            grantsFailed = read == null
+            if (read != null) { grants = read; break }
+            delay(10_000)
+        }
     }
 
     // Guards afterBypassOff against running twice (the Off chip + the leftover check below).
@@ -172,6 +179,7 @@ fun ComputerScreen(nav: Nav, name: String) {
         ComputerContent(
             state = ComputerState(
                 friendly = friendly, online = online, error = Infos.error(name), info = info, grants = grants,
+                grantsFailed = grantsFailed,
                 message = status, passwordSaved = saved, passwordRejected = PasswordVault.isRejected(ctx, name),
                 // Saved by 0.3.0 (fingerprint copy only) while bypass is on: no silent re-send yet.
                 needsBypassCopy = saved && info?.bypassOn == true && !PasswordVault.hasBypass(ctx, name),
@@ -299,6 +307,7 @@ data class ComputerState(
     val passwordSaved: Boolean = false,
     val passwordRejected: Boolean = false,
     val needsBypassCopy: Boolean = false,
+    val grantsFailed: Boolean = false,
 )
 
 /** The computer screen as cards (0.7.0). No state of its own: the UI tests and phone-size renders use it as it is. */
@@ -337,7 +346,8 @@ fun ComputerContent(
         }
 
         // ---- the three sudo settings
-        SudoSettingsSection(info = info, grants = state.grants, now = now, clock = clock, actions = actions)
+        SudoSettingsSection(info = info, grants = state.grants, now = now, clock = clock, actions = actions,
+            grantsFailed = state.grantsFailed)
 
         // ---- the password on this phone
         SectionCard {
@@ -348,7 +358,7 @@ fun ComputerContent(
                         state.passwordRejected -> "${state.friendly} rejected the saved password. Change it."
                         state.needsBypassCopy -> "Saved. Tap Change once, so a broker restart is fixed without asking you."
                         state.passwordSaved -> "Saved, encrypted"
-                        else -> "Not saved"
+                        else -> "Not saved on this phone. Tap Set to save it."
                     },
                     style = MaterialTheme.typography.bodyLarge,
                     color = if (state.passwordRejected) colors.error else colors.onSurfaceVariant,

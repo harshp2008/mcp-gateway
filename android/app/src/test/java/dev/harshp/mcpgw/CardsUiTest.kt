@@ -18,6 +18,7 @@ import dev.harshp.mcpgw.features.sudo.ComputerContent
 import dev.harshp.mcpgw.features.sudo.ComputerState
 import dev.harshp.mcpgw.features.sudo.Grants
 import dev.harshp.mcpgw.features.sudo.ChatGrant
+import dev.harshp.mcpgw.features.sudo.HistoryText
 import dev.harshp.mcpgw.features.sudo.HomeText
 import dev.harshp.mcpgw.features.sudo.SudoJson
 import dev.harshp.mcpgw.ui.GatewayTheme
@@ -170,6 +171,23 @@ class CardsUiTest {
         show(dark = true, home(laptops))
         shot("phone-home-bypass-dark-2x")
         assertAtMostThreeLines()
+    }
+
+    @Test fun noComputerYetSaysHowToAddOne() {
+        show(dark = false, home(emptyList()))
+        compose.onNodeWithText(HomeText.NO_COMPUTERS).assertExists()
+        assertAtMostThreeLines()
+    }
+
+    @Test fun emptyHistoryWords() {
+        assertNull(HistoryText.empty(listOf("Main laptop"), failed = 0, rows = 3))
+        assertNull(HistoryText.empty(listOf("Main laptop"), failed = 1, rows = 0))       // the error line says it
+        assertNull(HistoryText.empty(listOf("a", "b"), failed = 2, rows = 0))
+        assertEquals("No sudo use recorded on Main laptop yet. Commands run through the gateway appear here.",
+            HistoryText.empty(listOf("Main laptop"), failed = 0, rows = 0))
+        assertEquals("No sudo use recorded yet. Commands run through the gateway appear here.",
+            HistoryText.empty(listOf("a", "b"), failed = 1, rows = 0))
+        assertEquals("No computer paired yet, so there is no history.", HistoryText.empty(emptyList(), 0, 0))
     }
 
     @Test fun homeWords() {

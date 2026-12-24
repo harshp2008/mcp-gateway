@@ -52,6 +52,21 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 
+/** What History says when there is nothing to list (0.7.1). Pure, so the unit tests can use it. */
+object HistoryText {
+    /**
+     * [computers]: the ones being shown; [failed]: how many of them could not be read; [rows]: entries to list.
+     * null = say nothing (there is something to list, or nothing could be read).
+     */
+    fun empty(computers: List<String>, failed: Int, rows: Int): String? = when {
+        rows > 0 -> null
+        computers.isEmpty() -> "No computer paired yet, so there is no history."
+        failed == computers.size -> null
+        computers.size == 1 -> "No sudo use recorded on ${computers[0]} yet. Commands run through the gateway appear here."
+        else -> "No sudo use recorded yet. Commands run through the gateway appear here."
+    }
+}
+
 private data class HistoryRow(val computer: String, val e: LogEntry)
 
 private fun howLabel(how: String) = when (how) {
@@ -126,7 +141,12 @@ fun HistoryScreen(nav: Nav, only: String?) {
                 }
             } else {
                 val shown = list.filter { filter == null || it.computer == filter }
-                if (shown.isEmpty()) item { Text("Nothing yet.", style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(24.dp)) }
+                // Not when the log could not be read: the error line above says that, and "none" would read as lost.
+                val asked = devices.map { it.name }.filter { filter == null || it == filter }
+                val empty = HistoryText.empty(asked.map(Discovery::friendly), asked.count { it in errors }, shown.size)
+                if (empty != null) item {
+                    Text(empty, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(horizontal = 16.dp, vertical = 24.dp))
+                }
                 items(shown, key = { "${it.computer}/${it.e.time}/${it.e.cmd.hashCode()}" }) { row ->
                     val k = "${row.computer}/${row.e.time}"
                     val expanded = k in open

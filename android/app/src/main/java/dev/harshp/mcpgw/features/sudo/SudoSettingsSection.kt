@@ -60,7 +60,8 @@ data class SudoSettingsActions(
 /**
  * The three sudo settings of one computer (0.7.0): each with its name, one line that says what it does, the same
  * text behind an (i), and its choices. [info] is null while the computer has not answered: the choices are then off.
- * [now] and [clock] are for the time left and the end time.
+ * [now] and [clock] are for the time left and the end time. [grantsFailed]: the list of trusted chats could not be
+ * read (it is being tried again).
  */
 @Composable
 fun SudoSettingsSection(
@@ -69,11 +70,12 @@ fun SudoSettingsSection(
     now: Double,
     clock: (Double) -> String,
     actions: SudoSettingsActions,
+    grantsFailed: Boolean = false,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         SettingCard { RememberSetting(info, actions) }
         SettingCard { NoAskSetting(info, now, clock, actions) }
-        if (info?.chatGrantHours != null) SettingCard { TrustSetting(info.chatGrantHours, grants, now, actions) }
+        if (info?.chatGrantHours != null) SettingCard { TrustSetting(info.chatGrantHours, grants, grantsFailed, now, actions) }
     }
 }
 
@@ -199,7 +201,7 @@ private fun NoAskSetting(info: SudoInfo?, now: Double, clock: (Double) -> String
 }
 
 @Composable
-private fun TrustSetting(hours: Int, grants: Grants?, now: Double, actions: SudoSettingsActions) {
+private fun TrustSetting(hours: Int, grants: Grants?, failed: Boolean, now: Double, actions: SudoSettingsActions) {
     SettingHeader(SudoSettings.TRUST_TITLE, SudoSettings.TRUST_HELP)
     Choices {
         SudoSettings.trustChoices(hours).forEach { h ->
@@ -212,8 +214,14 @@ private fun TrustSetting(hours: Int, grants: Grants?, now: Double, actions: Sudo
     SectionTitle("Chats allowed", Modifier.padding(start = 12.dp))
     val list = grants?.grants
     when {
-        list == null -> Note("Loading...")
-        list.isEmpty() -> Note("No chat is allowed right now.")
+        list == null -> Note(if (failed) SudoSettings.CHATS_FAILED else "Loading...")
+        list.isEmpty() -> {
+            Text(
+                SudoSettings.NO_CHATS, style = MaterialTheme.typography.bodyLarge,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+            Note(SudoSettings.noChatsHow(hours))
+        }
         else -> {
             list.forEach { g ->
                 val left = (g.expires - now).toInt().coerceAtLeast(0)

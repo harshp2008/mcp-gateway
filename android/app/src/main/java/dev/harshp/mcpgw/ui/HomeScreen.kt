@@ -242,7 +242,7 @@ fun HomeContent(
         }
 
         SectionTitle("Computers")
-        if (computers.isEmpty()) Text("No computers paired yet.", style = MaterialTheme.typography.bodyLarge,
+        if (computers.isEmpty()) Text(HomeText.NO_COMPUTERS, style = MaterialTheme.typography.bodyLarge,
             color = colors.onSurfaceVariant)
         computers.forEach { c -> ComputerCard(c) { actions.open(c.name) } }
         OutlinedButton(onClick = actions.add, shapes = ButtonDefaults.shapes(), modifier = Modifier.fillMaxWidth()) {

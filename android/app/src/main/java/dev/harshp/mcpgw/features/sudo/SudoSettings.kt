@@ -21,6 +21,15 @@ object SudoSettings {
     const val TRUST_HELP = "After you approve one command from a chat, later commands from that chat run without " +
         "asking for this long, as long as the laptop still remembers your password. It never covers a reboot."
 
+    // 0.7.1: an empty list says why it is empty, so it cannot read as data lost in an update.
+    const val NO_CHATS = "No chat trusted yet on this computer."
+    const val CHATS_FAILED = "Couldn't load the trusted chats. Trying again."
+
+    /** Under [NO_CHATS]: how a chat gets there. With trust off, approving trusts nothing. */
+    fun noChatsHow(hours: Int): String =
+        if (hours > 0) "A chat is trusted after you approve one of its commands."
+        else "Pick a time above; then approving a command trusts its chat."
+
     // ------------------------------------------------------------------ remember my password (cache_minutes)
 
     /** Minutes; 0 = until restart. The broker accepts 0..1440. */
