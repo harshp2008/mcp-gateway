@@ -2,23 +2,25 @@
 
 package dev.harshp.mcpgw.features.sudo
 
+import dev.harshp.mcpgw.ui.SectionCard
+import dev.harshp.mcpgw.ui.IconRow
+import dev.harshp.mcpgw.ui.CardColumn
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.DateRange
 import android.app.Activity
 import android.os.Handler
 import android.os.Looper
 import android.widget.Toast
 import androidx.activity.ComponentActivity
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
@@ -27,11 +29,9 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -165,27 +165,16 @@ fun ComputerScreen(nav: Nav, name: String) {
             IconButton(onClick = { nav.pop() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
         })
     }) { pad ->
-        Column(Modifier.padding(pad).verticalScroll(rememberScrollState())) {
-            ListItem(
-                leadingContent = { StatusDot(when (online) { true -> StatusColors.online; false -> StatusColors.offline; null -> StatusColors.unknown }, 12) },
-                headlineContent = {
-                    Text(when (online) {
-                        true -> "Online" + (info?.version?.takeIf { it.isNotEmpty() }?.let { " · broker $it" } ?: "")
-                        false -> "Offline: ${Infos.error(name) ?: "?"}"
-                        null -> "Checking..."
-                    })
-                },
-            )
-            status?.let {
-                Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
-            }
-            HorizontalDivider()
-
-            // ---- the three sudo settings
-            SudoSettingsSection(
-                info = info, grants = grants, now = now, clock = { fmtClock(ctx, it) },
-                actions = SudoSettingsActions(
+        val saved = PasswordVault.has(ctx, name)
+        ComputerContent(
+            state = ComputerState(
+                friendly = friendly, online = online, error = Infos.error(name), info = info, grants = grants,
+                message = status, passwordSaved = saved, passwordRejected = PasswordVault.isRejected(ctx, name),
+                // Saved by 0.3.0 (fingerprint copy only) while bypass is on: no silent re-send yet.
+                needsBypassCopy = saved && info?.bypassOn == true && !PasswordVault.hasBypass(ctx, name),
+            ),
+            now = now, clock = { fmtClock(ctx, it) },
+            actions = SudoSettingsActions(
                     remember = { m ->
                         bg { a ->
                             val r = a.setWindow(m)
@@ -234,54 +223,19 @@ fun ComputerScreen(nav: Nav, name: String) {
                         }
                     },
                 ),
-            )
-
-            // ---- Password on this phone
-            val saved = PasswordVault.has(ctx, name)
-            val rejected = PasswordVault.isRejected(ctx, name)
-            ListItem(
-                headlineContent = { Text("Password") },
-                supportingContent = {
-                    Text(
-                        when {
-                            rejected -> "$friendly rejected the saved password. Change it."
-                            // Saved by 0.3.0 (fingerprint copy only) while bypass is on: no silent re-send yet.
-                            saved && info?.bypassOn == true && !PasswordVault.hasBypass(ctx, name) ->
-                                "Saved on this phone. Tap Change once so a broker restart can be fixed without asking you."
-                            saved -> "Saved on this phone"
-                            else -> "Not saved"
-                        },
-                        color = if (rejected) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                },
-                trailingContent = {
-                    Row {
-                        if (saved) TextButton(onClick = { PasswordVault.forget(ctx, name); Live.bump(); status = "Saved password forgotten." }) { Text("Forget") }
-                        TextButton(enabled = info != null, onClick = { pwError = null; pwMode = PwMode.SET }) { Text(if (saved) "Change" else "Set") }
-                    }
-                },
-            )
-            HorizontalDivider()
-
-            ListItem(
-                headlineContent = { Text("History") },
-                supportingContent = { Text("Recent sudo uses on $friendly") },
-                trailingContent = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null) },
-                modifier = Modifier.clickable { nav.push(Route.History(name)) },
-            )
-            HorizontalDivider()
-            ListItem(
-                headlineContent = { Text("Remove this computer", color = MaterialTheme.colorScheme.error) },
-                modifier = Modifier.clickable { confirmRemove = true },
-            )
-            Spacer(Modifier.height(24.dp))
-        }
+            forgetSaved = { PasswordVault.forget(ctx, name); Live.bump(); status = "Saved password forgotten." },
+            setPassword = { pwError = null; pwMode = PwMode.SET },
+            history = { nav.push(Route.History(name)) },
+            remove = { confirmRemove = true },
+            modifier = Modifier.padding(pad),
+        )
     }
 
     bypassDialog?.let { choice ->
         if (info != null) BypassDialog(
             act = act as ComponentActivity, name = name, friendly = friendly, api = SudoApi(device.client()),
             choice = choice, setLength = SudoSettings.hasTimeLimit(info),
+            running = info.bypassOn, runningHours = if (info.bypassUntil != null) info.bypassHours else null,
             onClose = { msg -> bypassDialog = null; if (msg != null) status = msg; Infos.refresh(ctx, name); Live.bump() },
         )
     }
@@ -330,6 +284,94 @@ fun ComputerScreen(nav: Nav, name: String) {
     )
 }
 
+/** What the computer screen shows besides the three settings. */
+data class ComputerState(
+    val friendly: String,
+    val online: Boolean?,
+    val error: String? = null,
+    val info: SudoInfo? = null,
+    val grants: Grants? = null,
+    /** The answer to the last thing done here. */
+    val message: String? = null,
+    val passwordSaved: Boolean = false,
+    val passwordRejected: Boolean = false,
+    val needsBypassCopy: Boolean = false,
+)
+
+/** The computer screen as cards (0.7.0). No state of its own: the UI tests and phone-size renders use it as it is. */
+@Composable
+fun ComputerContent(
+    state: ComputerState,
+    now: Double,
+    clock: (Double) -> String,
+    modifier: Modifier = Modifier,
+    actions: SudoSettingsActions = SudoSettingsActions(),
+    forgetSaved: () -> Unit = {},
+    setPassword: () -> Unit = {},
+    history: () -> Unit = {},
+    remove: () -> Unit = {},
+) {
+    val colors = MaterialTheme.colorScheme
+    val info = state.info
+    CardColumn(modifier) {
+        SectionCard {
+            IconRow(icon = {
+                StatusDot(when (state.online) { true -> StatusColors.online; false -> StatusColors.offline; null -> StatusColors.unknown }, 12)
+            }) {
+                Text(HomeText.connection(state.online), style = MaterialTheme.typography.titleMedium)
+                val detail = when (state.online) {
+                    true -> info?.version?.takeIf { it.isNotEmpty() }?.let { "Sudo broker $it" }
+                    false -> state.error
+                    null -> null
+                }
+                if (detail != null) Text(detail, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                    maxLines = 3, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        state.message?.let {
+            Text(it, style = MaterialTheme.typography.bodyMedium, color = colors.primary,
+                modifier = Modifier.padding(horizontal = 4.dp))
+        }
+
+        // ---- the three sudo settings
+        SudoSettingsSection(info = info, grants = state.grants, now = now, clock = clock, actions = actions)
+
+        // ---- the password on this phone
+        SectionCard {
+            IconRow(icon = { Icon(Icons.Filled.Lock, null, tint = colors.primary) }) {
+                Text("Password on this phone", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    when {
+                        state.passwordRejected -> "${state.friendly} rejected the saved password. Change it."
+                        state.needsBypassCopy -> "Saved. Tap Change once, so a broker restart is fixed without asking you."
+                        state.passwordSaved -> "Saved, encrypted"
+                        else -> "Not saved"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (state.passwordRejected) colors.error else colors.onSurfaceVariant,
+                )
+                Row {
+                    TextButton(enabled = info != null, onClick = setPassword) { Text(if (state.passwordSaved) "Change" else "Set") }
+                    if (state.passwordSaved) TextButton(onClick = forgetSaved) { Text("Forget") }
+                }
+            }
+        }
+
+        SectionCard(onClick = history) {
+            IconRow(
+                icon = { Icon(Icons.Filled.DateRange, null, tint = colors.primary) },
+                trailing = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = colors.onSurfaceVariant) },
+            ) {
+                Text("History", style = MaterialTheme.typography.titleMedium)
+                Text("Recent sudo uses here", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            }
+        }
+        TextButton(onClick = remove, modifier = Modifier.fillMaxWidth()) {
+            Text("Remove this computer", color = colors.error)
+        }
+    }
+}
+
 private enum class Phase { ARMING, COUNTDOWN, PASSWORD, SENDING }
 
 /**
@@ -344,7 +386,7 @@ private enum class Phase { ARMING, COUNTDOWN, PASSWORD, SENDING }
 @Composable
 private fun BypassDialog(
     act: ComponentActivity, name: String, friendly: String, api: SudoApi, choice: SudoSettings.NoAsk, setLength: Boolean,
-    onClose: (String?) -> Unit,
+    running: Boolean, runningHours: Double?, onClose: (String?) -> Unit,
 ) {
     val hours = (choice as? SudoSettings.NoAsk.Hours)?.hours     // null = no time limit
     var phase by remember { mutableStateOf(Phase.ARMING) }
@@ -405,7 +447,10 @@ private fun BypassDialog(
         Thread {
             val r = try {
                 val set = if (setLength) api.setBypassHours(hours) else AnswerResult(true, null)
-                if (set.ok) api.confirm(p) else set
+                val res = if (set.ok) api.confirm(p) else set
+                // Not turned on: an older broker would keep showing the new length beside the old time left.
+                if (!res.ok && set.ok && setLength && runningHours != null) api.setBypassHours(runningHours)
+                res
             } catch (e: Exception) { AnswerResult(false, e.message ?: "network error") }
             mainHandler.post {
                 if (r.ok) {
@@ -439,6 +484,7 @@ private fun BypassDialog(
                         (if (hours != null) "for ${BypassLimit.label(hours)}, then it turns itself off (or earlier, when you pick Off). "
                             else "until you pick Off. ") +
                         "Anything (or anyone) with a shell there gets root. You only get a quiet notification afterwards." +
+                        (if (running) "\n\nBypass is on now: this replaces the time that is left." else "") +
                         (if (hours == null) "\n\nNo limit: " + BypassLimit.noLimitWarning(friendly) else ""),
                     color = danger, style = MaterialTheme.typography.bodyMedium,
                 )
@@ -480,7 +526,7 @@ private fun BypassDialog(
                     onClick = { confirm() },
                     enabled = phase == Phase.PASSWORD && pw.isNotEmpty(),
                     colors = ButtonDefaults.buttonColors(containerColor = danger, contentColor = MaterialTheme.colorScheme.onError),
-                ) { Text(if (phase == Phase.SENDING) "Checking..." else "Turn on") }
+                ) { Text(if (phase == Phase.SENDING) "Checking..." else if (running) "Apply" else "Turn on") }
             }
         },
         dismissButton = {

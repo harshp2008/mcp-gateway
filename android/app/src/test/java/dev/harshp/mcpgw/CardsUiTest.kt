@@ -1,0 +1,163 @@
+package dev.harshp.mcpgw
+
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import androidx.activity.ComponentActivity
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.text.TextLayoutResult
+import dev.harshp.mcpgw.features.sudo.ComputerContent
+import dev.harshp.mcpgw.features.sudo.ComputerState
+import dev.harshp.mcpgw.features.sudo.Grants
+import dev.harshp.mcpgw.features.sudo.ChatGrant
+import dev.harshp.mcpgw.features.sudo.HomeText
+import dev.harshp.mcpgw.features.sudo.SudoJson
+import dev.harshp.mcpgw.ui.GatewayTheme
+import dev.harshp.mcpgw.ui.HomeActions
+import dev.harshp.mcpgw.ui.HomeComputer
+import dev.harshp.mcpgw.ui.HomeContent
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import java.io.File
+
+/**
+ * The card screens (0.7.0) at a phone's size (Samsung SM-A556E: 384 dp wide), with real text measuring: nothing
+ * on them may wrap past three lines. Each case also leaves a render in build/outputs/shots/.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], qualifiers = "w384dp-h832dp-450dpi")
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class CardsUiTest {
+    @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
+
+    private fun info(json: String) = SudoJson.info(JSONObject(json))
+    private val asking = info("""{"version":"0.1.3","bypass":{"on":false},"bypass_hours":4,"bypass_no_limit":true,"cache":{"minutes":0,"cached":true,"expires_in":-1},"chat_grants":{"hours":12,"active":2}}""")
+    private val notAsking = info("""{"version":"0.1.3","bypass":{"on":true,"ready":true,"until":7720},"bypass_hours":4,"bypass_no_limit":true,"cache":{"minutes":0,"cached":true,"expires_in":-1},"chat_grants":{"hours":12,"active":0}}""")
+    private val unreachable = "failed to connect to /100.101.102.103 (port 8768) from /100.64.0.7 (port 51234) after 5000ms: isConnected failed: ECONNREFUSED (Connection refused)"
+
+    private val laptops = listOf(
+        HomeComputer("main", "Main laptop", true, null, notAsking),
+        HomeComputer("old", "OLD-LAPTOP", false, unreachable, null),
+    )
+    private val opened = mutableListOf<String>()
+
+    private fun show(dark: Boolean, content: @Composable () -> Unit) = compose.setContent {
+        GatewayTheme(dark) { Surface(color = MaterialTheme.colorScheme.surface) { content() } }
+    }
+
+    private fun home(computers: List<HomeComputer>, setup: List<String> = emptyList()): @Composable () -> Unit = {
+        HomeContent(computers, setup, update = null, now = 1000.0, clock = { "tomorrow 01:01" },
+            actions = HomeActions(open = { opened.add(it) }))
+    }
+
+    private fun shot(name: String) {
+        val dir = File("build/outputs/shots").apply { mkdirs() }
+        compose.waitForIdle()
+        // The window drawn into a bitmap (captureToImage times out under Robolectric).
+        val view = compose.activity.window.decorView
+        val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+        compose.runOnUiThread { view.draw(Canvas(bitmap)) }
+        File(dir, "$name.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+    }
+
+    /** Lines of every text on screen; fails on any that needs more than three. */
+    private fun assertAtMostThreeLines() {
+        val texts = compose.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.Text), useUnmergedTree = true)
+            .fetchSemanticsNodes()
+        assertTrue("no text found", texts.size > 3)
+        for (n in texts) {
+            val out = mutableListOf<TextLayoutResult>()
+            n.config[SemanticsActions.GetTextLayoutResult].action!!.invoke(out)
+            val t = out.first()
+            assertTrue("${t.lineCount} lines: ${t.layoutInput.text}", t.lineCount <= 3)
+        }
+    }
+
+    @Test fun homeWithBypassOnAndOneOffline() {
+        show(dark = true, home(laptops))
+        compose.onNodeWithText("Main laptop is not asking").assertExists()
+        compose.onNodeWithText("1 h 52 min left, until tomorrow 01:01").assertExists()
+        compose.onNodeWithText("Offline").assertExists()
+        compose.onNodeWithText("Bypass is off").assertDoesNotExist()
+        assertAtMostThreeLines()
+        shot("phone-home-bypass-dark")
+        compose.onNodeWithTag("bypass:main").performClick()
+        compose.onNodeWithTag("computer:old").performClick()
+        assertEquals(listOf("main", "old"), opened)
+    }
+
+    @Test fun homeWhenEveryComputerAsks() {
+        show(dark = false, home(listOf(HomeComputer("main", "Main laptop", true, null, asking)),
+            setup = listOf("Notifications are off", "Battery optimisation is on", "Tailscale is not signed in")))
+        compose.onNodeWithText("Bypass is off").assertExists()
+        compose.onNodeWithText("2 chats allowed without asking").assertExists()
+        compose.onNodeWithText("Password held until restart").assertExists()
+        assertAtMostThreeLines()
+        shot("phone-home-off-light")
+    }
+
+    @Test fun computerScreen() {
+        show(dark = true) {
+            ComputerContent(
+                ComputerState("Main laptop", true, info = notAsking, grants = Grants(listOf(ChatGrant("a", "claude-ai #3f9a1c", 500.0, 8200.0)), 12),
+                    passwordSaved = true),
+                now = 1000.0, clock = { "01:01" },
+            )
+        }
+        compose.onNodeWithText("Saved, encrypted").assertExists()
+        assertAtMostThreeLinesExceptHelp()
+        shot("phone-computer-dark")
+    }
+
+    @Test fun computerScreenLight() {
+        show(dark = false) {
+            ComputerContent(ComputerState("Main laptop", true, info = asking, grants = Grants(emptyList(), 12)),
+                now = 1000.0, clock = { "01:01" })
+        }
+        shot("phone-computer-light")
+        assertAtMostThreeLinesExceptHelp()
+    }
+
+    /** The settings' own explanations are paragraphs by design; every other line follows the three-line rule. */
+    private fun assertAtMostThreeLinesExceptHelp() {
+        val help = listOf("How long the laptop", "Every admin command", "Full bypass:", "After you approve one")
+        val texts = compose.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.Text), useUnmergedTree = true)
+            .fetchSemanticsNodes()
+        for (n in texts) {
+            val out = mutableListOf<TextLayoutResult>()
+            n.config[SemanticsActions.GetTextLayoutResult].action!!.invoke(out)
+            val t = out.first()
+            val s = t.layoutInput.text.text
+            if (help.none { s.startsWith(it) }) assertTrue("${t.lineCount} lines: $s", t.lineCount <= 3)
+        }
+    }
+
+    @Test fun homeWords() {
+        assertEquals("Password held, 90 left", HomeText.password(info("""{"bypass":{"on":false},"cache":{"cached":true,"expires_in":90}}""")) { "$it" })
+        assertEquals("No password held", HomeText.password(info("""{"bypass":{"on":false},"cache":{"cached":false}}""")) { "$it" })
+        assertEquals("Password held while bypass is on", HomeText.password(notAsking) { "$it" })
+        assertNull(HomeText.chats(notAsking))
+        assertEquals("1 chat allowed without asking", HomeText.chats(info("""{"bypass":{"on":false},"chat_grants":{"hours":12,"active":1}}""")))
+        assertEquals("No limit: until you turn it off", HomeText.bypass(
+            info("""{"bypass":{"on":true,"ready":true,"until":null},"bypass_hours":"none","bypass_no_limit":true}"""), 0.0, { "$it" }, { "c" }))
+        assertEquals("Needs the password again. Tap to fix.", HomeText.bypass(
+            info("""{"bypass":{"on":true,"ready":false,"until":50}}"""), 0.0, { "$it" }, { "c" }))
+        assertEquals("Connected", HomeText.connection(true))
+    }
+}

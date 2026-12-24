@@ -5,6 +5,9 @@ package dev.harshp.mcpgw.features.sudo
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
@@ -15,10 +18,10 @@ import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RichTooltip
 import androidx.compose.material3.Text
@@ -30,9 +33,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import dev.harshp.mcpgw.ui.IconRow
 import dev.harshp.mcpgw.ui.Mono
+import dev.harshp.mcpgw.ui.SectionCard
 import dev.harshp.mcpgw.ui.SectionTitle
 import dev.harshp.mcpgw.ui.fmtDuration
 import kotlinx.coroutines.launch
@@ -61,17 +67,27 @@ fun SudoSettingsSection(
     clock: (Double) -> String,
     actions: SudoSettingsActions,
 ) {
-    Column {
-        RememberSetting(info, actions)
-        HorizontalDivider()
-        NoAskSetting(info, now, clock, actions)
-        HorizontalDivider()
-        if (info?.chatGrantHours != null) {
-            TrustSetting(info.chatGrantHours, grants, now, actions)
-            HorizontalDivider()
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        SettingCard { RememberSetting(info, actions) }
+        val running = info?.bypassOn == true
+        SettingCard(border = if (running) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outlineVariant) {
+            NoAskSetting(info, now, clock, actions)
         }
+        if (info?.chatGrantHours != null) SettingCard { TrustSetting(info.chatGrantHours, grants, now, actions) }
     }
 }
+
+@Composable
+private fun SettingCard(border: Color = MaterialTheme.colorScheme.outlineVariant, content: @Composable ColumnScope.() -> Unit) {
+    SectionCard(border = border) {
+        content()
+        Spacer(Modifier.height(8.dp))
+    }
+}
+
+/** A ListItem that sits on its card's tone, not on its own. */
+@Composable
+private fun onCard() = ListItemDefaults.colors(containerColor = Color.Transparent)
 
 @Composable
 private fun SettingHeader(title: String, help: String) {
@@ -132,6 +148,7 @@ private fun RememberSetting(info: SudoInfo?, actions: SudoSettingsActions) {
         else -> "Password held now, until restart."
     }
     ListItem(
+        colors = onCard(),
         headlineContent = { Text(line, style = MaterialTheme.typography.bodyMedium) },
         trailingContent = if (info.cached && !info.bypassOn) {
             { TextButton(onClick = actions.forgetPassword) { Text("Forget now") } }
@@ -166,16 +183,19 @@ private fun NoAskSetting(info: SudoInfo?, now: Double, clock: (Double) -> String
     }
     if (info != null && on) {
         val ready = info.bypassReady
-        ListItem(
-            leadingContent = { Icon(Icons.Filled.Warning, null, tint = danger) },
-            headlineContent = {
-                Text(BypassLimit.status(info, now, ::fmtDuration, clock) + if (ready) "" else " (tap to fix)", color = danger)
-            },
-            supportingContent = if (SudoSettings.hasTimeLimit(info)) {
-                { Text("A shorter time counts from when it was turned on. A longer one asks for the password and starts now.") }
-            } else null,
+        IconRow(
+            icon = { Icon(Icons.Filled.Warning, null, tint = danger) },
             modifier = if (ready) Modifier else Modifier.clickable(onClick = actions.fixBypass),
-        )
+        ) {
+            Text(
+                BypassLimit.status(info, now, ::fmtDuration, clock) + if (ready) "" else " (tap to fix)",
+                style = MaterialTheme.typography.titleMedium, color = danger,
+            )
+            if (SudoSettings.hasTimeLimit(info)) Text(
+                "A shorter time counts from when it was turned on. A longer one asks for the password and starts now.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
     Note(SudoSettings.NOASK_EXAMPLE)
 }
@@ -200,12 +220,14 @@ private fun TrustSetting(hours: Int, grants: Grants?, now: Double, actions: Sudo
             list.forEach { g ->
                 val left = (g.expires - now).toInt().coerceAtLeast(0)
                 ListItem(
+                    colors = onCard(),
                     headlineContent = { Text(g.chat, fontFamily = Mono) },
                     supportingContent = { Text("Allowed for another ${fmtDuration(left)}") },
                     trailingContent = { TextButton(onClick = { actions.revoke(g) }) { Text("Revoke") } },
                 )
             }
             ListItem(
+                colors = onCard(),
                 headlineContent = { Text("Revoke all chats", color = MaterialTheme.colorScheme.error) },
                 modifier = Modifier.clickable(onClick = actions.revokeAll),
             )
