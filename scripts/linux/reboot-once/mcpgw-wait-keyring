@@ -1,0 +1,28 @@
+#!/bin/bash
+# User-level fallback for computers WITHOUT a usable TPM2 (no password sealed for the one auto-login):
+#   mcpgw-wait-keyring APP [ARGS...]
+# Starts APP at once when the login keyring is unlocked (normal password login) or when the machine has been up for
+# more than 10 minutes. Right after a one-time auto-login the keyring is locked until the phone re-sends the
+# password (about 40 s); then this waits until the broker has unlocked it (at most MCPGW_WAIT_KEYRING_MAX seconds,
+# default 120), so APP never shows an "Authentication required" prompt. After the wait it starts APP anyway.
+# Wrap autostart entries with scripts/linux/reboot-once/mcpgw-keyring-gate. Never stores or reads a password.
+set -u
+MAX="${MCPGW_WAIT_KEYRING_MAX:-120}"
+UPMAX="${MCPGW_WAIT_KEYRING_UPTIME:-600}"
+locked() {   # prints true / false / unknown
+    if [ -n "${MCPGW_KEYRING_LOCKED_CMD:-}" ]; then bash -c "$MCPGW_KEYRING_LOCKED_CMD"; return; fi
+    local r
+    r=$(gdbus call --session --dest org.freedesktop.secrets \
+        --object-path /org/freedesktop/secrets/collection/login \
+        --method org.freedesktop.DBus.Properties.Get org.freedesktop.Secret.Collection Locked 2>/dev/null) || { echo unknown; return; }
+    case "$r" in *true*) echo true ;; *false*) echo false ;; *) echo unknown ;; esac
+}
+up=$(cut -d. -f1 "${MCPGW_WAIT_KEYRING_PROC_UPTIME:-/proc/uptime}" 2>/dev/null || echo 0)
+if [ "$up" -lt "$UPMAX" ]; then
+    for _ in $(seq 1 "$MAX"); do
+        [ "$(locked)" = true ] || break
+        sleep 1
+    done
+fi
+[ $# -gt 0 ] || exit 0
+exec "$@"

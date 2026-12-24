@@ -307,6 +307,25 @@ grep -q forged-should-not-run "$T/forge.out" && ok "original phone's cached appr
 P=$(pend); ID=$(echo "$P" | pid_of)
 echo "$P" | grep -q 'u202e' && ! echo "$P" | python3 -I -c 'import sys,json;sys.exit(0 if "\u202e" in json.load(sys.stdin)["requests"][0]["cmd"] else 1)' && ok "phone sees a right-to-left override escaped, not applied" || bad "bidi in pending ($P)"
 answer "$ID" deny >/dev/null; wait $BG
+# after a one-time auto-login with no password held (no TPM, bypass off): the phone gets a keyring request
+rm -f "$T/autologin-used"
+restart MCPGW_SUDO_TEST_AUTOLOGIN_MARKER="$T/autologin-used"
+api -X POST $U/v1/forget >/dev/null
+touch "$T/autologin-used"
+P=$(api "$U/v1/pending?wait=8"); ID=$(echo "$P" | pid_of)
+echo "$P" | grep -q 'unlock the login keyring after the auto-login' && echo "$P" | grep -q '"needs_password": true' && ok "auto-login with no password: phone asked to send it for the keyring" || bad "keyring request ($P)"
+R=$(answer "$ID" approve ',"password":"testpw"')
+echo "$R" | grep -q '"ok": true' && api $U/v1/info | grep -q '"cached": true' && ok "approving it hands the broker the password" || bad "keyring approve ($R)"
+sleep 1; api "$U/v1/log?limit=5" | grep -q '"cmd": "\[unlock the login keyring after the auto-login\]", "how": "phone"' && ok "keyring request logged as approved by the phone" || bad "keyring log"
+api "$U/v1/pending?wait=0" | grep -q unlock && bad "keyring request still pending" || ok "keyring request gone after approval"
+# bypass covers reboot-once (Harsh, 2026-12-24); a chat grant still never does (checked above)
+restart MCPGW_SUDO_TEST_REBOOT_HELPER="$T/bin/fake-reboot"
+api -X POST -d '{"action":"arm"}' $U/v1/bypass >/dev/null; sleep 2.2
+api -X POST -d '{"action":"confirm","password":"testpw"}' $U/v1/bypass | grep -q '"ok": true' || bad "bypass on for reboot test"
+MC "" "" reboot_and_log_in_once > "$T/rb.out" 2>&1
+grep -q fake-reboot-ran "$T/rb.out" && grep -q "approved by bypass" "$T/rb.out" && ok "bypass runs reboot-once with no phone tap" || bad "bypass reboot ($(cat $T/rb.out))"
+api "$U/v1/log?limit=5" | grep -q '"cmd": "\[reboot and log in once\]", "how": "bypass"' && ok "bypass reboot is logged" || bad "bypass reboot log"
+api -X POST -d '{"action":"off"}' $U/v1/bypass >/dev/null
 for i in 1 2 3 4 5; do api -X POST -d '{"password":"guess'$i'"}' $U/v1/resupply >/dev/null; done
 R=$(api -X POST -d '{"password":"testpw"}' $U/v1/resupply)
 echo "$R" | grep -q '"locked"' && ok "resupply: 5 wrong guesses lock it, even the right one" || bad "resupply lockout ($R)"

@@ -7,6 +7,39 @@ STATE=/var/lib/mcpgw
 U="$(head -n1 /etc/mcpgw/autologin-user)"
 id "$U" >/dev/null 2>&1 || { echo "mcpgw-reboot-once: bad user in /etc/mcpgw/autologin-user" >&2; exit 1; }
 install -d -m 755 "$STATE"
+# The broker sends the login password on stdin (never argv). Seal it to this machine's TPM for the ONE
+# auto-login, so pam_mcpgw_autologin can hand it to pam_gnome_keyring (keyring unlocks, no prompts).
+# Nothing on stdin (plain run from a terminal or /dev/null): no seal, the keyring just asks as before.
+CRED="$STATE/autologin-once.cred"
+rm -f "$CRED"
+# No usable TPM2 (or no systemd-creds): nothing is sealed and nothing is written; the keyring stays locked until
+# the phone re-sends the password, and apps wrapped by mcpgw-keyring-gate wait for that instead of prompting.
+TPM=no
+if [ -x /usr/bin/systemd-creds ] && /usr/bin/systemd-creds has-tpm2 >/dev/null 2>&1; then TPM=yes; fi
+# Root-made test switch: /etc/mcpgw/reboot-once-no-tpm makes this run act as if there were no TPM (one use).
+if [ -f /etc/mcpgw/reboot-once-no-tpm ]; then rm -f /etc/mcpgw/reboot-once-no-tpm; MCPGW_REBOOT_ONCE_NO_TPM=1; fi
+if [ "${MCPGW_REBOOT_ONCE_NO_TPM:-}" = 1 ]; then TPM=no; fi
+if [ "$TPM" = no ]; then
+    logger -t mcpgw-reboot-once "no usable TPM2: password not sealed; keyring waits for the phone"
+    echo "mcpgw-reboot-once: no usable TPM2, keyring will wait for the phone" >&2
+fi
+if [ "$TPM" = yes ] && [ ! -t 0 ]; then
+    python3 -I -c '
+import os, subprocess, sys
+pw = sys.stdin.buffer.readline().rstrip(b"\r\n")
+if not pw:
+    sys.exit(0)
+os.umask(0o077)
+r = subprocess.run(["/usr/bin/systemd-creds", "encrypt", "--with-key=tpm2", "--name=mcpgw-autologin", "-", sys.argv[1]],
+                   input=pw, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+pw = None
+if r.returncode == 0:
+    os.chmod(sys.argv[1], 0o600)
+    print("mcpgw-reboot-once: login password sealed to the TPM for one auto-login", file=sys.stderr)
+else:
+    print("mcpgw-reboot-once: could not seal the password (keyring will ask): " + r.stderr.decode(errors="replace").strip(), file=sys.stderr)
+' "$CRED" || true
+fi
 # keep the owner's real file; never overwrite the saved original with an auto-login copy
 [ -f "$STATE/autologin-once" ] || cp -a "$CONF" "$STATE/custom.conf.orig"
 python3 -I - "$CONF" "$U" <<'PY'
@@ -36,9 +69,15 @@ PY
 touch "$STATE/autologin-once"
 logger -t mcpgw-reboot-once "auto-login armed for one boot ($U); rebooting"
 sync
+# Root-made test switch: with /etc/mcpgw/reboot-once-dry present, do everything but the reboot, keep the sealed
+# credential for a PAM test, and remove the switch (one use).
+if [ -f /etc/mcpgw/reboot-once-dry ]; then
+    rm -f /etc/mcpgw/reboot-once-dry
+    MCPGW_REBOOT_ONCE_DRY=1
+fi
 if [ "${MCPGW_REBOOT_ONCE_DRY:-}" = 1 ]; then
     grep -E "^AutomaticLogin" "$CONF"
     cp -a "$STATE/custom.conf.orig" "$CONF"; rm -f "$STATE/autologin-once"
     echo "dry run: restored"; exit 0
 fi
-systemctl reboot || { cp -a "$STATE/custom.conf.orig" "$CONF"; rm -f "$STATE/autologin-once"; exit 1; }
+systemctl reboot || { cp -a "$STATE/custom.conf.orig" "$CONF"; rm -f "$STATE/autologin-once" "$CRED"; exit 1; }

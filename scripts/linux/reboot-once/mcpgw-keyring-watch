@@ -1,0 +1,41 @@
+#!/bin/bash
+# Diagnostic, user-level: for the first SECONDS (default 180) of a session, record WHICH programs call the login
+# keyring (Secret Service) and when the keyring unlocks. Message bodies are never recorded (dbus-monitor --profile
+# prints headers only), so no secret can reach the log. Output: ~/.mcp-gateway/logs/keyring-watch-BOOTID.log
+# Run from a user unit at login (mcpgw-keyring-watch.service) or by hand.
+set -u
+SECS="${1:-180}"
+LOG="$HOME/.mcp-gateway/logs/keyring-watch-$(cut -c1-8 /proc/sys/kernel/random/boot_id).log"
+mkdir -p "$HOME/.mcp-gateway/logs"
+T0=$(date +%s.%N)
+up() { awk '{print $1}' /proc/uptime; }
+echo "# keyring watch, boot $(cat /proc/sys/kernel/random/boot_id), session start uptime $(up) s" > "$LOG"
+# who owns each unique bus name (pid + command), sampled every 0.5 s
+( end=$(( $(date +%s) + SECS ))
+  while [ "$(date +%s)" -lt "$end" ]; do
+    busctl --user list --no-legend --unique 2>/dev/null | awk '{print $1, $2, $3}' | while read -r n pid comm; do
+      grep -q "^NAME $n " "$LOG.names" 2>/dev/null || echo "NAME $n $pid $comm" >> "$LOG.names"
+    done
+    sleep 0.5
+  done ) &
+# Secret Service method calls (headers only)
+timeout "$SECS" dbus-monitor --session --profile "type='method_call',destination='org.freedesktop.secrets'" 2>/dev/null \
+  | awk -v up="$(up)" '$1=="mc"{print}' >> "$LOG.calls" &
+# lock state once a second
+( for _ in $(seq 1 "$SECS"); do
+    r=$(gdbus call --session --dest org.freedesktop.secrets --object-path /org/freedesktop/secrets/collection/login \
+        --method org.freedesktop.DBus.Properties.Get org.freedesktop.Secret.Collection Locked 2>/dev/null)
+    case "$r" in *true*) s=locked ;; *false*) s=unlocked ;; *) s=unknown ;; esac
+    echo "$(up) $s" >> "$LOG.state"; sleep 1
+  done ) &
+wait
+{ echo "## first unlocked at uptime: $(awk '$2=="unlocked"{print $1; exit}' "$LOG.state" 2>/dev/null)"
+  echo "## callers (sender -> pid command), first call time (epoch) and member:"
+  awk '{print $4, $6, $8, $2}' "$LOG.calls" 2>/dev/null | sort -u -k1,1 | while read -r snd path mem t; do
+    owner=$(grep "^NAME $snd " "$LOG.names" 2>/dev/null | awk '{print $3, $4}')
+    echo "$snd -> ${owner:-?} first=$t $mem"
+  done
+  echo "## prompts:"; grep -c "Prompt" "$LOG.calls" 2>/dev/null
+} >> "$LOG"
+rm -f "$LOG.calls" "$LOG.names"
+mv "$LOG.state" "$LOG.state.txt"
