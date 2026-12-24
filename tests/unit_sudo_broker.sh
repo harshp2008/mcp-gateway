@@ -203,6 +203,17 @@ api -X POST -d '{"bypass_hours":0.5}' $U/v1/settings >/dev/null
 [ "$(api $U/v1/info | J 'abs(d["bypass"]["until"] - t - 1800) < 15')" = True ] && ok "a shorter length also shortens the running period" || bad "shorten ($(api $U/v1/info))"
 UB=$(api $U/v1/info | J 'd["bypass"]["until"]'); api -X POST -d '{"bypass_hours":4}' $U/v1/settings >/dev/null
 [ "$(api $U/v1/info | J "d['bypass']['until'] == $UB")" = True ] && ok "a longer length never extends the running period" || bad "no extend"
+# /v1/info shows the running length while on, so a screen never shows a length other than the one in effect
+[ "$(api $U/v1/info | J 'd["bypass_hours"] == 0.5')" = True ] && ok "while on, info shows the running length (30 min), not the longer one just set" || bad "shown length ($(api $U/v1/info))"
+api -X POST -d '{"bypass_hours":"none"}' $U/v1/settings >/dev/null
+[ "$(api $U/v1/info | J "d['bypass_hours'] == 0.5 and d['bypass']['until'] == $UB")" = True ] && ok "No limit set while on: still shown as 30 min with the same end" || bad "shown length none ($(api $U/v1/info))"
+bon >/dev/null
+[ "$(api $U/v1/info | J 'd["bypass_hours"] == "none" and d["bypass"]["until"] is None')" = True ] && ok "turning it on again (password) applies No limit to the running bypass" || bad "apply none ($(api $U/v1/info))"
+api -X POST -d '{"bypass_hours":4}' $U/v1/settings >/dev/null
+[ "$(api $U/v1/info | J 'd["bypass_hours"] == 4 and abs(d["bypass"]["until"] - t - 14400) < 15')" = True ] && ok "a length set on a running no-limit bypass applies at once and is shown" || bad "limit a no-limit ($(api $U/v1/info))"
+api -X POST -d '{"bypass_hours":24}' $U/v1/settings >/dev/null; boff
+[ "$(api $U/v1/info | J 'd["bypass_hours"] == 24')" = True ] && ok "after off, info shows the length the next turn-on uses (24 h)" || bad "stored after off ($(api $U/v1/info))"
+api -X POST -d '{"bypass_hours":0.5}' $U/v1/settings >/dev/null; bon >/dev/null
 api "$U/v1/log?limit=10" | grep -q 'bypass length set to 30 min' && api "$U/v1/log?limit=10" | grep -q 'bypass turned on for 24 h' && ok "length change and turn-on logged" || bad "length log"
 boff; api -X POST -d '{"bypass_hours":2}' $U/v1/settings >/dev/null
 [ "$(api $U/v1/info | J 'd["bypass"]["until"] is None')" = True ] && [ "$(J 'd["bypass_until"] is None' < "$STATEF")" = True ] && ok "bypass off clears the end" || bad "off clears until"
@@ -471,6 +482,90 @@ echo 'def (' > "$T/clone/gateway/sudo_mcp.py"; echo '# newer' >> "$T/clone/gatew
 git -C "$T/clone" -c user.name=t -c user.email=t@t commit -q -am broken; git -C "$T/clone" push -q origin HEAD:main
 su_ >/dev/null 2>&1; rc=$?
 [ $rc != 0 ] && cmp -s "$T/lib/sudo_broker.py" "$REPO/gateway/sudo_broker.py" && ok "self-update with a broken file on the branch changes neither" || bad "broken self-update (rc=$rc)"
+# ---- 9: the three settings together, on a fake clock through the real HTTP handler (in one process): the password is
+# held for a whole bypass even when "remember my password" is shorter, and an expired password stays expired
+cat > "$T/hold.py" <<'EOF'
+import hashlib, importlib.util, json, sys, threading, urllib.request
+from http.server import ThreadingHTTPServer
+s = importlib.util.spec_from_file_location("b", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+clock = [1_800_000_000.0]
+m.now = lambda: clock[0]
+def later(seconds): clock[0] += seconds
+MIN, H = 60, 3600
+m.save_conf({"phones": [{"name": "t", "token_sha256": hashlib.sha256(b"tok").hexdigest()}]})
+m.BROKER = m.Broker()
+srv = ThreadingHTTPServer(("127.0.0.1", 0), m.PhoneHandler)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+def call(path, body=None):
+    r = urllib.request.Request("http://127.0.0.1:%d%s" % (srv.server_port, path),
+                               None if body is None else json.dumps(body).encode(), {"Authorization": "Bearer tok"})
+    with urllib.request.urlopen(r, timeout=20) as f:
+        return json.load(f)
+def settings(**kw): return call("/v1/settings", kw)
+def cache(): return call("/v1/info")["cache"]
+def on(): return call("/v1/info")["bypass"]["on"]
+def auto():
+    with m.BROKER.lock:
+        return m.BROKER._auto({"action": "run"})
+def bypass_on():
+    call("/v1/bypass", {"action": "arm"}); later(m.ARM_DELAY + 1)
+    return call("/v1/bypass", {"action": "confirm", "password": "testpw"}).get("ok")
+def say(good, name, got=""):
+    print(("PASS " if good else "FAIL ") + name + ("" if good else " (%s)" % (got,)), flush=True)
+
+# partial bypass with a SHORTER remember time than the bypass: it must not break halfway
+settings(cache_minutes=15, bypass_hours=4)
+say(bypass_on(), "hold: bypass 4 h on with remember 15 min")
+later(16 * MIN)
+say(auto() == "bypass" and cache()["expires_in"] == -1, "hold: after 16 min (past the 15 min) still runs without asking", cache())
+settings(cache_minutes=15); settings(chat_grant_hours=0); later(3 * H)
+say(auto() == "bypass" and cache()["cached"], "hold: after 3 h 16 min, settings saved again meanwhile: still held", cache())
+later(43 * MIN)
+say(auto() == "bypass", "hold: at 3 h 59 min still runs without asking", cache())
+later(2 * MIN)
+say(auto() is None and not on(), "hold: past 4 h: bypass is off and it asks again", on())
+say(cache()["cached"] and 14 * MIN < cache()["expires_in"] <= 15 * MIN, "hold: then the password is held for one remember time (tap to approve)", cache())
+later(16 * MIN)
+say(not cache()["cached"], "hold: and after that it is forgotten", cache())
+
+# remember until restart + 4 h: after the 4 h a tap approves, no password typing
+settings(cache_minutes=0, bypass_hours=4); bypass_on(); later(4 * H + MIN)
+say(auto() is None and cache()["cached"] and cache()["expires_in"] == -1,
+    "partial (until restart + 4 h): asks again, password still held", cache())
+later(30 * 24 * H)
+say(cache()["cached"], "partial: still held 30 days later", cache())
+
+# full bypass = until restart + no limit
+settings(cache_minutes=0, bypass_hours="none"); bypass_on(); later(30 * 24 * H)
+say(auto() == "bypass" and on(), "full (until restart + no limit): still runs without asking after 30 days", cache())
+call("/v1/bypass", {"action": "off"})
+
+# app 0.7.0 picking a longer time while bypass is on: store the length, then confirm -> a new period of that length
+settings(bypass_hours=1); bypass_on(); later(30 * MIN); settings(bypass_hours=24); bypass_on()
+say(call("/v1/info")["bypass"]["until"] == clock[0] + 24 * H, "a longer time picked while on starts a new period of that length",
+    call("/v1/info")["bypass"])
+call("/v1/bypass", {"action": "off"})
+
+# a restart under bypass: the phone re-sends the password and it is held again for the rest of the period
+settings(cache_minutes=15, bypass_hours=4); bypass_on()
+m.BROKER = m.Broker()
+say(on() and not cache()["cached"] and auto() is None, "restart under bypass: on, password gone", cache())
+call("/v1/resupply", {"password": "testpw"}); later(2 * H)
+say(auto() == "bypass" and cache()["expires_in"] == -1, "restart under bypass: re-sent password held past the 15 min", cache())
+call("/v1/bypass", {"action": "off"}); call("/v1/forget", {})
+
+# an expired password must not come back to life when the remember time is changed
+settings(cache_minutes=15)
+for minutes, label in ((60, "a longer time"), (0, "until restart")):
+    call("/v1/resupply", {"password": "testpw"}); later(16 * MIN)   # nothing has asked the broker since
+    settings(cache_minutes=minutes)
+    say(not cache()["cached"], "expired password stays forgotten when the remember time changes to %s" % label, cache())
+    call("/v1/forget", {}); settings(cache_minutes=15)
+srv.shutdown()
+EOF
+while IFS= read -r line; do case "$line" in "PASS "*) ok "${line#PASS }";; *) bad "${line#FAIL }";; esac; done \
+  < <(cd /tmp && MCPGW_HOME="$T/home5" python3 -I "$T/hold.py" "$REPO/gateway/sudo_broker.py" 2>&1)
+grep -q testpw "$T/home5/sudo-broker.json" "$T/home5/logs/sudo.jsonl" && bad "password leaked (hold test)" || ok "hold test: no password in any file"
 kill $SP 2>/dev/null; wait $SP 2>/dev/null
 [ "$fails" = 0 ] && rm -rf -- "$T" || { echo "kept $T"; cat "$T/serve.log"; }
 echo "fails=$fails"; exit $fails

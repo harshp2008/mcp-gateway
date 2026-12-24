@@ -82,13 +82,10 @@ class SudoJsonTest {
         assertNull(SudoJson.info(JSONObject("""{"bypass":{"on":false,"until":5},"bypass_hours":2}""")).bypassUntil)
     }
 
-    @Test fun bypassLengthChoicesAndLabels() {
-        assertEquals(listOf(0.5, 1.0, 2.0, 4.0, 8.0, 24.0), BypassLimit.CHOICES)
-        assertTrue(BypassLimit.DEFAULT_HOURS in BypassLimit.CHOICES)
-        assertEquals(listOf("30 min", "1 h", "2 h", "4 h", "8 h", "24 h"), BypassLimit.CHOICES.map { BypassLimit.label(it) })
+    @Test fun bypassLengthLabels() {
+        assertEquals(listOf("30 min", "1 h", "2 h", "4 h", "8 h", "24 h"), listOf(0.5, 1.0, 2.0, 4.0, 8.0, 24.0).map { BypassLimit.label(it) })
         assertEquals("1 h 30 min", BypassLimit.label(1.5))
-        // every choice is inside the broker's range 0.5..24
-        assertTrue(BypassLimit.CHOICES.all { it in 0.5..24.0 })
+        assertEquals("No limit", BypassLimit.label(null))
     }
 
     // ---- 0.6.0 "No limit" (broker 0.1.2)
@@ -108,29 +105,6 @@ class SudoJsonTest {
         assertEquals(2.0, timed.bypassHours!!, 0.0)
     }
 
-    @Test fun noLimitIsHiddenForOlderBrokers() {
-        // broker 0.1.1: a time limit but no "No limit"
-        val v011 = info("""{"bypass":{"on":false},"bypass_hours":2.0}""")
-        assertFalse(v011.bypassNoLimitOk)
-        assertEquals(BypassLimit.CHOICES, BypassLimit.choices(v011))
-        // broker 0.1.0: no time limit at all, so no chooser
-        assertTrue(BypassLimit.choices(info("""{"bypass":{"on":false}}""")).isEmpty())
-    }
-
-    @Test fun chooserWithNoLimit() {
-        val two = info("""{"bypass_hours":2,"bypass_no_limit":true}""")
-        assertEquals(BypassLimit.CHOICES + null, BypassLimit.choices(two))
-        assertTrue(BypassLimit.selected(two, 2.0))
-        assertFalse(BypassLimit.selected(two, null))
-        val none = info(newNoLimitOn)
-        assertEquals(BypassLimit.CHOICES + null, BypassLimit.choices(none))
-        assertTrue(BypassLimit.selected(none, null))
-        assertFalse(BypassLimit.selected(none, 2.0))
-        // a length set through the API keeps its own chip, before No limit
-        assertEquals(BypassLimit.CHOICES + 3.0 + null, BypassLimit.choices(info("""{"bypass_hours":3,"bypass_no_limit":true}""")))
-        assertEquals("No limit", BypassLimit.label(null))
-    }
-
     @Test fun noLimitSettingBody() {
         assertEquals("none", SudoJson.bypassHoursBody(null).get("bypass_hours"))
         assertEquals(4.0, SudoJson.bypassHoursBody(4.0).getDouble("bypass_hours"), 0.0)
@@ -145,15 +119,15 @@ class SudoJsonTest {
         assertEquals("Off", line("""{"bypass":{"on":false},"bypass_hours":"none","bypass_no_limit":true}"""))
         assertEquals("Bypass on, no limit", line(newNoLimitOn))
         val timed = """{"bypass":{"on":true,"ready":true,"until":1600.5},"bypass_hours":2,"bypass_no_limit":true}"""
-        assertEquals("Bypass on, 601s left, turns off at @1600", line(timed))
-        assertEquals("Bypass on, 0s left, turns off at @1600", line(timed, 2000.0))
+        assertEquals("Bypass on, 601s left, until @1600", line(timed))
+        assertEquals("Bypass on, 0s left, until @1600", line(timed, 2000.0))
         // a running timed period while the setting is already No limit still shows its end
-        assertEquals("Bypass on, 100s left, turns off at @1100",
+        assertEquals("Bypass on, 100s left, until @1100",
             line("""{"bypass":{"on":true,"ready":true,"until":1100},"bypass_hours":"none","bypass_no_limit":true}"""))
         // password lost (broker restart)
         assertEquals("Bypass on (no limit), needs the password again",
             line("""{"bypass":{"on":true,"ready":false},"bypass_no_limit":true,"bypass_hours":"none"}"""))
-        assertEquals("Bypass on (600s left, turns off at @1600), needs the password again",
+        assertEquals("Bypass on (600s left, until @1600), needs the password again",
             line("""{"bypass":{"on":true,"ready":false,"until":1600},"bypass_hours":2}"""))
         // broker 0.1.0: neither an end nor "no limit"
         assertEquals("Bypass on: sudo runs without asking", line("""{"bypass":{"on":true,"ready":true}}"""))

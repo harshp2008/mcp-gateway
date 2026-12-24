@@ -9,6 +9,14 @@ import android.net.NetworkCapabilities
 import android.provider.Settings
 import android.widget.Toast
 import androidx.compose.foundation.background
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Card
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -55,6 +63,48 @@ import dev.harshp.mcpgw.core.SetupLogic
 @Composable
 fun StatusDot(color: Color, size: Int = 10) {
     Box(Modifier.size(size.dp).background(color, CircleShape))
+}
+
+/** A calm card: a tonal surface with a hairline border and no shadow (UScreen's look). */
+@Composable
+fun SectionCard(
+    modifier: Modifier = Modifier,
+    onClick: (() -> Unit)? = null,
+    border: Color = MaterialTheme.colorScheme.outlineVariant,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
+    val stroke = BorderStroke(1.dp, border)
+    val shape = MaterialTheme.shapes.large
+    if (onClick == null) Card(modifier.fillMaxWidth(), shape, colors, border = stroke, content = content)
+    else Card(onClick, modifier.fillMaxWidth(), shape = shape, colors = colors, border = stroke, content = content)
+}
+
+/** An icon or dot beside its text, centred on the text's height, with an optional control at the end. */
+@Composable
+fun IconRow(
+    icon: @Composable () -> Unit,
+    modifier: Modifier = Modifier,
+    trailing: (@Composable () -> Unit)? = null,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Row(modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) { icon() }
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f), content = content)
+        if (trailing != null) { Spacer(Modifier.width(8.dp)); trailing() }
+    }
+}
+
+/** A screen's column of cards: centred and at most 640 dp wide, so a tablet does not stretch them. */
+@Composable
+fun CardColumn(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
+    Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
+        Column(
+            Modifier.widthIn(max = 640.dp).fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 32.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp), content = content,
+        )
+    }
 }
 
 @Composable

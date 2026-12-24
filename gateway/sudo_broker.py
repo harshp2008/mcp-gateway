@@ -64,7 +64,7 @@ import sys, threading, time, unicodedata, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "0.1.2"          # 0.1.1: bypass time limit; 0.1.2: no-limit choice, several phones
+VERSION = "0.1.3"          # 0.1.1: bypass time limit; 0.1.2: no-limit, several phones; 0.1.3: expired stays expired
 HOME = os.path.expanduser("~")
 STATE = os.environ.get("MCPGW_HOME", os.path.join(HOME, ".mcp-gateway"))
 SOCK = os.path.join(STATE, "sudo.sock")
@@ -378,6 +378,16 @@ class Broker:
     def bypass_hours_wire(self):
         h = self.bypass_hours()
         return NO_LIMIT if h is None else h
+
+    def shown_bypass_hours(self):
+        """`bypass_hours` as /v1/info gives it. While bypass is on it is the length of the period that is running,
+        so no screen shows a length other than the one in effect (a longer length set meanwhile is kept and used
+        by the next turn-on, which needs the password)."""
+        if not self.bypass or self.bypass_since is None:
+            return self.bypass_hours_wire()
+        if self.bypass_until is None:
+            return NO_LIMIT
+        return round((self.bypass_until - self.bypass_since) / 3600.0, 4)
 
     def bypass_seconds(self):
         """Length of a bypass period turned on now, or None for no limit."""
@@ -702,7 +712,7 @@ class Broker:
                                "confirm_after": arm[0] if arm else None,
                                "arm_expires": arm[1] if arm else None,
                                "until": self.bypass_until if self.bypass else None},
-                    "bypass_hours": self.bypass_hours_wire(),
+                    "bypass_hours": self.shown_bypass_hours(),
                     "bypass_no_limit": True,          # this broker accepts bypass_hours "none"
                     "cache": {"minutes": int(self.conf.get("cache_minutes", 15)), "cached": c,
                               "expires_in": (-1 if self._pw_expires == float("inf") else
@@ -1159,7 +1169,7 @@ class PhoneHandler(BaseHTTPRequestHandler):
                     BROKER._bypass_check()
                 if gh == 0:
                     BROKER.revoke_grants()       # off means off: turning it on again revives nothing
-                if m is not None and BROKER._pw is not None:
+                if m is not None and BROKER.cached():      # cached() first: an expired password stays forgotten
                     BROKER._pw_expires = float("inf") if (m <= 0 or BROKER.bypass) else now() + 60 * m
                 out = {"ok": True, "cache_minutes": int(BROKER.conf.get("cache_minutes", 15)),
                        "chat_grant_hours": BROKER.grant_hours(), "bypass_hours": BROKER.bypass_hours_wire(),

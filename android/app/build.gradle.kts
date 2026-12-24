@@ -93,6 +93,8 @@ android {
     // brokers), update checks. org.json is a real jar there because android.jar only has stubs.
     testOptions {
         unitTests.isReturnDefaultValues = true
+        // 0.7.0: the Compose UI tests run on the JVM under Robolectric, which needs the merged manifest and resources.
+        unitTests.isIncludeAndroidResources = true
     }
 }
 
@@ -113,6 +115,12 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20231013")
+    // UI tests without a device. ui-test-manifest (an empty activity to draw into) goes into debug builds only.
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation(platform("androidx.compose:compose-bom:2025.09.00"))
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    debugImplementation(platform("androidx.compose:compose-bom:2025.09.00"))
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 }
 
 // ------------------------------------------------------------------------------------------------- signing with rotation

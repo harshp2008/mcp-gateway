@@ -12,10 +12,49 @@ one on the phone (Gateway app). Pieces:
 | Gateway app | Lists pending requests, approves or denies them, pairs, bypass mode, settings, history. |
 
 Security rules, short form (the module docstring of `sudo_broker.py` has the full list): the password is never
-written to disk, a log, a command line, the environment or an answer; it is held in memory for the approval window
-(`cache_minutes`; while bypass is on, until it goes off) and dropped when `sudo` refuses it, on `/v1/forget` and on
-restart. `sudo -k` on every run. The phone needs a bearer token (only its SHA-256 is stored) and a tailnet address.
+written to disk, a log, a command line, the environment or an answer; it is held in memory for the "Remember my
+password for" time (`cache_minutes`; while bypass is on, until it goes off) and dropped when `sudo` refuses it, on
+`/v1/forget` and on restart. `sudo -k` on every run. The phone needs a bearer token (only its SHA-256 is stored) and a tailnet address.
 The `reboot-once` action asks the phone, except while bypass is on; a per-chat grant never covers it.
+
+## The three settings in the Gateway app (app 0.7.0)
+
+Tap a computer. Each setting is a card with a line of help under its name and the same text behind an (i) button.
+
+| Home, bypass on | The computer screen | The same, bypass on |
+| --- | --- | --- |
+| ![Home with bypass on](screenshots/0.7.0/phone-home-bypass-dark.png) | ![The three settings](screenshots/0.7.0/phone-settings-1-dark.png) | ![Bypass running](screenshots/0.7.0/phone-settings-bypass-dark.png) |
+
+More (phone and tablet size, light and dark): [screenshots/0.7.0/](screenshots/0.7.0/). They are taken on the tablet
+from a demo build against a throwaway broker, on an off-screen display at phone size (1080x2340, 450 dpi) and tablet
+size (2560x1600, 340 dpi).
+
+| In the app | Broker key | Choices | What it does |
+| --- | --- | --- | --- |
+| **Remember my password for** | `cache_minutes` | 15 min, 1 h, 12 h, Until restart (`0`) | How long the laptop keeps your sudo password in memory, so you only tap Approve instead of typing it. It asks nothing less often: every command still comes to the phone. Never saved to disk by this setting, so a restart forgets it. |
+| **Don't ask me for** | `bypass_hours` + the bypass switch | Off, 30 min, 1 h, 4 h, 24 h, No limit | Every admin command from every chat runs without asking. It turns itself off when the time is up. |
+| **Trust a chat after one approval for** | `chat_grant_hours` | Off (`0`), 1 h, 4 h, 12 h, 24 h, 7 days | After you approve one command from a chat, later commands from that chat run without asking for this long, as long as the laptop still remembers your password. Never covers a reboot. |
+
+The two combinations the owner asked for:
+
+| | Remember my password for | Don't ask me for | What happens |
+| --- | --- | --- | --- |
+| **Full bypass** | Until restart | No limit | Nothing asks until you pick Off. |
+| **Partial bypass** | Until restart | 4 h (or another time) | Nothing asks for 4 hours; after that each command needs a tap, no password typing. |
+
+- **While "Don't ask me for" is on, the password is held for its whole length**, also when "Remember my password for"
+  is shorter, so it cannot break halfway (checked by `tests/unit_sudo_broker.sh` section 9). When it ends, the
+  password is held for one more "remember" time, then forgotten. A restart of the computer or the broker still
+  forgets it; the phone re-sends it while bypass is on.
+- **Choosing while it is on:** Off is instant. A **shorter** time applies at once and is counted from when bypass was
+  turned on (off right away if that has passed). A **longer** time or No limit shows the warning again, with the 25 s
+  countdown and the password, and starts a new period then. The chosen chip and the time left are always those of
+  the bypass that is running: a longer length set some other way (an older app, a cancelled pop-up) does not change
+  what the screen shows until bypass is turned on again (broker 0.1.3).
+- The one disk exception to "never saved to disk" is not this setting: "reboot and log in once" seals the password to
+  the TPM for the one auto-login (below).
+- "Remember my password for" does not cover the copy **the phone** keeps (Password on this phone), which is its own
+  switch.
 
 ## What it does NOT protect against (read this)
 
@@ -96,8 +135,9 @@ for the limit to be a setting that can also be switched off.
 
 - **Length:** `bypass_hours`, default **2**, allowed **0.5 to 24**, or the string **`"none"`** = no limit (0, negative,
   over 24, booleans and any other string are refused; JSON `null` means "not set"). Set it with
-  `POST /v1/settings {"bypass_hours": 4}`; the app offers 30 min, 1 h, 2 h, 4 h, 8 h, 24 h and **No limit** next to
-  the approval window, and asks before choosing No limit.
+  `POST /v1/settings {"bypass_hours": 4}`; app 0.7.0 offers it as **Don't ask me for**: Off, 30 min, 1 h, 4 h, 24 h
+  and **No limit** (another length, such as the default 2 h, shows as its own chip while it is running). Turning on
+  always goes through the warning, the countdown and the password; No limit adds its own warning there.
 - **No limit, the trade-off:** anything running as you gets sudo with no tap until you turn bypass off. The timer
   never ends it and a broker restart keeps it on (the phone re-sends the password, as with a timed bypass). Choose it
   only when you want to leave a machine working and will remember to turn it off.
@@ -105,8 +145,10 @@ for the limit to be a setting that can also be switched off.
   then ends that long after it was turned on (at once if that is already past). Turning bypass off ends it at once.
   Choosing No limit while a timed bypass runs does not extend it; it applies from the next time you turn bypass on.
 - **Older versions:** app 0.4.1 to 0.5.x hides its length chooser while the setting is No limit and says bypass stays
-  on until turned off (true). The new app hides No limit against a broker without `bypass_no_limit`. A downgraded
-  broker (0.1.1) reads `"none"` as the default and gives a running period a 2 h end.
+  on until turned off (true). Apps 0.6.0 and older have a switch plus a "Bypass length" chooser; they keep working,
+  the API and the keys did not change. App 0.7.0 hides No limit against a broker without `bypass_no_limit`, and against
+  broker 0.1.0 offers only Off and No limit. A downgraded broker (0.1.1) reads `"none"` as the default and gives a
+  running period a 2 h end.
 - **When it ends:** confirming bypass stores `bypass_until` = now + `bypass_hours` (and `bypass_since` = now) in
   `~/.mcp-gateway/sudo-broker.json`. **Turning bypass on again starts a new period** (also when it was still on).
   Turning it off clears both.
@@ -117,8 +159,12 @@ for the limit to be a setting that can also be switched off.
   bypass off, persisted, the held password drops back to the normal approval window (`cache_minutes`; 0 keeps it
   until turned off), and the log gets `[bypass turned off: time limit]` with `"how": "timer"`.
 - **Changing the length while bypass is on:** a shorter length also shortens the running period (end = when it was
-  turned on + the new length; if that is already past, it turns off at once). A longer length never extends it: turn
-  bypass off and on again for that.
+  turned on + the new length; if that is already past, it turns off at once). A longer length never extends it: a new
+  `confirm` (or off and on again) does, so a bypass is never made longer without the password. App 0.7.0 runs that
+  `confirm` when you pick a longer time. While on, `/v1/info` gives the **running** length as `bypass_hours` (broker
+  0.1.3), so no screen shows a length other than the one in effect.
+- **Expired stays expired (broker 0.1.3):** changing `cache_minutes` only touches a password that is still held. Until
+  0.1.3 it could bring back one whose time had run out and, with "until restart", keep it until a restart.
 - **State files from before 0.1.1** (`bypass_on: true` and no `bypass_until`): the broker cannot know when bypass was
   turned on, so the end becomes **load time + `bypass_hours`** (2 h by default), persisted, and logged as
   `[bypass time limit added: turns off in 2 h]` (`"how": "timer"`). So after `self-update`, a bypass that was
