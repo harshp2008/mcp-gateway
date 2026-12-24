@@ -5,7 +5,6 @@ import java.util.Properties
 
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
@@ -54,7 +53,10 @@ if (appVersion["dirty"] == "true") {
 
 android {
     namespace = "dev.harshp.mcpgw"
-    compileSdk = 36
+    // 37.1: what Compose 1.13 (Material 3 1.5.0) asks for. targetSdk stays 34, so the app behaves as before.
+    compileSdk {
+        version = release(37) { minorApiLevel = 1 }
+    }
 
     defaultConfig {
         applicationId = "dev.harshp.mcpgw"
@@ -85,10 +87,6 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
-
     // v0.4: JVM unit tests (app/src/test) for the pure parts: migrations, broker JSON (old and new
     // brokers), update checks. org.json is a real jar there because android.jar only has stubs.
     testOptions {
@@ -99,8 +97,9 @@ android {
 }
 
 dependencies {
-    // Compose BOM 2025.09.00 -> material3 1.3.2 (latest stable line the BOM maps; AGP 8.9.3 / Kotlin 2.1.20).
-    implementation(platform("androidx.compose:compose-bom:2025.09.00"))
+    // Compose BOM 2026.12.00 -> material3 1.5.0 (the first stable release with the Material 3 Expressive APIs),
+    // Compose 1.13.
+    implementation(platform("androidx.compose:compose-bom:2026.12.00"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
@@ -117,9 +116,9 @@ dependencies {
     testImplementation("org.json:json:20231013")
     // UI tests without a device. ui-test-manifest (an empty activity to draw into) goes into debug builds only.
     testImplementation("org.robolectric:robolectric:4.14.1")
-    testImplementation(platform("androidx.compose:compose-bom:2025.09.00"))
+    testImplementation(platform("androidx.compose:compose-bom:2026.12.00"))
     testImplementation("androidx.compose.ui:ui-test-junit4")
-    debugImplementation(platform("androidx.compose:compose-bom:2025.09.00"))
+    debugImplementation(platform("androidx.compose:compose-bom:2026.12.00"))
     debugImplementation("androidx.compose.ui:ui-test-manifest")
 }
 
@@ -134,7 +133,7 @@ fun registerMcpgwSign(variant: String) {
         description = "Signs the $variant APK with the release key and the rotation lineage (docs/RELEASING.md)."
         dependsOn("package$cap")
         val dir = layout.buildDirectory.dir("outputs/apk/$variant")
-        val sdk = android.sdkDirectory
+        val sdk = androidComponents.sdkComponents.sdkDirectory
         val btVersion = android.buildToolsVersion
         outputs.upToDateWhen { false }
         doLast {
@@ -152,7 +151,7 @@ fun registerMcpgwSign(variant: String) {
             fun path(k: String): File = File(need(k)).let { if (it.isAbsolute) it else File(propsFile.parentFile, it.path) }
                 .also { if (!it.isFile) throw GradleException("$k file not found: $it") }
             val oldKs = path("oldStoreFile"); val newKs = path("storeFile"); val lineage = path("lineageFile")
-            val bt = File(sdk, "build-tools/$btVersion")
+            val bt = File(sdk.get().asFile, "build-tools/$btVersion")
             val apksigner = File(bt, "apksigner")
             if (!apksigner.canExecute()) throw GradleException("apksigner not found in $bt")
             val outDir = dir.get().asFile
