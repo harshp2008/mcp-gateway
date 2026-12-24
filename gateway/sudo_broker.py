@@ -1309,22 +1309,33 @@ def cmd_run(args):
 
 
 def cmd_self_update(args):
-    """Replace this file with gateway/sudo_broker.py from the clone's origin branch, then restart the service."""
+    """Replace this file, and sudo_mcp.py beside it, with gateway/ from the clone's origin branch; restart the service."""
     repo = os.environ.get("MCPGW_SUDO_REPO", os.path.join(HOME, "Documents", "GITHUB PROJECTS", "mcp-gateway"))
     branch = args[0] if args else "feat/sudo-approval"
     subprocess.run(["git", "-C", repo, "fetch", "-q", "origin", branch], check=True, timeout=120)
-    new = subprocess.run(["git", "-C", repo, "--no-pager", "show", f"origin/{branch}:gateway/sudo_broker.py"],
-                         check=True, capture_output=True, timeout=60).stdout
-    compile(new, "sudo_broker.py", "exec")                       # refuse a broken file
     me = os.path.realpath(__file__)
-    if open(me, "rb").read() == new:
+    mcp = os.path.join(os.path.dirname(me), "sudo_mcp.py")
+    changed = []
+    for name, path in (("sudo_broker.py", me), ("sudo_mcp.py", mcp)):
+        if not os.path.exists(path):
+            continue
+        new = subprocess.run(["git", "-C", repo, "--no-pager", "show", f"origin/{branch}:gateway/{name}"],
+                             check=True, capture_output=True, timeout=60).stdout
+        compile(new, name, "exec")                               # refuse a broken file (before writing any)
+        with open(path, "rb") as f:
+            if f.read() != new:
+                changed.append((path, new))
+    if not changed:
         print("already up to date"); return
-    tmp = me + ".new"
-    with open(tmp, "wb") as f:
-        f.write(new)
-    os.chmod(tmp, 0o755); os.replace(tmp, me)
+    for path, new in changed:
+        tmp = path + ".new"
+        with open(tmp, "wb") as f:
+            f.write(new)
+        os.chmod(tmp, 0o755); os.replace(tmp, path)
     subprocess.run(["systemctl", "--user", "restart", "mcp-gateway-sudo"], check=False, timeout=60)
     print("updated and restarted")
+    if any(path == mcp for path, _ in changed):
+        print("a running gateway loads the new sudo tool after: mcp-gateway backend restart sudo")
 
 
 def cmd_pair(args):

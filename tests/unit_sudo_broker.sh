@@ -456,6 +456,21 @@ for f in a1 a2; do k=$(python3 -I -c 'import json,sys;print(json.load(open(sys.a
   [ -n "$k" ] && [ "$(curl -s -o /dev/null -w %{http_code} -H "Authorization: Bearer $k" $U/v1/info)" = 200 ] && c=$((c+1)); done
 [ $c = 2 ] && ok "two phones pairing at once: both stay paired" || bad "pair race ($c of 2)"
 grep -q -e testpw -e newpw "$STATEF" "$T/home/logs/sudo.jsonl" "$T/serve.log" && bad "password leaked (two phones)" || ok "two phones: no password in any file"
+# ---- self-update brings both files (the fake systemctl keeps it away from the real service)
+printf '#!/bin/sh\necho "$@" >> "%s"\n' "$T/systemctl.log" > "$T/bin/systemctl"; chmod 755 "$T/bin/systemctl"
+git init -q --bare -b main "$T/origin.git"; git clone -q "$T/origin.git" "$T/clone" 2>/dev/null
+mkdir -p "$T/clone/gateway" "$T/lib"; cp "$REPO/gateway/sudo_broker.py" "$REPO/gateway/sudo_mcp.py" "$T/clone/gateway/"
+git -C "$T/clone" add gateway; git -C "$T/clone" -c user.name=t -c user.email=t@t commit -q -m t; git -C "$T/clone" push -q origin HEAD:main
+cp "$REPO/gateway/sudo_broker.py" "$T/lib/"; echo '# old' >> "$T/lib/sudo_broker.py"; echo '# old' > "$T/lib/sudo_mcp.py"
+su_(){ MCPGW_SUDO_REPO="$T/clone" python3 -I "$T/lib/sudo_broker.py" self-update main; }
+R=$(su_ 2>&1)
+cmp -s "$T/lib/sudo_broker.py" "$REPO/gateway/sudo_broker.py" && cmp -s "$T/lib/sudo_mcp.py" "$REPO/gateway/sudo_mcp.py" && grep -q 'restart mcp-gateway-sudo' "$T/systemctl.log" && ok "self-update replaces the broker and the sudo tool, then restarts" || bad "self-update ($R)"
+R=$(su_ 2>&1)
+[ "$R" = "already up to date" ] && [ "$(wc -l < "$T/systemctl.log")" = 1 ] && ok "self-update again: nothing to do, no restart" || bad "self-update twice ($R)"
+echo 'def (' > "$T/clone/gateway/sudo_mcp.py"; echo '# newer' >> "$T/clone/gateway/sudo_broker.py"
+git -C "$T/clone" -c user.name=t -c user.email=t@t commit -q -am broken; git -C "$T/clone" push -q origin HEAD:main
+su_ >/dev/null 2>&1; rc=$?
+[ $rc != 0 ] && cmp -s "$T/lib/sudo_broker.py" "$REPO/gateway/sudo_broker.py" && ok "self-update with a broken file on the branch changes neither" || bad "broken self-update (rc=$rc)"
 kill $SP 2>/dev/null; wait $SP 2>/dev/null
 [ "$fails" = 0 ] && rm -rf -- "$T" || { echo "kept $T"; cat "$T/serve.log"; }
 echo "fails=$fails"; exit $fails
