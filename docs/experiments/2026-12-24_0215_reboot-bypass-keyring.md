@@ -81,3 +81,10 @@ auto-login, leftover-prompt backstop. Tests fails=0. Retest pending.
 - After: no-TPM switch gone (next auto-restart uses the TPM). Kept: startup-app and Online Accounts waits (no
   effect when the keyring opens at login). Disabled: the login-time keyring watch autostart (Hidden=true; diagnostic).
 - Not yet tested: the one-tap path (bypass off).
+
+## Test 3: no-TPM fallback, one-tap path, bypass OFF (10:06 IST, Main laptop): PASSED
+- 10:06:17 owner turned bypass off. 10:06:42 reboot approved on the phone (cached password, one tap).
+- 10:07:07 auto-login, gkr-pam no password (expected). 10:07:08 goa-daemon waiting. 10:07:14 reset service done.
+- 10:07:19 broker put "[unlock the login keyring after the auto-login]" on the phone; owner approved 10:07:28;
+  keyring unlocked the same second; Online Accounts started its work 10:07:29. No gcr-prompter process.
+- 21 s from login to unlock, 9 s of it waiting for the tap. No-TPM switch gone afterwards.
