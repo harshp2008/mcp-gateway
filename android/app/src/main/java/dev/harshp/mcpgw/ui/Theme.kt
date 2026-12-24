@@ -29,7 +29,7 @@ import java.util.Locale
 // Material 3 Expressive with Harsh's green (UScreen Pro's emerald) as the brand colour, where the baseline is purple.
 // Colours started from UScreen android/app/src/main/java/com/uscreen/ui/Theme.kt (DarkPalette, LightPalette), which
 // mirrors uscreen-pro-gui/src/index.css; 0.7.1 fills every M3 role, so no component falls back to the baseline purple.
-// Fixed scheme: the wallpaper-based Material You colours used before 0.7.0 turned the app blue. ContrastTest checks
+// Fixed scheme: the wallpaper-based Material You colours used before 0.7.0 turned the app blue. ThemeTest checks
 // the text/background pairs against WCAG AA.
 internal val LightScheme = lightColorScheme(
     primary = Color(0xFF047857), onPrimary = Color(0xFFFFFFFF),

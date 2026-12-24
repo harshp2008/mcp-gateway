@@ -214,7 +214,8 @@ fun HomeContent(
         // While a request waits above, the card only has something to say about bypass.
         if (waiting == null || off.isNotEmpty() || allAsk) SectionCard {
             Text("Approvals", style = MaterialTheme.typography.titleSmall, color = colors.primary,
-                modifier = Modifier.padding(start = 16.dp, top = 12.dp))
+                // With a request above, the red "not asking" row follows the heading directly: keep them apart.
+                modifier = Modifier.padding(start = 16.dp, top = 12.dp, bottom = if (waiting == null) 0.dp else 8.dp))
             if (waiting == null) IconRow(icon = { Icon(Icons.Filled.Check, null, tint = StatusColors.online) }) {
                 Text("Nothing waiting", style = MaterialTheme.typography.titleMedium)
                 Text("Requests appear here and as a notification.", style = MaterialTheme.typography.bodyLarge,

@@ -244,7 +244,7 @@ class ApprovalActivity : ComponentActivity() {
                 else -> {
                     OutlinedTextField(
                         value = typed.value, onValueChange = { typed.value = it }, singleLine = true,
-                        label = { Text("Password for $device") },
+                        label = { Text("Password for ${Discovery.friendly(device)}") },
                         visualTransformation = PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
                         enabled = enabled,
