@@ -71,3 +71,13 @@ Keyring watch: goa-daemon (GNOME Online Accounts, Google account) asked at uptim
 prompts (6 prompt calls). Wrapped autostart apps waited as designed. Phone sent no password until the owner turned
 bypass on at 09:55:40 (unlock 0.02 s later). Fixes: GOA D-Bus wait (add-dbus), phone keyring request after the
 auto-login, leftover-prompt backstop. Tests fails=0. Retest pending.
+
+## Test 2 retest: no-TPM fallback, simulated (10:01 IST, Main laptop): PASSED, zero prompts (owner confirmed)
+- 10:01:31 helper: "no usable TPM2: password not sealed" (one-use switch, now gone). Bypass on.
+- 10:02:01 auto-login, gkr-pam no password (expected). 10:02:03 goa-daemon process waiting (D-Bus wait copy).
+- 10:02:07 reset service: auto-login off, /run/mcpgw/autologin-used written.
+- 10:02:12 broker: keyring locked, asked the phone. 10:02:17 phone re-sent the password, keyring unlocked;
+  GNOME Online Accounts started its work at 10:02:17. No gcr-prompter process, nothing to close. 16 s login to unlock.
+- After: no-TPM switch gone (next auto-restart uses the TPM). Kept: startup-app and Online Accounts waits (no
+  effect when the keyring opens at login). Disabled: the login-time keyring watch autostart (Hidden=true; diagnostic).
+- Not yet tested: the one-tap path (bypass off).
