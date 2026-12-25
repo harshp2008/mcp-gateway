@@ -1,6 +1,11 @@
-# Status (newest record: 2026-12-25_0822_m3-audit.md)
+# Status (newest record: 2026-12-25_1110_design-review.md)
 
 ## Done
+- [x] **Independent design review of app 0.7.1** (2026-12-25, docs only, branch `docs/gateway-design-review`):
+      10 things to keep, 10 problems ranked by what they cost in daily use (top: bypass drawn as an alarm with no
+      Turn off on Home; one-tap approve of a cut-off command that trusts the chat 12 h; no type step and help that
+      never goes away; offline shown weaker than bypass; three timers that depend on each other), options with
+      mockups, what to bring back from 0.7.0, 9 questions for Harsh (record 2026-12-25_1110).
 - [x] **Material 3 Expressive audit of app 0.7.1** (2026-12-25, docs only, branch `docs/gateway-m3-audit`): 32 gaps
       with file:line; Harsh's two complaints mapped (bypass shown in error colours: C1, C2, S1; title and text both
       16 sp: T1, T2, T3); 0.7.1 and 0.7.0 screenshots side by side (record 2026-12-25_0822).
@@ -59,9 +64,10 @@
 ## To do
 - [ ] **Phone (SM-A556E): update to app 0.7.1.** Open Gateway, menu, **Check for updates** (it had 0.7.0 on 25 Dec
       01:14 IST; not reachable over wireless debugging). Then check that the text reads well.
-- [ ] **Independent design review of the app** (queue item `gateway-design-review`), reading the M3 audit (record
-      2026-12-25_0822) and the UX audit (PR 26); then Harsh decides what to fix, keep or bring back from 0.7.0. No
-      app change before that (Harsh, 25 Dec 05:40 IST).
+- [ ] **Harsh: answer the design review's questions Q1-Q9 and pick the fix plan** (record 2026-12-25_1110,
+      section 5). No app change before that (Harsh, 25 Dec 05:40 IST).
+- [ ] Try the app's daily flows on a device with `scripts/app-demo` when the tablet is free (the review could not:
+      another run had the tablet), at Harsh's phone font size (record 2026-12-25_1110, choice 1).
 - [ ] **`mcp-gateway-sudo self-update main` on each laptop** (broker 0.1.3; the broker is not in the updater).
 - [ ] Try `setup hub` on the real TV box over SSH and `setup app` with a real phone (record 2026-12-24_0150).
 - [ ] Not yet seen on a device: a real Tailscale sign-in end to end (needs a fresh node) and a phone where Android
@@ -82,6 +88,11 @@
       `/tmp/w11c-sandbox.eTsyKG` and `/tmp/w11c-sandbox.rI9txV` on the box; `claude auth login` on the old laptop.
 
 ## Bugs
+- App 0.7.1: the Home card approves (and trusts the chat for 12 h) from a command cut to 3 lines (UX audit B1; design
+  review B1, record 2026-12-25_1110).
+- App 0.7.1: History labels your own setting changes "Asked you"; during bypass every command posts its own
+  ungrouped notification; notifications use the raw computer name; "Nothing waiting" with a green tick while a
+  computer is offline (design review B2-B5, record 2026-12-25_1110).
 - App 0.7.1: at the largest font on a phone, a trusted chat's id does not fit beside Revoke: its first line ends mid-word at "claude-cod"
   (M3 audit gap L5, record 2026-12-25_0822).
 - App: Home re-reads each computer every 30 s, so a bypass turned off elsewhere can show for that long

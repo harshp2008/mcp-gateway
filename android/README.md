@@ -58,6 +58,10 @@ recovery note: `docs/RELEASING.md`, "Signing key".
   ([record](../docs/experiments/2026-12-25_0822_m3-audit.md)). The two Harsh raised: bypass on is shown with the
   error colours, like a fault (gaps C1, C2, S1); title and text are both 16 sp, so only weight separates them (T1,
   T2, T3). Screenshots of 0.7.1 and 0.7.0 side by side: [docs/screenshots/0.7.1-audit](../docs/screenshots/0.7.1-audit/README.md).
+- **Design review (2026-12-25, no code changed):** an independent review judged by daily use first
+  ([record](../docs/experiments/2026-12-25_1110_design-review.md)): what to keep, 10 problems ranked by cost, options
+  with mockups rendered in the app's theme ([docs/screenshots/design-review](../docs/screenshots/design-review/README.md)),
+  what to bring back from 0.7.0, and 9 questions for Harsh. The fix plan waits for his answers.
 
 **0.7.0 (2026-12-24)**: clear sudo settings ([docs/SUDO.md](../docs/SUDO.md#the-three-settings-in-the-gateway-app-app-070)).
 - Three settings on the computer screen, each with a line of help and the same text behind an (i): **Remember my
