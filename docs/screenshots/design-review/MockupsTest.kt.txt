@@ -1,0 +1,330 @@
+package dev.harshp.mcpgw
+
+// Design review 2026-12-25: MOCKUPS ONLY, rendered in a throwaway copy of the repo with the app's real theme.
+// Not product code; never committed under android/.
+
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import androidx.activity.ComponentActivity
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ButtonGroupDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.ToggleButton
+import androidx.compose.material3.ToggleButtonDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import dev.harshp.mcpgw.ui.GatewayTheme
+import dev.harshp.mcpgw.ui.Mono
+import dev.harshp.mcpgw.ui.StatusColors
+import dev.harshp.mcpgw.ui.StatusDot
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import java.io.File
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], qualifiers = "w384dp-h832dp-450dpi")
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class MockupsTest {
+    @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
+
+    private fun render(name: String, dark: Boolean = true, content: @Composable () -> Unit) {
+        compose.setContent { GatewayTheme(dark) { Surface(color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxSize()) { content() } } }
+        val dir = File("build/outputs/mockups").apply { mkdirs() }
+        compose.waitForIdle()
+        val view = compose.activity.window.decorView
+        val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+        compose.runOnUiThread { view.draw(Canvas(bitmap)) }
+        File(dir, "$name.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+    }
+
+    // ------------------------------------------------------------------ shared pieces
+
+    @Composable private fun Screen(content: @Composable ColumnScope.() -> Unit) =
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
+
+    @Composable private fun Header(text: String) = Text(text, style = MaterialTheme.typography.titleSmall,
+        color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(start = 16.dp, top = 12.dp, bottom = 4.dp))
+
+    @Composable private fun FilledCard(content: @Composable ColumnScope.() -> Unit) =
+        Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+            content = content)
+
+    /** A list row: 16 sp title (titleMedium), 14 sp supporting text (bodyMedium), as the M3 list item spec. */
+    @Composable private fun Row2(
+        lead: @Composable () -> Unit, title: String, support: String?, color: Color = Color.Unspecified,
+        modifier: Modifier = Modifier, trailing: (@Composable () -> Unit)? = null,
+    ) {
+        Row(modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) { lead() }
+            Spacer(Modifier.width(16.dp))
+            Column(Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.titleMedium, color = color)
+                if (support != null) Text(support, style = MaterialTheme.typography.bodyMedium,
+                    color = if (color == Color.Unspecified) MaterialTheme.colorScheme.onSurfaceVariant else color)
+            }
+            if (trailing != null) { Spacer(Modifier.width(8.dp)); trailing() }
+        }
+    }
+
+    @Composable private fun Ic(v: ImageVector, tint: Color) = Icon(v, null, tint = tint)
+
+    @Composable private fun TopBar(title: String, back: Boolean) = Row(Modifier.fillMaxWidth().padding(4.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        if (back) IconButton(onClick = {}) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null) }
+        Text(title, style = if (back) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineMedium,
+            modifier = Modifier.weight(1f).padding(start = if (back) 4.dp else 12.dp, top = if (back) 0.dp else 12.dp))
+        IconButton(onClick = {}) { Icon(Icons.Filled.Refresh, null) }
+        if (!back) IconButton(onClick = {}) { Icon(Icons.Filled.MoreVert, null) }
+    }
+
+    // ------------------------------------------------------------------ 1. Home: calm "not asking", offline visible
+
+    @Composable private fun HomeCalm(amber: Boolean = false) {
+        val c0 = MaterialTheme.colorScheme
+        val c = if (!amber) c0 else c0.copy(tertiaryContainer = StatusColors.warn.copy(alpha = 0.18f).compositeOver(c0.surfaceContainerHigh), onTertiaryContainer = StatusColors.warn)
+        Column {
+            TopBar("Gateway", back = false)
+            Screen {
+                Header("Approvals")
+                FilledCard {
+                    // a mode he chose: tertiary container, rounded, with its own way out
+                    Row2(lead = { Ic(Icons.Filled.PlayArrow, c.onTertiaryContainer) },
+                        title = "Main laptop: not asking", support = "No limit · on since 09:12",
+                        color = c.onTertiaryContainer,
+                        modifier = Modifier.padding(8.dp).background(c.tertiaryContainer, RoundedCornerShape(12.dp)),
+                        trailing = { TextButton(onClick = {}) { Text("Turn off", color = c.onTertiaryContainer) } })
+                    Row2(lead = { Ic(Icons.Filled.PlayArrow, c.onTertiaryContainer) },
+                        title = "Old laptop: not asking", support = "4 h · ends 15:40",
+                        color = c.onTertiaryContainer,
+                        modifier = Modifier.padding(start = 8.dp, end = 8.dp, bottom = 8.dp)
+                            .background(c.tertiaryContainer, RoundedCornerShape(12.dp)),
+                        trailing = { TextButton(onClick = {}) { Text("Turn off", color = c.onTertiaryContainer) } })
+                    // a real problem: error colour, but only text and icon, not a filled band
+                    Row2(lead = { Ic(Icons.Filled.Warning, c.error) }, title = "Spare laptop can't reach you",
+                        support = "Offline since 10:58. Its requests wait there.",
+                        trailing = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = c.onSurfaceVariant) })
+                }
+                Header("Computers")
+                listOf(
+                    Triple("Main laptop", StatusColors.online, "Connected · password held · 1 chat trusted"),
+                    Triple("Old laptop", StatusColors.online, "Connected · password held"),
+                    Triple("Spare laptop", StatusColors.offline, "Offline: no answer at 100.100.0.2"),
+                ).forEach { (name, dot, line) ->
+                    FilledCard {
+                        Row2(lead = { StatusDot(dot, 12) }, title = name, support = line,
+                            trailing = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = c.onSurfaceVariant) })
+                    }
+                }
+                OutlinedButton(onClick = {}, modifier = Modifier.fillMaxWidth()) { Text("Add a computer") }
+                FilledCard {
+                    Row2(lead = { Ic(Icons.Filled.Refresh, c.primary) }, title = "History", support = "Every computer, newest first",
+                        trailing = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = c.onSurfaceVariant) })
+                }
+            }
+        }
+    }
+
+    @Test fun homeCalmDark() = render("mock-home-calm-dark") { HomeCalm() }
+    @Test fun homeAmberDark() = render("mock-home-amber-dark") { HomeCalm(amber = true) }
+    @Test fun homeAmberLight() = render("mock-home-amber-light", dark = false) { HomeCalm(amber = true) }
+    @Test fun homeCalmLight() = render("mock-home-calm-light", dark = false) { HomeCalm() }
+
+    // ------------------------------------------------------------------ 2. Computer screen: one line of help, one row of choices
+
+    @Composable private fun Connected(labels: List<String>, chosen: Int, chosenColor: Color, onChosen: Color) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween)) {
+            labels.forEachIndexed { i, l ->
+                ToggleButton(
+                    checked = i == chosen, onCheckedChange = {},
+                    shapes = when (i) {
+                        0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
+                        labels.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()
+                        else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
+                    },
+                    colors = ToggleButtonDefaults.colors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        checkedContainerColor = chosenColor, checkedContentColor = onChosen),
+                    contentPadding = ButtonDefaults.ExtraSmallContentPadding,
+                    modifier = Modifier.weight(1f),
+                ) { Text(l, maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelLarge) }
+            }
+        }
+    }
+
+    @Composable private fun SettingTitle(title: String, help: String) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 16.dp, top = 8.dp)) {
+            Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+            IconButton(onClick = {}) { Icon(Icons.Outlined.Info, null, tint = MaterialTheme.colorScheme.onSurfaceVariant) }
+        }
+        Text(help, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp))
+    }
+
+    @Composable private fun ComputerCompact() {
+        val c = MaterialTheme.colorScheme
+        Column {
+            TopBar("Main laptop", back = true)
+            Screen {
+                FilledCard {
+                    Row2(lead = { StatusDot(StatusColors.online, 12) }, title = "Connected", support = "Sudo broker 0.1.4")
+                }
+                Header("How this laptop asks")
+                FilledCard {
+                    SettingTitle("Don't ask me for", "Every chat's sudo runs at once until the time is up.")
+                    Connected(listOf("Off", "1 h", "4 h", "No limit"), chosen = 3, chosenColor = c.tertiary, onChosen = c.onTertiary)
+                    Row2(lead = { Ic(Icons.Filled.PlayArrow, c.onTertiaryContainer) }, title = "On, no limit",
+                        support = "Since 09:12. Each command still shows in History.", color = c.onTertiaryContainer,
+                        modifier = Modifier.padding(8.dp).background(c.tertiaryContainer, RoundedCornerShape(12.dp)))
+                }
+                FilledCard {
+                    SettingTitle("Trust a chat after one approval", "Later sudo from that chat runs at once.")
+                    Connected(listOf("Off", "1 h", "4 h", "12 h", "24 h"), chosen = 3, chosenColor = c.primary, onChosen = c.onPrimary)
+                    HorizontalDivider(Modifier.padding(top = 8.dp), color = c.outlineVariant)
+                    Row2(lead = { Ic(Icons.Filled.Check, c.primary) }, title = "claude-code #c12c3e", support = "11 h 58 min left",
+                        trailing = { TextButton(onClick = {}) { Text("Revoke") } })
+                }
+                FilledCard {
+                    SettingTitle("Remember my password", "So you tap instead of typing. A restart forgets it.")
+                    Connected(listOf("15 min", "1 h", "12 h", "Restart"), chosen = 3, chosenColor = c.primary, onChosen = c.onPrimary)
+                    Spacer(Modifier.height(8.dp))
+                }
+            }
+        }
+    }
+
+    @Test fun computerCompactDark() = render("mock-computer-compact-dark") { ComputerCompact() }
+    @Test fun fiveConnectedClip() = render("mock-five-connected-clip") { Column(Modifier.padding(top = 24.dp)) { Connected(listOf("Off", "30 min", "1 h", "4 h", "24 h", "No limit"), chosen = 5, chosenColor = MaterialTheme.colorScheme.tertiary, onChosen = MaterialTheme.colorScheme.onTertiary); Connected(listOf("Off", "1 h", "4 h", "24 h", "No limit"), chosen = 4, chosenColor = MaterialTheme.colorScheme.tertiary, onChosen = MaterialTheme.colorScheme.onTertiary); Connected(listOf("Off", "1 h", "4 h", "No limit"), chosen = 3, chosenColor = MaterialTheme.colorScheme.tertiary, onChosen = MaterialTheme.colorScheme.onTertiary) } }
+    @Test fun computerCompactLight() = render("mock-computer-compact-light", dark = false) { ComputerCompact() }
+
+    // ------------------------------------------------------------------ 3. Approval: buttons stay at the bottom, trust is named
+
+    @Composable private fun ApprovalSticky() {
+        val c = MaterialTheme.colorScheme
+        Column(Modifier.fillMaxSize()) {
+            Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("sudo request · 109 s left", style = MaterialTheme.typography.labelLarge, color = c.primary)
+                Text("Main laptop", style = MaterialTheme.typography.headlineSmall)
+                Card(colors = CardDefaults.cardColors(containerColor = c.surfaceContainerHighest), modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp)) {
+                        Text("curl -fsSL https://get.example.dev/install.sh -o /tmp/i.sh && bash /tmp/i.sh --prefix /usr/local && rm /tmp/i.sh",
+                            fontFamily = Mono, style = MaterialTheme.typography.bodyLarge)
+                        Spacer(Modifier.height(8.dp))
+                        Text("in ~/Documents/GITHUB PROJECTS/mcp-gateway", fontFamily = Mono,
+                            style = MaterialTheme.typography.bodySmall, color = c.onSurfaceVariant)
+                    }
+                }
+                Text("Asked by claude-code #a83f19", style = MaterialTheme.typography.bodyMedium, color = c.onSurfaceVariant)
+                Text("The laptop still has your password: no typing.", style = MaterialTheme.typography.bodyMedium,
+                    color = c.onSurfaceVariant)
+            }
+            Surface(color = c.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = {}, modifier = Modifier.fillMaxWidth().heightIn(min = ButtonDefaults.MediumContainerHeight)) {
+                        Icon(Icons.Filled.Check, null); Spacer(Modifier.width(8.dp))
+                        Text("Approve and trust this chat 12 h", style = MaterialTheme.typography.titleMedium)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = {}, modifier = Modifier.weight(1f).heightIn(min = ButtonDefaults.MinHeight + 8.dp)) {
+                            Icon(Icons.Filled.Close, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Deny")
+                        }
+                        FilledTonalButton(onClick = {}, modifier = Modifier.weight(1f).heightIn(min = ButtonDefaults.MinHeight + 8.dp)) {
+                            Text("Only this command")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test fun approvalStickyDark() = render("mock-approval-sticky-dark") { ApprovalSticky() }
+
+    // ------------------------------------------------------------------ 4. History: settings changes read as sentences
+
+    @Composable private fun HistoryWords() {
+        val c = MaterialTheme.colorScheme
+        data class E(val cmd: String?, val event: String?, val line: String, val tone: Color? = null)
+        val rows = listOf(
+            E(null, "You turned off asking: no limit", "Main laptop · 4 min ago", c.tertiary),
+            E("apt install libfuse2t64", null, "Main laptop · 4 min ago · You denied · claude-code #a83f19", c.error),
+            E(null, "You turned asking back on", "Main laptop · 4 min ago"),
+            E("docker compose up -d", null, "Main laptop · 5 min ago · Ran, not asked (bypass) · exit 0", c.tertiary),
+            E(null, "You trusted claude-code #c12c3e for 12 h", "Main laptop · 5 min ago"),
+            E("systemctl restart nginx", null, "Old laptop · 7 min ago · You approved · exit 0"),
+        )
+        Column {
+            TopBar("History", back = true)
+            Column(Modifier.padding(horizontal = 16.dp)) {
+                Text("Today", style = MaterialTheme.typography.titleSmall, color = c.primary, modifier = Modifier.padding(vertical = 8.dp))
+                rows.forEach { e ->
+                    Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.Top) {
+                        Box(Modifier.padding(top = 6.dp).size(8.dp).background(e.tone ?: c.outline, RoundedCornerShape(4.dp)))
+                        Spacer(Modifier.width(12.dp))
+                        Column {
+                            if (e.cmd != null) Text(e.cmd, fontFamily = Mono, style = MaterialTheme.typography.bodyLarge,
+                                maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            else Text(e.event!!, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                            Text(e.line, style = MaterialTheme.typography.bodyMedium, color = c.onSurfaceVariant)
+                        }
+                    }
+                    HorizontalDivider(color = c.outlineVariant)
+                }
+            }
+        }
+    }
+
+    @Test fun historyWordsDark() = render("mock-history-words-dark") { HistoryWords() }
+}
