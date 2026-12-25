@@ -64,6 +64,13 @@
             android:label="@string/approve_title"
             android:windowSoftInputMode="adjustResize" />
 
+        <activity
+            android:name=".features.sudo.CrashLoginActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:label="@string/approve_title"
+            android:windowSoftInputMode="adjustResize" />
+
         <service
             android:name=".features.sudo.WatchService"
             android:exported="false"
