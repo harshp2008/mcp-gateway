@@ -59,7 +59,7 @@
 
 ## To do
 - [ ] **Crash log-in manual test on Main laptop** (docs/REBOOT.md "Manual test of the crash log-in"); needs broker
-      0.1.4, the reinstalled reboot helper and app 0.8.0 on the phone. Then mark relogin Tested.
+      0.1.4, the reinstalled reboot helper and the app built from this branch on the phone. Then mark relogin Tested.
 - [ ] **Watchdog on Main laptop: needs Harsh's yes** (`sudo scripts/linux/watchdog/install.sh --apply`).
 - [ ] App switches for the remote features (gateway-reboot-app-toggle); the rest of item 01m (other login screens,
       KWallet, Windows/macOS stubs in code).
