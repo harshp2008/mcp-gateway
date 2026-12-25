@@ -92,6 +92,49 @@ BYPASS_TIMEOUT_CMD = "[bypass turned off: time limit]"
 CHAT_TAG_RE = re.compile(r"[0-9a-f]{32}")      # what the gateway makes (gateway/chattag.go)
 
 
+# ---- the block (docs/REBOOT.md "The block") ------------------------------------------------------------------
+# Root helpers that may only run through their own dedicated, phone-approved action, never through plain sudo_run,
+# bypass or not. A list, so a future helper of this kind is one more name. This text check is the friendly first
+# layer (a clear message before anything is asked); the real block is in the helpers themselves
+# (`mcpgw-login-backend guard`: they refuse unless sudo was asked by this broker to run exactly that helper).
+BLOCKED_HELPERS = ("mcpgw-reboot-once", "mcpgw-relogin-once", "mcpgw-login-backend", "mcpgw-autologin-reset")
+BLOCKED_DIR = "/usr/local/sbin"
+
+
+def _brace_expand(tok):
+    m = re.search(r"\{([^{}]*,[^{}]*)\}", tok)
+    if not m:
+        return [tok]
+    out = []
+    for part in m.group(1).split(","):
+        out += _brace_expand(tok[:m.start()] + part + tok[m.end():])
+    return out[:64]
+
+
+def blocked_helper(cmd):
+    """Name of a blocked helper that `cmd` names or could reach by a glob or brace, or None. Quotes and backslashes
+    are ignored (`mcpgw-"reboot"-once`, `mcpgw\\-reboot-once`), so are $'' and "" pieces."""
+    import fnmatch
+    if not isinstance(cmd, str):
+        return None
+    flat = re.sub(r"\$'|\$\"|[\"'\\\\`]", "", cmd)
+    for name in BLOCKED_HELPERS:
+        if name in flat:
+            return name
+    for tok in re.split(r"[\s;|&()<>=]+", flat):
+        for t in _brace_expand(tok):
+            if t and any(n in t for n in BLOCKED_HELPERS):
+                return next(n for n in BLOCKED_HELPERS if n in t)
+            if not any(c in t for c in "*?["):
+                continue
+            base = t.rsplit("/", 1)[-1]
+            for name in BLOCKED_HELPERS:
+                if ((t.startswith("/") and fnmatch.fnmatchcase(f"{BLOCKED_DIR}/{name}", t))
+                        or (base not in ("", "*") and fnmatch.fnmatchcase(name, base))):
+                    return name
+    return None
+
+
 def now():
     return time.time()
 
@@ -579,6 +622,14 @@ class Broker:
         return None
 
     def submit(self, cmd, cwd, timeout, action, caller, chat=None, chat_label=None):
+        if action == "run":
+            hit = blocked_helper(cmd)
+            if hit:
+                log_event({"time": now(), "cmd": visible(cmd), "how": "blocked", "exit_code": None,
+                           "caller": caller, "chat": chat_label if chat else None})
+                return {"error": f"blocked: {hit} only runs through its own phone-approved action "
+                                 "(reboot_and_log_in_once, or the crash log-in), never through sudo_run "
+                                 "(docs/REBOOT.md \"The block\")"}
         req = {"id": uuid.uuid4().hex[:16], "cmd": cmd, "cwd": cwd, "action": action,
                "timeout": timeout, "caller": caller, "requested_at": now(),
                "expires_at": now() + (KEYRING_REQUEST_TTL if action == "keyring" else REQUEST_TTL), "answer": None,

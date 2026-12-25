@@ -1,0 +1,498 @@
+#!/usr/bin/python3 -I
+"""mcpgw-login-backend: one interface for "log in once without the password", with a backend per login screen.
+
+Installed root-owned as /usr/local/sbin/mcpgw-login-backend by scripts/linux/reboot-once/install.sh. Self-contained on
+purpose (stdlib only, imports nothing from the user's home), because root runs it.
+
+  mcpgw-login-backend detect              is this computer supported, by which backend, at which support level, and
+                                          why not (JSON, no root needed)
+  mcpgw-login-backend status              detect + installed, armed, user (JSON, no root needed)
+  mcpgw-login-backend enable-once --mode relogin|reboot
+                                          root, ONLY through the broker's dedicated actions (see "guard"): turn
+                                          auto-login on for ONE log-in, seal the password from stdin to the TPM, then
+                                          restart the login screen (relogin) or the computer (reboot)
+  mcpgw-login-backend reset               root: put the login screen's settings back (safe at any time)
+  mcpgw-login-backend uninstall           root: run the installed copy of install.sh --remove
+  mcpgw-login-backend guard               internal: exit 0 only when the calling helper was started by the sudo broker's
+                                          dedicated action, never through plain sudo_run (docs/REBOOT.md "The block")
+
+Backends (docs/REBOOT.md has the support table):
+  gdm      GNOME's login screen. Built. "tested" only on Ubuntu 24.04 + GNOME 46 (Main laptop, reboot mode,
+           2026-12-24). The relogin mode is "experimental" until it has run on a real laptop.
+  sddm, lightdm, greetd   detected, NOT built: "experimental / not tested"; enable-once refuses.
+  Keyrings: gnome-keyring (built: pam_mcpgw_autologin + TPM seal), kwallet (stub, not built).
+  Windows (AutoAdminLogon + LSA secret) and macOS (kcpassword; FileVault blocks it) are a design only (docs/REBOOT.md).
+
+Testing: `--root DIR` (refused when running as root) reads and writes every file under DIR and takes systemctl,
+loginctl and systemd-creds from DIR/fakebin, so tests/unit_login_backend.py runs it with no root and no real system.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+TESTED = "tested"
+EXPERIMENTAL = "experimental"   # shown as "Experimental / not tested"
+LEVEL_TEXT = {TESTED: "Tested", EXPERIMENTAL: "Experimental / not tested"}
+# Where each combination was verified on real hardware. Only these are "tested" (Harsh, 25 Dec 05:55 IST).
+TESTED_ON = {
+    ("gdm", "reboot", "ubuntu", "24.04"): "Main laptop (harsh), Ubuntu 24.04.5, GNOME 46, GDM 46, 2026-12-24",
+}
+WRAPPERS = ("/usr/local/sbin/mcpgw-reboot-once", "/usr/local/sbin/mcpgw-relogin-once")
+INSTALLED_REMOVER = "/usr/local/lib/mcpgw/reboot-once/install.sh"
+STATE = "/var/lib/mcpgw"
+USERFILE = "/etc/mcpgw/autologin-user"
+GREETER_USERS = ("gdm", "gdm3", "sddm", "lightdm", "greeter", "_greetd")
+
+
+class Env:
+    """Paths and commands; a test root redirects all of them."""
+
+    def __init__(self, root=None):
+        self.root = root
+
+    def p(self, path):
+        return os.path.join(self.root, path.lstrip("/")) if self.root else path
+
+    def cmd(self, name):
+        if self.root:
+            return os.path.join(self.root, "fakebin", name)
+        for d in ("/usr/bin", "/bin", "/usr/sbin", "/sbin"):
+            if os.path.exists(os.path.join(d, name)):
+                return os.path.join(d, name)
+        return name
+
+    def run(self, *argv, input=None, timeout=60):
+        try:
+            r = subprocess.run([self.cmd(argv[0])] + list(argv[1:]), input=input, capture_output=True,
+                               timeout=timeout)
+            return r.returncode, r.stdout.decode(errors="replace"), r.stderr.decode(errors="replace")
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return 127, "", str(e)
+
+    def read(self, path, default=""):
+        try:
+            with open(self.p(path)) as f:
+                return f.read()
+        except OSError:
+            return default
+
+    def exists(self, path):
+        return os.path.exists(self.p(path))
+
+
+# ---- the block: only the broker's dedicated action may arm auto-login ------------------------------------------
+def _proc(pid, what):
+    try:
+        with open(f"/proc/{pid}/{what}", "rb") as f:
+            return f.read()
+    except OSError:
+        return b""
+
+
+def _ppid(pid):
+    st = _proc(pid, "stat").decode(errors="replace")
+    try:
+        return int(st[st.rindex(")") + 2:].split()[1])
+    except (ValueError, IndexError):
+        return 0
+
+
+def _uid(pid):
+    for ln in _proc(pid, "status").decode(errors="replace").splitlines():
+        if ln.startswith("Uid:"):
+            return int(ln.split()[1])
+    return -1
+
+
+def _argv(pid):
+    return [a.decode(errors="replace") for a in _proc(pid, "cmdline").split(b"\0") if a]
+
+
+def _comm(pid):
+    return _proc(pid, "comm").decode(errors="replace").strip()
+
+
+def _sudo_target(argv):
+    """The command a sudo process was told to run: everything after its options."""
+    if "--" in argv:
+        return argv[argv.index("--") + 1:]
+    # without "--": skip options (-S, -k, -p VALUE, ...)
+    i, takes = 1, {"-p", "-u", "-g", "-C", "-D", "-h", "-r", "-t", "-T", "-U"}
+    while i < len(argv) and argv[i].startswith("-"):
+        i += 2 if argv[i] in takes else 1
+    return argv[i:]
+
+
+def guard_chain(start_pid, owner_uid, allowed=WRAPPERS, testing=False):
+    """True, reason: the process start_pid was started by sudo, asked by the sudo broker to run exactly one of the
+    allowed helpers with no arguments. Every sudo process between start_pid and the broker must carry that same
+    command line (sudo's use_pty forks a second sudo with the same argv), each must be the real sudo binary (checked
+    as root), and the first non-sudo ancestor must be the broker (`sudo_broker.py serve`, running as the owner).
+    Through plain sudo_run there is a /bin/bash -c CMD sudo in the chain, so this fails for every spelling: full
+    path, relative, symlink, sh -c, env, exec, sudo-in-sudo, a copy (docs/REBOOT.md "The block")."""
+    pid = _ppid(start_pid)
+    sudos = []
+    while pid > 1 and _comm(pid).startswith("sudo"):
+        sudos.append(pid)
+        pid = _ppid(pid)
+    if not sudos:
+        return False, "not started by sudo"
+    for s in sudos:
+        target = _sudo_target(_argv(s))
+        if len(target) != 1 or target[0] not in allowed:
+            return False, "sudo was asked to run " + " ".join(target)[:200] + ", not the helper itself"
+        if not testing:
+            exe = os.path.realpath(f"/proc/{s}/exe")
+            if os.path.basename(exe) not in ("sudo", "sudo-rs") or not exe.startswith("/usr/"):
+                return False, f"not the real sudo: {exe}"
+            st = os.stat(exe)
+            if st.st_uid != 0 or not st.st_mode & 0o4000:
+                return False, f"not the real sudo: {exe} is not setuid root"
+    broker = _argv(pid)
+    if _uid(pid) != owner_uid:
+        return False, "the process above sudo is not the owner's"
+    if not (any(a.endswith("sudo_broker.py") for a in broker) and "serve" in broker):
+        return False, "the process above sudo is not the sudo broker"
+    return True, "started by the sudo broker's dedicated action"
+
+
+def owner_uid(env):
+    u = env.read(USERFILE).strip().splitlines()
+    if not u:
+        return -1
+    import pwd
+    try:
+        return pwd.getpwnam(u[0]).pw_uid
+    except KeyError:
+        return -1
+
+
+def cmd_guard(env, args):
+    testing = os.getuid() != 0 and os.environ.get("MCPGW_GUARD_TEST") == "1"
+    allowed = tuple(os.environ.get("MCPGW_GUARD_TEST_ALLOWED", "").split(":")) if testing else WRAPPERS
+    uid = int(os.environ.get("MCPGW_GUARD_TEST_UID", os.getuid())) if testing else owner_uid(env)
+    ok, why = guard_chain(os.getppid(), uid, allowed, testing=testing)
+    if not ok:
+        print(f"mcpgw: refused: {why}. This helper only runs through the phone-approved action "
+              "(reboot_and_log_in_once, or the crash log-in), never through plain sudo.", file=sys.stderr)
+        log(env, f"refused a run that did not come from the broker's dedicated action: {why}")
+        return 77
+    return 0
+
+
+# ---- detection ------------------------------------------------------------------------------------------------
+def os_release(env):
+    out = {}
+    for ln in env.read("/etc/os-release").splitlines():
+        if "=" in ln:
+            k, v = ln.split("=", 1)
+            out[k] = v.strip().strip('"')
+    return out
+
+
+def display_manager(env):
+    """Name of the login screen: from the display-manager.service link, then Debian's default-display-manager."""
+    link = env.p("/etc/systemd/system/display-manager.service")
+    name = ""
+    if os.path.islink(link):
+        name = os.path.basename(os.readlink(link))
+    if not name:
+        name = os.path.basename(env.read("/etc/X11/default-display-manager").strip())
+    name = name.replace(".service", "")
+    for dm in ("gdm", "sddm", "lightdm", "greetd"):
+        if name.startswith(dm):
+            return dm, name
+    return (name or "none"), name
+
+
+def gdm_conf(env):
+    for c in ("/etc/gdm3/custom.conf", "/etc/gdm/custom.conf"):
+        if env.exists(c):
+            return c
+    return None
+
+
+def has_tpm2(env):
+    rc, _, _ = env.run("systemd-creds", "has-tpm2", timeout=20)
+    return rc == 0
+
+
+def keyring_backend(env, dm):
+    if env.exists("/etc/pam.d/gdm-autologin") and "pam_gnome_keyring" in env.read("/etc/pam.d/gdm-autologin"):
+        return "gnome-keyring", True
+    if "pam_kwallet" in env.read("/etc/pam.d/sddm-autologin") + env.read("/etc/pam.d/sddm"):
+        return "kwallet", False
+    return "none", False
+
+
+def detect(env, mode="relogin"):
+    osr = os_release(env)
+    osid, ver = osr.get("ID", ""), osr.get("VERSION_ID", "")
+    dm, unit = display_manager(env)
+    kr, kr_built = keyring_backend(env, dm)
+    d = {"os": osr.get("PRETTY_NAME", osid), "os_id": osid, "os_version": ver, "display_manager": dm,
+         "dm_unit": unit, "keyring": kr, "keyring_built": kr_built, "mode": mode, "backend": None,
+         "built": False, "supported": False, "level": EXPERIMENTAL, "reason": "", "tested_on": None}
+    if sys.platform != "linux":
+        d["reason"] = "only Linux has a backend (Windows and macOS are a design only, docs/REBOOT.md)"
+        return d
+    if env.exists("/run/ostree-booted"):
+        d["note"] = "immutable system (ostree): not tested"
+    if dm == "gdm":
+        conf = gdm_conf(env)
+        d.update(backend="gdm", built=True)
+        if not conf:
+            d["reason"] = "GDM found but no custom.conf (/etc/gdm3/custom.conf or /etc/gdm/custom.conf)"
+            return d
+        d.update(supported=True, conf=conf, reason="GNOME's login screen (GDM): built")
+    elif dm in ("sddm", "lightdm", "greetd"):
+        d.update(backend=dm, reason=f"{dm} is detected but its backend is not built yet (experimental stub)")
+        return d
+    else:
+        d["reason"] = f"no supported login screen found ({dm})"
+        return d
+    key = (d["backend"], mode, osid, ver)
+    if key in TESTED_ON:
+        d.update(level=TESTED, tested_on=TESTED_ON[key])
+    d["level_text"] = LEVEL_TEXT[d["level"]]
+    return d
+
+
+def status(env, mode="relogin"):
+    d = detect(env, mode)
+    d["level_text"] = LEVEL_TEXT[d["level"]]
+    d["installed"] = env.exists("/usr/local/sbin/mcpgw-reboot-once")
+    d["relogin_installed"] = env.exists("/usr/local/sbin/mcpgw-relogin-once")
+    d["armed"] = env.exists(STATE + "/autologin-once")
+    d["user"] = (env.read(USERFILE).strip().splitlines() or [None])[0]
+    d["tpm2"] = has_tpm2(env)
+    return d
+
+
+# ---- GDM backend ----------------------------------------------------------------------------------------------
+def gdm_arm_text(text, user):
+    """custom.conf text with auto-login on for `user`. Same result as the Python inside mcpgw-reboot-once (a test
+    compares the two)."""
+    lines = text.splitlines()
+    out, in_daemon, done = [], False, False
+    for ln in lines:
+        s = ln.strip()
+        if s.startswith("[") and s.endswith("]"):
+            if in_daemon and not done:
+                out += ["AutomaticLoginEnable=True", f"AutomaticLogin={user}"]
+                done = True
+            in_daemon = (s == "[daemon]")
+            out.append(ln)
+            continue
+        if in_daemon and (s.split("=")[0].strip() in ("AutomaticLoginEnable", "AutomaticLogin")):
+            continue
+        out.append(ln)
+    if not done:
+        if not in_daemon:
+            out.append("[daemon]")
+        out += ["AutomaticLoginEnable=True", f"AutomaticLogin={user}"]
+    return "\n".join(out) + "\n"
+
+
+def _write(path, text, mode=0o644):
+    tmp = path + ".mcpgw-tmp"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def log(env, msg):
+    if env.root:
+        os.makedirs(env.p("/var/log"), exist_ok=True)
+        with open(env.p("/var/log/mcpgw-login-backend.log"), "a") as f:
+            f.write(msg + "\n")
+        return
+    try:
+        subprocess.run(["logger", "-t", "mcpgw-login-backend", msg], timeout=10)
+    except Exception:
+        pass
+
+
+def graphical_sessions(env):
+    """(user, session type, class) of every session with a seat, from loginctl."""
+    rc, out, _ = env.run("loginctl", "list-sessions", "--no-legend", timeout=20)
+    res = []
+    for ln in out.splitlines():
+        f = ln.split()
+        if len(f) < 4 or not f[3].startswith("seat"):
+            continue
+        rc2, props, _ = env.run("loginctl", "show-session", f[0], "-p", "Type", "-p", "Class", "-p", "Name",
+                                "-p", "State", timeout=20)
+        p = dict(x.split("=", 1) for x in props.splitlines() if "=" in x)
+        if p.get("State") == "closing":
+            continue
+        res.append((p.get("Name", f[2]), p.get("Type", ""), p.get("Class", "")))
+    return res
+
+
+def someone_logged_in(env):
+    for name, typ, cls in graphical_sessions(env):
+        if name in GREETER_USERS or cls == "greeter":
+            continue
+        if cls == "user" or typ in ("x11", "wayland", "mir"):
+            return name
+    return None
+
+
+def seal(env, cred):
+    """Seal the password on stdin to the TPM for the one auto-login (as mcpgw-reboot-once does). True if sealed."""
+    try:
+        os.remove(cred)
+    except OSError:
+        pass
+    if sys.stdin is None or sys.stdin.isatty():
+        return False
+    pw = sys.stdin.buffer.readline().rstrip(b"\r\n")
+    if not pw or not has_tpm2(env):
+        log(env, "no password or no usable TPM2: nothing sealed; the keyring waits for the phone")
+        return False
+    old = os.umask(0o077)
+    try:
+        rc, _, err = env.run("systemd-creds", "encrypt", "--with-key=tpm2", "--name=mcpgw-autologin", "-", cred,
+                             input=pw)
+    finally:
+        os.umask(old)
+        pw = None
+    if rc == 0:
+        os.chmod(cred, 0o600)
+        return True
+    log(env, "could not seal the password: " + err.strip()[:200])
+    return False
+
+
+def gdm_enable_once(env, d, mode):
+    conf = env.p(d["conf"])
+    state = env.p(STATE)
+    user = (env.read(USERFILE).strip().splitlines() or [""])[0]
+    import pwd
+    try:
+        pwd.getpwnam(user)
+    except KeyError:
+        if not env.root:
+            print("mcpgw: bad user in /etc/mcpgw/autologin-user", file=sys.stderr)
+            return 1
+    if mode == "relogin":
+        who = someone_logged_in(env)
+        if who:
+            print(f"mcpgw: {who} is logged in; nothing done (relogin is only for the login screen)", file=sys.stderr)
+            return 3
+    os.makedirs(state, exist_ok=True)
+    sealed = seal(env, os.path.join(state, "autologin-once.cred"))
+    flag = os.path.join(state, "autologin-once")
+    orig = os.path.join(state, "custom.conf.orig")
+    if not os.path.exists(flag):
+        with open(conf) as f, open(orig + ".tmp", "w") as g:
+            g.write(f.read())
+        os.replace(orig + ".tmp", orig)
+    with open(conf) as f:
+        text = f.read()
+    _write(conf, gdm_arm_text(text, user))
+    open(flag, "w").close()
+    log(env, f"auto-login armed for one log-in ({user}, {mode}, password sealed: {sealed})")
+    if mode == "reboot":
+        rc, _, err = env.run("systemctl", "reboot")
+    else:
+        # restart only the login screen; the reset service waits for the session, then turns auto-login off
+        rc, _, err = env.run("systemctl", "restart", d.get("dm_unit") or "display-manager.service")
+        if rc == 0:
+            env.run("systemctl", "start", "--no-block", "mcpgw-autologin-reset.service")
+    if rc != 0:
+        gdm_reset(env, d)
+        print("mcpgw: could not restart: " + err.strip()[:300], file=sys.stderr)
+        return 1
+    print(f"armed for one log-in; {'rebooting' if mode == 'reboot' else 'login screen restarting'}")
+    return 0
+
+
+def gdm_reset(env, d):
+    state = env.p(STATE)
+    orig = os.path.join(state, "custom.conf.orig")
+    if d.get("conf") and os.path.exists(orig):
+        with open(orig) as f:
+            _write(env.p(d["conf"]), f.read())
+    for f in ("autologin-once", "autologin-once.cred"):
+        try:
+            os.remove(os.path.join(state, f))
+        except OSError:
+            pass
+    log(env, "auto-login turned back off (reset)")
+    return 0
+
+
+def not_built(name):
+    def f(env, d, *a):
+        print(f"mcpgw: the {name} backend is not built yet (Experimental / not tested stub)", file=sys.stderr)
+        return 2
+    return f
+
+
+BACKENDS = {
+    "gdm": {"enable_once": gdm_enable_once, "reset": gdm_reset},
+    "sddm": {"enable_once": not_built("sddm"), "reset": not_built("sddm")},
+    "lightdm": {"enable_once": not_built("lightdm"), "reset": not_built("lightdm")},
+    "greetd": {"enable_once": not_built("greetd"), "reset": not_built("greetd")},
+}
+
+
+def main(argv):
+    args = argv[1:]
+    root = None
+    if args[:1] == ["--root"]:
+        if os.getuid() == 0:
+            print("--root is for tests and is refused as root", file=sys.stderr)
+            return 2
+        root, args = args[1], args[2:]
+    env = Env(root)
+    cmd = args[0] if args else ""
+    mode = "relogin"
+    if "--mode" in args:
+        mode = args[args.index("--mode") + 1]
+        if mode not in ("relogin", "reboot"):
+            print("--mode relogin|reboot", file=sys.stderr)
+            return 2
+    if cmd == "guard":
+        return cmd_guard(env, args)
+    if cmd in ("detect", "status"):
+        print(json.dumps((detect if cmd == "detect" else status)(env, mode), indent=1, sort_keys=True))
+        return 0
+    if cmd in ("enable-once", "reset", "uninstall"):
+        if os.getuid() != 0 and not root:
+            print("run as root", file=sys.stderr)
+            return 1
+        if cmd == "uninstall":
+            if root:
+                return 0
+            os.execv("/bin/bash", ["/bin/bash", INSTALLED_REMOVER, "--remove"])
+        d = detect(env, mode)
+        if not d["backend"]:
+            print("mcpgw: not supported here: " + d["reason"], file=sys.stderr)
+            return 2
+        if cmd == "enable-once":
+            if not root:
+                # Root runs only from the dedicated wrappers, which ran the guard already; check again here, on
+                # this process's own chain, so `sudo mcpgw-login-backend enable-once` inside sudo_run is refused too.
+                ok, why = guard_chain(os.getpid(), owner_uid(env))
+                if not ok:
+                    print(f"mcpgw: refused: {why}", file=sys.stderr)
+                    log(env, f"refused enable-once: {why}")
+                    return 77
+            if not d["supported"]:
+                print("mcpgw: not supported here: " + d["reason"], file=sys.stderr)
+                return 2
+            return BACKENDS[d["backend"]]["enable_once"](env, d, mode)
+        return BACKENDS[d["backend"]]["reset"](env, d)
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

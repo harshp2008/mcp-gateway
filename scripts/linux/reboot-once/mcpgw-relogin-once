@@ -1,0 +1,9 @@
+#!/bin/bash
+# Root-only. After a crash, at the login screen: turn the login screen's auto-login on for ONE log-in and restart
+# only the login screen (no reboot), so the owner's session comes back while tmux, the gateway and user services keep
+# running. Takes no arguments on purpose. The broker sends the login password on stdin (never argv); it is sealed to
+# the TPM for that one log-in, as mcpgw-reboot-once does. Implemented by mcpgw-login-backend (docs/REBOOT.md).
+set -euo pipefail
+# The block: only the sudo broker's phone-approved crash log-in may run this, never plain sudo_run.
+/usr/bin/python3 -I /usr/local/sbin/mcpgw-login-backend guard || exit 77
+exec /usr/bin/python3 -I /usr/local/sbin/mcpgw-login-backend enable-once --mode relogin

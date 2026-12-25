@@ -2,6 +2,12 @@
 # Root-only. Turn GDM auto-login on for ONE boot, then reboot. Takes no arguments on purpose.
 # MCPGW_REBOOT_ONCE_DRY=1 does everything except the reboot (for tests), then puts the file back.
 set -euo pipefail
+# The block (docs/REBOOT.md "The block"): run only when the sudo broker's dedicated, phone-approved action started
+# this, never through plain sudo_run (any spelling). A dry run (MCPGW_REBOOT_ONCE_DRY=1, root only, no reboot) is
+# allowed for the installer test.
+if [ "${MCPGW_REBOOT_ONCE_DRY:-}" != 1 ]; then
+    /usr/bin/python3 -I /usr/local/sbin/mcpgw-login-backend guard || exit 77
+fi
 CONF=/etc/gdm3/custom.conf
 STATE=/var/lib/mcpgw
 U="$(head -n1 /etc/mcpgw/autologin-user)"
