@@ -1,0 +1,188 @@
+# Plan: safe log-in after a crash
+
+- **Status (2026-12-25):** planned and built on branch `gateway-crash-login` (draft PR), laptop side and app screen.
+  Nothing of it has run on a real laptop yet: every part is **Experimental / not tested** until the manual test in
+  [the test plan](#7-test-plan) passes on Main laptop. Record: `docs/experiments/2026-12-25_1156_crash-login.md`.
+- **Asked for by:** Harsh, 25 Dec 01:19 IST (backlog), and 11:48 IST, after gnome-shell crashed on Main laptop at
+  11:45 and dropped him to the login screen ("we need to build that auto login after crash screen also").
+- **Built on:** the reboot-once helper (`scripts/linux/reboot-once/`) and its portable interface from the same run
+  (`mcpgw-login-backend`, docs/REBOOT.md).
+
+## 1. The problem, with today's example
+
+25 Dec, 11:44 IST: the laptop ran out of memory, gnome-shell hung for two minutes and then crashed
+(`org.gnome.Shell@wayland.service: Main process exited, code=dumped, status=5/TRAP`, user journal 11:45:38). GNOME
+dropped to the GDM login screen. Everything that runs under the user manager with linger kept running (the gateway,
+Tailscale, the sudo broker, tmux work), but every desktop app and the approval popups were gone, and nothing could
+bring the desktop back until someone typed the password at the laptop. Harsh was not at the laptop.
+
+Today (before this branch) auto-login only exists for a **planned** restart that was started on the laptop
+(`reboot_and_log_in_once`). After a crash, a power cut or a frozen machine the laptop waits at the login screen.
+
+## 2. What Harsh sees
+
+On the phone (Gateway app, its own screen, opened from a high-priority notification):
+
+> **Main laptop is at the login screen**
+> GNOME crashed at 11:45 and nobody is logged in.
+> [ Show the camera ]   (only if camera peek is on for this laptop)
+> Password [__________]
+> [ Log back in ]   [ Not now ]
+> Asks again in 10 min if you do nothing. Expires 11:57.
+
+"Log back in" asks for his fingerprint (the signing key needs it), then sends the signed answer and the password. The
+laptop logs him in once, and the screen says what happened ("Logged in at 11:47" or the reason it could not).
+
+Nothing on this screen is red: a crash is not his fault and "Not now" is a normal choice (design review finding 1).
+
+## 3. Protocol
+
+### 3.1 Who may start a request
+Only the broker on the laptop, from its own crash watch (`Broker.crash_watch`). There is no HTTP endpoint, socket
+action or CLI command that creates a crash log-in request. A phone, a chat, the hub or anyone on the tailnet can only
+**answer** a request the laptop made.
+
+### 3.2 When the laptop asks (detection, `gateway/crashwatch.py`)
+All of these must hold:
+1. The feature is on for this laptop (local toggle `features.crash_login`, off by default).
+2. Nobody is logged in to a graphical session as the owner: `loginctl list-sessions` has no session of this user
+   with a seat and type x11/wayland (the greeter's session belongs to `gdm`, not to him).
+3. Something went wrong, newest first:
+   - **Session crash:** the user journal of this boot has the shell or session unit failing
+     (`org.gnome.Shell@wayland.service: Main process exited, code=dumped` or `Failed with result 'core-dump'|'signal'|
+     'oom-kill'`, the same for `@x11`, `gnome-session-*`, `plasma-*`), and the user's last graphical session ended
+     after it. A plain log-out has no such line, so it never asks.
+   - **Unclean boot:** the previous boot did not end cleanly: the broker's own boot ledger
+     (`~/.mcp-gateway/boots.json`) has no clean-stop for the previous boot id (systemd stops the user manager with
+     SIGTERM on a normal shutdown; a kernel crash, power cut or watchdog reset does not), confirmed by the previous
+     boot's journal when readable (no `systemd-shutdown` / "Reached target System Shutdown").
+4. The laptop has been at the login screen for 30 s (GDM and the network settle), and the same incident was not asked
+   about already (incident id = boot id + crash time).
+
+### 3.3 Messages
+Request (`GET /v1/pending`, item with `"action": "crash-login"`):
+```json
+{"id": "a1b2...", "action": "crash-login", "cmd": "[log back in after a crash]",
+ "crash": {"kind": "session", "at": 1766643338.0, "text": "GNOME crashed at 11:45"},
+ "nonce": "64 hex chars, fresh per request", "expires_at": 1766643938.0,
+ "laptop": "harsh", "camera": true, "mode": "relogin"}
+```
+Answer (`POST /v1/crash-login/answer`, bearer token of a paired phone):
+```json
+{"id": "a1b2...", "decision": "approve" | "deny", "password": "...",
+ "signature": "base64 DER ECDSA P-256 SHA-256", "key_id": "first 16 hex of SHA-256(SPKI)"}
+```
+Signed text (UTF-8, `\n` between fields, no trailing newline):
+```
+mcpgw-crash-login-v1
+<laptop name>
+<request id>
+<nonce>
+<decision>
+<expires_at as integer seconds>
+```
+
+### 3.4 Keys, pairing and rotation
+- The app makes an EC P-256 key in Android Keystore (`setUserAuthenticationRequired(true)`, biometric or device
+  credential **for each use**, `setInvalidatedByBiometricEnrollment(true)`; StrongBox when the phone has it).
+- `POST /v1/crash-login/key {"public_key": base64 SPKI, "password": ...}` registers it for the calling phone. It needs
+  the bearer token **and** the laptop password (checked with sudo, counted in the password lockout). A stolen token
+  alone cannot add a key. One key per phone; posting a new one replaces it (rotation); the log records
+  `[crash log-in key set for <phone>: <key_id>]`. `mcp-gateway-sudo crash-login keys` lists them, `forget-key NAME`
+  removes one. Unpairing a phone removes its key.
+- The broker verifies with a stdlib-only ECDSA P-256 verifier (`gateway/p256.py`; no secret is involved in a
+  verification, so a pure-Python one has no timing risk), tested against `openssl`-made signatures.
+
+### 3.5 What the broker checks, in order
+1. Bearer token (existing), Tailscale address and same-tailnet owner (existing).
+2. The request exists, is a crash log-in, is not expired, and its nonce was never used. The nonce is burned on the
+   first answer whose signature checks, approve or deny: a second answer gets `already_answered`.
+3. The phone has a key, `key_id` matches it, the signature verifies over the text above.
+4. Approve only: a **typed** password, checked with sudo (lockout counted). A held or cached password never counts,
+   bypass on or not, and a chat grant never covers it.
+5. Right before acting: still nobody logged in graphically (else `already_logged_in`, nothing done).
+
+### 3.6 What the laptop does on approval
+- **Default `relogin`** (Experimental): `/usr/local/sbin/mcpgw-relogin-once`: turn on the display manager's auto-login
+  for one log-in (the same file edit and TPM seal as reboot-once), restart only the display manager, and start the
+  reset service, which turns auto-login off again once the session is up. No reboot: tmux, the gateway, background
+  builds and the user services keep running. This is the lightest safe way for both a session crash and an unclean
+  boot (after a crash the laptop is already freshly booted).
+- **`reboot`** (setting `crash_login_mode: "reboot"`): the existing reboot-once path (Tested on Main laptop).
+- Both helpers only run through the dedicated actions; plain `sudo_run` cannot reach them (the block, docs/REBOOT.md).
+
+### 3.7 Failure cases
+| Case | What happens |
+|---|---|
+| No answer before `expires_at` (10 min) | logged `expired`; asked again 2 more times, 10 min apart, each with a new nonce; then not again for this incident |
+| Wrong password | `wrong_password`, nonce **not** burned (he can retype), counts toward the 5-in-10-min lockout |
+| Bad or missing signature, unknown key | `bad_signature`, nothing burned, counted as a password-style guess (lockout) |
+| Old answer replayed | `already_answered` or `expired` (nonce single-use, request gone) |
+| He logged in at the laptop meanwhile | the request is withdrawn (`withdrawn`), an answer gets `already_logged_in` |
+| Helper fails | the phone gets the exit code and the helper's message; auto-login is put back |
+| Laptop offline from the tailnet | nothing can be asked; it keeps waiting at the login screen |
+| Feature off | no request; the answer endpoint returns `feature_off` |
+
+## 4. Camera peek
+- Off by default, per laptop (`features.camera_peek`). Only while a crash log-in request is pending, only on demand:
+  `GET /v1/crash-login/camera?id=REQ` returns one JPEG grabbed then (`ffmpeg -f v4l2 -frames:v 1`, or
+  `gst-launch-1.0`), straight from a pipe to the reply. Nothing is written on the laptop. The app shows it and
+  refreshes once a second while the camera card is open; nothing is saved on the phone either (no "save" button yet).
+- At the login screen the broker runs as a linger user service; `/dev/video0` is `root:video 660`, and Harsh's user is
+  in `video` on Main laptop, so it works without a desktop session (on a laptop where the user is not in `video`,
+  status says so and the peek is unavailable).
+- The camera light turns on for each grab (hardware-wired on most laptops: it cannot be hidden, and should not be).
+  With the lid closed the picture is black or the camera may be off; the app says "Black picture: the lid may be
+  closed".
+
+## 5. Full freezes (watchdog)
+A frozen kernel cannot run the broker. A watchdog forces a reboot; then the unclean-boot rule (3.2) applies.
+- Main laptop today: no `/dev/watchdog`; Ubuntu blacklists `iTCO_wdt`, `softdog` and `wdat_wdt`
+  (`/lib/modprobe.d/blacklist_linux-hwe-7.0_*.conf`); `RuntimeWatchdogUSec=0`; `kernel.panic=0` (a panic does not
+  reboot).
+- Prepared, **not applied** (needs Harsh's yes): `scripts/linux/watchdog/` and docs/REBOOT.md "Watchdog".
+  1. `kernel.panic = 10`, `kernel.softlockup_panic = 1`, `kernel.hung_task_panic = 0` (panic → reboot after 10 s).
+  2. Load `iTCO_wdt` (Intel chipset timer) at boot; if the chipset has none, `softdog` (software; catches a hung
+     scheduler, not a dead CPU).
+  3. systemd `RuntimeWatchdogSec=60s`, `RebootWatchdogSec=10min`.
+
+## 6. Threat model
+| Who | What they could try | What stops it |
+|---|---|---|
+| Someone with the stolen, unlocked phone | approve a pending request | the Keystore key needs his fingerprint for each signature, and the laptop password must be typed |
+| Someone with a stolen bearer token (copied off the phone) | answer a request | no signing key (it never leaves Keystore), no password |
+| Someone on the LAN | anything | the broker listens on the Tailscale address only, refuses non-tailnet sources |
+| Someone on the tailnet (another device of his, a shared node) | answer, or start a request | same-owner check; no way to start a request; no key, no password |
+| A program on the laptop running as him | fake a crash to get a prompt | it can only make the laptop **ask**; he still decides. It could already do anything he can (docs/SUDO.md) |
+| Someone at the laptop | wait at the login screen until he approves | camera peek shows who is there; the notification says what crashed and when; "Not now" |
+| Replay of a captured answer | resend it | WireGuard encrypts it; nonce is single-use; request expires in 10 min |
+| A chat with bypass on | have it approved | bypass and chat grants never cover a crash log-in |
+
+Limits: root can do anything once a root command runs; the block on plain sudo stops normal and tricky spellings, not
+a root command that rewrites the GDM file itself (docs/REBOOT.md "What the block does not stop").
+
+## 7. Test plan
+- Unit, no root, no real system: `tests/unit_login_backend.py` (backends in temp roots, fake systemctl/loginctl),
+  `tests/unit_crash_login.py` (detection on real journal lines from 25 Dec, protocol, signatures, nonce, expiry,
+  replay, lockout, toggles, camera with a fake grabber), `tests/unit_reboot_block.py` (every bypass spelling),
+  `tests/unit_sudo_broker.sh` (existing), app unit tests (`CrashLoginTest`), CI.
+- Container: GDM file edits and the installer in a throwaway Ubuntu 24.04 container with fake systemctl.
+- **Manual, on Main laptop, needs Harsh (not done):** see docs/REBOOT.md "Manual test of the crash log-in".
+
+## 8. Size and order
+About 1,500 lines of Python and shell with tests, 600 lines of Kotlin. Built in this order: plan; block; portable
+backend with GDM; toggles and support levels; crash detection; signed protocol; camera; watchdog plan; app screen;
+docs.
+
+## 9. Questions for Harsh
+1. **Lightest log-in after a session crash.** Example: gnome-shell crashed at 11:45; with `relogin` only the login
+   screen restarts and logs you in (your tmux runs keep going); with `reboot` the whole laptop restarts.
+   *Suggested:* `relogin` (default here), `reboot` as the fallback setting.
+2. **Password every time?** Example: you tap "Log back in", touch the fingerprint and type the password. Should the
+   app fill the password from its fingerprint-locked store instead? *Suggested:* type it (as built); it is rare.
+3. **Planned reboot under bypass.** On 24 Dec you said bypass covers `reboot_and_log_in_once`; the reboot-setup plan
+   says it always asks. *Kept:* your 24 Dec rule for the planned reboot; the crash log-in always asks. Say if the
+   planned reboot should always ask too (one setting, `reboot_once_bypass`).
+4. **Watchdog.** Turn on the prepared watchdog and panic-reboot on Main laptop? *Suggested:* yes, after the manual
+   crash log-in test passed (command in docs/REBOOT.md).
+5. **Camera peek default.** Off until you turn it on per laptop (as built)? *Suggested:* yes.
