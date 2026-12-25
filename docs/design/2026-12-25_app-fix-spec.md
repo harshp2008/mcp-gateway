@@ -9,7 +9,7 @@ does not have to guess them.
   newest, not used), `MaterialExpressiveTheme` with `MotionScheme.expressive()`.
 - Inputs: [design review](../experiments/2026-12-25_1110_design-review.md) (P1-P10, options 1A/1B, 2A, 3A, 4A, 6A,
   7A, 8A), [M3 audit](../experiments/2026-12-25_0822_m3-audit.md) (gap ids C1, T1, K1, ...).
-- Wireframes: [`img/`](img/), one SVG per change, drawn at 1 unit = 1 dp on a 384 dp phone. They show layout,
+- Index of specs: [README](README.md). Wireframes: [`img/`](img/), one SVG per change, drawn at 1 unit = 1 dp on a 384 dp phone. They show layout,
   roles and sizes, not final pixels.
 - Not in this fix (Harsh, Q7): modes in place of the three timers (review option 5A). Its own change later.
 

@@ -107,7 +107,10 @@ seen on the phone (the bypass rows look like errors; titles and text are all one
 ([record](docs/experiments/2026-12-25_0822_m3-audit.md), [0.7.1 and 0.7.0 side by side](docs/screenshots/0.7.1-audit/README.md)).
 An independent design review then ranked the problems by what they cost in daily use and proposed fixes with mockups
 ([record](docs/experiments/2026-12-25_1110_design-review.md), [mockups](docs/screenshots/design-review/README.md)).
-Nothing in the app is changed yet: Harsh picks the fix plan from the review's questions.
+Harsh answered the review's questions on 25 Dec; the fix is specified in the
+[app fix design spec](docs/design/2026-12-25_app-fix-spec.md) (amber bypass row with Turn off, two approve buttons and
+no one-tap approve of a cut-off command, quick lengths plus Custom, one summary notification, the offline rule, Undo
+snackbars). Nothing in the app is changed yet: the fix run builds from that spec.
 
 **From a laptop over adb (the main way, for everyone):**
 

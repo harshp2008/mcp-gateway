@@ -1,6 +1,11 @@
-# Status (newest record: 2026-12-25_1110_design-review.md)
+# Status (newest record: 2026-12-25_1246_app-fix-spec.md)
 
 ## Done
+- [x] **Design spec for the app fix** (2026-12-25, docs only, branch `docs/gateway-design-review`): Harsh's answers
+      to Q1-Q9 as exact M3 Expressive components, type roles (title 16 sp, text 14 sp), an amber `caution` add-on
+      role (contrast checked), spacing, the approve rule for cut-off commands, quick lengths plus Custom (picker,
+      "until <time>", remembered value, broker limits), the summary notification, the offline rule and the Undo/Redo
+      steps, with five SVG wireframes (`docs/design/2026-12-25_app-fix-spec.md`, record 2026-12-25_1246).
 - [x] **Independent design review of app 0.7.1** (2026-12-25, docs only, branch `docs/gateway-design-review`):
       10 things to keep, 10 problems ranked by what they cost in daily use (top: bypass drawn as an alarm with no
       Turn off on Home; one-tap approve of a cut-off command that trusts the chat 12 h; no type step and help that
@@ -64,8 +69,9 @@
 ## To do
 - [ ] **Phone (SM-A556E): update to app 0.7.1.** Open Gateway, menu, **Check for updates** (it had 0.7.0 on 25 Dec
       01:14 IST; not reachable over wireless debugging). Then check that the text reads well.
-- [ ] **Harsh: answer the design review's questions Q1-Q9 and pick the fix plan** (record 2026-12-25_1110,
-      section 5). No app change before that (Harsh, 25 Dec 05:40 IST).
+- [ ] **Build the app fix from the spec** (`docs/design/2026-12-25_app-fix-spec.md`; work-queue item
+      `gateway-app-fix`, after `gateway-crash-login`). Harsh answered Q1-Q9 on 25 Dec 12:07-12:21 IST; Q7 (modes)
+      is a later change of its own.
 - [ ] Try the app's daily flows on a device with `scripts/app-demo` when the tablet is free (the review could not:
       another run had the tablet), at Harsh's phone font size (record 2026-12-25_1110, choice 1).
 - [ ] **`mcp-gateway-sudo self-update main` on each laptop** (broker 0.1.3; the broker is not in the updater).

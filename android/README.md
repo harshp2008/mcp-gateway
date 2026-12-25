@@ -61,7 +61,10 @@ recovery note: `docs/RELEASING.md`, "Signing key".
 - **Design review (2026-12-25, no code changed):** an independent review judged by daily use first
   ([record](../docs/experiments/2026-12-25_1110_design-review.md)): what to keep, 10 problems ranked by cost, options
   with mockups rendered in the app's theme ([docs/screenshots/design-review](../docs/screenshots/design-review/README.md)),
-  what to bring back from 0.7.0, and 9 questions for Harsh. The fix plan waits for his answers.
+  what to bring back from 0.7.0, and 9 questions for Harsh.
+- **Fix spec (2026-12-25, no code changed):** Harsh's answers turned into exact components, type and colour roles,
+  spacing, broker limits and tests, with wireframes: [docs/design/2026-12-25_app-fix-spec.md](../docs/design/2026-12-25_app-fix-spec.md).
+  The `gateway-app-fix` run builds from it.
 
 **0.7.0 (2026-12-24)**: clear sudo settings ([docs/SUDO.md](../docs/SUDO.md#the-three-settings-in-the-gateway-app-app-070)).
 - Three settings on the computer screen, each with a line of help and the same text behind an (i): **Remember my
