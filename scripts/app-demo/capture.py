@@ -131,17 +131,25 @@ def cap(name):
     log("  shot", os.path.basename(p))
 
 
-def tap_lowest_red():
-    """Tap the lowest red text on screen (the last button, below the dump's reach). True if found."""
+def red(c):
+    return c[0] > c[1] + 60 and c[0] > c[2] + 40
+
+
+def green(c):
+    return c[1] > c[0] + 40 and c[1] > c[2] + 10
+
+
+def tap_lowest(pred, xmin=0.0, xmax=1.0):
+    """Tap the lowest text of a colour on screen (for buttons below the dump's reach). True if found."""
     from PIL import Image
     probe = os.path.join(S, "probe.png")
     shot.cap(probe)
     im = Image.open(probe).convert("RGB")
     px = im.load()
     run = []
-    for y in range(im.height - 1, im.height // 2, -2):
-        xs = [x for x in range(0, im.width, 3) if px[x, y][0] > px[x, y][1] + 60 and px[x, y][0] > px[x, y][2] + 40]
-        if len(xs) >= 8:
+    for y in range(im.height - 1, im.height // 3, -2):
+        xs = [x for x in range(int(im.width * xmin), int(im.width * xmax), 3) if pred(px[x, y])]
+        if len(xs) >= 6:
             run.append((y, xs))
         elif run:
             break
@@ -217,23 +225,19 @@ if want("computer", "computer-bypass", "computer-chats", "computer-end", "toolti
     to_end(); cap("computer-end")
     if want("dialog-password"):
         launch("--es", "computer", "main-laptop")
-        scroll_to("Password on this phone")
+        to_end(); time.sleep(1.5)
         b = find("Set", exact=True) or find("Change", exact=True)
         if b:
             tap(b)
-        else:
-            # below the dump's reach: the Set button sits under the card's title and its two-line note
-            t = find("Password on this phone")
-            if t:
-                h = t[5] - t[3]
-                shot.adb("shell", "input", "-d", shot.DISP, "tap", str(t[2] + int(40 * SCALE * W / 1080)), str(t[3] + int(h * 3.6)))
+        elif not tap_lowest(green, 0.15, 0.6):
+            log("  not found: Set (no green text)")
         time.sleep(1.5); cap("dialog-password"); back(); back()
     if want("dialog-remove"):
         launch("--es", "computer", "main-laptop")
         to_end()
         # the last item; uiautomator gives no bounds below 1600 px, so tap it by position
         time.sleep(1.5)
-        if not tap_text("Remove this computer") and not tap_lowest_red():
+        if not tap_text("Remove this computer") and not tap_lowest(red):
             log("  not found: Remove this computer (no red text)")
         time.sleep(1.2); cap("dialog-remove"); back()
 
