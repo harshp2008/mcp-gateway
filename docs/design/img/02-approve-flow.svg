@@ -24,7 +24,7 @@
 
   <!-- ===== B: Home card, cut-off command ===== -->
   <g transform="translate(20,420)">
-    <text x="0" y="-8" font-size="13" font-weight="700" fill="#333">B · Home card, command cut off (hasVisualOverflow, &gt;3 lines or &gt;240 chars)</text>
+    <text x="0" y="-8" font-size="13" font-weight="700" fill="#333">B · Home card, command cut off</text>
     <rect width="384" height="300" rx="24" fill="#0C1513"/>
     <rect x="16" y="16" width="352" height="226" rx="16" fill="#183F2C"/>
     <text x="32" y="46" font-size="16" font-weight="500" fill="#CFE9DB">sudo on Main laptop</text>
@@ -36,7 +36,7 @@
     <text x="110" y="191" font-size="14" font-weight="500" text-anchor="middle" fill="#CFE9DB">Review</text>
     <rect x="196" y="166" width="156" height="40" rx="20" fill="none" stroke="#85968F"/>
     <text x="274" y="191" font-size="14" font-weight="500" text-anchor="middle" fill="#FFB4AB">Deny</text>
-    <text x="16" y="268" font-size="12" fill="#B8CBC4">No approve button at all. Review opens screen C.</text>
+    <text x="16" y="268" font-size="12" fill="#B8CBC4">Cut off = hasVisualOverflow, No approve button at all. Review opens screen C.gt;3 lines or No approve button at all. Review opens screen C.gt;240 chars. Review opens C.</text>
     <text x="16" y="284" font-size="12" fill="#B8CBC4">Notification: same rule by size (&gt;120 chars or a line break).</text>
   </g>
 

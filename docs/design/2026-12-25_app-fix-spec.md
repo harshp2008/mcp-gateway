@@ -208,7 +208,7 @@ render, its label becomes "Restart" with `contentDescription = "Until restart"` 
   preview line (`bodyMedium`, `onSurfaceVariant`): "Ends today at 17:25" or "Ends Sun 27 Dec at 09:00".
 - **Until:** the M3 `TimePicker(state = rememberTimePickerState(is24Hour = DateFormat.is24HourFormat(context)))` dial,
   with the standard keyboard toggle to `TimeInput`. A time earlier than now means tomorrow; the preview line says
-  "Until 07:00 tomorrow (14 h 35 min)". Until is limited to the next 24 h; longer ends use For.
+  "Until 07:00 tomorrow (17 h 50 min)". Until is limited to the next 24 h; longer ends use For.
 - Errors from the app's own check (empty, zero, over the range) show as the field's `supportingText` with
   `isError = true`: "Pick 5 min to 7 days". The confirm button stays disabled while the value is invalid.
 - Actions at the bottom: `TextButton` "Cancel", `Button` "Set" (for bypass "Next", because turning it on or
