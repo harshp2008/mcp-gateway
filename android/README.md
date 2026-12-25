@@ -43,6 +43,33 @@ recovery note: `docs/RELEASING.md`, "Signing key".
   with appops, so the updater no longer sends you to Settings.
 - No stored data changed: no migration step (schema stays 3), pairings and saved passwords stay.
 
+**0.7.2 (2026-12-26, branch `gateway-app-fix`, not released yet)**: the design review's fixes
+([spec](../docs/design/2026-12-25_app-fix-spec.md) on branch `docs/gateway-design-review`; record
+[2026-12-25_2334](../docs/experiments/2026-12-25_2334_app-fix.md); screenshots
+[docs/screenshots/0.7.2/](../docs/screenshots/0.7.2/)). Needs broker 0.1.5 for Custom… and Undo; with an older
+broker those are hidden and the rest works.
+- **Home**: a computer that is not asking is an amber caution row, "Main laptop: not asking · Ends 18:40", with
+  **Turn off** (no dialog; Undo in the snackbar). An offline computer is at the top ("OLD-LAPTOP can't reach you")
+  only if it was online in the last hour; otherwise a grey "Offline since …" line in its card. "Nothing waiting" only
+  names computers that are online and asking.
+- **Requests**: "Approve + trust 12 h" and "Only this", the same size, Deny under them. **A command that is cut off
+  is never one tap** (`features/sudo/Rules.kt` `ApproveRule`): the card measures its text (more than 3 lines, 240
+  characters or any overflow means Review only), a notification allows at most 120 characters on one line, otherwise
+  it has Review and Deny and no approve intent is built. The approval screen shows the whole request (scrolls,
+  selectable, monospace, chat, computer, folder) above buttons that never scroll.
+- **Settings**: one help line under each title, the full text behind (i); four quick choices in a connected button
+  group; extra chips for the last custom value (kept per computer) and a value set elsewhere; **Custom…**, a bottom
+  sheet with days/hours/min or, for "Don't ask me for", until a time (M3 time picker). The broker's refusal is shown as
+  "Main laptop said: …".
+- **Undo** (`ui/Components.kt` `UndoSnackbars`): the broker's steps in order, its own follow-up first (Turn off:
+  "password held again", then "not asking again"), then Redo back. A time that has passed says it can't be undone.
+- **Notifications**: one per computer while it is not asking ("Main laptop: 40 ran without asking", the last five
+  commands), opening History with the new "Ran without asking" filter; replaces one notification per command.
+- **Type**: card titles 16 sp, supporting text 14 sp, nothing under 14 sp; at 200 % font an action at the end of a
+  row moves under its text. Amber caution colours (`ui/Theme.kt` `caution`), AA contrast in both themes.
+- Tests: `AppFixRulesTest`, `AppFixUiTest` (short, long, multi-line, very long command; notification actions; undo
+  walk), `Shots072*` (the screenshots). No stored data changed (schema stays 3).
+
 **0.7.1 (2026-12-25)**: readable text, and Material 3 Expressive.
 - **Sizes** (`ui/Theme.kt` `GatewayType`): the Material 3 type scale as it ships, with `bodySmall`, `labelMedium` and
   `labelSmall` raised to 14 sp, so nothing is smaller. Titles 16 sp and up, card subtitles, body and help text

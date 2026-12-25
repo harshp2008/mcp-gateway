@@ -20,26 +20,27 @@ Since broker 0.1.4: plain `sudo_run` can never reach the reboot/log-in helpers (
 on/off switches for its remote features, and the broker can ask the phone to log the laptop back in after a crash
 (signed answer, always asks, even in bypass). All three: [REBOOT.md](REBOOT.md).
 
-## The three settings in the Gateway app (app 0.7.0)
+## The three settings in the Gateway app (app 0.7.0; 0.7.2 layout)
 
-Tap a computer. Each setting is a card with a line of help under its name and the same text behind an (i) button.
+Tap a computer. Each setting is a card with one line of help under its name and the full text behind an (i) button
+(0.7.2), four quick choices, and Custom… on broker 0.1.5.
 
-| Home, bypass on | The computer screen | The same, bypass on |
+| Home, not asking | The computer screen | The same, not asking |
 | --- | --- | --- |
-| ![Home with bypass on](screenshots/0.7.1/phone-home-dark-default.png) | ![The three settings](screenshots/0.7.1/phone-computer-bypass-dark-default.png) | ![Bypass running](screenshots/0.7.1/phone-computer-bypass-status-dark-default.png) |
+| ![Home with bypass on](screenshots/0.7.2/phone-default-home-bypass-offline-dark.png) | ![The three settings](screenshots/0.7.2/phone-default-computer-asking-dark.png) | ![Bypass running](screenshots/0.7.2/phone-default-computer-not-asking-dark.png) |
 
-More (every screen at phone and tablet size, light and dark, default and largest font):
-[screenshots/0.7.1/](screenshots/0.7.1/). They are taken on the tablet from a demo build against a throwaway broker, on
-an off-screen display at phone size (1080x2340, 450 dpi) and tablet size (2560x1600, 340 dpi).
+More (every changed screen at phone and tablet size, light and dark, default and largest font):
+[screenshots/0.7.2/](screenshots/0.7.2/) (Robolectric renders, see its README); the 0.7.1 device captures are in
+[screenshots/0.7.1/](screenshots/0.7.1/).
 
 Under **Trust a chat after one approval for**, the list of trusted chats says "No chat trusted yet on this computer."
 until the first approval (0.7.1; before, "No chat is allowed right now.").
 
 | In the app | Broker key | Choices | What it does |
 | --- | --- | --- | --- |
-| **Remember my password for** | `cache_minutes` | 15 min, 1 h, 12 h, Until restart (`0`) | How long the laptop keeps your sudo password in memory, so you only tap Approve instead of typing it. It asks nothing less often: every command still comes to the phone. Never saved to disk by this setting, so a restart forgets it. |
-| **Don't ask me for** | `bypass_hours` + the bypass switch | Off, 30 min, 1 h, 4 h, 24 h, No limit | Every admin command from every chat runs without asking. It turns itself off when the time is up. |
-| **Trust a chat after one approval for** | `chat_grant_hours` | Off (`0`), 1 h, 4 h, 12 h, 24 h, 7 days | After you approve one command from a chat, later commands from that chat run without asking for this long, as long as the laptop still remembers your password. Never covers a reboot. |
+| **Remember my password for** | `cache_minutes` | 15 min, 1 h, 12 h, Until restart (`0`); Custom… 1 min to 24 h | How long the laptop keeps your sudo password in memory, so you only tap Approve instead of typing it. It asks nothing less often: every command still comes to the phone. Never saved to disk by this setting, so a restart forgets it. |
+| **Don't ask me for** | `bypass_minutes` (0.1.5; `bypass_hours` before) + the bypass switch | Off, 1 h, 4 h, No limit (0.7.2; 30 min and 24 h before); Custom… 5 min to 7 days, or until a time (`bypass_end`) | Every admin command from every chat runs without asking. It turns itself off when the time is up. |
+| **Trust a chat after one approval for** | `chat_grant_minutes` (0.1.5; `chat_grant_hours` before) | Off (`0`), 1 h, 12 h, 24 h (0.7.2; 4 h and 7 days before); Custom… 1 min to 7 days | After you approve one command from a chat, later commands from that chat run without asking for this long, as long as the laptop still remembers your password. Never covers a reboot. |
 
 The two combinations the owner asked for:
 

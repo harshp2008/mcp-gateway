@@ -1,6 +1,11 @@
-# Status (newest record: 2026-12-25_1156_crash-login.md)
+# Status (newest record: 2026-12-25_2334_app-fix.md)
 
 ## Done
+- [x] On branch `gateway-app-fix` (draft PR, built on `gateway-crash-login`, not released): the design review's app
+      fix, app 0.7.2 + broker 0.1.5: amber "not asking" row with Turn off, "Approve + trust 12 h" / "Only this", a
+      cut-off command never one tap (card and notification), any length and "until a time" with Custom…, broker-side
+      validation, Undo/Redo for Turn off, trust Off, revoke and approve + trust, one help line + (i), one summary
+      notification per laptop, offline-at-top rule, 16/14 sp. Q7 (modes) not in it. Record 2026-12-25_2334.
 - [x] On branch `gateway-crash-login` (draft PR, not released): safe log-in after a crash (broker 0.1.4, app crash
       screen), the block on the reboot helpers, the login-backend interface with support levels, `mcp-gateway setup
       reboot`, feature switches, watchdog plan. Every new part is Experimental / not tested on a real laptop until the
@@ -58,6 +63,12 @@
       hub + laptop timed in two containers on the old laptop (record 2026-12-24_0150).
 
 ## To do
+- [ ] **Release 0.7.2: needs Harsh** (merging ships PR 29's crash log-in too, and every laptop updates from `main`):
+      merge PR 29, then the `gateway-app-fix` PR, tag `v0.7.2`, `scripts/release.sh --publish-apk v0.7.2`, then
+      `mcp-gateway-sudo self-update main` on each laptop (broker 0.1.5). Record 2026-12-25_2334 "NEEDS_HARSH".
+- [ ] **0.7.2 on a device**: the demo screenshots on the tablet (`scripts/app-demo`, branch `docs/gateway-m3-audit`)
+      and a touch check of the connected button groups' end buttons (Robolectric's legacy shadow drops those touches;
+      native graphics does not). Needs `tablet-ok`.
 - [ ] **Crash log-in manual test on Main laptop** (docs/REBOOT.md "Manual test of the crash log-in"); needs broker
       0.1.4, the reinstalled reboot helper and the app built from this branch on the phone. Then mark relogin Tested.
 - [ ] **Watchdog on Main laptop: needs Harsh's yes** (`sudo scripts/linux/watchdog/install.sh --apply`).
