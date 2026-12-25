@@ -185,6 +185,8 @@ if want("computer", "computer-bypass", "computer-chats", "computer-end", "toolti
     launch("--es", "computer", "main-laptop")
     cap("computer")
     if want("tooltip"):
+        if not find("About: Don't ask me for", desc=True):
+            scroll_to("Don't ask me for")
         tap_text("About: Don't ask me for", desc=True); time.sleep(0.8); cap("tooltip"); back()
         launch("--es", "computer", "main-laptop")
     if scroll_to("Don't ask me for"):
