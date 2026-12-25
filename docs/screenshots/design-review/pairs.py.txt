@@ -1,0 +1,47 @@
+"""Labelled pairs for the design review: 0.7.1 as it is (left) | mockup (right). Half size, 256 colours."""
+import sys
+from pathlib import Path
+from PIL import Image, ImageDraw, ImageFont
+
+shots, mocks, out = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+out.mkdir(parents=True, exist_ok=True)
+font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 17)
+small = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 18)
+
+PAIRS = [
+    ("home-dark", "phone-home-offline-dark-default.png", "mock-home-calm-dark.png", "Option 1A: calm 'not asking', offline shown"),
+    ("home-amber-dark", "phone-home-offline-dark-default.png", "mock-home-amber-dark.png", "Option 1B: amber add-on colour"),
+    ("home-amber-light", "phone-home-light-default.png", "mock-home-amber-light.png", "Option 1B, light theme"),
+    ("home-light", "phone-home-light-default.png", "mock-home-calm-light.png", "Option 1A, light theme"),
+    ("computer-dark", "phone-computer-bypass-dark-default.png", "mock-computer-compact-dark.png", "Option 3A: one line of help, one row"),
+    ("computer-light", "phone-computer-bypass-light-default.png", "mock-computer-compact-light.png", "Option 3A, light theme"),
+    ("approval-dark", "phone-approval-dark-default.png", "mock-approval-sticky-dark.png", "Option 2A: buttons fixed at the bottom"),
+    ("history-dark", "phone-history-dark-default.png", "mock-history-words-dark.png", "Option 6A: changes read as sentences"),
+]
+# where a mockup needs a note drawn on it (half-size coordinates)
+NOTES = {}
+
+for name, left, right, label in PAIRS:
+    a = Image.open(shots / left).convert("RGB")
+    b = Image.open(mocks / right).convert("RGB")
+    b = b.resize((b.width // 2, b.height // 2), Image.LANCZOS)
+    if name == "history-dark":     # the mockup's surface stops under its last row: fill the rest with the surface tone
+        px = b.getpixel((5, 5))
+        d = ImageDraw.Draw(b)
+        for y in range(b.height):
+            if b.getpixel((5, y)) == (250, 250, 250) or sum(b.getpixel((5, y))) > 700:
+                d.rectangle((0, y, b.width, b.height), fill=px)
+                break
+    for box, text in NOTES.get(name, []):
+        d = ImageDraw.Draw(b)
+        d.rectangle(box, outline=(255, 80, 200), width=4)
+        d.rectangle((150, box[3] + 6, b.width - 6, box[3] + 58), fill=(255, 80, 200))
+        d.multiline_text((158, box[3] + 10), text, font=small, fill=(0, 0, 0))
+    h = max(a.height, b.height)
+    canvas = Image.new("RGB", (a.width + b.width + 12, h + 44), (40, 40, 40))
+    canvas.paste(a, (0, 44)); canvas.paste(b, (a.width + 12, 44))
+    d = ImageDraw.Draw(canvas)
+    d.text((10, 10), "0.7.1 now", font=font, fill=(255, 255, 255))
+    d.text((a.width + 22, 10), "MOCKUP " + label, font=font, fill=(255, 255, 255))
+    canvas.quantize(256).save(out / f"{name}.png", optimize=True)
+    print(out / f"{name}.png", canvas.size)

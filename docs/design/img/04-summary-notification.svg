@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="560" viewBox="0 0 900 560" font-family="Roboto, 'Noto Sans', sans-serif">
+  <title>Notifications during bypass: one updating summary per laptop, the ongoing notification naming the state, and the ended state</title>
+  <rect width="900" height="560" fill="#F2F2F2"/>
+  <text x="20" y="28" font-size="18" font-weight="700" fill="#222">04 · Notifications during bypass (Q6): one summary per laptop. Dark shade, 1 unit = 1 dp</text>
+
+  <g transform="translate(20,52)">
+    <rect width="384" height="490" rx="24" fill="#0C1513"/>
+    <!-- ongoing -->
+    <rect x="12" y="16" width="360" height="72" rx="20" fill="#232E2B"/>
+    <circle cx="36" cy="40" r="8" fill="#34D399"/>
+    <text x="52" y="44" font-size="14" font-weight="500" fill="#DBE5E0">Gateway · Watching 2 computers</text>
+    <text x="28" y="70" font-size="14" fill="#B8CBC4">Main laptop not asking (no limit)</text>
+    <!-- summary expanded -->
+    <rect x="12" y="96" width="360" height="236" rx="20" fill="#232E2B"/>
+    <circle cx="36" cy="120" r="8" fill="#F2C46D"/>
+    <text x="52" y="124" font-size="12" fill="#B8CBC4">Gateway · Ran without asking · now</text>
+    <text x="28" y="152" font-size="14" font-weight="500" fill="#DBE5E0">Main laptop: 40 ran without asking</text>
+    <text x="28" y="178" font-size="14" fill="#B8CBC4">docker compose up -d</text>
+    <text x="28" y="198" font-size="14" fill="#B8CBC4">systemctl restart nginx</text>
+    <text x="28" y="218" font-size="14" fill="#B8CBC4">apt install ripgrep</text>
+    <text x="28" y="238" font-size="14" fill="#B8CBC4">chown -R harsh:harsh /srv/www/static/assets/bui…</text>
+    <text x="28" y="258" font-size="14" fill="#B8CBC4">mkdir -p /opt/tools</text>
+    <text x="28" y="282" font-size="12" fill="#B8CBC4">Not asking · no limit</text>
+    <text x="28" y="316" font-size="14" font-weight="500" fill="#F2C46D">Turn off</text>
+    <!-- ended -->
+    <rect x="12" y="344" width="360" height="72" rx="20" fill="#232E2B"/>
+    <circle cx="36" cy="368" r="8" fill="#85968F"/>
+    <text x="52" y="372" font-size="14" font-weight="500" fill="#DBE5E0">Old laptop: 12 ran without asking</text>
+    <text x="28" y="398" font-size="14" fill="#B8CBC4">Bypass ended at 15:40 · 12 ran</text>
+    <text x="16" y="452" font-size="12" fill="#B8CBC4">One per computer, updated in place; never one per command.</text>
+  </g>
+
+  <g transform="translate(430,70)" font-size="13" fill="#333">
+    <text y="0" font-weight="700">Summary notification</text>
+    <text y="22">channel ran_without_asking, IMPORTANCE_LOW (no sound, no heads-up)</text>
+    <text y="42">id = stable hash of the computer id; setOnlyAlertOnce(true)</text>
+    <text y="62">count starts at 0 each time bypass is turned on</text>
+    <text y="82">title: friendly name, "&lt;name&gt;: &lt;n&gt; ran without asking"</text>
+    <text y="102">InboxStyle: last five commands, plain text, cut at 60 chars</text>
+    <text y="122">summary text: "Not asking · no limit" / "Not asking · ends 15:40"</text>
+    <text y="142">setColor(caution), small icon ic_notification_paused, CATEGORY_STATUS</text>
+    <text y="162">tap: History filtered to this computer + "Ran without asking"</text>
+    <text y="182">action Turn off (phone unlocked); Undo lives in the app only</text>
+    <text y="202">after the end: "Bypass ended at 15:40 · n ran", stays until dismissed</text>
+    <text y="240" font-weight="700">Ongoing notification</text>
+    <text y="262">"Watching 2 computers" + one line per computer not asking</text>
+    <text y="300" font-weight="700">Request notification</text>
+    <text y="322">friendly name in the title: "sudo on Main laptop: …" (bug B4)</text>
+    <text y="342">actions per the approve rule (02)</text>
+    <text y="380" font-weight="700">Tests</text>
+    <text y="402">text builder: count, last five, ends text, friendly name</text>
+    <text y="422">Robolectric: 40 bypass events post one notification, one id</text>
+  </g>
+</svg>

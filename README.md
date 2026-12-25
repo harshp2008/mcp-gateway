@@ -102,10 +102,15 @@ The Android app (**Gateway**, package `dev.harshp.mcpgw`, Android 10+, arm64) ap
 the phone. See [android/README.md](android/README.md) for what it does. It is not on the Play Store and the project
 is not registered with Google (on purpose): it is installed from your laptop, which you set up anyway.
 
-Its design is under review (2026-12-25): a Material 3 Expressive audit of 0.7.1 lists 32 gaps, among them the two
+Its design is under review (2026-12-25). A Material 3 Expressive audit of 0.7.1 lists 32 gaps, among them the two
 seen on the phone (the bypass rows look like errors; titles and text are all one size)
 ([record](docs/experiments/2026-12-25_0822_m3-audit.md), [0.7.1 and 0.7.0 side by side](docs/screenshots/0.7.1-audit/README.md)).
-Nothing is changed yet: an independent design review comes first.
+An independent design review then ranked the problems by what they cost in daily use and proposed fixes with mockups
+([record](docs/experiments/2026-12-25_1110_design-review.md), [mockups](docs/screenshots/design-review/README.md)).
+Harsh answered the review's questions on 25 Dec; the fix is specified in the
+[app fix design spec](docs/design/2026-12-25_app-fix-spec.md) (amber bypass row with Turn off, two approve buttons and
+no one-tap approve of a cut-off command, quick lengths plus Custom, one summary notification, the offline rule, Undo
+snackbars). Nothing in the app is changed yet: the fix run builds from that spec.
 
 **From a laptop over adb (the main way, for everyone):**
 

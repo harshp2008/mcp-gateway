@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="760" viewBox="0 0 1240 760" font-family="Roboto, 'Noto Sans', sans-serif">
+  <title>Home: bypass as an amber caution row with Turn off (left); a laptop offline in the last hour (right)</title>
+  <rect width="1240" height="760" fill="#F2F2F2"/>
+  <text x="20" y="28" font-size="18" font-weight="700" fill="#222">01 · Home: bypass (Q1) and offline (Q8). Dark theme, 384 dp phone, 1 unit = 1 dp</text>
+
+  <!-- ===== Phone A: bypass on ===== -->
+  <g transform="translate(20,48)">
+    <rect width="384" height="690" rx="24" fill="#0C1513"/>
+    <text x="16" y="44" font-size="22" fill="#DBE5E0">Gateway</text>
+    <circle cx="352" cy="38" r="12" fill="none" stroke="#B8CBC4" stroke-width="2"/>
+    <!-- Approvals card -->
+    <rect x="16" y="72" width="352" height="196" rx="16" fill="#18211F"/>
+    <text x="32" y="102" font-size="16" font-weight="500" fill="#DBE5E0">Approvals</text>
+    <!-- caution row 1 (first segment: outer top corners 16, inner 4) -->
+    <rect x="32" y="118" width="320" height="60" rx="12" fill="#5C4300"/>
+    <circle cx="56" cy="148" r="11" fill="none" stroke="#FFDEA6" stroke-width="2"/><line x1="52" y1="144" x2="52" y2="152" stroke="#FFDEA6" stroke-width="2"/><line x1="60" y1="144" x2="60" y2="152" stroke="#FFDEA6" stroke-width="2"/>
+    <text x="80" y="142" font-size="16" font-weight="500" fill="#FFDEA6">Main laptop: not asking</text>
+    <text x="80" y="162" font-size="14" fill="#FFDEA6">No limit · since 09:12</text>
+    <text x="284" y="153" font-size="14" font-weight="500" fill="#FFDEA6">Turn off</text>
+    <!-- caution row 2 -->
+    <rect x="32" y="180" width="320" height="60" rx="4" fill="#5C4300"/>
+    <circle cx="56" cy="210" r="11" fill="none" stroke="#FFDEA6" stroke-width="2"/><line x1="52" y1="206" x2="52" y2="214" stroke="#FFDEA6" stroke-width="2"/><line x1="60" y1="206" x2="60" y2="214" stroke="#FFDEA6" stroke-width="2"/>
+    <text x="80" y="204" font-size="16" font-weight="500" fill="#FFDEA6">Old laptop: not asking</text>
+    <text x="80" y="224" font-size="14" fill="#FFDEA6">Ends 15:40 (2 h 10 min left)</text>
+    <text x="284" y="215" font-size="14" font-weight="500" fill="#FFDEA6">Turn off</text>
+    <text x="32" y="258" font-size="14" fill="#B8CBC4">No "Nothing waiting" tick: nothing can ask.</text>
+    <!-- Computers -->
+    <text x="32" y="300" font-size="14" font-weight="500" fill="#34D399">Computers</text>
+    <rect x="16" y="308" width="352" height="72" rx="16" fill="#18211F"/>
+    <circle cx="40" cy="344" r="5" fill="#8FD6A3"/>
+    <text x="56" y="338" font-size="16" font-weight="500" fill="#DBE5E0">Main laptop</text>
+    <text x="56" y="358" font-size="14" fill="#B8CBC4">Connected · password held</text>
+    <rect x="16" y="388" width="352" height="72" rx="16" fill="#18211F"/>
+    <circle cx="40" cy="424" r="5" fill="#8FD6A3"/>
+    <text x="56" y="418" font-size="16" font-weight="500" fill="#DBE5E0">Old laptop</text>
+    <text x="56" y="438" font-size="14" fill="#B8CBC4">Connected · password held</text>
+    <rect x="16" y="468" width="352" height="56" rx="16" fill="#18211F"/>
+    <text x="32" y="501" font-size="16" font-weight="500" fill="#DBE5E0">History</text>
+    <text x="32" y="560" font-size="14" fill="#B8CBC4">Cards 8 dp apart; title 16 sp over text 14 sp.</text>
+    <text x="32" y="580" font-size="14" fill="#B8CBC4">Approvals, both computers and History fit</text>
+    <text x="32" y="600" font-size="14" fill="#B8CBC4">on the first screen (0.7.0's density back).</text>
+  </g>
+
+  <!-- annotations between phones -->
+  <g font-size="12" fill="#333">
+    <text x="420" y="170">cautionContainer #5C4300 /</text>
+    <text x="420" y="186">onCautionContainer #FFDEA6</text>
+    <text x="420" y="202">segmented rows: 2 dp gap,</text>
+    <text x="420" y="218">outer 16 / inner 4 corners</text>
+    <text x="420" y="250">Turn off = TextButton,</text>
+    <text x="420" y="266">48 dp target, no dialog,</text>
+    <text x="420" y="282">then the Undo snackbar (09)</text>
+    <text x="420" y="314">icon: NotificationsPaused,</text>
+    <text x="420" y="330">never a warning triangle</text>
+    <text x="420" y="362">no error colour in this state</text>
+    <text x="420" y="394">titleSmall 14 primary header,</text>
+    <text x="420" y="410">starts at 16 like card text</text>
+  </g>
+
+  <!-- ===== Phone B: one laptop offline in the last hour ===== -->
+  <g transform="translate(620,48)">
+    <rect width="384" height="690" rx="24" fill="#0C1513"/>
+    <text x="16" y="44" font-size="22" fill="#DBE5E0">Gateway</text>
+    <rect x="16" y="72" width="352" height="196" rx="16" fill="#18211F"/>
+    <text x="32" y="102" font-size="16" font-weight="500" fill="#DBE5E0">Approvals</text>
+    <!-- offline row (top, above caution rows) -->
+    <rect x="32" y="118" width="320" height="60" rx="12" fill="#232E2B"/>
+    <path d="M46,156 h22 a7,7 0 0 0 0,-14 a10,10 0 0 0 -19,-2 a6,6 0 0 0 -3,16 z" fill="none" stroke="#FFB4AB" stroke-width="2"/>
+    <line x1="44" y1="138" x2="70" y2="160" stroke="#FFB4AB" stroke-width="2"/>
+    <text x="80" y="142" font-size="16" font-weight="500" fill="#DBE5E0">Old laptop can't reach you</text>
+    <text x="80" y="162" font-size="14" fill="#B8CBC4">Offline since 10:58. Requests wait there.</text>
+    <!-- caution row -->
+    <rect x="32" y="180" width="320" height="60" rx="4" fill="#5C4300"/>
+    <circle cx="56" cy="210" r="11" fill="none" stroke="#FFDEA6" stroke-width="2"/><line x1="52" y1="206" x2="52" y2="214" stroke="#FFDEA6" stroke-width="2"/><line x1="60" y1="206" x2="60" y2="214" stroke="#FFDEA6" stroke-width="2"/>
+    <text x="80" y="204" font-size="16" font-weight="500" fill="#FFDEA6">Main laptop: not asking</text>
+    <text x="80" y="224" font-size="14" fill="#FFDEA6">No limit · since 09:12</text>
+    <text x="284" y="215" font-size="14" font-weight="500" fill="#FFDEA6">Turn off</text>
+    <text x="32" y="258" font-size="14" fill="#B8CBC4">Offline row first, then caution rows.</text>
+    <text x="32" y="300" font-size="14" font-weight="500" fill="#34D399">Computers</text>
+    <rect x="16" y="308" width="352" height="72" rx="16" fill="#18211F"/>
+    <circle cx="40" cy="344" r="5" fill="#8FD6A3"/>
+    <text x="56" y="338" font-size="16" font-weight="500" fill="#DBE5E0">Main laptop</text>
+    <text x="56" y="358" font-size="14" fill="#B8CBC4">Connected · password held</text>
+    <rect x="16" y="388" width="352" height="72" rx="16" fill="#18211F"/>
+    <circle cx="40" cy="424" r="5" fill="#FFB4AB"/>
+    <text x="56" y="418" font-size="16" font-weight="500" fill="#DBE5E0">Old laptop</text>
+    <text x="56" y="438" font-size="14" fill="#B8CBC4">No answer at 100.100.0.2</text>
+    <!-- variant: offline for longer -->
+    <text x="16" y="500" font-size="14" font-weight="500" fill="#DBE5E0">If offline for over 60 min (or never seen):</text>
+    <rect x="16" y="512" width="352" height="72" rx="16" fill="#18211F"/>
+    <circle cx="40" cy="548" r="5" fill="#85968F"/>
+    <text x="56" y="542" font-size="16" font-weight="500" fill="#DBE5E0">Old laptop</text>
+    <text x="56" y="562" font-size="14" fill="#B8CBC4">Offline since yesterday 21:10</text>
+    <text x="16" y="612" font-size="14" fill="#B8CBC4">No row at the top; grey line only (outline dot,</text>
+    <text x="16" y="632" font-size="14" fill="#B8CBC4">onSurfaceVariant text). Raw error behind Details.</text>
+  </g>
+  <g font-size="12" fill="#333">
+    <text x="1020" y="150">offline row: surfaceContainerHigh,</text>
+    <text x="1020" y="166">CloudOff icon in error (icon only),</text>
+    <text x="1020" y="182">text onSurface / onSurfaceVariant</text>
+    <text x="1020" y="214">shown only if seen online</text>
+    <text x="1020" y="230">in the last 60 min:</text>
+    <text x="1020" y="246">OfflineRule.atTop(now, lastOnlineAt)</text>
+    <text x="1020" y="438">short cause in the card,</text>
+    <text x="1020" y="454">exception behind "Details"</text>
+    <text x="1020" y="470">on the computer screen</text>
+  </g>
+</svg>

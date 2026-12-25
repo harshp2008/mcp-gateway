@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="600" viewBox="0 0 1240 600" font-family="Roboto, 'Noto Sans', sans-serif">
+  <title>Undo snackbars: Turn off is two steps (the broker's follow-up, then the user's action), Redo walks them back in reverse; revoke is one step; time that passed is not put back</title>
+  <rect width="1240" height="600" fill="#F2F2F2"/>
+  <text x="20" y="28" font-size="18" font-weight="700" fill="#222">05 · Undo and Redo snackbars (rule 15). SnackbarDuration.Long, inverseSurface, 4 dp corners</text>
+
+  <!-- row 1: Turn off, two steps -->
+  <text x="20" y="64" font-size="14" font-weight="700" fill="#333">Turn off bypass (user's action) → the password drops back to its normal window (broker's automatic follow-up): two steps</text>
+  <g font-size="14">
+    <g transform="translate(20,80)">
+      <rect width="290" height="48" rx="4" fill="#DBE5E0"/>
+      <text x="16" y="29" fill="#29332F">Main laptop asks again.</text>
+      <text x="236" y="29" font-weight="500" fill="#047857">Undo</text>
+      <text x="0" y="70" font-size="12" fill="#333">after the tap on Turn off</text>
+    </g>
+    <text x="318" y="110" font-size="20" fill="#555">→</text>
+    <g transform="translate(340,80)">
+      <rect width="290" height="48" rx="4" fill="#DBE5E0"/>
+      <text x="16" y="29" fill="#29332F">Password held again.</text>
+      <text x="236" y="29" font-weight="500" fill="#047857">Undo</text>
+      <text x="0" y="70" font-size="12" fill="#333">1st Undo: the follow-up only</text>
+    </g>
+    <text x="638" y="110" font-size="20" fill="#555">→</text>
+    <g transform="translate(660,80)">
+      <rect width="290" height="48" rx="4" fill="#DBE5E0"/>
+      <text x="16" y="29" fill="#29332F">Not asking again until 15:40.</text>
+      <text x="238" y="29" font-weight="500" fill="#047857">Redo</text>
+      <text x="0" y="70" font-size="12" fill="#333">2nd Undo: his own action, original end</text>
+    </g>
+    <text x="958" y="110" font-size="20" fill="#555">→</text>
+    <g transform="translate(980,80)">
+      <rect width="240" height="48" rx="4" fill="#DBE5E0"/>
+      <text x="16" y="29" fill="#29332F">Main laptop asks again.</text>
+      <text x="0" y="70" font-size="12" fill="#333">1st Redo: his action (password</text>
+      <text x="0" y="86" font-size="12" fill="#333">still held); 2nd Redo: the follow-up</text>
+    </g>
+  </g>
+
+  <!-- row 2: time passed -->
+  <text x="20" y="214" font-size="14" font-weight="700" fill="#333">The original end has passed while bypass was off: nothing is put back into time that has passed</text>
+  <g transform="translate(20,230)" font-size="14">
+    <rect width="460" height="48" rx="4" fill="#DBE5E0"/>
+    <text x="16" y="29" fill="#29332F">Bypass would have ended at 15:40: can't be undone.</text>
+  </g>
+
+  <!-- row 3: revoke -->
+  <text x="20" y="324" font-size="14" font-weight="700" fill="#333">Revoke one chat / Revoke all: one step each; trusts come back with their original expiries</text>
+  <g font-size="14">
+    <g transform="translate(20,340)">
+      <rect width="330" height="48" rx="4" fill="#DBE5E0"/>
+      <text x="16" y="29" fill="#29332F">3 chats no longer trusted.</text>
+      <text x="276" y="29" font-weight="500" fill="#047857">Undo</text>
+    </g>
+    <text x="358" y="370" font-size="20" fill="#555">→</text>
+    <g transform="translate(380,340)">
+      <rect width="500" height="48" rx="4" fill="#DBE5E0"/>
+      <text x="16" y="29" fill="#29332F">2 chats restored. 1 had already ended and can't be undone.</text>
+    </g>
+  </g>
+
+  <!-- row 4: approve + trust -->
+  <text x="20" y="434" font-size="14" font-weight="700" fill="#333">Approve + trust: one step; the command is in the past, the trust is undone</text>
+  <g font-size="14">
+    <g transform="translate(20,450)">
+      <rect width="330" height="48" rx="4" fill="#DBE5E0"/>
+      <text x="16" y="29" fill="#29332F">Approved. Chat trusted for 12 h.</text>
+      <text x="276" y="29" font-weight="500" fill="#047857">Undo</text>
+    </g>
+    <text x="358" y="480" font-size="20" fill="#555">→</text>
+    <g transform="translate(380,450)">
+      <rect width="640" height="48" rx="4" fill="#DBE5E0"/>
+      <text x="16" y="29" fill="#29332F">The command already ran and can't be undone. Trust for this chat removed.</text>
+    </g>
+  </g>
+  <text x="20" y="540" font-size="12" fill="#333">Broker: each change answers undo {token, expires: now + 30 s}; POST /v1/undo and /v1/redo {token, step}; the removed state is kept in memory only, never on disk;</text>
+  <text x="20" y="558" font-size="12" fill="#333">only the phone that made the change can use its token. Undo of Turn off skips the countdown only within 30 s with the password still held (deviation D4); else "Needs your password".</text>
+  <text x="20" y="576" font-size="12" fill="#333">Trust → Off is two steps too: 1st Undo brings the revoked chats back (shown as paused), 2nd brings the old length back. Approve once, Deny, and a bypass that timed out have no Undo.</text>
+</svg>
