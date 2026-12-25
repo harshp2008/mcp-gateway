@@ -22,6 +22,7 @@ import dev.harshp.mcpgw.core.EmbeddedTailnet
 import dev.harshp.mcpgw.core.Notifications
 import dev.harshp.mcpgw.core.PasswordVault
 import dev.harshp.mcpgw.ui.MainActivity
+import dev.harshp.mcpgw.ui.nowSec
 
 /**
  * Foreground service (type dataSync) that watches every paired computer:
@@ -103,12 +104,21 @@ class WatchService : Service() {
         return Notification.Builder(this, Notifications.CH_WATCH)
             .setSmallIcon(R.drawable.ic_stat_gateway)
             .setContentTitle("Watching $count computer" + if (count == 1) "" else "s")
-            .setContentText("Ready for sudo requests")
+            .setContentText(notAskingLine(this))
             .setContentIntent(open)
             .setOngoing(true)
             .setShowWhen(false)
             .setOnlyAlertOnce(true)
             .build()
+    }
+
+    /** "Ready for sudo requests", or "Main laptop not asking (until 18:00)" while bypass is on somewhere (0.7.2). */
+    private fun notAskingLine(ctx: Context): String {
+        val off = DeviceStore.all(ctx).mapNotNull { d ->
+            Infos.map[d.name]?.getOrNull()?.takeIf { it.bypassOn }?.let { Discovery.friendly(d.name) to it }
+        }
+        if (off.isEmpty()) return "Ready for sudo requests"
+        return BypassSummary.watching(0, off) { t -> clockText(ctx, t) }.substringAfter(" · ")
     }
 
     private fun sync() {
@@ -159,6 +169,9 @@ class WatchService : Service() {
         }
 
         private val resupplyLock = Any()
+        private val tally = RanTally()
+        @Volatile private var wasOn: Boolean? = null
+        private val friendly get() = Discovery.friendly(device.name)
 
         /** Re-check now (phone just unlocked). */
         fun kick() {
@@ -240,7 +253,7 @@ class WatchService : Service() {
                     // broker's long poll) must not leave a notification up for half a minute.
                     val reqs = api.pending(if (seen.isEmpty()) 25 else 0)
                     if (!running) break
-                    PendingStore.setStatus(device.name, true)
+                    PendingStore.setStatus(device.name, true); LastOnline.mark(ctx, device.name)
                     backoff = 1_000L
                     val ids = reqs.map { it.id }.toSet()
                     reqs.filter { it.id !in seen }.forEach { r ->
@@ -269,20 +282,26 @@ class WatchService : Service() {
                     val mark = DeviceStore.logMark(ctx, device.name)
                     val newest = entries.maxOfOrNull { it.time } ?: mark
                     if (mark >= 0) {
-                        // v0.4: runs allowed by a per-chat grant get the same quiet record as bypass runs.
-                        entries.filter { it.time > mark && (it.how == "bypass" || it.how == "chat") }
-                            .sortedBy { it.time }
-                            .forEach { notifyBypass(it) }
+                        // 0.7.2 (Q6): one summary per computer that updates, not one notification per command
+                        val added = tally.add(entries.filter { it.time > mark }.sortedBy { it.time })
+                        val info = runCatching { api.info() }.getOrNull()
+                        info?.let { tally.period(it.bypassSince) }
+                        if (added) notifySummary(info, ended = null)
                         // v0.4.1: the broker's time limit turned bypass off (an older broker never writes this).
                         entries.filter { it.time > mark && BypassLimit.isTimeout(it) }
                             .maxByOrNull { it.time }
-                            ?.let { quiet("Bypass turned off on ${Discovery.friendly(device.name)}",
-                                "The time limit ran out. sudo asks this phone again.") }
-                    }
+                            ?.let { if (tally.isEmpty) quiet("$friendly asks again", "The time limit ran out. sudo asks this phone again.")
+                                else notifySummary(info, ended = it.time) }
+                        if (info != null) {
+                            if (wasOn == true && !info.bypassOn && !tally.isEmpty) notifySummary(info, ended = nowSec())
+                            if (info.bypassOn && wasOn == false) tally.clear()
+                            wasOn = info.bypassOn
+                            checkBypass(info)
+                        }
+                    } else checkBypass(api.info())
                     // First poll ever (mark < 0) only sets the baseline: no flood of old entries.
                     if (newest > mark) DeviceStore.setLogMark(ctx, device.name, newest)
                     else if (mark < 0) DeviceStore.setLogMark(ctx, device.name, 0.0)
-                    checkBypass(api.info())
                 } catch (e: Exception) {
                     if (!running) break
                     Log.w(TAG, "log ${device.name}: ${e.javaClass.simpleName}: ${e.message}")
@@ -302,35 +321,47 @@ class WatchService : Service() {
                 ctx, nid, DenyReceiver.intent(ctx, device.name, r.id),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            // Approve opens the approval screen in "answer now" mode: one tap (approval window), the
-            // bypass copy, or straight into the fingerprint prompt; else it shows the password field.
-            // An activity (not a broadcast) because Android 12+ blocks starting screens from a receiver.
-            val approve = PendingIntent.getActivity(
-                ctx, nid, ApprovalActivity.intent(ctx, device.name, r, answerNow = true),
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-            val approveAction = Notification.Action.Builder(null as Icon?, "Approve", approve)
-            if (Build.VERSION.SDK_INT >= 31) approveAction.setAuthenticationRequired(true)
+            val laptop = Discovery.friendly(device.name)
             val public = Notification.Builder(ctx, Notifications.CH_REQUESTS)
                 .setSmallIcon(R.drawable.ic_stat_gateway)
-                .setContentTitle("sudo request on ${device.name}")
+                .setContentTitle("sudo request on $laptop")
                 .build()
+            val plan = RequestActions.plan(r)
+            val whole = RequestActions.Kind.REVIEW !in plan || r.isReboot
             val b = Notification.Builder(ctx, Notifications.CH_REQUESTS)
                 .setSmallIcon(R.drawable.ic_stat_gateway)
-                .setContentTitle(if (r.isReboot) "Reboot ${device.name} and log in once?" else "sudo on ${device.name}: ${r.cmd}")
-                .setContentText(r.cmd)
+                .setContentTitle(if (r.isReboot) "Reboot $laptop and log in once?" else "sudo on $laptop")
+                .setContentText(if (whole) r.cmd else BypassSummary.one(r.cmd))
                 .setStyle(Notification.BigTextStyle().bigText(buildString {
-                    append(r.cmd).append("\nin ").append(r.cwd)
+                    if (whole) append(r.cmd) else append(BypassSummary.one(r.cmd)).append("\nCut off here: tap Review to read all of it.")
+                    append("\nin ").append(r.cwd)
                     if (r.chat != null) append("\nAsked by ").append(r.chat)
-                    if (r.grants) append("\nApprove also allows this chat for ").append(r.grantHours).append(" h")
                 }))
                 .setContentIntent(open)
                 .setAutoCancel(true)
                 .setCategory(Notification.CATEGORY_REMINDER)
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
                 .setPublicVersion(public)
-                .addAction(Notification.Action.Builder(null as Icon?, "Deny", deny).build())
-                .addAction(approveAction.build())
+            // SECURITY (Q2): the approve PendingIntents are built only for a command shown whole. An activity, not a
+            // broadcast, because Android 12+ blocks starting screens from a receiver; it opens in "answer now" mode
+            // (one tap, the bypass copy, or straight into the fingerprint prompt), and checks the rule again itself.
+            for (k in plan) {
+                val pi = when (k) {
+                    RequestActions.Kind.DENY -> deny
+                    RequestActions.Kind.REVIEW -> open
+                    RequestActions.Kind.APPROVE -> PendingIntent.getActivity(
+                        ctx, nid, ApprovalActivity.intent(ctx, device.name, r, answerNow = true),
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+                    RequestActions.Kind.ONLY_THIS -> PendingIntent.getActivity(
+                        ctx, nid, ApprovalActivity.intent(ctx, device.name, r, answerNow = true, grant = false),
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+                }
+                val action = Notification.Action.Builder(null as Icon?, RequestActions.label(r, k), pi)
+                if (Build.VERSION.SDK_INT >= 31 && (k == RequestActions.Kind.APPROVE || k == RequestActions.Kind.ONLY_THIS)) {
+                    action.setAuthenticationRequired(true)
+                }
+                b.addAction(action.build())
+            }
             val left = (r.expiresAt * 1000).toLong() - System.currentTimeMillis()
             if (r.expiresAt > 0 && left > 0) b.setTimeoutAfter(left)
             r.chat?.let { b.setSubText(it) }
@@ -359,30 +390,47 @@ class WatchService : Service() {
             nm.notify(nid, b.build())
         }
 
-        private fun notifyBypass(e: LogEntry) {
-            val nid = ("bypass:${device.name}:${e.time}:${e.cmd}").hashCode()
+        /**
+         * Q6: "Main laptop: 40 ran without asking", the last five commands, opening the history. One per computer
+         * (stable id), silent after the first. [ended]: bypass has just turned off at that time.
+         */
+        private fun notifySummary(info: SudoInfo?, ended: Double?) {
+            val nid = summaryId(device.name)
             val open = PendingIntent.getActivity(
                 ctx, nid, MainActivity.logIntent(ctx, device.name),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            val n = Notification.Builder(ctx, Notifications.CH_QUIET)
+            val ran = tally.count(info)
+            val clock = { t: Double -> clockText(ctx, t) }
+            val text = when {
+                ended != null -> BypassSummary.ended(clock(ended), ran)
+                info?.bypassOn == true -> BypassSummary.summary(info, clock)
+                else -> "Trusted chats ran these"
+            }
+            val style = Notification.InboxStyle().setSummaryText(text)
+            tally.lines(info).forEach { style.addLine(it) }
+            nm.notify(nid, Notification.Builder(ctx, Notifications.CH_QUIET)
                 .setSmallIcon(R.drawable.ic_stat_gateway)
-                .setContentTitle(if (e.how == "chat") "sudo used on ${device.name} (${e.chat ?: "chat"} allowed)"
-                    else "sudo used on ${device.name} (bypass)")
-                .setContentText(e.cmd)
-                .setStyle(Notification.BigTextStyle().bigText(e.cmd))
+                .setContentTitle(BypassSummary.title(friendly, ran))
+                .setContentText(text)
+                .setStyle(style)
                 .setContentIntent(open)
                 .setAutoCancel(true)
                 .setOnlyAlertOnce(true)
-                .setWhen((e.time * 1000).toLong())
                 .setShowWhen(true)
-                .build()
-            nm.notify(nid, n)
+                .build())
+            if (ended != null) tally.clear()
         }
     }
 
     companion object {
         private const val TAG = "mcpgw.watch"
+
+        /** The one summary notification of a computer (Q6). */
+        fun summaryId(device: String) = ("ran:$device").hashCode()
+
+        fun clockText(ctx: Context, t: Double): String =
+            android.text.format.DateFormat.getTimeFormat(ctx).format(java.util.Date((t * 1000).toLong()))
 
         /** Starts (or re-syncs) the watcher. Does nothing if no computer is paired. */
         fun start(ctx: Context) {
