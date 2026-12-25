@@ -67,6 +67,17 @@ own adapter, so a Linux install carries no Windows or macOS code. Measure size, 
 pitfalls to design around: Windows UAC cannot take a piped password and has no GDM-style one-boot auto-login; macOS
 has TCC and SIP, launchd instead of systemd, and the keychain.
 
+## 7. Safe log-in after a crash, and the reboot helper's setup
+
+**Status (2026-12-25): built on branch `gateway-crash-login` (draft PR, not merged, not released).** Plan:
+[plans/safe-login.md](plans/safe-login.md); how it works, support table and the manual test: [REBOOT.md](REBOOT.md).
+Done: the block (plain `sudo_run` never reaches the reboot/log-in helpers), one login-backend interface with GDM built
+and SDDM/LightDM/greetd as Experimental stubs, support levels, `mcp-gateway setup reboot`, local feature switches and
+the remote on/off API, crash detection (session crash and unclean boot), the signed phone answer, camera peek, the app
+screen, the watchdog plan (not applied). Left: the manual test on Main laptop; Harsh's yes for the watchdog; the
+app's feature switches (gateway-reboot-app-toggle); SDDM/LightDM/greetd/KWallet backends; Windows and macOS stubs in
+code (item 01m's later run). Record: `docs/experiments/2026-12-25_1156_crash-login.md`.
+
 ## Backlog (not scheduled)
 
 - **Opt-in sudo command review.** Stage 1: static rules. Stage 2, only for commands stage 1 flags: a read-only

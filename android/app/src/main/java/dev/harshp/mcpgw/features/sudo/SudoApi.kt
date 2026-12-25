@@ -85,12 +85,21 @@ data class PendingRequest(
     val chat: String? = null,
     /** v0.4: hours a yes allows this chat for (0 = no grant would be made); null = older broker. */
     val grantHours: Int? = null,
+    /** Broker 0.1.4, "log back in after a crash" only: what to sign and what happened. */
+    val nonce: String? = null,
+    val laptop: String? = null,
+    val crash: CrashInfo? = null,
+    val camera: Boolean = false,
+    val mode: String? = null,
 ) {
+    /** "Log back in after a crash": only a signed answer from the crash screen counts, never bypass or a tap. */
+    val isCrash: Boolean get() = action == "crash-login"
+
     /** "Reboot and log in once": the app never answers it by itself (with bypass on, the broker runs it). */
     val isReboot: Boolean get() = action == "reboot-once" || cmd.startsWith(REBOOT_CMD)
 
     /** Approving would also allow this chat for [grantHours] (so "Approve once" makes sense). */
-    val grants: Boolean get() = !isReboot && (grantHours ?: 0) > 0
+    val grants: Boolean get() = !isReboot && !isCrash && (grantHours ?: 0) > 0
 
     companion object { const val REBOOT_CMD = "[reboot and log in once]" }
 }
@@ -177,6 +186,11 @@ object SudoJson {
                 action = r.optString("action").takeIf { it.isNotEmpty() } ?: "run",
                 chat = r.strOrNull("chat"),
                 grantHours = r.intOrNull("grant_hours"),
+                nonce = r.strOrNull("nonce"),
+                laptop = r.strOrNull("laptop"),
+                crash = CrashLogin.parseCrash(r.optJSONObject("crash")),
+                camera = r.optBoolean("camera", false),
+                mode = r.strOrNull("mode"),
             )
         }
     }
@@ -274,6 +288,28 @@ class SudoApi(private val c: GatewayClient) {
     fun revokeGrant(id: String): AnswerResult = SudoJson.result(c.post("/v1/grants/revoke", JSONObject().put("id", id)))
 
     fun revokeAllGrants(): AnswerResult = SudoJson.result(c.post("/v1/grants/revoke", JSONObject().put("all", true)))
+
+    /** Broker 0.1.4: GET /v1/crash-login; null = an older broker (no such endpoint). */
+    fun crashStatus(): CrashStatus? = try {
+        c.get("/v1/crash-login").let { if (it.has("error")) null else CrashLogin.status(it) }
+    } catch (e: GatewayClient.GatewayException) {
+        if (e.http == 404) null else throw e
+    }
+
+    /** Register (or rotate) this phone's public key; needs the token and the typed password. */
+    fun crashRegister(publicKeyB64: String, password: String): AnswerResult =
+        SudoJson.result(c.post("/v1/crash-login/key", CrashLogin.keyBody(publicKeyB64, password)))
+
+    fun crashAnswer(id: String, approve: Boolean, password: String?, signatureB64: String, keyId: String): AnswerResult =
+        SudoJson.result(c.post("/v1/crash-login/answer", CrashLogin.answerBody(id, approve, password, signatureB64, keyId),
+            readTimeoutMs = 200_000))
+
+    /** One camera picture (JPEG bytes) while a crash request waits, or the broker's error. Nothing is saved. */
+    fun crashCamera(id: String): Pair<ByteArray?, String?> {
+        val o = c.get("/v1/crash-login/camera?id=" + java.net.URLEncoder.encode(id, "UTF-8"), readTimeoutMs = 20_000)
+        if (!o.optBoolean("ok", false)) return null to (o.optString("error").ifEmpty { "camera_failed" })
+        return try { java.util.Base64.getDecoder().decode(o.optString("jpeg")) to null } catch (e: IllegalArgumentException) { null to "camera_failed" }
+    }
 
     fun log(limit: Int = 50): List<LogEntry> = SudoJson.log(c.get("/v1/log?limit=$limit"))
 }

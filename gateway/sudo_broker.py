@@ -16,6 +16,8 @@ Pieces (stdlib only):
   pair NAME      prints a pairing string for the phone app (token stored only as SHA-256).
   phones         lists paired phones;  unpair NAME  removes one.
   status         asks the running broker for its state (no secrets).
+  features [NAME on|off]   this laptop's remote features (remote_restart, crash_login, camera_peek).
+  crash-login keys | forget-key PHONE | mode relogin|reboot   the phones' crash log-in keys and the mode.
 
 Security rules (docs/SUDO.md has the full list):
   - The password is never written to disk, a log, a command line, an environment variable or
@@ -59,12 +61,13 @@ Security rules (docs/SUDO.md has the full list):
     reboot-once; never for the plain CLI (no tag). Same-user malware limit as bypass: it can talk
     to the socket, but it cannot learn another chat's tag from anything this broker keeps.
 """
-import hashlib, hmac, ipaddress, json, os, re, secrets, socket, socketserver, struct, subprocess
+import base64, hashlib, hmac, ipaddress, json, os, re, secrets, socket, socketserver, struct, subprocess
 import sys, threading, time, unicodedata, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "0.1.3"          # 0.1.1: bypass time limit; 0.1.2: no-limit, several phones; 0.1.3: expired stays expired
+VERSION = "0.1.4"          # 0.1.1: bypass time limit; 0.1.2: no-limit, several phones; 0.1.3: expired stays expired
+                           # 0.1.4: the block on helpers, features on/off, safe log-in after a crash
 HOME = os.path.expanduser("~")
 STATE = os.environ.get("MCPGW_HOME", os.path.join(HOME, ".mcp-gateway"))
 SOCK = os.path.join(STATE, "sudo.sock")
@@ -79,6 +82,70 @@ _TESTING = os.environ.get("MCPGW_SUDO_TEST_OWNER_OK") == "1"     # tests only (t
 if _TESTING and os.environ.get("MCPGW_SUDO_TEST_REBOOT_HELPER"):
     REBOOT_HELPER = os.environ["MCPGW_SUDO_TEST_REBOOT_HELPER"]
 MAX_OUT = 200_000
+# The "log back in after a crash" helper (restarts only the login screen) and the login backend's interface;
+# both installed by scripts/linux/reboot-once/install.sh (docs/REBOOT.md).
+RELOGIN_HELPER = "/usr/local/sbin/mcpgw-relogin-once"
+LOGIN_BACKEND = "/usr/local/sbin/mcpgw-login-backend"
+if _TESTING and os.environ.get("MCPGW_SUDO_TEST_RELOGIN_HELPER"):
+    RELOGIN_HELPER = os.environ["MCPGW_SUDO_TEST_RELOGIN_HELPER"]
+if _TESTING and os.environ.get("MCPGW_SUDO_TEST_LOGIN_BACKEND"):
+    LOGIN_BACKEND = os.environ["MCPGW_SUDO_TEST_LOGIN_BACKEND"]
+BOOTS = os.path.join(STATE, "boots.json")
+# Remote features this laptop allows, each with its local on/off (sudo-broker.json "features"): (default, name).
+# Turning one ON from the phone needs the typed password; turning one OFF never does.
+FEATURES = {
+    "remote_restart": (True, "restart and log in once (reboot_and_log_in_once)"),
+    "crash_login": (False, "log back in after a crash"),
+    "camera_peek": (False, "camera peek during a crash log-in"),
+}
+CRASH_TTL = 600            # a crash log-in request waits this long for the phone
+CRASH_ASKS = 3             # asked at most this many times per incident
+CRASH_ASK_GAP = 0          # extra wait between asks, after one expired
+CRASH_SETTLE = 30          # seconds at the login screen before asking
+CRASH_POLL = 10
+CRASH_MAX_AGE = 6 * 3600   # a crash older than this is not asked about
+if _TESTING:
+    CRASH_SETTLE = float(os.environ.get("MCPGW_SUDO_TEST_CRASH_SETTLE", CRASH_SETTLE))
+    CRASH_TTL = float(os.environ.get("MCPGW_SUDO_TEST_CRASH_TTL", CRASH_TTL))
+    CRASH_POLL = float(os.environ.get("MCPGW_SUDO_TEST_CRASH_POLL", CRASH_POLL))
+
+
+def _load_crash_login():
+    """gateway/crash_login.py, from beside this file (python3 -I does not put this folder on sys.path)."""
+    import importlib.util
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "crash_login.py")
+    if not os.path.exists(path):
+        return None
+    spec = importlib.util.spec_from_file_location("mcpgw_crash_login", path)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+CL = _load_crash_login()
+
+
+def boot_id():
+    if _TESTING and os.environ.get("MCPGW_SUDO_TEST_BOOT_ID"):
+        return os.environ["MCPGW_SUDO_TEST_BOOT_ID"]
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            return f.read().strip()
+    except OSError:
+        return "unknown"
+
+
+def boot_time():
+    if _TESTING and os.environ.get("MCPGW_SUDO_TEST_BOOT_TIME"):
+        return float(os.environ["MCPGW_SUDO_TEST_BOOT_TIME"])
+    try:
+        with open("/proc/stat") as f:
+            for ln in f:
+                if ln.startswith("btime "):
+                    return float(ln.split()[1])
+    except OSError:
+        pass
+    return 0.0
 TAILNET4 = ipaddress.ip_network("100.64.0.0/10")
 TAILNET6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
 DEFAULT_GRANT_HOURS = 12
@@ -90,6 +157,49 @@ MIN_BYPASS_HOURS, MAX_BYPASS_HOURS = 0.5, 24
 NO_LIMIT = "none"
 BYPASS_TIMEOUT_CMD = "[bypass turned off: time limit]"
 CHAT_TAG_RE = re.compile(r"[0-9a-f]{32}")      # what the gateway makes (gateway/chattag.go)
+
+
+# ---- the block (docs/REBOOT.md "The block") ------------------------------------------------------------------
+# Root helpers that may only run through their own dedicated, phone-approved action, never through plain sudo_run,
+# bypass or not. A list, so a future helper of this kind is one more name. This text check is the friendly first
+# layer (a clear message before anything is asked); the real block is in the helpers themselves
+# (`mcpgw-login-backend guard`: they refuse unless sudo was asked by this broker to run exactly that helper).
+BLOCKED_HELPERS = ("mcpgw-reboot-once", "mcpgw-relogin-once", "mcpgw-login-backend", "mcpgw-autologin-reset")
+BLOCKED_DIR = "/usr/local/sbin"
+
+
+def _brace_expand(tok):
+    m = re.search(r"\{([^{}]*,[^{}]*)\}", tok)
+    if not m:
+        return [tok]
+    out = []
+    for part in m.group(1).split(","):
+        out += _brace_expand(tok[:m.start()] + part + tok[m.end():])
+    return out[:64]
+
+
+def blocked_helper(cmd):
+    """Name of a blocked helper that `cmd` names or could reach by a glob or brace, or None. Quotes and backslashes
+    are ignored (`mcpgw-"reboot"-once`, `mcpgw\\-reboot-once`), so are $'' and "" pieces."""
+    import fnmatch
+    if not isinstance(cmd, str):
+        return None
+    flat = re.sub(r"\$'|\$\"|[\"'\\\\`]", "", cmd)
+    for name in BLOCKED_HELPERS:
+        if name in flat:
+            return name
+    for tok in re.split(r"[\s;|&()<>=]+", flat):
+        for t in _brace_expand(tok):
+            if t and any(n in t for n in BLOCKED_HELPERS):
+                return next(n for n in BLOCKED_HELPERS if n in t)
+            if not any(c in t for c in "*?["):
+                continue
+            base = t.rsplit("/", 1)[-1]
+            for name in BLOCKED_HELPERS:
+                if ((t.startswith("/") and fnmatch.fnmatchcase(f"{BLOCKED_DIR}/{name}", t))
+                        or (base not in ("", "*") and fnmatch.fnmatchcase(name, base))):
+                    return name
+    return None
 
 
 def now():
@@ -335,6 +445,15 @@ class Broker:
         self.grants = [g for g in self.conf.get("chat_grants", [])
                        if isinstance(g, dict) and isinstance(g.get("tag_sha256"), str)
                        and float(g.get("expires", 0)) > now()]
+        # crash log-in (docs/plans/safe-login.md): boot ledger, asks per incident, nonces already used
+        self._ledger, self._boot_id, self._prev_unclean = None, "", False
+        self._at_login_since = None
+        self._crash_asks = {}
+        self._used_nonces = set()
+        self._camera_lock = threading.Lock()
+        self._backend_cache = {}
+        import getpass
+        self._owner = getpass.getuser()
 
     # ---- password cache -------------------------------------------------
     def cached(self):
@@ -526,7 +645,7 @@ class Broker:
                 "stderr": err[-MAX_OUT:].decode(errors="replace")}
 
     # ---- after a one-time auto-login ---------------------------------------------
-    def autologin_watch(self):
+    def autologin_watch(self, force=False):
         """In the first 10 minutes after boot, wait for the reset service's marker (a one-time auto-login was
         used). Then make sure the login keyring gets unlocked: with the password already held, unlock it now;
         without it (no TPM, nothing sealed, bypass off so the phone sent nothing), put a request on the phone,
@@ -539,8 +658,18 @@ class Broker:
             up = float(open("/proc/uptime").read().split()[0])
         except Exception:
             up = 0.0
-        if not _TESTING and up > 600:
+        if not _TESTING and up > 600 and not force:      # force: after a crash log-in (no reboot)
             return
+        if force and CL is not None:
+            # a marker may be left from an earlier auto-login in this boot: wait for the new session first
+            for _ in range(90):
+                ss = self._sessions()
+                if ss and CL.owner_logged_in(ss, self._owner):
+                    break
+                time.sleep(2)
+            else:
+                return
+            time.sleep(8)
         for _ in range(300):
             if os.path.exists(marker):
                 break
@@ -579,6 +708,14 @@ class Broker:
         return None
 
     def submit(self, cmd, cwd, timeout, action, caller, chat=None, chat_label=None):
+        if action == "run":
+            hit = blocked_helper(cmd)
+            if hit:
+                log_event({"time": now(), "cmd": visible(cmd), "how": "blocked", "exit_code": None,
+                           "caller": caller, "chat": chat_label if chat else None})
+                return {"error": f"blocked: {hit} only runs through its own phone-approved action "
+                                 "(reboot_and_log_in_once, or the crash log-in), never through sudo_run "
+                                 "(docs/REBOOT.md \"The block\")"}
         req = {"id": uuid.uuid4().hex[:16], "cmd": cmd, "cwd": cwd, "action": action,
                "timeout": timeout, "caller": caller, "requested_at": now(),
                "expires_at": now() + (KEYRING_REQUEST_TTL if action == "keyring" else REQUEST_TTL), "answer": None,
@@ -627,6 +764,8 @@ class Broker:
             return "[reboot and log in once]"
         if req["action"] == "keyring":
             return "[unlock the login keyring after the auto-login]"
+        if req["action"] == "crash-login":
+            return "[log back in after a crash]"
         return visible(req["cmd"])
 
     def phone_may_use_cache(self, phone):
@@ -647,6 +786,9 @@ class Broker:
             if req is None or now() >= req["expires_at"] or req["answer"] is not None:
                 return {"ok": False, "error": "expired"}
             self._told.get(phone, set()).discard(rid)     # this phone already knows
+            if req["action"] == "crash-login":
+                # only a signed answer (POST /v1/crash-login/answer) can answer it, approve or deny
+                return {"ok": False, "error": "needs_signed_answer"}
             if action == "deny":
                 req["answer"] = "deny"
                 self.lock.notify_all()
@@ -682,11 +824,21 @@ class Broker:
         with self.lock:
             c = self.cached() and self.phone_may_use_cache(phone)
             hours = 0 if self.bypass else self.grant_hours()
-            return [{"id": r["id"], "cmd": self._shown(r), "cwd": r["cwd"],
+            out = []
+            for r in self.pending.values():
+                if now() >= r["expires_at"] or r["answer"] is not None:
+                    continue
+                v = {"id": r["id"], "cmd": self._shown(r), "cwd": r["cwd"], "action": r["action"],
                      "requested_at": r["requested_at"], "expires_at": r["expires_at"],
                      "needs_password": not c, "chat": r.get("chat_label"),
-                     "grant_hours": hours if (r.get("chat") and r["action"] != "reboot-once") else 0}
-                    for r in self.pending.values() if now() < r["expires_at"] and r["answer"] is None]
+                     "grant_hours": hours if (r.get("chat") and r["action"] not in ("reboot-once", "crash-login"))
+                     else 0}
+                if r["action"] == "crash-login":
+                    f = self.features()
+                    v.update(needs_password=True, nonce=r["nonce"], crash=r["crash"], laptop=device_name(),
+                             camera=f["camera_peek"], mode=self.crash_mode())
+                out.append(v)
+            return out
 
     def wait_pending(self, wait, phone=None):
         """Long poll. Returns at once when something waits, and also when what this phone was last told
@@ -718,7 +870,345 @@ class Broker:
                               "expires_in": (-1 if self._pw_expires == float("inf") else
                                              int(max(0, self._pw_expires - now()))) if c else 0},
                     "reboot_once_installed": os.path.exists(REBOOT_HELPER),
+                    "features": self.features(),
+                    "crash_login": {"available": CL is not None, "mode": self.crash_mode(),
+                                    "key": bool(self._crash_key(phone))},
                     "chat_grants": {"hours": self.grant_hours(), "active": len(self._live_grants())}}
+
+    # ---- remote features, per laptop (docs/REBOOT.md "Turning features on and off") ----------------------------
+    def features(self):
+        """{name: on} from sudo-broker.json, read fresh each time (the local CLI writes the file)."""
+        f = load_conf().get("features") or {}
+        return {k: bool(f.get(k, d)) for k, (d, _) in FEATURES.items()}
+
+    def set_feature(self, name, on, how):
+        if name not in FEATURES:
+            return {"ok": False, "error": "unknown_feature"}
+        with self.lock:
+            conf = load_conf()
+            conf.setdefault("features", {})[name] = bool(on)
+            save_conf(conf)
+            self.conf = conf
+            if not on and name == "crash_login":
+                for rid in [r for r, q in self.pending.items() if q["action"] == "crash-login"]:
+                    self.pending.pop(rid, None)
+                self.lock.notify_all()
+        log_event({"time": now(), "cmd": f"[{FEATURES[name][1]} turned {'on' if on else 'off'}]", "how": how,
+                   "exit_code": None})
+        return {"ok": True, "features": self.features()}
+
+    def backend_status(self, mode=None):
+        """What the login backend says about this computer (support level), cached 5 min. Runs no root."""
+        mode = mode or self.crash_mode()
+        c = self._backend_cache.get(mode)
+        if c and now() - c[0] < 300:
+            return c[1]
+        st = {"installed": False, "supported": False, "level": "experimental",
+              "level_text": "Experimental / not tested", "reason": "the reboot helper is not installed here "
+              "(mcp-gateway setup reboot)"}
+        if os.path.exists(LOGIN_BACKEND):
+            try:
+                r = subprocess.run(["/usr/bin/python3", "-I", LOGIN_BACKEND, "status", "--mode", mode],
+                                   capture_output=True, timeout=30)
+                d = json.loads(r.stdout or b"{}")
+                st = {k: d.get(k) for k in ("supported", "level", "level_text", "reason", "backend",
+                                            "display_manager", "keyring", "tested_on", "armed", "tpm2")}
+                st["installed"] = bool(d.get("installed"))
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                pass
+        self._backend_cache[mode] = (now(), st)
+        return st
+
+    # ---- safe log-in after a crash (docs/plans/safe-login.md) --------------------------------------------------
+    def crash_mode(self):
+        m = load_conf().get("crash_login_mode", "relogin")
+        if m == "relogin" and not os.path.exists(RELOGIN_HELPER) and os.path.exists(REBOOT_HELPER):
+            return "reboot"
+        return m if m in ("relogin", "reboot") else "relogin"
+
+    def _sessions(self):
+        """The owner's view of loginctl: [{Name, Type, Class, State, Seat}]."""
+        if _TESTING and os.environ.get("MCPGW_SUDO_TEST_SESSIONS"):
+            with open(os.environ["MCPGW_SUDO_TEST_SESSIONS"]) as f:
+                return json.load(f)
+        out = []
+        try:
+            r = subprocess.run(["loginctl", "list-sessions", "--no-legend"], capture_output=True, timeout=20)
+            for ln in r.stdout.decode(errors="replace").splitlines():
+                sid = (ln.split() or [""])[0]
+                if not sid:
+                    continue
+                p = subprocess.run(["loginctl", "show-session", sid, "-p", "Name", "-p", "Type", "-p", "Class",
+                                    "-p", "State", "-p", "Seat"], capture_output=True, timeout=20)
+                out.append(dict(x.split("=", 1) for x in p.stdout.decode(errors="replace").splitlines() if "=" in x))
+        except (OSError, subprocess.TimeoutExpired):
+            return None          # unknown: never ask on a guess
+        return out
+
+    def _user_journal(self):
+        if _TESTING and os.environ.get("MCPGW_SUDO_TEST_JOURNAL"):
+            with open(os.environ["MCPGW_SUDO_TEST_JOURNAL"]) as f:
+                return CL.parse_journal_json(f.read())
+        try:
+            r = subprocess.run(["journalctl", "--user", "-b", "-o", "json", "--no-pager", "-n", "5000",
+                                "--output-fields=MESSAGE,SYSLOG_IDENTIFIER,__REALTIME_TIMESTAMP"],
+                               capture_output=True, timeout=30)
+            return CL.parse_journal_json(r.stdout.decode(errors="replace"))
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+
+    def _prev_boot_clean_in_journal(self):
+        if _TESTING:
+            v = os.environ.get("MCPGW_SUDO_TEST_PREV_CLEAN")
+            return None if v is None else v == "1"
+        try:
+            r = subprocess.run(["journalctl", "-b", "-1", "-n", "40", "-o", "cat", "--no-pager"],
+                               capture_output=True, timeout=30)
+            return CL.clean_end_in_journal(r.stdout.decode(errors="replace")) if r.returncode == 0 else None
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+
+    def crash_start(self):
+        """Record this boot in the ledger (at serve start) and decide whether the previous one ended uncleanly."""
+        if CL is None:
+            return
+        self._ledger = CL.Ledger(BOOTS)
+        self._boot_id = boot_id()
+        prev = self._ledger.start(self._boot_id, t=boot_time())
+        unclean = prev is not None and not prev.get("clean_stop")
+        if unclean and self._prev_boot_clean_in_journal() is True:
+            unclean = False             # the journal shows a normal shutdown (the broker was just not stopped)
+        self._prev_unclean = unclean
+
+    def crash_stop(self):
+        if self._ledger is not None:
+            self._ledger.stop(self._boot_id)
+
+    def _incident(self):
+        """The newest reason to ask, or None: a shell/session crash in this boot, else an unclean previous boot."""
+        t = now()
+        bt = boot_time()
+        crash = CL.find_session_crash(self._user_journal(), since=max(bt, t - CRASH_MAX_AGE))
+        if crash:
+            return {"id": f"{self._boot_id[:8]}:s:{int(crash['at'])}", "kind": "session", "at": crash["at"],
+                    "text": crash["text"]}
+        if self._prev_unclean and t - bt < CRASH_MAX_AGE:
+            return {"id": f"{self._boot_id[:8]}:b", "kind": "boot", "at": bt,
+                    "text": "The laptop restarted without shutting down (a crash, a freeze or a power cut) "
+                            f"at about {time.strftime('%H:%M', time.localtime(bt))}"}
+        return None
+
+    def crash_tick(self):
+        """One look (the crash watch calls this every CRASH_POLL s): ask the phone when the feature is on, nobody is
+        logged in, something crashed, and that was not asked about yet. Only this can create a crash request."""
+        if CL is None or self._ledger is None:
+            return None
+        t = now()
+        with self.lock:
+            for rid, r in list(self.pending.items()):
+                if r["action"] == "crash-login" and t >= r["expires_at"]:
+                    self.pending.pop(rid, None)
+                    log_event({"time": t, "cmd": "[log back in after a crash]", "how": "expired", "exit_code": None})
+        sessions = self._sessions()
+        if sessions is None:
+            return None
+        user = self._owner
+        if CL.owner_logged_in(sessions, user):
+            self._at_login_since = None
+            inc = self._incident()
+            if inc and not self._ledger.handled(inc["id"]):
+                self._ledger.mark(inc["id"])          # he is back: never ask about this one again
+            self._prev_unclean = False
+            with self.lock:
+                gone = [rid for rid, r in self.pending.items() if r["action"] == "crash-login"]
+                for rid in gone:
+                    self.pending.pop(rid, None)
+                if gone:
+                    log_event({"time": t, "cmd": "[log back in after a crash]", "how": "withdrawn",
+                               "exit_code": None})
+                    self.lock.notify_all()
+            return None
+        if self._at_login_since is None:
+            self._at_login_since = t
+        if not self.features()["crash_login"] or t - self._at_login_since < CRASH_SETTLE:
+            return None
+        inc = self._incident()
+        if not inc or self._ledger.handled(inc["id"]):
+            return None
+        with self.lock:
+            if any(r["action"] == "crash-login" for r in self.pending.values()):
+                return None
+            asks, last = self._crash_asks.get(inc["id"], (0, 0.0))
+            if asks >= CRASH_ASKS:
+                self._ledger.mark(inc["id"])
+                return None
+            if asks and t - last < CRASH_TTL + CRASH_ASK_GAP:
+                return None
+            rid = uuid.uuid4().hex[:16]
+            req = {"id": rid, "cmd": "", "cwd": HOME, "action": "crash-login", "timeout": 120,
+                   "caller": "broker (crash watch)", "requested_at": t, "expires_at": t + CRASH_TTL,
+                   "answer": None, "chat": None, "chat_label": None, "nonce": secrets.token_hex(32),
+                   "crash": {"kind": inc["kind"], "at": inc["at"], "text": inc["text"]}, "incident": inc["id"]}
+            self.pending[rid] = req
+            self._crash_asks[inc["id"]] = (asks + 1, t)
+            self.lock.notify_all()
+        log_event({"time": t, "cmd": f"[log back in after a crash: asking the phone] {inc['text']}",
+                   "how": "crash-watch", "exit_code": None})
+        return rid
+
+    def crash_watch(self):
+        while True:
+            try:
+                self.crash_tick()
+            except Exception as e:            # never let the watch die
+                print(f"mcpgw-sudo: crash watch: {e}", file=sys.stderr, flush=True)
+            time.sleep(CRASH_POLL)
+
+    def _crash_key(self, phone):
+        k = (load_conf().get("crash_keys") or {}).get(phone or "")
+        return k if isinstance(k, dict) and k.get("spki") else None
+
+    def crash_set_key(self, phone, spki_b64, password):
+        """Register (or rotate) this phone's signing key. Needs the token (the caller) and the typed password."""
+        if CL is None:
+            return {"ok": False, "error": "crash_login_unavailable"}
+        try:
+            spki = base64.b64decode(spki_b64 or "", validate=True)
+            CL.parse_spki(spki)
+        except (ValueError, TypeError):
+            return {"ok": False, "error": "bad_key"}
+        if not password:
+            return {"ok": False, "error": "password_needed"}
+        ok, _ = self.check_password(password)
+        if not ok:
+            return {"ok": False, "error": "wrong_password"}
+        kid = CL.key_id(spki)
+        with self.lock:
+            conf = load_conf()
+            name = next((p.get("name") for p in conf.get("phones", []) if p.get("token_sha256") == phone), "phone")
+            conf.setdefault("crash_keys", {})[phone] = {"spki": base64.b64encode(spki).decode(), "key_id": kid,
+                                                        "set_at": now(), "phone": name}
+            save_conf(conf)
+            self.conf = conf
+        log_event({"time": now(), "cmd": f"[crash log-in key set for {name}: {kid}]", "how": "phone",
+                   "exit_code": None})
+        return {"ok": True, "key_id": kid}
+
+    def crash_view(self, phone):
+        f = self.features()
+        k = self._crash_key(phone)
+        return {"on": f["crash_login"], "camera": f["camera_peek"], "mode": self.crash_mode(),
+                "key_id": k["key_id"] if k else None, "laptop": device_name(),
+                "backend": self.backend_status()}
+
+    def crash_answer(self, phone, rid, decision, password, sig_b64, kid):
+        """The phone's signed answer to a crash log-in request (docs/plans/safe-login.md 3.5)."""
+        if CL is None:
+            return {"ok": False, "error": "crash_login_unavailable"}
+        if not self.features()["crash_login"]:
+            return {"ok": False, "error": "feature_off"}
+        left = lockout_left()
+        if left:
+            return {"ok": False, "error": "locked", "retry_after": left}
+        if decision not in ("approve", "deny"):
+            return {"ok": False, "error": "bad_decision"}
+        with self.lock:
+            req = self.pending.get(rid)
+            if req is None or req["action"] != "crash-login":
+                return {"ok": False, "error": "not_found"}
+            if now() >= req["expires_at"]:
+                return {"ok": False, "error": "expired"}
+            if req["nonce"] in self._used_nonces:
+                return {"ok": False, "error": "already_answered"}
+            key = self._crash_key(phone)
+            if not key:
+                return {"ok": False, "error": "no_key"}
+            try:
+                sig = base64.b64decode(sig_b64 or "", validate=True)
+                spki = base64.b64decode(key["spki"])
+            except (ValueError, TypeError):
+                sig, spki = b"", b""
+            text = CL.signed_text(device_name(), rid, req["nonce"], decision, req["expires_at"])
+            if kid != key["key_id"] or not CL.verify(spki, text, sig):
+                note_password_result(False)       # a forged answer counts like a wrong password
+                log_event({"time": now(), "cmd": "[log back in after a crash]", "how": "bad-signature",
+                           "exit_code": None})
+                return {"ok": False, "error": "bad_signature"}
+            if decision == "deny":
+                self._used_nonces.add(req["nonce"])
+                self.pending.pop(rid, None)
+                self._ledger.mark(req["incident"])
+                self.lock.notify_all()
+                log_event({"time": now(), "cmd": "[log back in after a crash]", "how": "denied", "exit_code": None})
+                return {"ok": True}
+            if not password:
+                return {"ok": False, "error": "password_needed"}
+        ok, _ = self.check_password(password)         # outside the lock (about 1 s)
+        note_password_result(ok)
+        if not ok:
+            return {"ok": False, "error": "wrong_password"}
+        with self.lock:
+            req = self.pending.get(rid)
+            if req is None or req["nonce"] in self._used_nonces:
+                return {"ok": False, "error": "already_answered"}
+            if now() >= req["expires_at"]:
+                return {"ok": False, "error": "expired"}
+            self._used_nonces.add(req["nonce"])
+            self.pending.pop(rid, None)
+            self._ledger.mark(req["incident"])
+            self.lock.notify_all()
+            sessions = self._sessions()
+            if sessions and CL.owner_logged_in(sessions, self._owner):
+                log_event({"time": now(), "cmd": "[log back in after a crash]", "how": "already-logged-in",
+                           "exit_code": None})
+                return {"ok": False, "error": "already_logged_in"}
+            self.remember(password)
+            mode = self.crash_mode()
+            helper = RELOGIN_HELPER if mode == "relogin" else REBOOT_HELPER
+        if not os.path.exists(helper):
+            return {"ok": False, "error": "helper_not_installed"}
+        pw = bytearray(password.encode())
+        try:
+            rc, out, err = self._sudo(["--", helper], pw, timeout=180, pass_on=True)
+        finally:
+            for i in range(len(pw)):
+                pw[i] = 0
+        log_event({"time": now(), "cmd": f"[log back in after a crash ({mode})]", "how": "phone-signed",
+                   "exit_code": rc})
+        if rc == 0 and mode == "relogin":
+            threading.Thread(target=self.autologin_watch, kwargs={"force": True}, daemon=True).start()
+        return {"ok": rc == 0, "exit_code": rc, "mode": mode,
+                "message": err[-1000:].decode(errors="replace").strip()}
+
+    def crash_camera(self, rid):
+        """One JPEG from the webcam, only for a pending crash request and only with camera peek on. Nothing is
+        written anywhere: the picture goes from the grabber's pipe to the reply."""
+        if not self.features()["camera_peek"]:
+            return None, "camera_off"
+        with self.lock:
+            req = self.pending.get(rid)
+            if req is None or req["action"] != "crash-login" or now() >= req["expires_at"]:
+                return None, "not_found"
+            first = not req.get("camera_seen")
+            req["camera_seen"] = True
+        if first:
+            log_event({"time": now(), "cmd": "[camera peek for the crash log-in]", "how": "phone", "exit_code": None})
+        dev = str(load_conf().get("camera_device") or "/dev/video0")
+        cmd = (os.environ["MCPGW_SUDO_TEST_CAMERA_CMD"].split() if _TESTING and
+               os.environ.get("MCPGW_SUDO_TEST_CAMERA_CMD") else
+               ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "v4l2", "-i", dev, "-frames:v", "1",
+                "-q:v", "6", "-f", "image2pipe", "-vcodec", "mjpeg", "-"])
+        if not self._camera_lock.acquire(timeout=10):
+            return None, "camera_busy"
+        try:
+            r = subprocess.run(cmd, capture_output=True, timeout=12)
+        except (OSError, subprocess.TimeoutExpired):
+            return None, "camera_failed"
+        finally:
+            self._camera_lock.release()
+        if r.returncode != 0 or not r.stdout.startswith(b"\xff\xd8"):
+            return None, "camera_failed"
+        return r.stdout, None
 
     def _persist_bypass(self, on):
         if not on:
@@ -978,6 +1468,9 @@ class LocalHandler(socketserver.StreamRequestHandler):
         if action == "reboot-once":
             if not os.path.exists(REBOOT_HELPER):
                 return self._send({"error": "reboot_once_not_installed"})
+            if not BROKER.features()["remote_restart"]:
+                return self._send({"error": "remote restart is turned off on this laptop "
+                                            "(on the laptop: mcp-gateway-sudo features remote_restart on)"})
             cmd = ""
         elif action != "run" or not isinstance(cmd, str) or not cmd.strip():
             return self._send({"error": "bad_request"})
@@ -1072,6 +1565,19 @@ class PhoneHandler(BaseHTTPRequestHandler):
             return self._reply(200, {"entries": entries})
         if u.path == "/v1/grants":
             return self._reply(200, {"grants": BROKER.grants_view(), "hours": BROKER.grant_hours()})
+        if u.path == "/v1/features":
+            return self._reply(200, {"features": BROKER.features(),
+                                     "names": {k: v[1] for k, v in FEATURES.items()},
+                                     "reboot": BROKER.backend_status("reboot"),
+                                     "crash_login": BROKER.crash_view(self.phone)})
+        if u.path == "/v1/crash-login":
+            return self._reply(200, BROKER.crash_view(self.phone))
+        if u.path == "/v1/crash-login/camera":
+            jpeg, err = BROKER.crash_camera(str(q.get("id", [""])[0]))
+            if err:
+                return self._reply(200, {"ok": False, "error": err})
+            # JSON with the picture in base64: the app's client speaks JSON only (no-store, never written anywhere)
+            return self._reply(200, {"ok": True, "jpeg": base64.b64encode(jpeg).decode(), "at": now()})
         self._reply(404, {"ok": False, "error": "not_found"})
 
     def do_POST(self):
@@ -1126,6 +1632,39 @@ class PhoneHandler(BaseHTTPRequestHandler):
             r = guarded_password_call(pw, lambda: BROKER.resupply(pw))
             pw = None
             body.pop("password", None)
+            return self._reply(200, r)
+        if p == "/v1/crash-login/answer":
+            pw = body.get("password") or ""
+            pw = pw if (isinstance(pw, str) and body.get("decision") == "approve") else ""
+            r = BROKER.crash_answer(self.phone, str(body.get("id", "")), body.get("decision"), pw,
+                                    str(body.get("signature") or ""), str(body.get("key_id") or ""))
+            pw = None
+            body.pop("password", None)
+            return self._reply(200, r)
+        if p == "/v1/crash-login/key":
+            pw = str(body.get("password") or "")
+            r = guarded_password_call(pw, lambda: BROKER.crash_set_key(self.phone, str(body.get("public_key") or ""),
+                                                                       pw))
+            pw = None
+            body.pop("password", None)
+            return self._reply(200, r)
+        if p == "/v1/features":
+            # ON needs the typed password (checked, counted in the lockout); OFF never needs one
+            name, on = str(body.get("name") or ""), body.get("on")
+            if name not in FEATURES or not isinstance(on, bool):
+                return self._reply(200, {"ok": False, "error": "bad_request"})
+            if not on:
+                return self._reply(200, BROKER.set_feature(name, False, "phone"))
+            pw = str(body.get("password") or "")
+            body.pop("password", None)
+            if not pw:
+                return self._reply(200, {"ok": False, "error": "password_needed"})
+
+            def turn_on():
+                ok, _ = BROKER.check_password(pw)
+                return BROKER.set_feature(name, True, "phone") if ok else {"ok": False, "error": "wrong_password"}
+            r = guarded_password_call(pw, turn_on)
+            pw = None
             return self._reply(200, r)
         if p == "/v1/check":
             ok, r = check_with_lockout(self.client_address[0], str(body.get("password") or ""))
@@ -1271,6 +1810,17 @@ def cmd_serve():
     threading.Thread(target=local.serve_forever, daemon=True).start()
     threading.Thread(target=BROKER.bypass_timer, daemon=True, name="bypass-timer").start()
     threading.Thread(target=BROKER.autologin_watch, daemon=True, name="autologin-watch").start()
+    BROKER.crash_start()
+    threading.Thread(target=BROKER.crash_watch, daemon=True, name="crash-watch").start()
+
+    def _term(*_):
+        # a stop by systemd (shutdown, restart, update) is a clean end of this boot for the crash ledger
+        try:
+            BROKER.crash_stop()
+        finally:
+            os._exit(0)
+    import signal
+    signal.signal(signal.SIGTERM, _term)
     print(f"mcpgw-sudo {VERSION}: socket {SOCK}, phone API http://{bind}:{PORT}", flush=True)
     phone.serve_forever()
 
@@ -1326,12 +1876,19 @@ def cmd_self_update(args):
     me = os.path.realpath(__file__)
     mcp = os.path.join(os.path.dirname(me), "sudo_mcp.py")
     changed = []
-    for name, path in (("sudo_broker.py", me), ("sudo_mcp.py", mcp)):
-        if not os.path.exists(path):
+    for name, path in (("sudo_broker.py", me), ("sudo_mcp.py", mcp),
+                       ("crash_login.py", os.path.join(os.path.dirname(me), "crash_login.py"))):
+        if not os.path.exists(path) and name != "crash_login.py":
             continue
-        new = subprocess.run(["git", "-C", repo, "--no-pager", "show", f"origin/{branch}:gateway/{name}"],
-                             check=True, capture_output=True, timeout=60).stdout
+        got = subprocess.run(["git", "-C", repo, "--no-pager", "show", f"origin/{branch}:gateway/{name}"],
+                             check=name != "crash_login.py", capture_output=True, timeout=60)
+        if got.returncode != 0:
+            continue              # a branch from before 0.1.4 has no crash_login.py: keep what is here
+        new = got.stdout
         compile(new, name, "exec")                               # refuse a broken file (before writing any)
+        if not os.path.exists(path):
+            changed.append((path, new))         # new file beside the broker (crash_login.py since 0.1.4)
+            continue
         with open(path, "rb") as f:
             if f.read() != new:
                 changed.append((path, new))
@@ -1366,6 +1923,53 @@ def cmd_pair(args):
     print(f"mcpgw-sudo://{tailscale_name()}:{PORT}?device={dev}&token={tok}")
 
 
+def cmd_features(args):
+    """features                 list this laptop's remote features and whether each is on
+    features NAME on|off     set one here, at the laptop (no phone needed: you are at the laptop)"""
+    conf = load_conf()
+    f = conf.get("features") or {}
+    if not args:
+        for k, (d, text) in FEATURES.items():
+            print(f"{k:15} {'on ' if f.get(k, d) else 'off'}  {text}")
+        return
+    if len(args) != 2 or args[0] not in FEATURES or args[1] not in ("on", "off"):
+        print("usage: mcp-gateway-sudo features [NAME on|off]   (names: " + ", ".join(FEATURES) + ")", file=sys.stderr)
+        sys.exit(2)
+    conf.setdefault("features", {})[args[0]] = args[1] == "on"
+    save_conf(conf)
+    log_event({"time": now(), "cmd": f"[{FEATURES[args[0]][1]} turned {args[1]} at the laptop]", "how": "cli",
+               "exit_code": None})
+    print(f"{args[0]} {args[1]}")
+
+
+def cmd_crash_login(args):
+    """crash-login keys | forget-key PHONE | mode relogin|reboot"""
+    conf = load_conf()
+    keys = conf.get("crash_keys") or {}
+    if args[:1] == ["keys"] or not args:
+        for k in keys.values():
+            print(f"{k.get('phone', '?'):20} {k.get('key_id')}  set "
+                  f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(k.get('set_at', 0)))}")
+        if not keys:
+            print("no phone has a crash log-in key yet (the Gateway app adds one when you turn the feature on)")
+        print(f"mode: {conf.get('crash_login_mode', 'relogin')}")
+        return
+    if args[0] == "forget-key" and len(args) == 2:
+        conf["crash_keys"] = {h: k for h, k in keys.items() if k.get("phone") != args[1]}
+        save_conf(conf)
+        log_event({"time": now(), "cmd": f"[crash log-in key removed for {args[1][:40]}]", "how": "cli",
+                   "exit_code": None})
+        print("removed")
+        return
+    if args[0] == "mode" and len(args) == 2 and args[1] in ("relogin", "reboot"):
+        conf["crash_login_mode"] = args[1]
+        save_conf(conf)
+        print(f"mode: {args[1]}")
+        return
+    print("usage: mcp-gateway-sudo crash-login [keys | forget-key PHONE | mode relogin|reboot]", file=sys.stderr)
+    sys.exit(2)
+
+
 def main():
     a = sys.argv[1:]
     if not a:
@@ -1384,7 +1988,9 @@ def main():
             print(p["name"], time.strftime("%Y-%m-%d %H:%M", time.localtime(p.get("added", 0))))
     elif c == "unpair":
         conf = load_conf()
+        gone = {p.get("token_sha256") for p in conf["phones"] if p.get("name") == (rest[0] if rest else "")}
         conf["phones"] = [p for p in conf["phones"] if p.get("name") != (rest[0] if rest else "")]
+        conf["crash_keys"] = {k: v for k, v in (conf.get("crash_keys") or {}).items() if k not in gone}
         conf["chat_grants"] = []
         save_conf(conf)
         log_event({"time": now(), "cmd": f"[phone unpaired from the command line: {(rest[0] if rest else '')[:40]}]",
@@ -1392,6 +1998,10 @@ def main():
         print("removed; restart not needed")
     elif c == "status":
         print(json.dumps(_ask({"op": "status"}, 10), indent=2))
+    elif c == "features":
+        cmd_features(rest)
+    elif c == "crash-login":
+        cmd_crash_login(rest)
     elif c == "--version":
         print(VERSION)
     else:

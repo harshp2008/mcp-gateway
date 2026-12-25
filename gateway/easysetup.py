@@ -5,6 +5,8 @@
   mcp-gateway setup hub        an always-on computer (a TV box, a mini PC) that fronts your laptops; works over SSH
   mcp-gateway setup laptop     a computer you work on: finds your hub on the tailnet, pairs, picks its tools
   mcp-gateway setup app        the phone app (Gateway): pick a phone on adb, install, open it, what to tap
+  mcp-gateway setup reboot     'restart and log in once' and 'log back in after a crash': only where supported, with
+                               the support level (Tested / Experimental), and the features' local on/off
 
 Every question has a default (Enter takes it). Anything can be answered up front, which is how headless and
 scripted setups work:
@@ -49,7 +51,8 @@ tui = _sibling("tui")
 
 BOOTSTRAP = "curl -fsSL https://raw.githubusercontent.com/harshp2008/mcp-gateway/main/install.sh | bash"
 ROLE_ALIASES = {"hub": "hub", "laptop": "laptop", "device": "laptop", "node": "laptop", "computer": "laptop",
-                "pc": "laptop", "desktop": "laptop", "app": "app", "phone": "app"}
+                "pc": "laptop", "desktop": "laptop", "app": "app", "phone": "app",
+                "reboot": "reboot", "restart": "reboot", "crash": "reboot"}
 
 # Every question's key: (roles it applies to, what it is). Flags are --key-with-dashes VALUE.
 KEYS = {
@@ -81,7 +84,13 @@ KEYS = {
     "approvals_line": ("laptop", "the line from `mcp-gateway approver export --remote` on the hub (secret)"),
     "local_popups": ("laptop", "yes | no: start this laptop's own approval popups"),
     "sudo_broker": ("laptop", "yes | no: install (or update) the sudo broker, sudo approved from the phone"),
-    "reboot_once": ("laptop", "skip (default) | sudo | phone | show: the opt-in 'reboot and log in once' helper"),
+    "reboot_action": ("reboot", "install (default when not installed) | status | remove"),
+    "experimental_ok": ("reboot", "no (default) | yes: set up a backend that is Experimental / not tested here"),
+    "reboot_remove_now": ("reboot", "no (default) | yes: with --reboot-action remove, run it now with sudo"),
+    "remote_restart": ("reboot", "yes | no: allow 'restart and log in once' (local on/off, sudo broker)"),
+    "crash_login": ("reboot", "no | yes: ask the phone to log back in after a crash"),
+    "camera_peek": ("reboot", "no | yes: the crash request can show the webcam, on demand only"),
+    "reboot_once": ("laptop reboot", "skip (default) | sudo | phone | show: the opt-in 'reboot and log in once' helper"),
     "claude_apps": ("hub laptop", "yes | no: connect Claude Desktop / Claude Code on this computer"),
     "doctor": ("hub laptop", "yes (default) | no: run `mcp-gateway doctor` at the end"),
     "install_adb": ("app", "yes | no: install adb (sudo apt install adb)"),
@@ -1089,12 +1098,13 @@ def install_broker(ctx):
     ui = ctx.ui
     b = source(ctx, "gateway/sudo_broker.py", "sudo_broker.py")
     m = source(ctx, "gateway/sudo_mcp.py", "sudo_mcp.py")
+    cl = source(ctx, "gateway/crash_login.py", "crash_login.py")      # since 0.1.4 (crash log-in); optional
     unit = source(ctx, "templates/mcp-gateway-sudo.service", "app/templates/mcp-gateway-sudo.service")
     if not (b and m and unit):
         ctx.later("the sudo broker's files are not in this release copy", "mcp-gateway update now   then: mcp-gateway setup laptop")
         return
     os.makedirs(BROKER_LIB, exist_ok=True)
-    for src, dst in ((b, "sudo_broker.py"), (m, "sudo_mcp.py")):
+    for src, dst in ((b, "sudo_broker.py"), (m, "sudo_mcp.py")) + (((cl, "crash_login.py"),) if cl else ()):
         tmp = os.path.join(BROKER_LIB, f".{dst}.new")
         shutil.copyfile(src, tmp)
         os.chmod(tmp, 0o755)
@@ -1148,6 +1158,105 @@ def install_reboot_once(ctx, how):
         ctx.did("'reboot and log in once' installed (a chat asks for it; you approve on the phone, unless bypass is on)")
     else:
         ctx.later("'reboot and log in once' was not installed", shown)
+
+
+# ---------------------------------------------------------------------------------------------- reboot (and crash log-in)
+
+def reboot_status(ctx, d, mode):
+    """The login backend's view of this computer (support level and why), as a dict; no root needed."""
+    r = ctx.run([sys.executable, "-I", os.path.join(d, "mcpgw-login-backend"), "status", "--mode", mode],
+                capture=True, timeout=60)
+    try:
+        return json.loads(r.stdout or "{}")
+    except ValueError:
+        return {}
+
+
+def setup_reboot(ctx):
+    """mcp-gateway setup reboot: offer 'restart and log in once' and 'log back in after a crash' only where this
+    computer supports them; say why not otherwise; show the support level and ask before anything Experimental."""
+    ui = ctx.ui
+    d = source(ctx, "scripts/linux/reboot-once", "app/reboot-once")
+    if not d or not os.path.exists(os.path.join(d, "mcpgw-login-backend")):
+        ctx.later("the reboot helper files are not in this copy", "mcp-gateway update now   then: mcp-gateway setup reboot")
+        return []
+    reb, rel = reboot_status(ctx, d, "reboot"), reboot_status(ctx, d, "relogin")
+    installed = bool(reb.get("installed"))
+    ui.say("")
+    ui.say(f"  This computer: {reb.get('os') or '?'}, login screen {reb.get('display_manager') or '?'}, "
+           f"keyring {reb.get('keyring') or '?'}")
+    if reb.get("supported"):
+        ui.say(f"  Restart and log in once:       {reb.get('level_text')}"
+               + (f" ({reb['tested_on']})" if reb.get("tested_on") else ""))
+        ui.say(f"  Log back in after a crash:     {rel.get('level_text')}")
+    else:
+        ui.say(f"  Not supported here: {reb.get('reason') or 'unknown'}")
+    ui.say(f"  Installed: {'yes' if installed else 'no'}")
+    action = ui.choose("reboot_action", "What do you want to do?", [
+        ("install", "Set it up", "install the helper and choose the features"),
+        ("status", "Only show the status", "change nothing"),
+        ("remove", "Remove it", "undo everything the helper installed"),
+    ], default="status" if installed else "install")
+    if action == "status":
+        return []
+    shown_dir = os.path.join(ctx.home, "app", "reboot-once") if os.path.isdir(os.path.join(ctx.home, "app", "reboot-once")) else d
+    if action == "remove":
+        cmd = f"sudo bash {shlex.quote(os.path.join(shown_dir, 'install.sh'))} --remove"
+        if ui.confirm("reboot_remove_now", "Remove it now with sudo (asks for your password here)?", False) and ctx.real:
+            r = ctx.run(["sudo", "bash", os.path.join(d, "install.sh"), "--remove"], tty=True)
+            if r.returncode == 0:
+                ctx.did("reboot helper removed")
+                return []
+        ctx.later("remove the reboot helper (as root, once)", cmd)
+        return []
+    if not reb.get("supported"):
+        ctx.later(f"not supported here: {reb.get('reason')}",
+                  "docs/REBOOT.md, \"Why not every Linux system?\", says what differs and what is covered")
+        return []
+    if reb.get("level") != "tested" or rel.get("level") != "tested":
+        ui.warn("Part of this is Experimental / not tested on this kind of computer: it has not been tried on real\n"
+                "      hardware like this one yet, so it may fail. Nothing logs you in without your phone's yes.")
+        if not ui.confirm("experimental_ok", "Set it up anyway?", False):
+            ctx.later("not set up (Experimental / not tested here)", "mcp-gateway setup reboot --experimental-ok yes")
+            return []
+    if not installed:
+        how = ui.choose("reboot_once", "Install the helper? (needs root once)", [
+            ("sudo", "Yes, with sudo here", "sudo asks for your password"),
+            ("phone", "Yes, approved on the phone", "through the sudo broker; needs a paired phone"),
+            ("show", "Show me the command", "you run it yourself"),
+            ("skip", "Not now", "later: mcp-gateway setup reboot"),
+        ], default="show")
+        if how != "skip":
+            install_reboot_once(ctx, how)
+    if not os.path.isfile(os.path.join(BROKER_LIB, "sudo_broker.py")) and ctx.real:
+        ctx.later("the features are switched in the sudo broker, which is not installed here",
+                  "mcp-gateway setup laptop --sudo-broker yes")
+        return []
+    feats = {}
+    if ctx.real:
+        r = ctx.run([BROKER_WRAPPER, "features"], capture=True, timeout=30)
+        for ln in (r.stdout or "").splitlines():
+            f = ln.split()
+            if len(f) >= 2:
+                feats[f[0]] = f[1] == "on"
+    for name, q, dflt in (
+            ("remote_restart", "Allow 'restart and log in once' from a chat (your phone approves it)?", True),
+            ("crash_login", "Ask your phone to log this computer back in after a crash?", False),
+            ("camera_peek", "Let the crash request show the webcam (only on demand, nothing saved)?", False)):
+        cur = feats.get(name, dflt)
+        want = ui.confirm(name, q, cur)
+        if want == cur:
+            continue
+        cmd = [BROKER_WRAPPER, "features", name, "on" if want else "off"]
+        if ctx.real:
+            r = ctx.run(cmd, capture=True, timeout=30)
+            if r.returncode == 0:
+                ctx.did(f"{name} {'on' if want else 'off'}")
+                continue
+        ctx.later(f"turn {name} {'on' if want else 'off'}", " ".join(cmd))
+    return ["In the Gateway app: open this computer, then \"Log back in after a crash\" > Set up\n"
+            "(adds your phone's fingerprint-locked key; asks for this computer's password once)",
+            "Test it once by hand when you can: docs/REBOOT.md, \"Manual test of the crash log-in\""]
 
 
 # ---------------------------------------------------------------------------------------------- app
@@ -1234,7 +1343,7 @@ USAGE = __doc__.split("\n\n")[0] + "\n\n" + __doc__.split("\n\n")[1]
 
 def help_text():
     out = [USAGE, "", "Answers (flag --key-with-dashes VALUE, or key = value in an answers file):"]
-    for role in ("hub", "laptop", "app"):
+    for role in ("hub", "laptop", "app", "reboot"):
         out.append(f"  {role}:")
         for k, (roles, what) in KEYS.items():
             if role in roles.split() or roles == "all":
@@ -1287,7 +1396,7 @@ def parse(argv):
         elif role is None and a.lower() in ROLE_ALIASES:
             role = ROLE_ALIASES[a.lower()]
         else:
-            raise tui.AnswerError(f"unexpected {a!r}: the role is hub, laptop or app")
+            raise tui.AnswerError(f"unexpected {a!r}: the role is hub, laptop, app or reboot")
         i += 1
     return role, answers, files, yes, no_upgrade
 
@@ -1341,7 +1450,7 @@ def main(argv, cli, ui=None):
         ctx = Ctx(cli, ui, role, no_upgrade)
         ctx.open_log()
         ctx.log(f"setup {role} (interactive={ui.interactive}, given={sorted(merged)})")
-        nxt = {"hub": setup_hub, "laptop": setup_laptop, "app": setup_app}[role](ctx)
+        nxt = {"hub": setup_hub, "laptop": setup_laptop, "app": setup_app, "reboot": setup_reboot}[role](ctx)
         unused = [k for k in ui.unused() if k != "role"]
         if unused:
             ui.warn("not used in this run (other role, or the step did not ask): " + ", ".join(unused))
@@ -1387,7 +1496,8 @@ def summary(ctx, nxt, ok=True):
     ui.say("")
     bar = "=" * 70
     ui.say(bar)
-    ui.say(("  DONE: " if ok else "  STOPPED: ") + {"hub": "hub setup", "laptop": "laptop setup", "app": "phone app"}[ctx.role])
+    ui.say(("  DONE: " if ok else "  STOPPED: ") + {"hub": "hub setup", "laptop": "laptop setup", "app": "phone app",
+                                                    "reboot": "reboot and crash log-in setup"}[ctx.role])
     if ctx.done:
         ui.say("")
         for d in ctx.done:

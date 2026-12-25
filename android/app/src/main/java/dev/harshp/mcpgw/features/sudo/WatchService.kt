@@ -202,7 +202,7 @@ class WatchService : Service() {
         /** A non-reboot request that needs the password while bypass is on: answer it with the bypass copy. */
         private fun autoAnswer(r: PendingRequest): Boolean {
             val name = device.name
-            if (r.isReboot || !r.needsPassword) return false
+            if (r.isReboot || r.isCrash || !r.needsPassword) return false
             if (!PasswordVault.hasBypass(ctx, name) || PasswordVault.isRejected(ctx, name)) return false
             val info = try { api.info() } catch (e: Exception) { return false }
             if (!info.bypassOn) return false
@@ -292,6 +292,7 @@ class WatchService : Service() {
         }
 
         private fun notifyRequest(r: PendingRequest) {
+            if (r.isCrash) return notifyCrash(r)
             val nid = Notifications.requestNotifId(device.name, r.id)
             val open = PendingIntent.getActivity(
                 ctx, nid, ApprovalActivity.intent(ctx, device.name, r),
@@ -333,6 +334,28 @@ class WatchService : Service() {
             val left = (r.expiresAt * 1000).toLong() - System.currentTimeMillis()
             if (r.expiresAt > 0 && left > 0) b.setTimeoutAfter(left)
             r.chat?.let { b.setSubText(it) }
+            nm.notify(nid, b.build())
+        }
+
+        /** Crash log-in: no quick actions (only the screen can sign); it always opens the crash screen. */
+        private fun notifyCrash(r: PendingRequest) {
+            val nid = Notifications.requestNotifId(device.name, r.id)
+            val open = PendingIntent.getActivity(
+                ctx, nid, CrashLoginActivity.intent(ctx, device.name, r),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val laptop = Discovery.friendly(device.name)
+            val b = Notification.Builder(ctx, Notifications.CH_REQUESTS)
+                .setSmallIcon(R.drawable.ic_stat_gateway)
+                .setContentTitle("$laptop is at the login screen")
+                .setContentText("Log it back in? Tap to answer.")
+                .setStyle(Notification.BigTextStyle().bigText(CrashLogin.whatHappened(r.crash, laptop) + "\nTap to answer."))
+                .setContentIntent(open)
+                .setAutoCancel(true)
+                .setCategory(Notification.CATEGORY_REMINDER)
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
+            val left = (r.expiresAt * 1000).toLong() - System.currentTimeMillis()
+            if (r.expiresAt > 0 && left > 0) b.setTimeoutAfter(left)
             nm.notify(nid, b.build())
         }
 

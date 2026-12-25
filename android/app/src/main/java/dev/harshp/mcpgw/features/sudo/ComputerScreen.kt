@@ -237,6 +237,7 @@ fun ComputerScreen(nav: Nav, name: String) {
             forgetSaved = { PasswordVault.forget(ctx, name); Live.bump(); status = "Saved password forgotten." },
             setPassword = { pwError = null; pwMode = PwMode.SET },
             history = { nav.push(Route.History(name)) },
+            crashLogin = { CrashLoginCard(name) },
             remove = { confirmRemove = true },
             modifier = Modifier.padding(pad),
         )
@@ -321,6 +322,8 @@ fun ComputerContent(
     forgetSaved: () -> Unit = {},
     setPassword: () -> Unit = {},
     history: () -> Unit = {},
+    /** Broker 0.1.4: the "Log back in after a crash" card (it hides itself for an older broker). */
+    crashLogin: (@Composable () -> Unit)? = null,
     remove: () -> Unit = {},
 ) {
     val colors = MaterialTheme.colorScheme
@@ -371,6 +374,8 @@ fun ComputerContent(
                 }
             }
         }
+
+        crashLogin?.invoke()
 
         SectionCard(onClick = history) {
             IconRow(

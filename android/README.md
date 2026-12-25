@@ -372,6 +372,16 @@ token was rejected.
 The app never answers a `[reboot and log in once]` request (`action` `reboot-once`) by itself. With bypass on, the
 broker runs it without asking.
 
+**Log back in after a crash** (broker 0.1.4, this branch; full field list in docs/SUDO.md "Phone API fields"): a
+request with `action` `crash-login` opens its own screen (`features/sudo/CrashLoginActivity.kt`), never the normal
+approval screen, and has no quick actions in its notification. The answer is `POST /v1/crash-login/answer` with an
+ECDSA P-256 signature from the Keystore key `mcpgw-crash:<device>` (`CrashKey.kt`: fingerprint or face every use,
+BIOMETRIC_STRONG only, StrongBox when the phone has it) over `CrashLogin.signedText`, plus the typed password for a
+yes. Bypass, the approval window, a saved password and chat grants never answer it. The computer page has a card
+for it (on/off at the laptop, support level, "Set up this phone" = `POST /v1/crash-login/key` with the password). With
+camera peek on, "Show the camera" fetches one picture about every 1.5 s while the screen is open
+(`GET /v1/crash-login/camera`); it is kept in memory only, and the screen has FLAG_SECURE.
+
 Notes for the broker side:
 - A non-2xx reply with a JSON body that has `"error"` is passed to the app as `{"ok":false,"error":...}`.
 - If `/v1/pending` returns at once while something is pending, the app waits 2 s between polls
@@ -439,6 +449,17 @@ app/src/main/java/dev/harshp/mcpgw/
 
 A new feature gets its own package under `features/`, its own API class on top of
 `GatewayClient`, a `Route` in `ui/MainActivity.kt` and an entry on Home.
+
+## Known limits / untested: crash log-in screen (branch gateway-crash-login)
+
+- Built and tested on the laptop only: `CrashLoginTest` (signed text, key id and a Java signature checked against
+  the broker's own vector, JSON) and `CrashLoginUiTest` (Robolectric, phone size: set up, answer, expired, dark).
+  The Keystore key, the fingerprint prompt, the notification and the camera have not run on a phone (the tablet was
+  offline). Device steps for later: docs/experiments/2026-12-25_1156_crash-login.md "Device steps".
+- Material 3 Expressive as in the rest of the app (toggle-button shapes, wavy countdown, tonal cards, green primary).
+  The error colour appears only on an error message; "Not now" is a neutral outlined button, not red.
+- Turning the features on or off from the app is not built yet (gateway-reboot-app-toggle); the card says how to do it
+  at the laptop.
 
 ## Known limits / untested in v0.4.1
 

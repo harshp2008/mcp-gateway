@@ -7,6 +7,9 @@ One MCP endpoint that fronts all your MCP servers (terminal, Figma, WhatsApp, an
 - **Dangerous commands are blocked.** Terminal commands go through [dcg](https://github.com/Dicklesworthstone/destructive_command_guard) (blocks `rm -rf /`-class commands).
 - **One broken server never takes the rest down.** If Figma's server crashes, the terminal still works, and Claude can tell you what broke (`gateway_status`).
 - **Survives reboots and power cuts** without you doing anything.
+- **Back to your desktop after a crash, from your phone** (Linux + GDM, Experimental / not tested until its manual
+  test): when the desktop crashes to the login screen, the laptop asks your phone; a fingerprint-signed yes plus your
+  password logs it back in once, without a reboot ([docs/REBOOT.md](docs/REBOOT.md)). Off until you turn it on.
 - Built on [hoophq/mcpproxy](https://github.com/hoophq/mcpproxy) (MIT) plus a patch set (`patches/mcpproxy.patch`, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)).
 
 ## Install
@@ -40,6 +43,9 @@ hub's one-time pairing code (typed, or **fetched from the hub over SSH** for you
 with its folder, FigCraft, ...); whether it shows the hub's approval popups; optionally the **sudo broker** (sudo
 approved from your phone) and "reboot and log in once" (needs root once: through `sudo` itself or approved on the
 phone; never a password typed into setup); Claude Desktop / Code on it. It ends with `mcp-gateway doctor`.
+`mcp-gateway setup reboot` (any time later) shows whether this computer supports "reboot and log in once" and "log
+back in after a crash", at which support level (Tested / Experimental), installs it, and sets each feature on or off
+([docs/REBOOT.md](docs/REBOOT.md)).
 
 **3. The phone app** (from a laptop, phone on a USB cable or Wi-Fi):
 
@@ -333,6 +339,13 @@ Stops and removes the services, turns off only this gateway's Funnel paths, remo
     Never covers a reboot.
 
   A phone and a tablet paired to the same computer share these settings.
+- **The reboot helpers never run through plain sudo** (broker 0.1.4): `sudo_run` cannot reach
+  `mcpgw-reboot-once` or the crash log-in helper by any spelling, bypass on or not; only their own phone-approved
+  actions can. Root can still do anything else; the limits are in [docs/REBOOT.md](docs/REBOOT.md) "The block".
+- **Log back in after a crash** always asks the phone, even with bypass on or a trusted chat: a signature from the
+  phone's fingerprint-locked key, a single-use nonce, a 10-minute expiry and the typed password. Only the laptop's
+  own broker can start such a request. Each laptop has local on/off switches (`mcp-gateway-sudo features`); turning
+  one on from the phone needs the password, off never does.
 - Secrets live in `~/.mcp-gateway/gateway.env` (mode 600). Never commit it.
 
 ## Tests
@@ -353,7 +366,9 @@ Stops and removes the services, turns off only this gateway's Funnel paths, remo
 - `tests/unit_bootstrap.py`: the one-line installer against a local fake GitHub that is slow, cuts, stalls, refuses ranges, rate-limits or serves a wrong file.
 - `tests/unit_sudo_broker.sh`: the sudo broker against a fake `sudo`: approvals, bypass and its time limit (also "No limit"), per-chat grants, two paired phones, and the three settings together on a fake clock (the password is held for a whole bypass).
 - `android/`: `./gradlew testDebugUnitTest` runs the app's logic tests and the Compose UI tests of the three sudo settings (Robolectric, no device); `./gradlew lintDebug` is Android lint.
-- `tests/unit_reboot_once_login.sh`: the login-keyring module through libpam, the waiter and the gate. `tests/live_reboot_once_install.sh`: the reboot-once installer and `--remove` in a throwaway container (needs docker).
+- `tests/unit_reboot_once_login.sh`: the login-keyring module through libpam, the waiter and the gate. `tests/live_reboot_once_install.sh`: the reboot-once installer and `--remove` in a throwaway container (needs docker), with the block against the container's real sudo and the crash relogin.
+- `tests/unit_login_backend.py`: the login backend per login screen in temporary roots (support levels, GDM relogin and reboot, reset, stubs) and the block on real process chains. `tests/unit_reboot_block.py`: the broker refusing every spelling of a helper in `sudo_run`.
+- `tests/unit_crash_login.py`: the crash log-in: P-256 signatures (also from openssl), detection on the real journal lines of 25 Dec, the boot ledger, and the whole phone flow over the broker's HTTP API (keys, nonce, replay, expiry, lockout, features, camera). `tests/unit_setup_reboot.py`: `mcp-gateway setup reboot` without a terminal.
 - `tests/qr_selftest.py`: the built-in QR encoder (needs OpenCV).
 - `tests/oauth-test.py`: OAuth + consent against an already running *test* gateway (`MCPGW_TEST_URL`, `MCPGW_HOME`); it changes trust entries, so never point it at the live one.
 

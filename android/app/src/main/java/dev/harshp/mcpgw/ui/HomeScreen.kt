@@ -76,6 +76,7 @@ import dev.harshp.mcpgw.core.EmbeddedTailnet
 import dev.harshp.mcpgw.core.PasswordVault
 import dev.harshp.mcpgw.core.Updater
 import dev.harshp.mcpgw.features.sudo.ApprovalActivity
+import dev.harshp.mcpgw.features.sudo.CrashLoginActivity
 import dev.harshp.mcpgw.features.sudo.Approver
 import dev.harshp.mcpgw.features.sudo.Infos
 import dev.harshp.mcpgw.features.sudo.PendingRequest
@@ -304,7 +305,7 @@ private fun RequestCard(device: String, r: PendingRequest) {
         Toast.makeText(act, if (res.ok) (if (approve) "Approved" else "Denied") else Approver.errorText(res.error), Toast.LENGTH_SHORT).show()
     }
     ElevatedCard(
-        onClick = { act.startActivity(ApprovalActivity.intent(act, device, r)) },
+        onClick = { act.startActivity(if (r.isCrash) CrashLoginActivity.intent(act, device, r) else ApprovalActivity.intent(act, device, r)) },
         colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -316,6 +317,14 @@ private fun RequestCard(device: String, r: PendingRequest) {
                     color = if (left < 15) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onPrimaryContainer)
             }
             Spacer(Modifier.height(8.dp))
+            if (r.isCrash) {
+                Text("At the login screen. Log it back in?", style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer)
+                Spacer(Modifier.height(12.dp))
+                Button(onClick = { act.startActivity(CrashLoginActivity.intent(act, device, r)) }, shapes = ButtonDefaults.shapes(),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = ButtonDefaults.MediumContainerHeight)) { Text("Answer") }
+                return@Column
+            }
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
                 Text(r.cmd, fontFamily = Mono, style = MaterialTheme.typography.bodyLarge,
                     maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth().padding(12.dp))

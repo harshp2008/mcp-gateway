@@ -535,7 +535,7 @@ install_files() {
   # `mcp-gateway setup` (easysetup.py + tui.py) and the files it installs on request: the sudo broker, its
   # service template and the opt-in reboot-once helper. After the first update the CLI reads them from the
   # version folder instead (current/gateway/, current/templates/, current/scripts/linux/).
-  for f in easysetup.py tui.py sudo_broker.py sudo_mcp.py; do
+  for f in easysetup.py tui.py sudo_broker.py sudo_mcp.py crash_login.py; do
     if [ -f "$REPO_DIR/gateway/$f" ]; then install -m 644 "$REPO_DIR/gateway/$f" "$HOME_DIR/$f"; fi
   done
   mkdir -p "$HOME_DIR/app/templates"
