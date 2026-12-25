@@ -371,7 +371,6 @@ private fun RequestCard(device: String, r: PendingRequest, said: (String, UndoIn
     liveTick() // saved password state
     var now by remember { mutableDoubleStateOf(nowSec()) }
     var busy by remember { mutableStateOf(false) }
-    var overflow by remember(r.id) { mutableStateOf<Boolean?>(null) }
     LaunchedEffect(r.id) { while (true) { now = nowSec(); delay(1000) } }
     val left = (r.expiresAt - now).toInt()
     val saved = r.needsPassword && PasswordVault.has(act, device)
@@ -389,15 +388,32 @@ private fun RequestCard(device: String, r: PendingRequest, said: (String, UndoIn
             else -> act.startActivity(ApprovalActivity.intent(act, device, r))
         }
     }
+    RequestCardLayout(
+        friendly = Discovery.friendly(device), r = r, left = left, busy = busy, saved = saved,
+        onOpen = { act.startActivity(if (r.isCrash) CrashLoginActivity.intent(act, device, r) else ApprovalActivity.intent(act, device, r)) },
+        crash = { act.startActivity(CrashLoginActivity.intent(act, device, r)) },
+        review = { act.startActivity(ApprovalActivity.intent(act, device, r)) },
+        approve = { grant -> approve(grant) },
+        deny = { busy = true; Approver.send(act, device, r.id, false, null) { done(it, false) } },
+    )
+}
+
+/** What a waiting request looks like on Home; [left]: seconds until it expires. */
+@Composable
+fun RequestCardLayout(
+    friendly: String, r: PendingRequest, left: Int, busy: Boolean, saved: Boolean,
+    onOpen: () -> Unit, crash: () -> Unit, review: () -> Unit, approve: (Boolean?) -> Unit, deny: () -> Unit,
+) {
+    var overflow by remember(r.id) { mutableStateOf<Boolean?>(null) }
     val c = MaterialTheme.colorScheme
     ElevatedCard(
-        onClick = { act.startActivity(if (r.isCrash) CrashLoginActivity.intent(act, device, r) else ApprovalActivity.intent(act, device, r)) },
+        onClick = onOpen,
         colors = CardDefaults.elevatedCardColors(containerColor = c.primaryContainer),
         modifier = Modifier.fillMaxWidth().testTag("request:${r.id}"),
     ) {
         Column(Modifier.padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(Discovery.friendly(device), style = MaterialTheme.typography.titleMedium,
+                Text(friendly, style = MaterialTheme.typography.titleMedium,
                     color = c.onPrimaryContainer, modifier = Modifier.weight(1f))
                 if (r.expiresAt > 0) Text(if (left > 0) "$left s" else "expired", style = MaterialTheme.typography.labelLarge,
                     color = if (left < 15) c.error else c.onPrimaryContainer)
@@ -406,7 +422,7 @@ private fun RequestCard(device: String, r: PendingRequest, said: (String, UndoIn
             if (r.isCrash) {
                 Text("At the login screen. Log it back in?", style = MaterialTheme.typography.bodyMedium, color = c.onPrimaryContainer)
                 Spacer(Modifier.height(12.dp))
-                Button(onClick = { act.startActivity(CrashLoginActivity.intent(act, device, r)) }, shapes = ButtonDefaults.shapes(),
+                Button(onClick = crash, shapes = ButtonDefaults.shapes(),
                     modifier = Modifier.fillMaxWidth().heightIn(min = ButtonDefaults.MediumContainerHeight)) { Text("Answer") }
                 return@Column
             }
@@ -423,9 +439,7 @@ private fun RequestCard(device: String, r: PendingRequest, said: (String, UndoIn
             )
             Spacer(Modifier.height(12.dp))
             RequestButtons(r, oneTap = !r.isReboot && ApproveRule.oneTap(r.cmd, overflow ?: true), busy = busy, saved = saved,
-                review = { act.startActivity(ApprovalActivity.intent(act, device, r)) },
-                approve = { grant -> approve(grant) },
-                deny = { busy = true; Approver.send(act, device, r.id, false, null) { done(it, false) } })
+                review = review, approve = approve, deny = deny)
         }
     }
 }

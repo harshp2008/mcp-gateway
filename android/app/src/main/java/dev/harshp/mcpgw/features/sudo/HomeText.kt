@@ -17,7 +17,7 @@ object HomeText {
     /** Whether the computer holds the sudo password now, and for how long. */
     fun password(info: SudoInfo, duration: (Int) -> String): String = when {
         !info.cached -> "No password held"
-        info.bypassOn -> "Password held during bypass"
+        info.bypassOn -> "Password held while not asking"
         info.cacheExpiresIn >= 0 -> "Password held, ${duration(info.cacheExpiresIn)} left"
         else -> "Password held until restart"
     }

@@ -228,7 +228,7 @@ class CardsUiTest {
     @Test fun homeWords() {
         assertEquals("Password held, 90 left", HomeText.password(info("""{"bypass":{"on":false},"cache":{"cached":true,"expires_in":90}}""")) { "$it" })
         assertEquals("No password held", HomeText.password(info("""{"bypass":{"on":false},"cache":{"cached":false}}""")) { "$it" })
-        assertEquals("Password held during bypass", HomeText.password(notAsking) { "$it" })
+        assertEquals("Password held while not asking", HomeText.password(notAsking) { "$it" })
         assertNull(HomeText.chats(notAsking))
         assertEquals("1 chat allowed without asking", HomeText.chats(info("""{"bypass":{"on":false},"chat_grants":{"hours":12,"active":1}}""")))
         assertEquals("No limit", HomeText.bypass(

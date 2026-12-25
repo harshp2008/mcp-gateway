@@ -78,7 +78,7 @@ class AppFixUiTest {
 
     @Test fun aShortCommandHasBothApproveButtons() {
         val calls = card(req(short))
-        compose.onNodeWithText("Approve + trust 12 h").assertExists()
+        compose.onNodeWithText("Approve + trust 12\u00A0h").assertExists()
         compose.onNodeWithTag("btn:only").performClick()
         compose.onNodeWithTag("btn:approve").performClick()
         compose.onNodeWithTag("btn:review").assertDoesNotExist()
@@ -121,7 +121,7 @@ class AppFixUiTest {
 
     @Test fun notificationActionsFollowTheRule() {
         assertEquals(listOf(Kind.DENY, Kind.ONLY_THIS, Kind.APPROVE), RequestActions.plan(req(short)))
-        assertEquals("Approve + trust 12 h", RequestActions.label(req(short), Kind.APPROVE))
+        assertEquals("Approve + trust 12\u00A0h", RequestActions.label(req(short), Kind.APPROVE))
         assertEquals(listOf(Kind.DENY, Kind.APPROVE), RequestActions.plan(req(short, trust = 0)))
         assertEquals("Approve", RequestActions.label(req(short, trust = 0), Kind.APPROVE))
         // cut off in a notification: no approve action at all

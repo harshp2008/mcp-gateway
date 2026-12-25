@@ -27,9 +27,9 @@ object ApproveRule {
         else -> !measuredOverflow && lines(command) <= CARD_MAX_LINES && command.length <= CARD_MAX_CHARS
     }
 
-    /** The approve-and-trust button: "Approve + trust 12 h"; with trust off there is one "Approve". */
+    /** The approve-and-trust button: "Approve + trust 12 h" (the length never split over two lines); trust off: "Approve". */
     fun approveLabel(trustMinutes: Int?): String =
-        if ((trustMinutes ?: 0) > 0) "Approve + trust ${Lengths.label(trustMinutes!!)}" else "Approve"
+        if ((trustMinutes ?: 0) > 0) "Approve + trust ${Lengths.label(trustMinutes!!).replace(' ', '\u00A0')}" else "Approve"
 
     const val ONLY_THIS = "Only this"
     const val REVIEW = "Review"

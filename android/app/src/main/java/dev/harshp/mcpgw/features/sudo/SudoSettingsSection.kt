@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -177,7 +179,8 @@ private fun <T> QuickGroup(
 ) {
     Row(
         horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+        // one height for the whole group, also when one label wraps to two lines
+        modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min).padding(horizontal = 16.dp),
     ) {
         items.forEachIndexed { i, item ->
             val shapes = when (i) {
@@ -188,7 +191,7 @@ private fun <T> QuickGroup(
             ChoiceButton(
                 label = label(item), selected = selected(item), enabled = enabled, onClick = { onClick(item) },
                 chosenRisk = chosenRisk(item), shapes = shapes,
-                modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag(tag(item)),
+                modifier = Modifier.weight(1f).fillMaxHeight().heightIn(min = 48.dp).testTag(tag(item)),
             )
         }
     }
@@ -376,13 +379,36 @@ fun CustomLengthSheet(
     busy: Boolean,
     onSet: (Lengths.Custom) -> Unit,
     onDismiss: () -> Unit,
+    start: Lengths.Custom? = null,
 ) {
     val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var until by remember { mutableStateOf(false) }
-    var days by remember { mutableStateOf("") }
-    var hours by remember { mutableStateOf("") }
-    var mins by remember { mutableStateOf("") }
-    val time = rememberTimePickerState(is24Hour = is24h)
+    ModalBottomSheet(onDismissRequest = { if (!busy) onDismiss() }, sheetState = sheet, modifier = Modifier.testTag("custom-sheet")) {
+        CustomLengthContent(kind, now, is24h, clock, error, busy, onSet, onDismiss, start)
+    }
+}
+
+/** The sheet's content; opens on [start] (the remembered value), else empty "For". */
+@Composable
+fun CustomLengthContent(
+    kind: Lengths.Kind,
+    now: Double,
+    is24h: Boolean,
+    clock: (Double) -> String,
+    error: String?,
+    busy: Boolean,
+    onSet: (Lengths.Custom) -> Unit,
+    onDismiss: () -> Unit,
+    start: Lengths.Custom? = null,
+) {
+    val startFor = (start as? Lengths.Custom.For)?.minutes
+    val startUntil = (start as? Lengths.Custom.Until)?.minuteOfDay
+    var until by remember { mutableStateOf(startUntil != null && kind == Lengths.Kind.NOASK) }
+    fun part(v: Int?) = v?.takeIf { it > 0 }?.toString() ?: ""
+    val d0 = if (kind == Lengths.Kind.REMEMBER) 0 else (startFor ?: 0) / 1440
+    var days by remember { mutableStateOf(part(d0)) }
+    var hours by remember { mutableStateOf(part(startFor?.let { (it - d0 * 1440) / 60 })) }
+    var mins by remember { mutableStateOf(part(startFor?.let { it % 60 })) }
+    val time = rememberTimePickerState(initialHour = (startUntil ?: 18 * 60) / 60, initialMinute = (startUntil ?: 0) % 60, is24Hour = is24h)
     val title = when (kind) {
         Lengths.Kind.NOASK -> SudoSettings.NOASK_TITLE
         Lengths.Kind.TRUST -> SudoSettings.TRUST_TITLE
@@ -393,7 +419,7 @@ fun CustomLengthSheet(
     val end = Lengths.untilEnd(now, time.hour * 60 + time.minute)
     val untilError = Lengths.checkUntil(now, end)
     val valid = if (until) untilError == null else (minutes != null && Lengths.check(kind, minutes) == null)
-    ModalBottomSheet(onDismissRequest = { if (!busy) onDismiss() }, sheetState = sheet, modifier = Modifier.testTag("custom-sheet")) {
+    run {
         Column(
             Modifier.verticalScroll(rememberScrollState()).padding(start = 24.dp, end = 24.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),

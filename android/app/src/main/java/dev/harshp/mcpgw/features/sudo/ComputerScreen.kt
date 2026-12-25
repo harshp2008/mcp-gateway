@@ -305,7 +305,7 @@ fun ComputerScreen(nav: Nav, name: String) {
     customKind?.let { kind ->
         CustomLengthSheet(
             kind = kind, friendly = friendly, now = nowSec(), is24h = is24h, clock = { fmtClock(ctx, it) },
-            error = customError, busy = customBusy,
+            error = customError, busy = customBusy, start = remembered[kind],
             onDismiss = { customKind = null },
             onSet = { c ->
                 customError = null

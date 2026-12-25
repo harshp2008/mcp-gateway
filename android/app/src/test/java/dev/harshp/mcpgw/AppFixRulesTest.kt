@@ -63,9 +63,9 @@ class AppFixRulesTest {
     }
 
     @Test fun approveLabels() {
-        assertEquals("Approve + trust 12 h", ApproveRule.approveLabel(720))
-        assertEquals("Approve + trust 45 min", ApproveRule.approveLabel(45))
-        assertEquals("Approve + trust 2 d", ApproveRule.approveLabel(2880))
+        assertEquals("Approve + trust 12\u00A0h", ApproveRule.approveLabel(720))
+        assertEquals("Approve + trust 45\u00A0min", ApproveRule.approveLabel(45))
+        assertEquals("Approve + trust 2\u00A0d", ApproveRule.approveLabel(2880))
         assertEquals("Approve", ApproveRule.approveLabel(0))
         assertEquals("Approve", ApproveRule.approveLabel(null))
     }
