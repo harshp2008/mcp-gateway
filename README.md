@@ -102,6 +102,11 @@ The Android app (**Gateway**, package `dev.harshp.mcpgw`, Android 10+, arm64) ap
 the phone. See [android/README.md](android/README.md) for what it does. It is not on the Play Store and the project
 is not registered with Google (on purpose): it is installed from your laptop, which you set up anyway.
 
+Its design is under review (2026-12-25): a Material 3 Expressive audit of 0.7.1 lists 31 gaps, among them the two
+seen on the phone (the bypass rows look like errors; titles and text are all one size)
+([record](docs/experiments/2026-12-25_0822_m3-audit.md), [0.7.1 and 0.7.0 side by side](docs/screenshots/0.7.1-audit/README.md)).
+Nothing is changed yet: an independent design review comes first.
+
 **From a laptop over adb (the main way, for everyone):**
 
 1. On the phone, turn on USB debugging once: Settings > About phone > tap **Build number** 7 times, then

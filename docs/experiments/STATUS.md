@@ -1,6 +1,9 @@
-# Status (newest record: 2026-12-25_0255_text-size.md)
+# Status (newest record: 2026-12-25_0822_m3-audit.md)
 
 ## Done
+- [x] **Material 3 Expressive audit of app 0.7.1** (2026-12-25, docs only, branch `docs/gateway-m3-audit`): 31 gaps
+      with file:line; Harsh's two complaints mapped (bypass shown in error colours: C1, C2, S1; title and text both
+      16 sp: T1, T2, T3); 0.7.1 and 0.7.0 screenshots side by side (record 2026-12-25_0822).
 - [x] **Release `v0.7.1` published** (2026-12-25, PR 24): readable text in the app (16 sp body, nothing under 14 sp),
       Material 3 Expressive, empty lists that say why. Installed on the tablet (record 2026-12-25_0255).
 - [x] **Release `v0.7.0` published** (2026-12-24): the Gateway app's three sudo settings renamed and explained, card
@@ -56,8 +59,9 @@
 ## To do
 - [ ] **Phone (SM-A556E): update to app 0.7.1.** Open Gateway, menu, **Check for updates** (it had 0.7.0 on 25 Dec
       01:14 IST; not reachable over wireless debugging). Then check that the text reads well.
-- [ ] M3 audit of the app: password fields, overflow menu, screen transitions and predictive back, tablet layout, font
-      (record 2026-12-25_0255, deviations 7 to 11).
+- [ ] **Independent design review of the app** (queue item `gateway-design-review`), reading the M3 audit (record
+      2026-12-25_0822) and the UX audit (PR 26); then Harsh decides what to fix, keep or bring back from 0.7.0. No
+      app change before that (Harsh, 25 Dec 05:40 IST).
 - [ ] **`mcp-gateway-sudo self-update main` on each laptop** (broker 0.1.3; the broker is not in the updater).
 - [ ] Try `setup hub` on the real TV box over SSH and `setup app` with a real phone (record 2026-12-24_0150).
 - [ ] Not yet seen on a device: a real Tailscale sign-in end to end (needs a fresh node) and a phone where Android
