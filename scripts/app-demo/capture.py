@@ -131,6 +131,27 @@ def cap(name):
     log("  shot", os.path.basename(p))
 
 
+def tap_lowest_red():
+    """Tap the lowest red text on screen (the last button, below the dump's reach). True if found."""
+    from PIL import Image
+    probe = os.path.join(S, "probe.png")
+    shot.cap(probe)
+    im = Image.open(probe).convert("RGB")
+    px = im.load()
+    run = []
+    for y in range(im.height - 1, im.height // 2, -2):
+        xs = [x for x in range(0, im.width, 3) if px[x, y][0] > px[x, y][1] + 60 and px[x, y][0] > px[x, y][2] + 40]
+        if len(xs) >= 8:
+            run.append((y, xs))
+        elif run:
+            break
+    if not run:
+        return False
+    ys = [y for y, _ in run]; xs = [x for _, l in run for x in l]
+    shot.adb("shell", "input", "-d", shot.DISP, "tap", str(sum(xs) // len(xs)), str(sum(ys) // len(ys)))
+    return True
+
+
 def want(*names):
     return not ONLY or any(n in ONLY for n in names)
 
@@ -208,11 +229,13 @@ if want("computer", "computer-bypass", "computer-chats", "computer-end", "toolti
                 shot.adb("shell", "input", "-d", shot.DISP, "tap", str(t[2] + int(40 * SCALE * W / 1080)), str(t[3] + int(h * 3.6)))
         time.sleep(1.5); cap("dialog-password"); back(); back()
     if want("dialog-remove"):
+        launch("--es", "computer", "main-laptop")
         to_end()
         # the last item; uiautomator gives no bounds below 1600 px, so tap it by position
-        if not tap_text("Remove this computer"):
-            shot.adb("shell", "input", "-d", shot.DISP, "tap", str(W // 2), str(H - 150))
-        cap("dialog-remove"); back()
+        time.sleep(1.5)
+        if not tap_text("Remove this computer") and not tap_lowest_red():
+            log("  not found: Remove this computer (no red text)")
+        time.sleep(1.2); cap("dialog-remove"); back()
 
 # ---- the old laptop with bypass off: its screen, and turning bypass on
 if want("computer-off", "computer-off-end", "dialog-bypass"):
