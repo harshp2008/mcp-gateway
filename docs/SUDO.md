@@ -139,8 +139,8 @@ Found in the 2026-12-23 security audit (`docs/experiments/2026-12-23_1833_securi
 The owner agreed (2026-12-23): bypass must not stay on by accident, so it turns itself off. On 2026-12-24 he asked
 for the limit to be a setting that can also be switched off.
 
-- **Length:** `bypass_hours`, default **2**, allowed **0.5 to 24**, or the string **`"none"`** = no limit (0, negative,
-  over 24, booleans and any other string are refused; JSON `null` means "not set"). Set it with
+- **Length:** `bypass_hours`, default **2**, allowed **0.5 to 24** until broker 0.1.4 (**5 min to 7 days** in minutes
+  since 0.1.5, see "Any length" below), or the string **`"none"`** = no limit (0, negative, over the range, booleans and any other string are refused; JSON `null` means "not set"). Set it with
   `POST /v1/settings {"bypass_hours": 4}`; app 0.7.0 offers it as **Don't ask me for**: Off, 30 min, 1 h, 4 h, 24 h
   and **No limit** (another length, such as the default 2 h, shows as its own chip while it is running). Turning on
   always goes through the warning, the countdown and the password; No limit adds its own warning there.
