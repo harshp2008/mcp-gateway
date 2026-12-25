@@ -43,7 +43,7 @@ recovery note: `docs/RELEASING.md`, "Signing key".
   with appops, so the updater no longer sends you to Settings.
 - No stored data changed: no migration step (schema stays 3), pairings and saved passwords stay.
 
-**0.7.2 (2026-12-26, branch `gateway-app-fix`, not released yet)**: the design review's fixes
+**0.7.2 (released 2026-12-26, v0.7.2)**: the design review's fixes
 ([spec](../docs/design/2026-12-25_app-fix-spec.md) on branch `docs/gateway-design-review`; record
 [2026-12-25_2334](../docs/experiments/2026-12-25_2334_app-fix.md); screenshots
 [docs/screenshots/0.7.2/](../docs/screenshots/0.7.2/)). Needs broker 0.1.5 for Custom… and Undo; with an older
@@ -399,7 +399,7 @@ token was rejected.
 The app never answers a `[reboot and log in once]` request (`action` `reboot-once`) by itself. With bypass on, the
 broker runs it without asking.
 
-**Log back in after a crash** (broker 0.1.4, this branch; full field list in docs/SUDO.md "Phone API fields"): a
+**Log back in after a crash** (broker 0.1.4, v0.7.2; full field list in docs/SUDO.md "Phone API fields"): a
 request with `action` `crash-login` opens its own screen (`features/sudo/CrashLoginActivity.kt`), never the normal
 approval screen, and has no quick actions in its notification. The answer is `POST /v1/crash-login/answer` with an
 ECDSA P-256 signature from the Keystore key `mcpgw-crash:<device>` (`CrashKey.kt`: fingerprint or face every use,
@@ -477,7 +477,7 @@ app/src/main/java/dev/harshp/mcpgw/
 A new feature gets its own package under `features/`, its own API class on top of
 `GatewayClient`, a `Route` in `ui/MainActivity.kt` and an entry on Home.
 
-## Known limits / untested: crash log-in screen (branch gateway-crash-login)
+## Known limits / untested: crash log-in screen (v0.7.2)
 
 - Built and tested on the laptop only: `CrashLoginTest` (signed text, key id and a Java signature checked against
   the broker's own vector, JSON) and `CrashLoginUiTest` (Robolectric, phone size: set up, answer, expired, dark).

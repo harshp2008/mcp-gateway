@@ -1,6 +1,6 @@
 # Plan: safe log-in after a crash
 
-- **Status (2026-12-25):** planned and built on branch `gateway-crash-login` (draft PR), laptop side and app screen.
+- **Status (2026-12-26):** built (PR 29), released in v0.7.2: laptop side and app screen.
   Nothing of it has run on a real laptop yet: every part is **Experimental / not tested** until the manual test in
   [the test plan](#7-test-plan) passes on Main laptop. Record: `docs/experiments/2026-12-25_1156_crash-login.md`.
 - **Asked for by:** Harsh, 25 Dec 01:19 IST (backlog), and 11:48 IST, after gnome-shell crashed on Main laptop at

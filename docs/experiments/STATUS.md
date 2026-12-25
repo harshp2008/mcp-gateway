@@ -1,11 +1,12 @@
-# Status (newest record: 2026-12-25_2334_app-fix.md)
+# Status (newest record: 2026-12-26_0445_release-0.7.2.md)
 
 ## Done
 - [x] **Release `v0.7.2`** (2026-12-26, PRs 29 and 30). App 0.7.2 + sudo broker 0.1.5: the design review's app fix
       (amber "not asking" row with Turn off, "Approve + trust 12 h" / "Only this", a cut-off command never one tap,
       any length with Custom…, Undo/Redo; record 2026-12-25_2334). Safe log-in after a crash, the block on the reboot
       helpers, `mcp-gateway setup reboot`, feature switches, watchdog plan (record 2026-12-25_1156); every new part
-      is Experimental / not tested on a real laptop until the manual test in docs/REBOOT.md.
+      is Experimental / not tested on a real laptop until the manual test in docs/REBOOT.md. Released app installed
+      on the tablet (record 2026-12-26_0445).
 - [x] **Release `v0.7.1` published** (2026-12-25, PR 24): readable text in the app (16 sp body, nothing under 14 sp),
       Material 3 Expressive, empty lists that say why. Installed on the tablet (record 2026-12-25_0255).
 - [x] **Release `v0.7.0` published** (2026-12-24): the Gateway app's three sudo settings renamed and explained, card
@@ -59,12 +60,9 @@
       hub + laptop timed in two containers on the old laptop (record 2026-12-24_0150).
 
 ## To do
-- [ ] **Release 0.7.2: needs Harsh** (merging ships PR 29's crash log-in too, and every laptop updates from `main`):
-      merge PR 29, then the `gateway-app-fix` PR, tag `v0.7.2`, `scripts/release.sh --publish-apk v0.7.2`, then
-      `mcp-gateway-sudo self-update main` on each laptop (broker 0.1.5). Record 2026-12-25_2334 "NEEDS_HARSH".
-- [ ] **0.7.2 on a device**: the demo screenshots on the tablet (`scripts/app-demo`, branch `docs/gateway-m3-audit`)
-      and a touch check of the connected button groups' end buttons (Robolectric's legacy shadow drops those touches;
-      native graphics does not). Needs `tablet-ok`.
+- [ ] **0.7.2 on a device, the rest**: the home screen was seen on the tablet (26 Dec). Still open: the other screens
+      (`scripts/app-demo`, branch `docs/gateway-m3-audit`) and a touch check of the connected button groups' end
+      buttons (Robolectric's legacy shadow drops those touches; native graphics does not).
 - [ ] **Crash log-in manual test on Main laptop** (docs/REBOOT.md "Manual test of the crash log-in"); needs broker
       0.1.5, the reinstalled reboot helper and app 0.7.2 on the phone. Then mark relogin Tested.
 - [ ] **Watchdog on Main laptop: needs Harsh's yes** (`sudo scripts/linux/watchdog/install.sh --apply`).
@@ -95,6 +93,8 @@
       `/tmp/w11c-sandbox.eTsyKG` and `/tmp/w11c-sandbox.rI9txV` on the box; `claude auth login` on the old laptop.
 
 ## Bugs
+- App: for the first seconds after a cold start Home lists each computer as "Offline" while its Tailscale is still
+  connecting (tablet, 26 Dec: "Offline" at 8 s, "Connected" by 35 s; cosmetic, not compared with 0.7.1).
 - App: Home re-reads each computer every 30 s, so a bypass turned off elsewhere can show for that long
   (pull down or Refresh updates it; 2026-12-24).
 - Fixed on `feat/easy-setup`: doctor crashed on a hub with no tools and no devices; a failed `join` left role "node"

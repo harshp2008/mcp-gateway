@@ -5,7 +5,7 @@ and an experiment record in `docs/experiments/`. The backlog at the end is not s
 
 ## 1. Install and update design (phone app and gateway)
 
-**Status (2026-12-23): built on branch `feat/app-install-update` (PR, not merged, not released).** Done: one version
+**Status (2026-12-26): built on branch `feat/app-install-update`, released in 0.5.0.** Done: one version
 (0.5.0) with a versionCode that only goes up and `app.json`; the new private key with v3 rotation; `mcp-gateway app`
 (list / identify / install / update / pair / forget); the plug-in watcher in the updater service with laptop popups;
 the in-app updater on app.json with the mobile-data question and the 2027 note; docs. Left: try the rotated APK on
@@ -94,7 +94,7 @@ code (item 01m's later run). Record: `docs/experiments/2026-12-25_1156_crash-log
   - D3: whatsapp-bridge listens on `*:8080` with no auth; bind it to 127.0.0.1 before using shared Wi-Fi.
   - D4: `ptrace_scope = 0` on Main laptop lets any user process read others' memory; set it back to 1.
   - D5: an OAuth consent over public Funnel can be started by a stranger; add a "connect window". **Built** on branch
-    `feat/connect-window` for 0.1.5 (`docs/experiments/2026-12-23_2020_connect-window.md`), not released yet.
+    `feat/connect-window` (`docs/experiments/2026-12-23_2020_connect-window.md`), released in 0.1.5.
   - D6: both updaters trust GitHub alone; sign releases with an offline key and pin it.
   - D7: the Android key is a copy of a debug key with the public default password; rotate to a strong new key.
   - D8: the approver popup truncates long commands at 1500 characters; show head and tail.
