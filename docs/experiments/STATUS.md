@@ -1,6 +1,10 @@
-# Status (newest record: 2026-12-25_0255_text-size.md)
+# Status (newest record: 2026-12-25_1156_crash-login.md)
 
 ## Done
+- [x] On branch `gateway-crash-login` (draft PR, not released): safe log-in after a crash (broker 0.1.4, app crash
+      screen), the block on the reboot helpers, the login-backend interface with support levels, `mcp-gateway setup
+      reboot`, feature switches, watchdog plan. Every new part is Experimental / not tested on a real laptop until the
+      manual test in docs/REBOOT.md (record 2026-12-25_1156).
 - [x] **Release `v0.7.1` published** (2026-12-25, PR 24): readable text in the app (16 sp body, nothing under 14 sp),
       Material 3 Expressive, empty lists that say why. Installed on the tablet (record 2026-12-25_0255).
 - [x] **Release `v0.7.0` published** (2026-12-24): the Gateway app's three sudo settings renamed and explained, card
@@ -54,6 +58,11 @@
       hub + laptop timed in two containers on the old laptop (record 2026-12-24_0150).
 
 ## To do
+- [ ] **Crash log-in manual test on Main laptop** (docs/REBOOT.md "Manual test of the crash log-in"); needs broker
+      0.1.4, the reinstalled reboot helper and app 0.8.0 on the phone. Then mark relogin Tested.
+- [ ] **Watchdog on Main laptop: needs Harsh's yes** (`sudo scripts/linux/watchdog/install.sh --apply`).
+- [ ] App switches for the remote features (gateway-reboot-app-toggle); the rest of item 01m (other login screens,
+      KWallet, Windows/macOS stubs in code).
 - [ ] **Phone (SM-A556E): update to app 0.7.1.** Open Gateway, menu, **Check for updates** (it had 0.7.0 on 25 Dec
       01:14 IST; not reachable over wireless debugging). Then check that the text reads well.
 - [ ] M3 audit of the app: password fields, overflow menu, screen transitions and predictive back, tablet layout, font
