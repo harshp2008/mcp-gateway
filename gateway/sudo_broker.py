@@ -66,8 +66,9 @@ import sys, threading, time, unicodedata, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "0.1.4"          # 0.1.1: bypass time limit; 0.1.2: no-limit, several phones; 0.1.3: expired stays expired
+VERSION = "0.1.5"          # 0.1.1: bypass time limit; 0.1.2: no-limit, several phones; 0.1.3: expired stays expired
                            # 0.1.4: the block on helpers, features on/off, safe log-in after a crash
+                           # 0.1.5: lengths in minutes, "until a time", server-side checks, undo/redo
 HOME = os.path.expanduser("~")
 STATE = os.environ.get("MCPGW_HOME", os.path.join(HOME, ".mcp-gateway"))
 SOCK = os.path.join(STATE, "sudo.sock")
@@ -153,9 +154,46 @@ MAX_GRANT_HOURS = 168
 # Bypass time limit (2026-12-23, Harsh agreed): bypass turns itself off after `bypass_hours`.
 # 2026-12-24, Harsh ("make it a setting"): the value "none" means no limit.
 DEFAULT_BYPASS_HOURS = 2
-MIN_BYPASS_HOURS, MAX_BYPASS_HOURS = 0.5, 24
 NO_LIMIT = "none"
+# 2026-12-25 (Harsh, app fix Q3: "isn't a set number restrictive? make it customisable"): any length in whole
+# minutes, set with the minute keys; the old hour keys stay for older apps, with the same ranges.
+MIN_BYPASS_MIN, MAX_BYPASS_MIN = 5, 7 * 24 * 60           # bypass_minutes: 5 min .. 7 days, or "none"
+MIN_BYPASS_HOURS, MAX_BYPASS_HOURS = MIN_BYPASS_MIN / 60, MAX_BYPASS_MIN / 60
+MAX_GRANT_MIN = 7 * 24 * 60                               # chat_grant_minutes: 0 (off) .. 7 days
+MAX_CACHE_MIN = 24 * 60                                   # cache_minutes: 0 (until restart) .. 24 h
+BYPASS_END_MIN, BYPASS_END_MAX = 5 * 60, 24 * 3600 + 60   # bypass_end ("until a time"): 5 min .. 24 h (+ countdown)
+UNDO_TTL = 30.0            # an undo token lives this long (renewed by each undo/redo); memory only, never on disk
+if _TESTING and os.environ.get("MCPGW_SUDO_TEST_UNDO_TTL"):
+    UNDO_TTL = float(os.environ["MCPGW_SUDO_TEST_UNDO_TTL"])
 BYPASS_TIMEOUT_CMD = "[bypass turned off: time limit]"
+
+
+def is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def is_num(v):
+    """A finite JSON number (never a bool, NaN or an infinity)."""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and v not in (float("inf"), float("-inf"))
+
+
+def length_text(minutes):
+    """A length for History and errors: "5 min", "2 h", "2 h 30 min", "3 d", "1 d 4 h 30 min"; None = "no limit"."""
+    if minutes is None:
+        return "no limit"
+    m = int(round(minutes))
+    d, rest = divmod(m, 24 * 60) if m > 24 * 60 else (0, m)      # "24 h", then "1 d 1 h"
+    h, mm = divmod(rest, 60)
+    parts = [f"{d} d"] if d else []
+    if h:
+        parts.append(f"{h} h")
+    if mm:
+        parts.append(f"{mm} min")
+    return " ".join(parts) or "0 min"
+
+
+def clock_text(t):
+    return time.strftime("%H:%M", time.localtime(t))
 CHAT_TAG_RE = re.compile(r"[0-9a-f]{32}")      # what the gateway makes (gateway/chattag.go)
 
 
@@ -425,8 +463,17 @@ class Broker:
         # was turned on (a shorter bypass_hours setting also shortens the running period).
         self.bypass_until = self._num(self.conf.get("bypass_until"))
         self.bypass_since = self._num(self.conf.get("bypass_since"))
+        self.bypass_by_end = bool(self.conf.get("bypass_by_end", False))   # turned on "until a time"
         self.arms = {}               # phone -> (confirm_after, arm_expires): each phone has its own countdown
         self._told = {}              # phone -> ids in the last /v1/pending answer it got
+        # Undo/redo (rule 15, docs/SUDO.md "Undo"): token -> record, memory only, never on disk
+        self.undos = {}
+        # what ran without asking in this bypass period (the app's one summary notification per laptop)
+        self.bypass_ran, self.bypass_recent, self.bypass_last = 0, [], None
+        if self.bypass and self.bypass_since:
+            for e in read_log(5000):
+                if e.get("how") == "bypass" and float(e.get("time") or 0) >= self.bypass_since:
+                    self._count_bypass_run(e.get("cmd"))
         with self.lock:
             # No end is right only for a period turned on with "no limit" (that one has a bypass_since).
             unlimited = self.bypass_hours() is None and self.bypass_since is not None
@@ -435,7 +482,7 @@ class Broker:
                 # now, at load time, not at the unknown moment bypass was turned on (docs/SUDO.md).
                 t = now()
                 secs = self.bypass_seconds()
-                text = self._hours_text() if secs is not None else self._hours_text(float(DEFAULT_BYPASS_HOURS))
+                text = self._hours_text() if secs is not None else length_text(60 * DEFAULT_BYPASS_HOURS)
                 self.bypass_since, self.bypass_until = t, t + (secs or 3600.0 * DEFAULT_BYPASS_HOURS)
                 self._persist_bypass(True)
                 log_event({"time": t, "cmd": f"[bypass time limit added: turns off in {text}]",
@@ -484,15 +531,30 @@ class Broker:
     def _num(v):
         return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
-    def bypass_hours(self):
-        """The length setting in hours, or None for no limit."""
+    def bypass_minutes(self):
+        """The length setting in whole minutes, or None for no limit. `bypass_minutes` (0.1.5) wins over the old
+        `bypass_hours`; both are written on each change, so an older broker (a rollback) reads the same length."""
+        v = self.conf.get("bypass_minutes")
+        if v == NO_LIMIT:
+            return None
+        if is_int(v):
+            return max(MIN_BYPASS_MIN, min(v, MAX_BYPASS_MIN))
         v = self.conf.get("bypass_hours")
         if v == NO_LIMIT:
             return None
         h = self._num(v)
         if h is None:
-            return float(DEFAULT_BYPASS_HOURS)
-        return max(MIN_BYPASS_HOURS, min(h, MAX_BYPASS_HOURS))
+            return 60 * DEFAULT_BYPASS_HOURS
+        return max(MIN_BYPASS_MIN, min(int(round(h * 60)), MAX_BYPASS_MIN))
+
+    def bypass_hours(self):
+        """The length setting in hours, or None for no limit."""
+        m = self.bypass_minutes()
+        return None if m is None else m / 60.0
+
+    def bypass_minutes_wire(self):
+        m = self.bypass_minutes()
+        return NO_LIMIT if m is None else m
 
     def bypass_hours_wire(self):
         h = self.bypass_hours()
@@ -508,6 +570,14 @@ class Broker:
             return NO_LIMIT
         return round((self.bypass_until - self.bypass_since) / 3600.0, 4)
 
+    def shown_bypass_minutes(self):
+        """`bypass_minutes` as /v1/info gives it: the running period's length while on (see shown_bypass_hours)."""
+        if not self.bypass or self.bypass_since is None:
+            return self.bypass_minutes_wire()
+        if self.bypass_until is None:
+            return NO_LIMIT
+        return int(round((self.bypass_until - self.bypass_since) / 60.0))
+
     def bypass_seconds(self):
         """Length of a bypass period turned on now, or None for no limit."""
         h = self.bypass_hours()
@@ -516,11 +586,17 @@ class Broker:
         t = os.environ.get("MCPGW_SUDO_TEST_BYPASS_SECONDS") if _TESTING else None
         return float(t) if t else 3600.0 * h
 
-    def _hours_text(self, h=None):
-        h = self.bypass_hours() if h is None else h
-        if h is None:
-            return "no limit"
-        return f"{int(round(h * 60))} min" if h < 1 else (f"{int(h)} h" if h == int(h) else f"{h:g} h")
+    def _hours_text(self):
+        return length_text(self.bypass_minutes())
+
+    def _count_bypass_run(self, cmd):
+        self.bypass_ran += 1
+        self.bypass_recent = (self.bypass_recent + [str(cmd or "")[:200]])[-5:]
+
+    def _end_period(self):
+        """Bypass is going off: keep what this period ran for the app's summary notification."""
+        self.bypass_last = {"ended": now(), "ran": self.bypass_ran, "recent": list(self.bypass_recent)}
+        self.bypass_ran, self.bypass_recent = 0, []
 
     def _bypass_check(self):
         """Turn bypass off once its time is up (every request, /v1/info and the timer call this).
@@ -528,6 +604,7 @@ class Broker:
         if not self.bypass or self.bypass_until is None or now() < self.bypass_until:
             return False
         self.arms.clear()
+        self._end_period()
         self.bypass = False
         self._persist_bypass(False)
         self._back_to_window()
@@ -551,25 +628,40 @@ class Broker:
                 self.lock.wait(timeout=max(0.2, min(60.0, left)))
 
     # ---- per-chat grants (callers hold self.lock) ----------------------------
-    def grant_hours(self):
+    def grant_minutes(self):
+        """How long one approval trusts a chat, in whole minutes (0 = off). `chat_grant_minutes` (0.1.5) wins over
+        the old `chat_grant_hours`; both are written on each change."""
+        v = self.conf.get("chat_grant_minutes")
+        if is_int(v):
+            return max(0, min(v, MAX_GRANT_MIN))
         try:
-            return max(0, min(int(self.conf.get("chat_grant_hours", DEFAULT_GRANT_HOURS)), MAX_GRANT_HOURS))
+            return 60 * max(0, min(int(self.conf.get("chat_grant_hours", DEFAULT_GRANT_HOURS)), MAX_GRANT_HOURS))
         except (TypeError, ValueError):
-            return DEFAULT_GRANT_HOURS
+            return 60 * DEFAULT_GRANT_HOURS
+
+    def grant_hours(self):
+        """The trust length for apps before 0.7.2, which read whole hours: a length that is not whole hours is
+        rounded, never to 0 while trust is on (0 would read as off)."""
+        m = self.grant_minutes()
+        return 0 if m <= 0 else max(1, int(round(m / 60.0)))
 
     def grant_seconds(self):
-        h = self.grant_hours()
-        if h <= 0:
+        m = self.grant_minutes()
+        if m <= 0:
             return 0
         t = os.environ.get("MCPGW_SUDO_TEST_GRANT_SECONDS") if _TESTING else None
-        return int(t) if t else 3600 * h
+        return int(t) if t else 60 * m
 
     def _expiry(self, g):
-        # a shorter setting also shortens grants made before it
-        return min(float(g.get("expires", 0)), float(g.get("created", 0)) + self.grant_seconds())
+        # a shorter setting also shortens grants made before it. While trust is off the only grants left are ones
+        # an Undo put back ("paused": none of them is used until the length is back); they keep their own end.
+        s = self.grant_seconds()
+        if s <= 0:
+            return float(g.get("expires", 0))
+        return min(float(g.get("expires", 0)), float(g.get("created", 0)) + s)
 
     def _live_grants(self):
-        if self.grant_hours() <= 0:
+        if self.grant_minutes() <= 0:
             return []
         fp, t = phones_fp(load_conf()), now()
         return [g for g in self.grants if self._expiry(g) > t and g.get("phones_fp") == fp]
@@ -589,8 +681,7 @@ class Broker:
         conf = load_conf(); conf["chat_grants"] = self.grants; save_conf(conf); self.conf = conf
 
     def add_grant(self, tag, label):
-        hours = self.grant_hours()
-        if not tag or hours <= 0:
+        if not tag or self.grant_minutes() <= 0:
             return None
         h, t = tag_hash(tag), now()
         self.grants = [g for g in self.grants if g.get("tag_sha256") != h]
@@ -609,7 +700,14 @@ class Broker:
         return n
 
     def grants_view(self):
+        """Live trusts; while trust is off, the ones an Undo put back, marked paused (they work again once a
+        length is set back, until their own end)."""
         with self.lock:
+            if self.grant_minutes() <= 0:
+                fp, t = phones_fp(load_conf()), now()
+                return [{"id": g["id"], "chat": g.get("label"), "created": g.get("created"),
+                         "expires": self._expiry(g), "paused": True}
+                        for g in self.grants if self._expiry(g) > t and g.get("phones_fp") == fp]
             return [{"id": g["id"], "chat": g.get("label"), "created": g.get("created"),
                      "expires": self._expiry(g)} for g in self._live_grants()]
 
@@ -755,6 +853,9 @@ class Broker:
                 pw[i] = 0
         log_event({"time": now(), "cmd": self._shown(req), "how": how,
                    "exit_code": result["exit_code"], "caller": caller, "chat": label})
+        if how == "bypass":
+            with self.lock:
+                self._count_bypass_run(self._shown(req))
         result["approved_by"] = how
         return result
 
@@ -816,7 +917,11 @@ class Broker:
                 if g:
                     out["chat_grant"] = {"id": g["id"], "chat": g["label"], "expires": g["expires"]}
                     log_event({"time": now(), "cmd": f"[chat {g['label']} approved for "
-                               f"{self.grant_hours()} h]", "how": how, "exit_code": None, "chat": g["label"]})
+                               f"{length_text(self.grant_minutes())}]", "how": how, "exit_code": None,
+                               "chat": g["label"]})
+                    # one step (you asked for both): Undo removes the trust; the command itself is in the past
+                    out["undo"] = self._new_undo(phone, "trust", [self._step_trust(g)],
+                                                 cannot_undo="The command already ran and can't be undone.")
             self.lock.notify_all()
             return out
 
@@ -824,6 +929,7 @@ class Broker:
         with self.lock:
             c = self.cached() and self.phone_may_use_cache(phone)
             hours = 0 if self.bypass else self.grant_hours()
+            minutes = 0 if self.bypass else self.grant_minutes()
             out = []
             for r in self.pending.values():
                 if now() >= r["expires_at"] or r["answer"] is not None:
@@ -833,6 +939,7 @@ class Broker:
                      "needs_password": not c, "chat": r.get("chat_label"),
                      "grant_hours": hours if (r.get("chat") and r["action"] not in ("reboot-once", "crash-login"))
                      else 0}
+                v["grant_minutes"] = minutes if v["grant_hours"] else 0
                 if r["action"] == "crash-login":
                     f = self.features()
                     v.update(needs_password=True, nonce=r["nonce"], crash=r["crash"], laptop=device_name(),
@@ -863,9 +970,21 @@ class Broker:
                     "bypass": {"on": self.bypass, "ready": bool(self.bypass and c),
                                "confirm_after": arm[0] if arm else None,
                                "arm_expires": arm[1] if arm else None,
-                               "until": self.bypass_until if self.bypass else None},
+                               "until": self.bypass_until if self.bypass else None,
+                               "since": self.bypass_since if self.bypass else None,
+                               "by_end": bool(self.bypass and self.bypass_by_end),
+                               "ran": self.bypass_ran if self.bypass else 0,
+                               "recent": list(self.bypass_recent) if self.bypass else [],
+                               "last": self.bypass_last},
                     "bypass_hours": self.shown_bypass_hours(),
+                    "bypass_minutes": self.shown_bypass_minutes(),
                     "bypass_no_limit": True,          # this broker accepts bypass_hours "none"
+                    # 0.1.5: any length in minutes, "until a time", undo/redo (the app shows Custom… only then)
+                    "custom_lengths": True,
+                    "limits": {"bypass_minutes": [MIN_BYPASS_MIN, MAX_BYPASS_MIN],
+                               "chat_grant_minutes": [0, MAX_GRANT_MIN], "cache_minutes": [0, MAX_CACHE_MIN],
+                               "bypass_end_seconds": [BYPASS_END_MIN, BYPASS_END_MAX]},
+                    "undo": True,
                     "cache": {"minutes": int(self.conf.get("cache_minutes", 15)), "cached": c,
                               "expires_in": (-1 if self._pw_expires == float("inf") else
                                              int(max(0, self._pw_expires - now()))) if c else 0},
@@ -873,7 +992,8 @@ class Broker:
                     "features": self.features(),
                     "crash_login": {"available": CL is not None, "mode": self.crash_mode(),
                                     "key": bool(self._crash_key(phone))},
-                    "chat_grants": {"hours": self.grant_hours(), "active": len(self._live_grants())}}
+                    "chat_grants": {"hours": self.grant_hours(), "minutes": self.grant_minutes(),
+                                    "active": len(self._live_grants())}}
 
     # ---- remote features, per laptop (docs/REBOOT.md "Turning features on and off") ----------------------------
     def features(self):
@@ -1213,8 +1333,10 @@ class Broker:
     def _persist_bypass(self, on):
         if not on:
             self.bypass_until = self.bypass_since = None
+            self.bypass_by_end = False
         conf = load_conf(); conf["bypass_on"] = bool(on)
         conf["bypass_until"], conf["bypass_since"] = self.bypass_until, self.bypass_since
+        conf["bypass_by_end"] = bool(on and self.bypass_by_end)
         save_conf(conf); self.conf = conf
 
     def resupply(self, password):
@@ -1231,11 +1353,24 @@ class Broker:
         log_event({"time": now(), "cmd": "[password re-sent by the phone]", "how": "phone", "exit_code": None})
         return {"ok": True}
 
-    def bypass_action(self, action, password="", phone=None):
+    @staticmethod
+    def bad_bypass_end(end, t):
+        """The error text for a `bypass_end` ("until a time") that is not 5 min to 24 h from t, else None."""
+        if not is_num(end) or not (t + BYPASS_END_MIN <= end <= t + BYPASS_END_MAX):
+            return "bypass_end must be 5 min to 24 h from now"
+        return None
+
+    def bypass_action(self, action, password="", phone=None, end=None):
         # Harsh's rule (2026-12-23): bypass is never on without a working password. `confirm` must carry the
         # sudo password; it is checked with sudo and kept in memory for as long as bypass stays on.
+        # end (0.1.5, confirm only): turn on "until a time" (epoch s) instead of for the length setting; the
+        # length setting itself is not changed.
         ok_pw = None
         if action == "confirm":
+            if end is not None:
+                err = self.bad_bypass_end(end, now())
+                if err:
+                    return {"ok": False, "error": err}
             with self.lock:
                 arm = self.arms.get(phone)
                 armed = bool(arm) and arm[0] <= now() <= arm[1]
@@ -1255,28 +1390,320 @@ class Broker:
                     return {"ok": False, "error": "not_armed_or_too_early"}
                 if not ok_pw:
                     return {"ok": False, "error": "wrong_password"}
+                if end is not None and end <= t:
+                    return {"ok": False, "error": "bypass_end must be 5 min to 24 h from now"}
                 self.remember(password)
                 self._pw_expires = float("inf")            # held while bypass is on
                 self.arms.pop(phone, None)
                 self.bypass = True
-                # every turn-on starts a new period (also when it was already on)
-                secs = self.bypass_seconds()
-                self.bypass_since, self.bypass_until = t, None if secs is None else t + secs
+                # every turn-on starts a new period (also when it was already on), with a fresh count
+                self.bypass_ran, self.bypass_recent = 0, []
+                if end is not None:
+                    self.bypass_since, self.bypass_until, self.bypass_by_end = t, float(end), True
+                    length = f"until {clock_text(end)}"
+                else:
+                    secs = self.bypass_seconds()
+                    self.bypass_since, self.bypass_until = t, None if secs is None else t + secs
+                    self.bypass_by_end = False
+                    length = "with no limit" if secs is None else f"for {self._hours_text()}"
                 self._persist_bypass(True)
                 self.lock.notify_all()                     # wakes the timer for the new end
-                length = "with no limit" if secs is None else f"for {self._hours_text()}"
                 log_event({"time": t, "cmd": f"[bypass turned on {length}]", "how": "phone", "exit_code": None})
                 return {"ok": True, "until": self.bypass_until}
             if action == "off":
                 self.arms.clear()
+                if not self.bypass:
+                    return {"ok": True}                    # already off: nothing done, nothing to undo
+                prev = {"since": self.bypass_since, "until": self.bypass_until, "by_end": self.bypass_by_end,
+                        "ran": self.bypass_ran, "recent": list(self.bypass_recent)}
+                held_before = self._pw is not None and self._pw_expires == float("inf")
+                self._end_period()
                 self.bypass = False
                 self._persist_bypass(False)
                 self._back_to_window()
+                # the broker's own follow-up: a held password dropped back to its normal window
+                follow_up = held_before and self._pw is not None and self._pw_expires != float("inf")
                 self.lock.notify_all()
                 log_event({"time": t, "cmd": "[bypass turned off]", "how": "phone", "exit_code": None})
-                return {"ok": True}
+                steps = ([self._step_window()] if follow_up else []) + [self._step_bypass_off(prev, not follow_up)]
+                return {"ok": True, "undo": self._new_undo(phone, "bypass_off", steps)}
             return {"ok": False, "error": "bad_action"}
 
+    # ---- undo / redo (rule 15: undo follows who did what; docs/SUDO.md "Undo") ------------------------------
+    # One token per action, for the phone that did it, kept in memory only for UNDO_TTL seconds (each undo or
+    # redo renews it). Its steps are in undo order: an automatic follow-up of the broker comes first, the user's
+    # own action last; redo goes back the other way. Time that has passed is never put back. Callers hold the lock.
+    def _new_undo(self, phone, kind, steps, cannot_undo=None):
+        t = now()
+        self.undos = {k: v for k, v in self.undos.items() if v["expires"] > t}
+        tok = secrets.token_hex(16)
+        self.undos[tok] = {"phone": phone, "kind": kind, "steps": steps, "undone": 0, "expires": t + UNDO_TTL,
+                           "cannot_undo": cannot_undo}
+        out = {"token": tok, "expires": t + UNDO_TTL,
+               "steps": [{"step": i + 1, "by": s["by"], "text": s["text"]} for i, s in enumerate(steps)]}
+        if cannot_undo:
+            out["cannot_undo"] = cannot_undo
+        return out
+
+    def undo_redo(self, token, step, phone, redo=False):
+        """POST /v1/undo (redo=False) or /v1/redo: one step of an action made by this phone."""
+        with self.lock:
+            self._bypass_check()
+            t = now()
+            rec = self.undos.get(token) if isinstance(token, str) else None
+            if rec is None or rec["phone"] != phone:
+                return {"ok": False, "error": "undo_unknown"}
+            if rec["expires"] <= t:
+                self.undos.pop(token, None)
+                return {"ok": False, "error": "undo_expired"}
+            n = len(rec["steps"])
+            want = rec["undone"] if redo else rec["undone"] + 1
+            if not is_int(step) or step != want or not 1 <= step <= n:
+                return {"ok": False, "error": "undo_wrong_step", "next": want if 1 <= want <= n else None}
+            s = rec["steps"][step - 1]
+            ok, err, text = (s["redo"] if redo else s["undo"])()
+            if not ok:
+                return {"ok": False, "error": err, "text": text}
+            rec["undone"] += -1 if redo else 1
+            rec["expires"] = t + UNDO_TTL
+            if not redo and rec["cannot_undo"]:
+                text = rec["cannot_undo"] + " " + text
+            log_event({"time": t, "cmd": f"[you {'redid' if redo else 'undid'}: {s['text'].lower()}]", "how": "phone",
+                       "exit_code": None})
+            u = rec["undone"]
+            return {"ok": True, "text": text, "step": step, "steps": n, "expires": rec["expires"],
+                    "next_undo": u + 1 if u < n else None, "next_redo": u if u > 0 else None}
+
+    def _step_window(self):
+        """Follow-up of Turn off: a held password went back to its normal approval window."""
+        m = int(self.conf.get("cache_minutes", 15))
+
+        def undo():
+            if not self.cached():
+                return False, "needs_password", "The password is no longer held: nothing to put back."
+            self._pw_expires = float("inf")
+            return True, None, "Password held again."
+
+        def redo():
+            if not self.cached():
+                return False, "needs_password", "The password is no longer held."
+            self._back_to_window()
+            return True, None, f"Password back to its {length_text(m)} window."
+        return {"by": "auto", "text": f"Password back to its {length_text(m)} window", "undo": undo, "redo": redo}
+
+    def _step_bypass_off(self, prev, whole):
+        """The user's Turn off. Undo turns bypass back on with its ORIGINAL end (never a new one), with no countdown
+        and no password dialog, only while the password is still held (spec deviation D4). whole: no follow-up step,
+        so a redo also does the follow-up (a no-op then)."""
+        until = prev["until"]
+
+        def undo():
+            if self.bypass:
+                return False, "undo_conflict", "Asking is already off again."
+            if until is not None and now() >= until:
+                return False, "undo_past", f"Bypass would have ended at {clock_text(until)}: can't be undone."
+            if not self.cached():
+                return False, "needs_password", "Needs your password."
+            self.bypass, self.bypass_since, self.bypass_until = True, prev["since"], until
+            self.bypass_by_end = prev["by_end"]
+            # the same period again: its count goes on (what asked while it was off is not counted)
+            self.bypass_ran, self.bypass_recent, self.bypass_last = prev["ran"], list(prev["recent"]), None
+            self._pw_expires = float("inf")
+            self._persist_bypass(True)
+            self.lock.notify_all()
+            return True, None, ("Not asking again, no limit." if until is None
+                                else f"Not asking again until {clock_text(until)}.")
+
+        def redo():
+            if not self.bypass or self.bypass_since != prev["since"]:
+                return False, "undo_conflict", "Bypass has changed since: nothing redone."
+            self.arms.clear()
+            self._end_period()
+            self.bypass = False
+            self._persist_bypass(False)
+            if whole:
+                self._back_to_window()
+            self.lock.notify_all()
+            return True, None, "Asking again."
+        return {"by": "you", "text": "Turned off not asking", "undo": undo, "redo": redo}
+
+    def _step_grants(self, removed, by, text, paused=False):
+        """Trusts removed (a revoke by the user, or the broker's follow-up of trust set to Off). Undo puts back each
+        one with its own original end; one whose end has passed stays gone and is said so."""
+        removed = [dict(g) for g in removed]
+        ids = {g["id"] for g in removed}
+
+        def undo():
+            t, back, past = now(), 0, 0
+            have = {g.get("tag_sha256") for g in self.grants}
+            for g in removed:
+                if self._expiry(g) <= t:
+                    past += 1
+                    continue
+                back += 1
+                if g["tag_sha256"] not in have:     # a newer trust of the same chat stays as it is
+                    self.grants.append(dict(g))
+            self._persist_grants()
+            if not back and past:
+                return False, "undo_past", (f"{past} chat{'s' if past > 1 else ''} had already ended and "
+                                            "can't be undone.")
+            msg = f"{back} chat{'s' if back != 1 else ''} trusted again" + (
+                " (paused while trust is off)" if paused or self.grant_minutes() <= 0 else "") + "."
+            if past:
+                msg += f" {past} had already ended and can't be undone."
+            return True, None, msg
+
+        def redo():
+            self.grants = [g for g in self.grants if g.get("id") not in ids]
+            self._persist_grants()
+            return True, None, text + "."
+        return {"by": by, "text": text, "undo": undo, "redo": redo}
+
+    def _step_trust(self, g):
+        """Approve + trust: the trust part (the command is in the past). One step."""
+        g = dict(g)
+
+        def undo():
+            self.grants = [x for x in self.grants if x.get("id") != g["id"]]
+            self._persist_grants()
+            return True, None, "Trust for this chat removed."
+
+        def redo():
+            if self._expiry(g) <= now():
+                return False, "undo_past", (f"That trust would have ended at {clock_text(self._expiry(g))}: "
+                                            "can't be redone.")
+            self.grants = [x for x in self.grants if x.get("tag_sha256") != g["tag_sha256"]] + [dict(g)]
+            self._persist_grants()
+            return True, None, "Chat trusted again."
+        return {"by": "you", "text": f"Trusted {g.get('label') or 'chat'}", "undo": undo, "redo": redo}
+
+    def _step_setting(self, before, after, text):
+        """A settings change by the user: conf keys before -> after (only the keys given)."""
+        def put(vals):
+            conf = load_conf()
+            for k, v in vals.items():
+                if v is None:
+                    conf.pop(k, None)
+                else:
+                    conf[k] = v
+            save_conf(conf); self.conf = conf
+
+        def undo():
+            put(before)
+            return True, None, "Setting put back."
+
+        def redo():
+            put(after)
+            return True, None, text + "."
+        return {"by": "you", "text": text, "undo": undo, "redo": redo}
+
+    # ---- settings (POST /v1/settings) ----------------------------------------------------------------------
+    def set_settings(self, body, phone=None):
+        """Validates every value (type, range, one key per setting) before changing anything; the app's own check
+        is only for its message. Errors are {"ok": false, "error": text} (HTTP 200)."""
+        if not isinstance(body, dict):
+            return {"ok": False, "error": "nothing to set"}
+        m, gh, gm = body.get("cache_minutes"), body.get("chat_grant_hours"), body.get("chat_grant_minutes")
+        bh, bm = body.get("bypass_hours"), body.get("bypass_minutes")
+        if all(v is None for v in (m, gh, gm, bh, bm)):
+            return {"ok": False, "error": "nothing to set"}
+        if bh is not None and bm is not None:
+            return {"ok": False, "error": "send bypass_minutes or bypass_hours, not both"}
+        if gh is not None and gm is not None:
+            return {"ok": False, "error": "send chat_grant_minutes or chat_grant_hours, not both"}
+        if bh is not None and bh != NO_LIMIT and (not is_num(bh) or not (MIN_BYPASS_HOURS <= bh <= MAX_BYPASS_HOURS)
+                                                  or round(bh * 60) < MIN_BYPASS_MIN):
+            return {"ok": False, "error": f"bypass_hours must be {MIN_BYPASS_HOURS:.4g}..{MAX_BYPASS_HOURS:g} or "
+                                          f"\"{NO_LIMIT}\""}
+        if bm is not None and bm != NO_LIMIT and (not is_int(bm) or not MIN_BYPASS_MIN <= bm <= MAX_BYPASS_MIN):
+            return {"ok": False, "error": f"bypass_minutes must be {MIN_BYPASS_MIN}..{MAX_BYPASS_MIN} or \"{NO_LIMIT}\""}
+        if m is not None and (not is_int(m) or not 0 <= m <= MAX_CACHE_MIN):
+            return {"ok": False, "error": f"cache_minutes must be 0..{MAX_CACHE_MIN}"}
+        if gh is not None and (not is_int(gh) or not 0 <= gh <= MAX_GRANT_HOURS):
+            return {"ok": False, "error": f"chat_grant_hours must be 0..{MAX_GRANT_HOURS}"}
+        if gm is not None and (not is_int(gm) or not 0 <= gm <= MAX_GRANT_MIN):
+            return {"ok": False, "error": f"chat_grant_minutes must be 0..{MAX_GRANT_MIN}"}
+        if bh is not None:
+            bm = NO_LIMIT if bh == NO_LIMIT else int(round(bh * 60))
+        if gh is not None:
+            gm = gh * 60
+        undo = None
+        with self.lock:
+            old_gm = self.grant_minutes()
+            conf = load_conf()
+            before = {k: conf.get(k) for k in ("chat_grant_minutes", "chat_grant_hours")}
+            if m is not None:
+                conf["cache_minutes"] = m
+            if gm is not None:
+                conf["chat_grant_minutes"] = gm
+                conf["chat_grant_hours"] = 0 if gm <= 0 else max(1, int(round(gm / 60.0)))
+            if bm is not None:
+                conf["bypass_minutes"] = bm
+                conf["bypass_hours"] = NO_LIMIT if bm == NO_LIMIT else round(bm / 60.0, 6)
+            save_conf(conf); self.conf = conf
+            if bm is not None and self.bypass and self.bypass_since:
+                # a shorter length also shortens the running period (a period with no limit too); a longer
+                # one, or no limit, never extends it
+                secs = self.bypass_seconds()
+                end = None if secs is None else self.bypass_since + secs
+                if end is not None and (self.bypass_until is None or end < self.bypass_until):
+                    self.bypass_until = end
+                    self._persist_bypass(True)
+                    self.lock.notify_all()
+                self._bypass_check()
+            if gm == 0 and old_gm > 0:
+                # off means off: the broker's follow-up revokes every trust (Undo can put them back, paused)
+                t = now()
+                removed = [g for g in self.grants if self._expiry(g) > t]
+                self.revoke_grants()
+                after = {"chat_grant_minutes": 0, "chat_grant_hours": 0}
+                steps = ([self._step_grants(removed, "auto", f"Removed trust from {len(removed)} chat"
+                                            f"{'s' if len(removed) != 1 else ''}", paused=True)] if removed else [])
+                steps.append(self._step_setting(before, after, "Trust a chat set to off"))
+                undo = self._new_undo(phone, "trust_off", steps)
+            elif gm == 0:
+                self.revoke_grants()
+            if m is not None and self.cached():      # cached() first: an expired password stays forgotten
+                self._pw_expires = float("inf") if (m <= 0 or self.bypass) else now() + 60 * m
+            out = {"ok": True, "cache_minutes": int(self.conf.get("cache_minutes", 15)),
+                   "chat_grant_hours": self.grant_hours(), "chat_grant_minutes": self.grant_minutes(),
+                   "bypass_hours": self.bypass_hours_wire(), "bypass_minutes": self.bypass_minutes_wire(),
+                   "bypass_until": self.bypass_until if self.bypass else None}
+            if undo:
+                out["undo"] = undo
+            bm_text = self._hours_text() if bm is not None else ""
+        if m is not None:
+            log_event({"time": now(), "cmd": f"[approval window set to {m or 'until off'} min]", "how": "phone",
+                       "exit_code": None})
+        if gm is not None:
+            log_event({"time": now(), "cmd": f"[per-chat approval set to {length_text(gm) if gm else 'off'}]",
+                       "how": "phone", "exit_code": None})
+        if bm is not None:
+            log_event({"time": now(), "cmd": f"[bypass length set to {bm_text}]", "how": "phone", "exit_code": None})
+        return out
+
+    def revoke(self, body, phone=None):
+        """POST /v1/grants/revoke: {"id": ...} or {"all": true}. One step for Undo."""
+        gid = body.get("id") if isinstance(body, dict) else None
+        with self.lock:
+            t = now()
+            if isinstance(body, dict) and body.get("all") is True:
+                removed = [g for g in self.grants if self._expiry(g) > t]
+                n = self.revoke_grants()
+                text = f"Revoked {len(removed)} chat{'s' if len(removed) != 1 else ''}"
+            elif isinstance(gid, str) and gid:
+                removed = [g for g in self.grants if g.get("id") == gid and self._expiry(g) > t]
+                n = self.revoke_grants(gid)
+                if not n:
+                    return {"ok": False, "error": "not_found"}
+                text = f"Revoked {removed[0].get('label') or 'chat'}" if removed else "Revoked a chat"
+            else:
+                return {"ok": False, "error": "id or all needed"}
+            out = {"ok": True, "revoked": n}
+            if removed:
+                out["undo"] = self._new_undo(phone, "revoke", [self._step_grants(removed, "you", text)])
+        log_event({"time": now(), "cmd": f"[per-chat approval revoked ({n})]", "how": "phone", "exit_code": None})
+        return out
 
 BROKER = None
 
@@ -1621,7 +2048,9 @@ class PhoneHandler(BaseHTTPRequestHandler):
             return self._reply(200, r)
         if p == "/v1/bypass":
             pw = str(body.get("password") or "") if body.get("action") == "confirm" else ""
-            r = guarded_password_call(pw, lambda: BROKER.bypass_action(body.get("action"), pw, phone=self.phone))
+            end = body.get("bypass_end") if body.get("action") == "confirm" else None
+            r = guarded_password_call(pw, lambda: BROKER.bypass_action(body.get("action"), pw, phone=self.phone,
+                                                                       end=end))
             pw = None
             body.pop("password", None)
             return self._reply(200, r)
@@ -1672,71 +2101,15 @@ class PhoneHandler(BaseHTTPRequestHandler):
             return self._reply(200, r)
         if p == "/v1/settings":
             # cache_minutes: minutes the password stays cached after an approval (0 = until turned off)
-            # chat_grant_hours: how long one approval lets the same chat run without asking (0 = off)
-            # bypass_hours: how long bypass stays on before it turns itself off (0.5..24, or "none" = no limit;
-            # JSON null means "not set")
-            m, gh, bh = body.get("cache_minutes"), body.get("chat_grant_hours"), body.get("bypass_hours")
-            isint = lambda v: isinstance(v, int) and not isinstance(v, bool)
-            isnum = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
-            if m is None and gh is None and bh is None:
-                return self._reply(200, {"ok": False, "error": "nothing to set"})
-            if bh is not None and bh != NO_LIMIT and (not isnum(bh) or not (MIN_BYPASS_HOURS <= bh <= MAX_BYPASS_HOURS)):
-                return self._reply(200, {"ok": False, "error": f"bypass_hours must be {MIN_BYPASS_HOURS:g}.."
-                                                               f"{MAX_BYPASS_HOURS:g} or \"{NO_LIMIT}\""})
-            if m is not None and (not isint(m) or m < 0 or m > 24 * 60):
-                return self._reply(200, {"ok": False, "error": "cache_minutes must be 0..1440"})
-            if gh is not None and (not isint(gh) or gh < 0 or gh > MAX_GRANT_HOURS):
-                return self._reply(200, {"ok": False, "error": f"chat_grant_hours must be 0..{MAX_GRANT_HOURS}"})
-            with BROKER.lock:
-                conf = load_conf()
-                if m is not None:
-                    conf["cache_minutes"] = m
-                if gh is not None:
-                    conf["chat_grant_hours"] = gh
-                if bh is not None:
-                    conf["bypass_hours"] = bh
-                save_conf(conf); BROKER.conf = conf
-                if bh is not None and BROKER.bypass and BROKER.bypass_since:
-                    # a shorter length also shortens the running period (a period with no limit too); a longer
-                    # one, or no limit, never extends it
-                    secs = BROKER.bypass_seconds()
-                    end = None if secs is None else BROKER.bypass_since + secs
-                    if end is not None and (BROKER.bypass_until is None or end < BROKER.bypass_until):
-                        BROKER.bypass_until = end
-                        BROKER._persist_bypass(True)
-                        BROKER.lock.notify_all()
-                    BROKER._bypass_check()
-                if gh == 0:
-                    BROKER.revoke_grants()       # off means off: turning it on again revives nothing
-                if m is not None and BROKER.cached():      # cached() first: an expired password stays forgotten
-                    BROKER._pw_expires = float("inf") if (m <= 0 or BROKER.bypass) else now() + 60 * m
-                out = {"ok": True, "cache_minutes": int(BROKER.conf.get("cache_minutes", 15)),
-                       "chat_grant_hours": BROKER.grant_hours(), "bypass_hours": BROKER.bypass_hours_wire(),
-                       "bypass_until": BROKER.bypass_until if BROKER.bypass else None}
-                bh_text = BROKER._hours_text() if bh is not None else ""
-            if m is not None:
-                log_event({"time": now(), "cmd": f"[approval window set to {m or 'until off'} min]", "how": "phone",
-                           "exit_code": None})
-            if gh is not None:
-                log_event({"time": now(), "cmd": f"[per-chat approval set to {gh or 'off'}{' h' if gh else ''}]",
-                           "how": "phone", "exit_code": None})
-            if bh is not None:
-                log_event({"time": now(), "cmd": f"[bypass length set to {bh_text}]", "how": "phone",
-                           "exit_code": None})
-            return self._reply(200, out)
+            # chat_grant_minutes (0.1.5) / chat_grant_hours (old): how long one approval trusts a chat (0 = off)
+            # bypass_minutes (0.1.5) / bypass_hours (old): how long bypass stays on before it turns itself off, or
+            # "none" = no limit; JSON null means "not set". Validation: Broker.set_settings.
+            return self._reply(200, BROKER.set_settings(body, self.phone))
         if p == "/v1/grants/revoke":
-            gid = body.get("id")
-            with BROKER.lock:
-                if body.get("all") is True:
-                    n = BROKER.revoke_grants()
-                elif isinstance(gid, str) and gid:
-                    n = BROKER.revoke_grants(gid)
-                    if not n:
-                        return self._reply(200, {"ok": False, "error": "not_found"})
-                else:
-                    return self._reply(200, {"ok": False, "error": "id or all needed"})
-            log_event({"time": now(), "cmd": f"[per-chat approval revoked ({n})]", "how": "phone", "exit_code": None})
-            return self._reply(200, {"ok": True, "revoked": n})
+            return self._reply(200, BROKER.revoke(body, self.phone))
+        if p in ("/v1/undo", "/v1/redo"):
+            return self._reply(200, BROKER.undo_redo(body.get("token"), body.get("step"), self.phone,
+                                                      redo=p == "/v1/redo"))
         if p == "/v1/forget":
             with BROKER.lock:
                 BROKER.forget()

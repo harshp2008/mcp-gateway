@@ -188,6 +188,58 @@ for the limit to be a setting that can also be switched off.
   `bypass_until` out) and restart the broker. The limit protects against forgetting bypass, not against code that
   already runs as you.
 
+## Any length, "until a time", and Undo (broker 0.1.5, app 0.7.2)
+
+Harsh, 25 Dec 2026 (design review Q3): "the bypass length being a set number... isn't that restrictive? Should we make
+it customisable?" Since broker 0.1.5 every length is any whole number of minutes, and bypass can also run until a
+clock time. The broker checks every value itself (the app's check only gives its message); a refused value changes
+nothing and answers HTTP 200 `{"ok": false, "error": "<text>"}`.
+
+| Key | Where | Type | Range | Error text |
+| --- | --- | --- | --- | --- |
+| `bypass_minutes` | `POST /v1/settings` | integer (not a bool, not 1.5) | 5..10080 (7 days), or `"none"` | `bypass_minutes must be 5..10080 or "none"` |
+| `bypass_hours` (old) | `POST /v1/settings` | number | 5/60..168, or `"none"` | `bypass_hours must be 0.08333..168 or "none"` |
+| `bypass_end` | `POST /v1/bypass` `confirm` only | number, epoch seconds | now + 5 min .. now + 24 h + 60 s | `bypass_end must be 5 min to 24 h from now` |
+| `chat_grant_minutes` | `POST /v1/settings` | integer | 0 (off)..10080 | `chat_grant_minutes must be 0..10080` |
+| `chat_grant_hours` (old) | `POST /v1/settings` | integer | 0..168 | `chat_grant_hours must be 0..168` |
+| `cache_minutes` | `POST /v1/settings` | integer | 0 (until restart)..1440 | `cache_minutes must be 0..1440` |
+
+- Both keys of one setting in one request are refused (`send bypass_minutes or bypass_hours, not both`). NaN,
+  infinities, booleans and strings other than `"none"` are refused. One bad value in a request writes nothing.
+- The broker writes both keys on each change (minutes, and hours for an older broker after a rollback); the minute
+  key wins when both are in the file. Apps before 0.7.2 read `chat_grant_hours`, rounded, never 0 while trust is on.
+- `bypass_end` sets only the running period; the length setting is unchanged. A shorter length set later still
+  shortens it; a longer one never extends it.
+- `/v1/info` has `"custom_lengths": true`, `"undo": true`, `limits` (the ranges above), `bypass_minutes`,
+  `chat_grants.minutes`, and in `bypass`: `since`, `by_end` (turned on until a time), `ran` and `recent` (how many
+  commands ran without asking in this period and the last five, for the app's one summary notification), and `last`
+  (the period that ended: `ended`, `ran`, `recent`). The count is rebuilt from the log after a broker restart.
+
+### Undo and redo (rule 15: undo follows who did what)
+
+A change that can be undone answers with `undo: {"token", "expires", "steps": [{"step", "by", "text"}],
+"cannot_undo"?}`. The token is random (128 bits), lives **30 s in memory only** (never on disk, never in the log),
+each undo or redo renews it, and only the phone that made the change can use it.
+
+| Action | Steps (in undo order) | Undo | Redo |
+| --- | --- | --- | --- |
+| Turn off (`/v1/bypass` `off`) | 1 `auto`: the held password went back to its normal window; 2 `you`: bypass off | 1: password held again; 2: bypass on again with its **original** end | 2 then 1 |
+| Turn off with nothing held or "until restart" | 1 `you` | bypass on again | bypass off |
+| Revoke one or all (`/v1/grants/revoke`) | 1 `you` | each trust back with its own end | revoked again |
+| Trust set to Off (`chat_grant_minutes` 0) | 1 `auto`: every trust revoked; 2 `you`: the setting | 1: trusts back, **paused** while trust is off (`/v1/grants` marks them `paused`); 2: the old length | 2 then 1 |
+| Approve + trust (`/v1/answer`) | 1 `you`: the trust | trust removed; the text says the command already ran and can't be undone | trusted again |
+
+- `POST /v1/undo {"token", "step"}` undoes the next step (1, then 2); `POST /v1/redo {"token", "step"}` redoes the
+  last undone one (2, then 1). Answers: `{"ok": true, "text", "next_undo", "next_redo", "expires"}`, or an error:
+  `undo_unknown` (no such token, or another phone's), `undo_expired`, `undo_wrong_step` (with `next`),
+  `undo_past` (time that has passed is never put back: "Bypass would have ended at 15:40: can't be undone", "1 had
+  already ended and can't be undone"), `needs_password` (bypass is never on without a held password),
+  `undo_conflict` (someone changed it since).
+- Undo of Turn off turns bypass on again **without the countdown and the password dialog**: it restores a state turned
+  on with the full gate moments ago, within 30 s, with the password still held. Otherwise it needs the normal turn-on.
+- Every undo and redo is a History line ("[you undid: turned off not asking]").
+- Tests: `tests/unit_lengths_undo.py` (40), plus the flow suite `tests/unit_sudo_broker.sh`.
+
 ## Two phones on one computer (phone and tablet, broker 0.1.2)
 
 Every paired device has its own token; the broker has **one** bypass state, password cache and request list.
