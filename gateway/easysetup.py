@@ -1089,12 +1089,13 @@ def install_broker(ctx):
     ui = ctx.ui
     b = source(ctx, "gateway/sudo_broker.py", "sudo_broker.py")
     m = source(ctx, "gateway/sudo_mcp.py", "sudo_mcp.py")
+    cl = source(ctx, "gateway/crash_login.py", "crash_login.py")      # since 0.1.4 (crash log-in); optional
     unit = source(ctx, "templates/mcp-gateway-sudo.service", "app/templates/mcp-gateway-sudo.service")
     if not (b and m and unit):
         ctx.later("the sudo broker's files are not in this release copy", "mcp-gateway update now   then: mcp-gateway setup laptop")
         return
     os.makedirs(BROKER_LIB, exist_ok=True)
-    for src, dst in ((b, "sudo_broker.py"), (m, "sudo_mcp.py")):
+    for src, dst in ((b, "sudo_broker.py"), (m, "sudo_mcp.py")) + (((cl, "crash_login.py"),) if cl else ()):
         tmp = os.path.join(BROKER_LIB, f".{dst}.new")
         shutil.copyfile(src, tmp)
         os.chmod(tmp, 0o755)

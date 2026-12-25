@@ -478,6 +478,10 @@ R=$(su_ 2>&1)
 cmp -s "$T/lib/sudo_broker.py" "$REPO/gateway/sudo_broker.py" && cmp -s "$T/lib/sudo_mcp.py" "$REPO/gateway/sudo_mcp.py" && grep -q 'restart mcp-gateway-sudo' "$T/systemctl.log" && ok "self-update replaces the broker and the sudo tool, then restarts" || bad "self-update ($R)"
 R=$(su_ 2>&1)
 [ "$R" = "already up to date" ] && [ "$(wc -l < "$T/systemctl.log")" = 1 ] && ok "self-update again: nothing to do, no restart" || bad "self-update twice ($R)"
+cp "$REPO/gateway/crash_login.py" "$T/clone/gateway/"; git -C "$T/clone" add gateway
+git -C "$T/clone" -c user.name=t -c user.email=t@t commit -q -m crash; git -C "$T/clone" push -q origin HEAD:main
+R=$(su_ 2>&1)
+cmp -s "$T/lib/crash_login.py" "$REPO/gateway/crash_login.py" && ok "self-update brings crash_login.py once the branch has it (a branch without it is fine)" || bad "self-update crash_login.py ($R)"
 echo 'def (' > "$T/clone/gateway/sudo_mcp.py"; echo '# newer' >> "$T/clone/gateway/sudo_broker.py"
 git -C "$T/clone" -c user.name=t -c user.email=t@t commit -q -am broken; git -C "$T/clone" push -q origin HEAD:main
 su_ >/dev/null 2>&1; rc=$?
