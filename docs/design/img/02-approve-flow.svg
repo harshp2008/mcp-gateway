@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="800" viewBox="0 0 1240 800" font-family="Roboto, 'Noto Sans', sans-serif">
+  <title>Approve: short command on the Home card (two equal approve buttons), cut-off command (Review), and the full approval screen with a fixed bottom bar</title>
+  <rect width="1240" height="800" fill="#F2F2F2"/>
+  <text x="20" y="28" font-size="18" font-weight="700" fill="#222">02 · Approve (Q2): a cut-off command is never approved in one tap. Dark theme, 1 unit = 1 dp</text>
+
+  <!-- ===== A: Home card, short command ===== -->
+  <g transform="translate(20,60)">
+    <text x="0" y="-8" font-size="13" font-weight="700" fill="#333">A · Home card, command fits</text>
+    <rect width="384" height="300" rx="24" fill="#0C1513"/>
+    <rect x="16" y="16" width="352" height="210" rx="16" fill="#183F2C"/>
+    <text x="32" y="46" font-size="16" font-weight="500" fill="#CFE9DB">sudo on Main laptop</text>
+    <text x="32" y="66" font-size="14" fill="#CFE9DB">claude-code #c12c3e · 4 min left</text>
+    <text x="32" y="100" font-size="16" font-family="monospace" fill="#DBE5E0">apt install ripgrep</text>
+    <rect x="32" y="126" width="156" height="40" rx="20" fill="#34D399"/>
+    <text x="110" y="151" font-size="14" font-weight="700" text-anchor="middle" fill="#00382A">Approve + trust 12 h</text>
+    <rect x="196" y="126" width="156" height="40" rx="20" fill="#2F4A3C"/>
+    <text x="274" y="151" font-size="14" font-weight="500" text-anchor="middle" fill="#CFE9DB">Only this</text>
+    <rect x="32" y="174" width="320" height="40" rx="20" fill="none" stroke="#85968F"/>
+    <text x="192" y="199" font-size="14" font-weight="500" text-anchor="middle" fill="#FFB4AB">Deny</text>
+    <text x="16" y="256" font-size="12" fill="#B8CBC4">Button (filled) + FilledTonalButton, weight(1f) each:</text>
+    <text x="16" y="272" font-size="12" fill="#B8CBC4">equal size. OutlinedButton Deny, content error.</text>
+    <text x="16" y="288" font-size="12" fill="#B8CBC4">The trust length is the chat's (12 h, 45 min, 2 d).</text>
+  </g>
+
+  <!-- ===== B: Home card, cut-off command ===== -->
+  <g transform="translate(20,420)">
+    <text x="0" y="-8" font-size="13" font-weight="700" fill="#333">B · Home card, command cut off (hasVisualOverflow, &gt;3 lines or &gt;240 chars)</text>
+    <rect width="384" height="300" rx="24" fill="#0C1513"/>
+    <rect x="16" y="16" width="352" height="226" rx="16" fill="#183F2C"/>
+    <text x="32" y="46" font-size="16" font-weight="500" fill="#CFE9DB">sudo on Main laptop</text>
+    <text x="32" y="66" font-size="14" fill="#CFE9DB">claude-code #c12c3e · 4 min left</text>
+    <text x="32" y="98" font-size="16" font-family="monospace" fill="#DBE5E0">bash -c 'for f in /etc/sys</text>
+    <text x="32" y="122" font-size="16" font-family="monospace" fill="#DBE5E0">temd/system/*.service; do</text>
+    <text x="32" y="146" font-size="16" font-family="monospace" fill="#DBE5E0">grep -q Restart= "$f" || …</text>
+    <rect x="32" y="166" width="156" height="40" rx="20" fill="#2F4A3C"/>
+    <text x="110" y="191" font-size="14" font-weight="500" text-anchor="middle" fill="#CFE9DB">Review</text>
+    <rect x="196" y="166" width="156" height="40" rx="20" fill="none" stroke="#85968F"/>
+    <text x="274" y="191" font-size="14" font-weight="500" text-anchor="middle" fill="#FFB4AB">Deny</text>
+    <text x="16" y="268" font-size="12" fill="#B8CBC4">No approve button at all. Review opens screen C.</text>
+    <text x="16" y="284" font-size="12" fill="#B8CBC4">Notification: same rule by size (&gt;120 chars or a line break).</text>
+  </g>
+
+  <!-- ===== C: approval screen ===== -->
+  <g transform="translate(440,60)">
+    <text x="0" y="-8" font-size="13" font-weight="700" fill="#333">C · Approval screen: the full request, bottom bar fixed</text>
+    <rect width="384" height="720" rx="24" fill="#0C1513"/>
+    <text x="16" y="44" font-size="22" fill="#DBE5E0">sudo on Main laptop</text>
+    <rect x="16" y="68" width="352" height="372" rx="16" fill="#18211F"/>
+    <text x="32" y="96" font-size="16" font-family="monospace" fill="#DBE5E0">bash -c 'for f in /etc/sys</text>
+    <text x="32" y="120" font-size="16" font-family="monospace" fill="#DBE5E0">temd/system/*.service; do</text>
+    <text x="32" y="144" font-size="16" font-family="monospace" fill="#DBE5E0">grep -q Restart= "$f" ||</text>
+    <text x="32" y="168" font-size="16" font-family="monospace" fill="#DBE5E0">echo "$f"; done | xargs -r</text>
+    <text x="32" y="192" font-size="16" font-family="monospace" fill="#DBE5E0">systemctl restart'</text>
+    <text x="32" y="222" font-size="12" fill="#85968F">(wraps; scrolls vertically; SelectionContainer)</text>
+    <text x="32" y="256" font-size="14" fill="#B8CBC4">Folder</text>
+    <text x="32" y="276" font-size="14" font-family="monospace" fill="#DBE5E0">~/Documents/GITHUB PROJECTS/x</text>
+    <text x="32" y="306" font-size="14" fill="#B8CBC4">Chat</text>
+    <text x="32" y="326" font-size="14" font-family="monospace" fill="#DBE5E0">claude-code #c12c3e</text>
+    <text x="32" y="356" font-size="14" fill="#B8CBC4">Time left</text>
+    <text x="32" y="376" font-size="14" fill="#DBE5E0">4 min 10 s</text>
+    <text x="32" y="420" font-size="14" fill="#B8CBC4">This computer still has your password: just approve.</text>
+    <!-- bottom bar -->
+    <rect x="0" y="560" width="384" height="160" rx="0" fill="#18211F"/>
+    <rect x="0" y="696" width="384" height="24" rx="12" fill="#18211F"/>
+    <text x="16" y="584" font-size="14" fill="#B8CBC4">Scroll to read all  (until the end has been on screen)</text>
+    <rect x="16" y="596" width="172" height="56" rx="28" fill="#34D399"/>
+    <text x="102" y="629" font-size="14" font-weight="700" text-anchor="middle" fill="#00382A">Approve + trust 12 h</text>
+    <rect x="196" y="596" width="172" height="56" rx="28" fill="#2F4A3C"/>
+    <text x="282" y="629" font-size="14" font-weight="500" text-anchor="middle" fill="#CFE9DB">Only this</text>
+    <rect x="16" y="660" width="352" height="48" rx="24" fill="none" stroke="#85968F"/>
+    <text x="192" y="689" font-size="14" font-weight="500" text-anchor="middle" fill="#FFB4AB">Deny</text>
+  </g>
+
+  <!-- ===== D: notification actions ===== -->
+  <g transform="translate(860,60)">
+    <text x="0" y="-8" font-size="13" font-weight="700" fill="#333">D · Notification actions</text>
+    <rect width="360" height="130" rx="20" fill="#232E2B"/>
+    <text x="16" y="30" font-size="14" font-weight="500" fill="#DBE5E0">sudo on Main laptop: apt install ripgrep</text>
+    <text x="16" y="52" font-size="14" fill="#B8CBC4">claude-code #c12c3e · ~/proj</text>
+    <text x="16" y="100" font-size="14" font-weight="500" fill="#FFB4AB">Deny</text>
+    <text x="90" y="100" font-size="14" font-weight="500" fill="#34D399">Only this</text>
+    <text x="190" y="100" font-size="14" font-weight="500" fill="#34D399">Approve + trust 12 h</text>
+    <text x="0" y="152" font-size="12" fill="#333">short one-line command: three actions; Approve needs</text>
+    <text x="0" y="168" font-size="12" fill="#333">the phone unlocked (setAuthenticationRequired)</text>
+
+    <rect y="200" width="360" height="130" rx="20" fill="#232E2B"/>
+    <text x="16" y="230" font-size="14" font-weight="500" fill="#DBE5E0">sudo on Main laptop: bash -c 'for f in…</text>
+    <text x="16" y="252" font-size="14" fill="#B8CBC4">claude-code #c12c3e · ~/proj</text>
+    <text x="16" y="300" font-size="14" font-weight="500" fill="#FFB4AB">Deny</text>
+    <text x="90" y="300" font-size="14" font-weight="500" fill="#34D399">Review</text>
+    <text x="0" y="352" font-size="12" fill="#333">&gt;120 chars or a line break: no Approve PendingIntent</text>
+    <text x="0" y="368" font-size="12" fill="#333">is built at all; Review opens screen C</text>
+
+    <text x="0" y="420" font-size="13" font-weight="700" fill="#333">Rule: ApproveRule.oneTap(command, measuredOverflow)</text>
+    <text x="0" y="440" font-size="12" fill="#333">Home card passes hasVisualOverflow; notification passes null</text>
+    <text x="0" y="456" font-size="12" fill="#333">(size rule). Tests: short, long one line, 3 short lines,</text>
+    <text x="0" y="472" font-size="12" fill="#333">4+ lines, 20 000 chars, trust Off, notification action.</text>
+    <text x="0" y="504" font-size="12" fill="#333">Trust Off: a single "Approve", no "Only this".</text>
+  </g>
+</svg>
