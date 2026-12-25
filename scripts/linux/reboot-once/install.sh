@@ -2,8 +2,12 @@
 # Opt-in "reboot and log in once" for GNOME/GDM (Linux adapter). Run as root:
 #   sudo scripts/linux/reboot-once/install.sh USER        install (USER = the account to log in once)
 #   sudo scripts/linux/reboot-once/install.sh --remove    undo everything it installed
+#   scripts/linux/reboot-once/install.sh --detect         is this computer supported, at which level (no root)
 # What it installs:
 #   root   /usr/local/sbin/mcpgw-reboot-once     turns GDM auto-login on for ONE boot, then reboots
+#          /usr/local/sbin/mcpgw-relogin-once    after a crash: auto-login for ONE log-in, restarts only the login screen
+#          /usr/local/sbin/mcpgw-login-backend   the one interface (detect, status, enable-once, reset, uninstall, guard)
+#          /usr/local/lib/mcpgw/reboot-once/     a copy of these files, so `mcpgw-login-backend uninstall` can undo
 #          /usr/local/sbin/mcpgw-autologin-reset puts /etc/gdm3/custom.conf back once that user's session started
 #          /etc/systemd/system/mcpgw-autologin-reset.service  runs the reset at boot, only when the one-time flag exists
 #          /etc/mcpgw/autologin-user             the user name (root-owned; the helper never takes it from its caller)
@@ -13,11 +17,11 @@
 #   USER   ~/.local/bin/mcpgw-wait-keyring, ~/.local/bin/mcpgw-keyring-gate  (no-TPM fallback: apps wait for the keyring)
 #          ~/.local/share/dbus-1/services/org.gnome.OnlineAccounts.service    (the same wait for GNOME Online Accounts)
 # The gateway's sudo broker calls only /usr/local/sbin/mcpgw-reboot-once (action "reboot-once"), after the owner
-# approves it on the phone, or at once while bypass is on (docs/SUDO.md). A normal boot or a reboot from the desktop
+# approves it on the phone, or at once while bypass is on (docs/SUDO.md), and mcpgw-relogin-once after a signed
+# crash log-in answer (docs/plans/safe-login.md). Both refuse to run through plain sudo_run (docs/REBOOT.md). A normal boot or a reboot from the desktop
 # still shows the login screen: auto-login is on only while the flag file exists.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-if [ "$(id -u)" != 0 ]; then echo "run as root" >&2; exit 1; fi
 
 STATE=/var/lib/mcpgw
 PAM=/etc/pam.d/gdm-autologin
@@ -101,6 +105,10 @@ remove_user() {
         "$uh/.config/autostart/mcpgw-keyring-watch.desktop"
 }
 
+if [ "${1:-}" = "--detect" ]; then
+    exec /usr/bin/python3 -I "$HERE/mcpgw-login-backend" status --mode "${2:-reboot}"
+fi
+if [ "$(id -u)" != 0 ]; then echo "run as root" >&2; exit 1; fi
 if [ "${1:-}" = "--remove" ]; then
     rc=0
     U="${2:-$(head -n1 /etc/mcpgw/autologin-user 2>/dev/null || true)}"
@@ -112,7 +120,10 @@ if [ "${1:-}" = "--remove" ]; then
     remove_pam
     systemctl disable mcpgw-autologin-reset.service 2>/dev/null || true
     rm -f /etc/systemd/system/mcpgw-autologin-reset.service /usr/local/sbin/mcpgw-reboot-once \
-          /usr/local/sbin/mcpgw-autologin-reset /etc/mcpgw/reboot-once-dry /etc/mcpgw/reboot-once-no-tpm
+          /usr/local/sbin/mcpgw-autologin-reset /etc/mcpgw/reboot-once-dry /etc/mcpgw/reboot-once-no-tpm \
+          /usr/local/sbin/mcpgw-relogin-once /usr/local/sbin/mcpgw-login-backend
+    for f in /usr/local/lib/mcpgw/reboot-once/*; do [ -f "$f" ] && rm -f "$f"; done
+    rmdir /usr/local/lib/mcpgw/reboot-once /usr/local/lib/mcpgw 2>/dev/null || true
     if [ -f "$STATE/autologin-once" ] && [ -f "$STATE/custom.conf.orig" ]; then
         cp -a "$STATE/custom.conf.orig" /etc/gdm3/custom.conf
     fi
@@ -132,6 +143,12 @@ printf '%s\n' "$U" > /etc/mcpgw/autologin-user
 chmod 644 /etc/mcpgw/autologin-user
 install -m 755 -o root -g root "$HERE/mcpgw-reboot-once" /usr/local/sbin/mcpgw-reboot-once
 install -m 755 -o root -g root "$HERE/mcpgw-autologin-reset" /usr/local/sbin/mcpgw-autologin-reset
+install -m 755 -o root -g root "$HERE/mcpgw-relogin-once" /usr/local/sbin/mcpgw-relogin-once
+install -m 755 -o root -g root "$HERE/mcpgw-login-backend" /usr/local/sbin/mcpgw-login-backend
+install -d -m 755 -o root -g root /usr/local/lib/mcpgw/reboot-once
+for f in "$HERE"/*; do       # files only (a checkout may hold __pycache__)
+    [ -f "$f" ] && install -m 644 -o root -g root "$f" "/usr/local/lib/mcpgw/reboot-once/$(basename "$f")"
+done
 install -m 644 -o root -g root "$HERE/mcpgw-autologin-reset.service" /etc/systemd/system/mcpgw-autologin-reset.service
 systemctl daemon-reload
 systemctl enable mcpgw-autologin-reset.service

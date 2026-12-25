@@ -107,6 +107,15 @@ def _uid(pid):
     return -1
 
 
+def _ids(pid):
+    """(real uid, effective uid) of a process, or None."""
+    for ln in _proc(pid, "status").decode(errors="replace").splitlines():
+        if ln.startswith("Uid:"):
+            f = ln.split()
+            return int(f[1]), int(f[2])
+    return None
+
+
 def _argv(pid):
     return [a.decode(errors="replace") for a in _proc(pid, "cmdline").split(b"\0") if a]
 
@@ -145,12 +154,22 @@ def guard_chain(start_pid, owner_uid, allowed=WRAPPERS, testing=False):
         if len(target) != 1 or target[0] not in allowed:
             return False, "sudo was asked to run " + " ".join(target)[:200] + ", not the helper itself"
         if not testing:
-            exe = os.path.realpath(f"/proc/{s}/exe")
-            if os.path.basename(exe) not in ("sudo", "sudo-rs") or not exe.startswith("/usr/"):
-                return False, f"not the real sudo: {exe}"
-            st = os.stat(exe)
-            if st.st_uid != 0 or not st.st_mode & 0o4000:
-                return False, f"not the real sudo: {exe} is not setuid root"
+            try:
+                exe = os.readlink(f"/proc/{s}/exe")
+            except OSError:
+                exe = None       # a container's root has no CAP_SYS_PTRACE: setuid sudo's exe is unreadable
+            if exe is not None:
+                if os.path.basename(exe) not in ("sudo", "sudo-rs") or not exe.startswith("/usr/"):
+                    return False, f"not the real sudo: {exe}"
+                st = os.stat(exe)
+                if st.st_uid != 0 or not st.st_mode & 0o4000:
+                    return False, f"not the real sudo: {exe} is not setuid root"
+    if not testing:
+        # The sudo right below the broker was started by the owner and runs as root: only a setuid sudo can be
+        # both (real uid = owner, effective uid = 0); a stand-in started from a root shell has real uid 0.
+        ids = _ids(sudos[-1])
+        if ids and (ids[0] != owner_uid or ids[1] != 0):
+            return False, "the sudo below the broker is not the owner's setuid sudo"
     broker = _argv(pid)
     if _uid(pid) != owner_uid:
         return False, "the process above sudo is not the owner's"
