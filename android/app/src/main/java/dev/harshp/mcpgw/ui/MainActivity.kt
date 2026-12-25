@@ -28,7 +28,7 @@ sealed interface Route {
     data class Add(val code: String? = null) : Route
     data class Computer(val name: String) : Route
     /** v0.3.1: History of every computer; [name] preselects one computer's filter chip. */
-    data class History(val name: String? = null) : Route
+    data class History(val name: String? = null, val quiet: Boolean = false) : Route
     /** v0.4: app updates from GitHub Releases. */
     data object Updates : Route
 }
@@ -76,7 +76,7 @@ class MainActivity : ComponentActivity() {
                         })
                         is Route.Add -> AddComputerScreen(nav, r.code)
                         is Route.Computer -> ComputerScreen(nav, r.name)
-                        is Route.History -> HistoryScreen(nav, r.name)
+                        is Route.History -> HistoryScreen(nav, r.name, r.quiet)
                         Route.Updates -> UpdateScreen(nav)
                     }
                 }
@@ -104,7 +104,7 @@ class MainActivity : ComponentActivity() {
     private fun handleLink(i: Intent?) {
         if (i?.hasExtra(SignInReturn.EXTRA_RETURN) == true) { SignInReturn.toastFor(i, this); return }
         if (i?.getBooleanExtra(EXTRA_UPDATES, false) == true) { if (nav.top != Route.Updates) nav.push(Route.Updates); return }
-        i?.getStringExtra(EXTRA_LOG)?.let { if (DeviceStore.get(this, it) != null) nav.push(Route.History(it)); return }
+        i?.getStringExtra(EXTRA_LOG)?.let { if (DeviceStore.get(this, it) != null) nav.push(Route.History(it, quiet = true)); return }
         i?.getStringExtra(EXTRA_COMPUTER)?.let { if (DeviceStore.get(this, it) != null && nav.top != Route.Computer(it)) nav.push(Route.Computer(it)); return }
         val data = i?.data ?: return
         when (data.scheme) {

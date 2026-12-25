@@ -3,6 +3,13 @@
 package dev.harshp.mcpgw.features.sudo
 
 import dev.harshp.mcpgw.ui.SectionCard
+import dev.harshp.mcpgw.ui.UndoSnackbars
+import dev.harshp.mcpgw.ui.caution
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.rememberCoroutineScope
+import android.content.Context
+import androidx.core.content.edit
 import dev.harshp.mcpgw.ui.IconRow
 import dev.harshp.mcpgw.ui.CardColumn
 import androidx.compose.ui.text.style.TextOverflow
@@ -80,6 +87,16 @@ import kotlinx.coroutines.withContext
 
 private val mainHandler = Handler(Looper.getMainLooper())
 
+/** 0.7.2: the last custom value of each setting per computer, saved only after the broker accepted it. */
+object CustomStore {
+    private fun prefs(ctx: Context) = ctx.getSharedPreferences("mcpgw.custom", Context.MODE_PRIVATE)
+    fun get(ctx: Context, device: String): Map<Lengths.Kind, Lengths.Custom?> =
+        Lengths.Kind.entries.associateWith { Lengths.decode(prefs(ctx).getString(Lengths.prefKey(device, it), null)) }
+    fun put(ctx: Context, device: String, kind: Lengths.Kind, c: Lengths.Custom) {
+        prefs(ctx).edit { putString(Lengths.prefKey(device, kind), Lengths.encode(c)) }
+    }
+}
+
 /** Which password dialog is open on the computer screen. */
 private enum class PwMode { SET, RESUPPLY }
 
@@ -94,7 +111,22 @@ fun ComputerScreen(nav: Nav, name: String) {
     val info = Infos.map[name]?.getOrNull()
     val online = Infos.online(name)
     val friendly = Discovery.friendly(name)
-    var status by remember { mutableStateOf<String?>(null) }
+    val snack = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+    var grantsReload by remember { mutableIntStateOf(0) }
+    // rule 15: every change here that can be undone offers Undo, then each next step
+    val undo = remember(name) {
+        UndoSnackbars(snack, scope, call = { token, step, redo ->
+            withContext(Dispatchers.IO) { SudoApi(device.client()).undo(token, step, redo) }
+        }, after = { Infos.refresh(ctx, name); grantsReload++; Live.bump() })
+    }
+    var remembered by remember(name) { mutableStateOf(CustomStore.get(ctx, name)) }
+    var customKind by remember { mutableStateOf<Lengths.Kind?>(null) }
+    var customBusy by remember { mutableStateOf(false) }
+    var customError by remember { mutableStateOf<String?>(null) }
+    // a custom "Don't ask" value waiting for the turn-on dialog: remembered only once bypass is on with it
+    var pendingCustom by remember { mutableStateOf<Lengths.Custom?>(null) }
+    val is24h = android.text.format.DateFormat.is24HourFormat(ctx)
     var confirmRemove by remember { mutableStateOf(false) }
     var now by remember { mutableDoubleStateOf(nowSec()) }
     // The choice of "Don't ask me for" being confirmed in the pop-up (null = no pop-up).
@@ -112,7 +144,6 @@ fun ComputerScreen(nav: Nav, name: String) {
     }
     // v0.4: live chat grants (null = not loaded yet, or an older broker without /v1/grants).
     var grants by remember { mutableStateOf<Grants?>(null) }
-    var grantsReload by remember { mutableIntStateOf(0) }
     val grantsSupported = info?.chatGrantHours != null
     // 0.7.1: a failed read is tried again (it used to say "Loading..." until something else changed).
     var grantsFailed by remember { mutableStateOf(false) }
@@ -129,13 +160,22 @@ fun ComputerScreen(nav: Nav, name: String) {
     // Guards afterBypassOff against running twice (the Off chip + the leftover check below).
     val converting = remember { mutableStateOf(false) }
 
-    fun bg(work: (SudoApi) -> String?) {
+    /** Work off the main thread; its answer is a snackbar, with Undo when the broker returned how to undo it. */
+    fun bgU(work: (SudoApi) -> Pair<String?, UndoInfo?>) {
         val api = SudoApi(device.client())
         Thread {
-            val msg = try { work(api) } catch (e: Exception) { "Failed: ${e.message ?: "network error"}" }
-            mainHandler.post { if (msg != null) status = msg; Infos.refresh(ctx, name); Live.bump() }
+            val (msg, u) = try { work(api) } catch (e: Exception) { Lengths.brokerError(friendly, null) to null }
+            mainHandler.post { if (msg != null) undo.start(msg, u); Infos.refresh(ctx, name); Live.bump() }
         }.start()
     }
+
+    fun bg(work: (SudoApi) -> String?) = bgU { a -> work(a) to null }
+
+    val custom = info?.customLengths == true
+
+    /** Bypass length: minutes on broker 0.1.5, hours on older ones. */
+    fun setLength(a: SudoApi, hours: Double): AnswerResult =
+        if (custom) a.setBypassMinutes(Math.round(hours * 60).toInt()) else a.setBypassHours(hours)
 
     /** Bypass on, broker lost the password: re-send the saved copy, or ask for it. */
     fun fixBypass() {
@@ -170,7 +210,7 @@ fun ComputerScreen(nav: Nav, name: String) {
         if (info != null && !info.bypassOn && PasswordVault.hasBypass(ctx, name)) afterBypassOff()
     }
 
-    Scaffold(topBar = {
+    Scaffold(snackbarHost = { SnackbarHost(snack) }, topBar = {
         TopAppBar(title = { Text(friendly) }, navigationIcon = {
             IconButton(onClick = { nav.pop() }, shapes = IconButtonDefaults.shapes()) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
         })
@@ -180,7 +220,7 @@ fun ComputerScreen(nav: Nav, name: String) {
             state = ComputerState(
                 friendly = friendly, online = online, error = Infos.error(name), info = info, grants = grants,
                 grantsFailed = grantsFailed,
-                message = status, passwordSaved = saved, passwordRejected = PasswordVault.isRejected(ctx, name),
+                message = null, passwordSaved = saved, passwordRejected = PasswordVault.isRejected(ctx, name),
                 // Saved by 0.3.0 (fingerprint copy only) while bypass is on: no silent re-send yet.
                 needsBypassCopy = saved && info?.bypassOn == true && !PasswordVault.hasBypass(ctx, name),
             ),
@@ -189,52 +229,55 @@ fun ComputerScreen(nav: Nav, name: String) {
                     remember = { m ->
                         bg { a ->
                             val r = a.setWindow(m)
-                            if (r.ok) "Remember my password for: ${SudoSettings.rememberLabel(m)}" else "Not changed: ${r.error}"
+                            if (r.ok) "Remember my password for: ${SudoSettings.rememberLabel(m)}" else Lengths.brokerError(friendly, r.error)
                         }
                     },
                     forgetPassword = { bg { a -> if (a.forget()) "Password forgotten." else "Server didn't confirm." } },
                     noAsk = { choice ->
                         when (val step = info?.let { SudoSettings.noAskStep(it, choice) }) {
                             null, SudoSettings.NoAskStep.Nothing -> {}
-                            SudoSettings.NoAskStep.TurnOff -> bg { a ->
-                                if (a.off()) { mainHandler.post { afterBypassOff() }; "Bypass is off." }
-                                else "Server didn't confirm; refresh to check."
+                            SudoSettings.NoAskStep.TurnOff -> bgU { a ->
+                                val r = a.offResult()
+                                if (r.ok) { mainHandler.post { afterBypassOff() }; "$friendly asks again." to r.undo }
+                                else "Server didn't confirm; refresh to check." to null
                             }
                             is SudoSettings.NoAskStep.Shorten -> bg { a ->
-                                val r = a.setBypassHours(step.hours)
-                                if (r.ok) "Shortened: bypass ends ${BypassLimit.label(step.hours)} after it was turned on " +
-                                    "(it is off already if that time has passed)."
-                                else "Not changed: ${r.error}"
+                                val r = setLength(a, step.hours)
+                                if (r.ok) "Shortened: ends ${BypassLimit.label(step.hours)} after it was turned on " +
+                                    "(off already if that time has passed)."
+                                else Lengths.brokerError(friendly, r.error)
                             }
                             is SudoSettings.NoAskStep.Confirm -> bypassDialog = step.choice
                         }
                     },
                     fixBypass = { fixBypass() },
-                    trust = { h ->
-                        bg { a ->
-                            val r = a.setChatGrantHours(h)
+                    trust = { m ->
+                        bgU { a ->
+                            val r = if (custom) a.setChatGrantMinutes(m) else a.setChatGrantHours(m / 60)
                             mainHandler.post { grantsReload++ }
-                            if (!r.ok) "Not changed: ${r.error}"
-                            else if (h == 0) "Every chat asks again."
-                            else "A chat you approve is trusted for ${SudoSettings.trustLabel(h)}."
+                            if (!r.ok) Lengths.brokerError(friendly, r.error) to null
+                            else if (m == 0) "Every chat asks again." to r.undo
+                            else "A chat you approve is trusted for ${SudoSettings.trustLabel(m)}." to r.undo
                         }
                     },
                     revoke = { g ->
-                        bg { a ->
+                        bgU { a ->
                             val r = a.revokeGrant(g.id)
                             mainHandler.post { grantsReload++ }
-                            if (r.ok) "${g.chat} has to ask again." else "Not revoked: ${r.error}"
+                            if (r.ok) "${g.chat} has to ask again." to r.undo else "Not revoked: ${r.error}" to null
                         }
                     },
                     revokeAll = {
-                        bg { a ->
+                        bgU { a ->
                             val r = a.revokeAllGrants()
                             mainHandler.post { grantsReload++ }
-                            if (r.ok) "Every chat has to ask again." else "Not revoked: ${r.error}"
+                            if (r.ok) "Every chat has to ask again." to r.undo else "Not revoked: ${r.error}" to null
                         }
                     },
+                    custom = { k -> customError = null; customBusy = false; customKind = k },
                 ),
-            forgetSaved = { PasswordVault.forget(ctx, name); Live.bump(); status = "Saved password forgotten." },
+            remembered = remembered, is24h = is24h,
+            forgetSaved = { PasswordVault.forget(ctx, name); Live.bump(); undo.say("Saved password forgotten.") },
             setPassword = { pwError = null; pwMode = PwMode.SET },
             history = { nav.push(Route.History(name)) },
             crashLogin = { CrashLoginCard(name) },
@@ -248,7 +291,66 @@ fun ComputerScreen(nav: Nav, name: String) {
             act = act as ComponentActivity, name = name, friendly = friendly, api = SudoApi(device.client()),
             choice = choice, setLength = SudoSettings.hasTimeLimit(info),
             running = info.bypassOn, runningHours = if (info.bypassUntil != null) info.bypassHours else null,
-            onClose = { msg -> bypassDialog = null; if (msg != null) status = msg; Infos.refresh(ctx, name); Live.bump() },
+            custom = info.customLengths,
+            onClose = { msg, on ->
+                bypassDialog = null
+                val c = pendingCustom; pendingCustom = null
+                if (on && c != null) { CustomStore.put(ctx, name, Lengths.Kind.NOASK, c); remembered = CustomStore.get(ctx, name) }
+                if (msg != null) undo.say(msg)
+                Infos.refresh(ctx, name); Live.bump()
+            },
+        )
+    }
+
+    customKind?.let { kind ->
+        CustomLengthSheet(
+            kind = kind, friendly = friendly, now = nowSec(), is24h = is24h, clock = { fmtClock(ctx, it) },
+            error = customError, busy = customBusy,
+            onDismiss = { customKind = null },
+            onSet = { c ->
+                customError = null
+                if (kind == Lengths.Kind.NOASK) {
+                    val choice = SudoSettings.toNoAsk(c)
+                    when (val step = info?.let { SudoSettings.noAskStep(it, choice) }) {
+                        null, SudoSettings.NoAskStep.Nothing, SudoSettings.NoAskStep.TurnOff -> customKind = null
+                        is SudoSettings.NoAskStep.Shorten -> {
+                            customBusy = true
+                            val api = SudoApi(device.client())
+                            Thread {
+                                val r = try { setLength(api, step.hours) } catch (e: Exception) { AnswerResult(false, null) }
+                                mainHandler.post {
+                                    customBusy = false
+                                    if (r.ok) {
+                                        CustomStore.put(ctx, name, kind, c); remembered = CustomStore.get(ctx, name); customKind = null
+                                        undo.say("Shortened: ends ${BypassLimit.label(step.hours)} after it was turned on.")
+                                    } else customError = Lengths.brokerError(friendly, r.error)
+                                    Infos.refresh(ctx, name); Live.bump()
+                                }
+                            }.start()
+                        }
+                        // more time, or turning it on: the warning, the countdown and the password first
+                        is SudoSettings.NoAskStep.Confirm -> { pendingCustom = c; customKind = null; bypassDialog = step.choice }
+                    }
+                } else {
+                    val m = (c as Lengths.Custom.For).minutes
+                    customBusy = true
+                    val api = SudoApi(device.client())
+                    Thread {
+                        val r = try { if (kind == Lengths.Kind.TRUST) api.setChatGrantMinutes(m) else api.setWindow(m) }
+                            catch (e: Exception) { AnswerResult(false, null) }
+                        mainHandler.post {
+                            customBusy = false
+                            if (r.ok) {
+                                CustomStore.put(ctx, name, kind, c); remembered = CustomStore.get(ctx, name); customKind = null
+                                grantsReload++
+                                undo.say(if (kind == Lengths.Kind.TRUST) "A chat you approve is trusted for ${Lengths.label(m)}."
+                                    else "Remember my password for: ${Lengths.label(m)}")
+                            } else customError = Lengths.brokerError(friendly, r.error)
+                            Infos.refresh(ctx, name); Live.bump()
+                        }
+                    }.start()
+                }
+            },
         )
     }
 
@@ -270,7 +372,7 @@ fun ComputerScreen(nav: Nav, name: String) {
                         if (!r.ok) { pwBusy = false; pwError = Approver.errorText(r.error, r.triesLeft); return@post }
                         Approver.savePassword(act, name, pw, remember, bypassOn) { why ->
                             pwBusy = false; pwMode = null
-                            status = why ?: if (remember || bypassOn) "Password saved on this phone." else "Password is correct (not saved)."
+                            undo.say(why ?: if (remember || bypassOn) "Password saved on this phone." else "Password is correct (not saved).")
                             Infos.refresh(ctx, name); Live.bump()
                         }
                     }
@@ -325,6 +427,8 @@ fun ComputerContent(
     /** Broker 0.1.4: the "Log back in after a crash" card (it hides itself for an older broker). */
     crashLogin: (@Composable () -> Unit)? = null,
     remove: () -> Unit = {},
+    remembered: Map<Lengths.Kind, Lengths.Custom?> = emptyMap(),
+    is24h: Boolean = true,
 ) {
     val colors = MaterialTheme.colorScheme
     val info = state.info
@@ -336,11 +440,18 @@ fun ComputerContent(
                 Text(HomeText.connection(state.online), style = MaterialTheme.typography.titleMedium)
                 val detail = when (state.online) {
                     true -> info?.version?.takeIf { it.isNotEmpty() }?.let { "Sudo broker $it" }
-                    false -> state.error
+                    false -> "No answer from ${state.friendly}"
                     null -> null
                 }
                 if (detail != null) Text(detail, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant,
                     maxLines = 3, overflow = TextOverflow.Ellipsis)
+                // the raw exception is behind Details (design review 4A)
+                if (state.online == false && state.error != null) {
+                    var open by remember { mutableStateOf(false) }
+                    TextButton(onClick = { open = !open }, shapes = ButtonDefaults.shapes()) { Text(if (open) "Hide details" else "Details") }
+                    if (open) Text(state.error, style = MaterialTheme.typography.bodyMedium, fontFamily = dev.harshp.mcpgw.ui.Mono,
+                        color = colors.onSurfaceVariant)
+                }
             }
         }
         state.message?.let {
@@ -350,7 +461,7 @@ fun ComputerContent(
 
         // ---- the three sudo settings
         SudoSettingsSection(info = info, grants = state.grants, now = now, clock = clock, actions = actions,
-            grantsFailed = state.grantsFailed)
+            grantsFailed = state.grantsFailed, remembered = remembered, is24h = is24h)
 
         // ---- the password on this phone
         SectionCard {
@@ -363,7 +474,7 @@ fun ComputerContent(
                         state.passwordSaved -> "Saved, encrypted"
                         else -> "Not saved on this phone. Tap Set to save it."
                     },
-                    style = MaterialTheme.typography.bodyLarge,
+                    style = MaterialTheme.typography.bodyMedium,
                     color = if (state.passwordRejected) colors.error else colors.onSurfaceVariant,
                 )
                 Row {
@@ -383,7 +494,7 @@ fun ComputerContent(
                 trailing = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = colors.onSurfaceVariant) },
             ) {
                 Text("History", style = MaterialTheme.typography.titleMedium)
-                Text("Recent sudo uses here", style = MaterialTheme.typography.bodyLarge, color = colors.onSurfaceVariant)
+                Text("Recent sudo uses here", style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
             }
         }
         TextButton(onClick = remove, shapes = ButtonDefaults.shapes(), modifier = Modifier.fillMaxWidth()) {
@@ -401,14 +512,19 @@ private enum class Phase { ARMING, COUNTDOWN, PASSWORD, SENDING }
  * the password is kept in the no-prompt bypass copy so a broker restart can be healed silently.
  * [choice] is Hours or No limit; with [setLength] (a broker with the time limit) it is stored as `bypass_hours`
  * right before the confirm. A period already running is only ever made longer this way, by the new one.
- * [onClose] gets a status line (or null).
+ * [onClose] gets a status line (or null) and whether bypass is on now.
+ * 0.7.2 (Q1): a question, not an alarm: amber (caution) icon, countdown and button, the paragraph in onSurfaceVariant;
+ * the gate itself (full warning, 25 s countdown that leaving cancels, the password) is unchanged. [custom]: broker
+ * 0.1.5 (lengths in minutes; [choice] may be "until a time", sent as bypass_end).
  */
 @Composable
 private fun BypassDialog(
     act: ComponentActivity, name: String, friendly: String, api: SudoApi, choice: SudoSettings.NoAsk, setLength: Boolean,
-    running: Boolean, runningHours: Double?, onClose: (String?) -> Unit,
+    running: Boolean, runningHours: Double?, custom: Boolean = false, onClose: (String?, Boolean) -> Unit,
 ) {
-    val hours = (choice as? SudoSettings.NoAsk.Hours)?.hours     // null = no time limit
+    val hours = (choice as? SudoSettings.NoAsk.Hours)?.hours     // null = no time limit (or until a time)
+    val untilMinute = (choice as? SudoSettings.NoAsk.Until)?.minuteOfDay
+    val is24h = android.text.format.DateFormat.is24HourFormat(act)
     var phase by remember { mutableStateOf(Phase.ARMING) }
     var confirmAfter by remember { mutableDoubleStateOf(0.0) }
     var armExpires by remember { mutableDoubleStateOf(0.0) }
@@ -422,7 +538,7 @@ private fun BypassDialog(
     // The saved password the prefill unlocked (not saved state, cleared on close).
     var prefilled by remember { mutableStateOf<String?>(null) }
 
-    fun close(msg: String?) { pw = ""; prefilled = null; onClose(msg) }
+    fun close(msg: String?, on: Boolean = false) { pw = ""; prefilled = null; onClose(msg, on) }
 
     LaunchedEffect(armTry) {
         phase = Phase.ARMING; error = null
@@ -466,11 +582,19 @@ private fun BypassDialog(
         phase = Phase.SENDING; error = null
         Thread {
             val r = try {
-                val set = if (setLength) api.setBypassHours(hours) else AnswerResult(true, null)
-                val res = if (set.ok) api.confirm(p) else set
-                // Not turned on: an older broker would keep showing the new length beside the old time left.
-                if (!res.ok && set.ok && setLength && runningHours != null) api.setBypassHours(runningHours)
-                res
+                if (untilMinute != null) {
+                    // "until a time": the end is worked out now, after the countdown; the length setting is not changed
+                    val end = Lengths.untilEnd(nowSec(), untilMinute)
+                    val bad = Lengths.checkUntil(nowSec(), end)
+                    if (bad != null) AnswerResult(false, bad) else api.confirm(p, end)
+                } else {
+                    val set = if (!setLength) AnswerResult(true, null)
+                        else if (custom) api.setBypassMinutes(hours?.let { Math.round(it * 60).toInt() }) else api.setBypassHours(hours)
+                    val res = if (set.ok) api.confirm(p) else set
+                    // Not turned on: an older broker would keep showing the new length beside the old time left.
+                    if (!res.ok && set.ok && setLength && runningHours != null) api.setBypassHours(runningHours)
+                    res
+                }
             } catch (e: Exception) { AnswerResult(false, e.message ?: "network error") }
             mainHandler.post {
                 if (r.ok) {
@@ -478,7 +602,7 @@ private fun BypassDialog(
                     val matches = prefilled != null && prefilled == p
                     prefilled = null
                     Approver.saveForBypass(act, name, p, rememberIt && canRemember, lockedMatches = matches) { why ->
-                        close(if (why == null) "Bypass is ON." else "Bypass is ON. $why")
+                        close(if (why == null) "$friendly is not asking." else "$friendly is not asking. $why", on = true)
                     }
                 } else {
                     error = Approver.errorText(r.error, r.triesLeft)
@@ -488,25 +612,27 @@ private fun BypassDialog(
         }.start()
     }
 
-    val danger = MaterialTheme.colorScheme.error
+    val amber = caution
+    val length = when {
+        untilMinute != null -> "until " + Lengths.clockOf(untilMinute, is24h)
+        hours != null -> "for " + BypassLimit.label(hours)
+        else -> "with no limit"
+    }
     AlertDialog(
         onDismissRequest = { if (phase != Phase.SENDING) close(if (phase == Phase.PASSWORD) null else "Bypass not turned on.") },
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn, dismissOnClickOutside = false),
-        icon = { Icon(Icons.Filled.Warning, null, tint = danger) },
-        title = {
-            Text(if (hours != null) "Don't ask for ${BypassLimit.label(hours)} on $friendly?"
-                else "Never ask on $friendly?", color = danger)
-        },
+        icon = { Icon(Icons.Filled.Warning, null, tint = amber.caution) },
+        title = { Text("Stop asking on $friendly $length?") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     "Every admin command from every chat on $friendly will run with no prompt at all " +
-                        (if (hours != null) "for ${BypassLimit.label(hours)}, then it turns itself off (or earlier, when you pick Off). "
+                        (if (hours != null || untilMinute != null) "$length, then it turns itself off (or earlier, when you pick Off). "
                             else "until you pick Off. ") +
                         "Anything (or anyone) with a shell there gets root. You only get a quiet notification afterwards." +
                         (if (running) "\n\nBypass is on now: this replaces the time that is left." else "") +
-                        (if (hours == null) "\n\nNo limit: " + BypassLimit.noLimitWarning(friendly) else ""),
-                    color = danger, style = MaterialTheme.typography.bodyLarge,
+                        (if (hours == null && untilMinute == null) "\n\nNo limit: " + BypassLimit.noLimitWarning(friendly) else ""),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium,
                 )
                 when (phase) {
                     Phase.ARMING -> Text(error ?: "Starting...", style = MaterialTheme.typography.bodyLarge)
@@ -516,7 +642,7 @@ private fun BypassDialog(
                         Text("Read the warning. Wait $left s", style = MaterialTheme.typography.titleMedium)
                         LinearWavyProgressIndicator(
                             progress = { (1 - (confirmAfter - now) / total).toFloat().coerceIn(0f, 1f) },
-                            color = danger, modifier = Modifier.fillMaxWidth(),
+                            color = amber.caution, modifier = Modifier.fillMaxWidth(),
                         )
                         Text("Leaving this screen cancels it.", style = MaterialTheme.typography.bodyLarge,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -535,19 +661,19 @@ private fun BypassDialog(
                         RememberRow(rememberIt, canRemember) { rememberIt = it }
                     }
                 }
-                if (phase == Phase.COUNTDOWN && error != null) Text(error!!, color = danger, style = MaterialTheme.typography.bodyLarge)
+                if (phase == Phase.COUNTDOWN && error != null) Text(error!!, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
             }
         },
         confirmButton = {
             val left = armExpires - now
             when {
                 phase == Phase.PASSWORD && left <= 0 -> TextButton(onClick = { armTry++ }, shapes = ButtonDefaults.shapes()) { Text("Start again") }
-                else -> Button(
+                else -> TextButton(
                     onClick = { confirm() },
                     shapes = ButtonDefaults.shapes(),
                     enabled = phase == Phase.PASSWORD && pw.isNotEmpty(),
-                    colors = ButtonDefaults.buttonColors(containerColor = danger, contentColor = MaterialTheme.colorScheme.onError),
-                ) { Text(if (phase == Phase.SENDING) "Checking..." else if (running) "Apply" else "Turn on") }
+                    colors = ButtonDefaults.textButtonColors(contentColor = amber.caution),
+                ) { Text(if (phase == Phase.SENDING) "Checking..." else "Stop asking") }
             }
         },
         dismissButton = {

@@ -61,8 +61,8 @@ fun CrashLoginCard(device: String) {
     SectionCard {
         IconRow(icon = { Icon(Icons.Filled.Refresh, null, tint = colors.primary) }) {
             Text("Log back in after a crash", style = MaterialTheme.typography.titleMedium)
-            Text(CrashLogin.cardText(s, phoneKey), style = MaterialTheme.typography.bodyLarge, color = colors.onSurfaceVariant)
-            note?.let { Text(it, style = MaterialTheme.typography.bodyLarge, color = colors.onSurfaceVariant) }
+            Text(CrashLogin.cardText(s, phoneKey), style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+            note?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant) }
             if (s.supported) Row {
                 TextButton(onClick = { error = null; dialog = true }, shapes = ButtonDefaults.shapes()) {
                     Text(if (phoneKey != null && phoneKey == s.keyId) "Set up again" else "Set up this phone")
@@ -79,7 +79,7 @@ fun CrashLoginCard(device: String) {
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("This phone makes a key that only your fingerprint can use, and ${s.laptop.ifEmpty { "the laptop" }} " +
-                        "keeps its public half. The password is checked once and not saved.", style = MaterialTheme.typography.bodyLarge)
+                        "keeps its public half. The password is checked once and not saved.", style = MaterialTheme.typography.bodyMedium)
                     OutlinedTextField(
                         value = pw, onValueChange = { pw = it }, singleLine = true, label = { Text("sudo password") },
                         visualTransformation = PasswordVisualTransformation(),

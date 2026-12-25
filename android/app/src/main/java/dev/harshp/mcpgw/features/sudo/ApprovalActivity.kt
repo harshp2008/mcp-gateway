@@ -58,6 +58,18 @@ import dev.harshp.mcpgw.core.PasswordVault
 import dev.harshp.mcpgw.ui.GatewayTheme
 import dev.harshp.mcpgw.ui.Mono
 import dev.harshp.mcpgw.ui.RememberRow
+import dev.harshp.mcpgw.ui.UndoSnackbars
+import androidx.compose.foundation.layout.Box
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.testTag
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import dev.harshp.mcpgw.ui.nowSec
 import kotlinx.coroutines.delay
 
@@ -89,10 +101,17 @@ class ApprovalActivity : ComponentActivity() {
         // v0.4 per-chat approval (absent from older brokers: then nothing about chats is shown).
         val chat = intent.getStringExtra(EXTRA_CHAT)
         val grantHours = if (reboot) 0 else intent.getIntExtra(EXTRA_GRANT_HOURS, 0)
+        val trustMinutes = if (reboot) 0 else intent.getIntExtra(EXTRA_TRUST_MIN, grantHours * 60)
+        // the notification's "Only this" answers at once with grant false; "Approve + trust" with the default
+        val nowGrant: Boolean? = if (intent.getIntExtra(EXTRA_GRANT, -1) == 0) false else null
+        // SECURITY (Q2): a notification can only answer at once for a command it showed whole; a cut-off one is
+        // never answered from here without the full request on screen (the notification has no such action either)
+        val oneTap = ApproveRule.oneTap(cmd, measuredOverflow = null)
         setContent {
             GatewayTheme {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
-                    ApprovalScreen(device, id, cmd, cwd, requestedAt, expiresAt, needsPw, answerNow && !reboot, reboot, chat, grantHours)
+                    ApprovalScreen(device, id, cmd, cwd, requestedAt, expiresAt, needsPw, answerNow && !reboot && oneTap, reboot, chat,
+                        trustMinutes, nowGrant)
                 }
             }
         }
@@ -112,8 +131,20 @@ class ApprovalActivity : ComponentActivity() {
     private fun ApprovalScreen(
         device: String, id: String, cmd: String, cwd: String,
         requestedAt: Double, expiresAt: Double, needsPw: Boolean, answerNow: Boolean, reboot: Boolean,
-        chat: String?, grantHours: Int,
+        chat: String?, trustMinutes: Int, nowGrant: Boolean?,
     ) {
+        val snack = remember { SnackbarHostState() }
+        val scope = rememberCoroutineScope()
+        val undo = remember {
+            UndoSnackbars(snack, scope, call = { token, step, redo ->
+                val d = dev.harshp.mcpgw.core.DeviceStore.get(this, device) ?: error("no computer")
+                withContext(Dispatchers.IO) { SudoApi(d.client()).undo(token, step, redo) }
+            })
+        }
+        // after "Approve + trust": the screen stays with the Undo snackbar for the trust (the command is in the past)
+        var approvedWithUndo by remember { mutableStateOf(false) }
+        var seenEnd by remember { mutableStateOf(false) }
+        var barTop by remember { androidx.compose.runtime.mutableFloatStateOf(Float.MAX_VALUE) }
         var now by remember { mutableDoubleStateOf(nowSec()) }
         var busy by remember { mutableStateOf(false) }
         var status by remember { mutableStateOf<String?>(null) }
@@ -134,6 +165,11 @@ class ApprovalActivity : ComponentActivity() {
 
         fun handle(approve: Boolean, r: AnswerResult, usedSaved: Boolean) {
             busy = false
+            if (r.ok && approve && r.undo != null) {
+                approvedWithUndo = true; gone = true
+                undo.start("Approved. ${r.chatGrant?.chat ?: chat ?: "The chat"} is trusted.", r.undo)
+                return
+            }
             if (r.ok) return finishWith(approve)
             if (r.error == "expired" || r.error == "not_found") gone = true
             if (usedSaved && r.error == "wrong_password") hasSaved = false
@@ -178,10 +214,13 @@ class ApprovalActivity : ComponentActivity() {
         }
 
         // Notification "Approve": answer at once when no typing is needed (never for a reboot).
-        LaunchedEffect(Unit) { if (answerNow && (!needsPw || hasSaved)) approve() }
+        LaunchedEffect(Unit) { if (answerNow && (!needsPw || hasSaved)) approve(nowGrant) }
 
+        Box(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
+        Column(Modifier.fillMaxSize()) {
+        // the full request scrolls; the buttons below it never do (design review 2A)
         Column(
-            Modifier.fillMaxSize().safeDrawingPadding().imePadding().verticalScroll(rememberScrollState()).readingWidth().padding(20.dp),
+            Modifier.weight(1f).verticalScroll(rememberScrollState()).readingWidth().padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Text(if (reboot) "Reboot request" else "sudo request", style = MaterialTheme.typography.labelLarge,
@@ -199,7 +238,14 @@ class ApprovalActivity : ComponentActivity() {
                 Column(Modifier.padding(16.dp)) {
                     Text("Command", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(Modifier.height(8.dp))
-                    Text(cmd, fontFamily = Mono, style = MaterialTheme.typography.bodyLarge)
+                    // the whole command: no line limit, long lines wrap, selectable to copy
+                    SelectionContainer {
+                        Text(cmd, fontFamily = Mono, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.testTag("full-cmd"))
+                    }
+                    // the end of the command: once it has been above the button bar, it has been on screen
+                    Spacer(Modifier.height(1.dp).fillMaxWidth().onGloballyPositioned {
+                        if (it.boundsInWindow().bottom <= barTop) seenEnd = true
+                    })
                     if (cwd.isNotEmpty()) {
                         Spacer(Modifier.height(8.dp))
                         Text("in $cwd", fontFamily = Mono, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -209,11 +255,11 @@ class ApprovalActivity : ComponentActivity() {
             if (chat != null) {
                 Column {
                     Text("Asked by", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text(chat, fontFamily = Mono, style = MaterialTheme.typography.titleMedium)
-                    if (grantHours > 0) Text(
-                        "Approving also lets this chat run sudo on ${Discovery.friendly(device)} for $grantHours h without asking. " +
-                            "Other chats still ask.",
-                        style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    Text(chat, fontFamily = Mono, style = MaterialTheme.typography.bodyMedium)
+                    if (trustMinutes > 0) Text(
+                        "\"${ApproveRule.approveLabel(trustMinutes)}\" also lets this chat run sudo on ${Discovery.friendly(device)} " +
+                            "for ${Lengths.label(trustMinutes)} without asking. \"Only this\" approves this command alone.",
+                        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
@@ -236,11 +282,11 @@ class ApprovalActivity : ComponentActivity() {
             when {
                 !needsPw -> Text(
                     "This computer still has your password: just approve.",
-                    style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 hasSaved -> Text(
                     "Your saved password is unlocked with fingerprint or screen lock and sent to $device.",
-                    style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 else -> {
                     OutlinedTextField(
@@ -257,37 +303,46 @@ class ApprovalActivity : ComponentActivity() {
             status?.let {
                 Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyLarge)
             }
-            Spacer(Modifier.height(4.dp))
-            Button(
-                onClick = { approve() }, enabled = enabled, shapes = ButtonDefaults.shapes(),
-                modifier = Modifier.fillMaxWidth().heightIn(min = ButtonDefaults.MediumContainerHeight),
-            ) {
-                Icon(if (needsPw && hasSaved) Icons.Filled.Lock else Icons.Filled.Check, null, Modifier.size(22.dp))
-                Spacer(Modifier.width(10.dp))
-                Text(if (busy) "Working..." else if (needsPw && hasSaved) "Approve with fingerprint" else "Approve",
-                    style = MaterialTheme.typography.titleMedium)
-            }
-            if (grantHours > 0) {
-                TextButton(onClick = { approve(grant = false) }, enabled = enabled, shapes = ButtonDefaults.shapes(),
-                    modifier = Modifier.fillMaxWidth()) {
-                    Text("Approve once (only this command)")
-                }
-            }
-            OutlinedButton(
-                onClick = { deny() }, enabled = enabled, shapes = ButtonDefaults.shapes(),
-                modifier = Modifier.fillMaxWidth().heightIn(min = ButtonDefaults.MediumContainerHeight),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
-            ) {
-                Icon(Icons.Filled.Close, null); Spacer(Modifier.width(8.dp)); Text("Deny")
-            }
-            if (needsPw && hasSaved) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(onClick = { hasSaved = false }, shapes = ButtonDefaults.shapes()) { Text("Type the password instead") }
-                }
-            }
             if (gone || expired) {
                 TextButton(onClick = { finish() }, shapes = ButtonDefaults.shapes(), modifier = Modifier.fillMaxWidth()) { Text("Close") }
             }
+        }
+        // ---- the bottom bar: never scrolls
+        if (!approvedWithUndo) Column(
+            Modifier.readingWidth().padding(horizontal = 16.dp, vertical = 12.dp)
+                .onGloballyPositioned { barTop = it.boundsInWindow().top },
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (!seenEnd) Text("Scroll to read all", style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.testTag("scroll-hint"))
+            val tall = Modifier.heightIn(min = ButtonDefaults.MediumContainerHeight)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { approve() }, enabled = enabled, shapes = ButtonDefaults.shapes(),
+                    modifier = tall.weight(1f).testTag("btn:approve"),
+                ) {
+                    if (needsPw && hasSaved) { Icon(Icons.Filled.Lock, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)) }
+                    Text(if (busy) "Working..." else ApproveRule.approveLabel(trustMinutes),
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                }
+                if (trustMinutes > 0) FilledTonalButton(
+                    onClick = { approve(grant = false) }, enabled = enabled, shapes = ButtonDefaults.shapes(),
+                    modifier = tall.weight(1f).testTag("btn:only"),
+                ) { Text(ApproveRule.ONLY_THIS) }
+            }
+            OutlinedButton(
+                onClick = { deny() }, enabled = enabled, shapes = ButtonDefaults.shapes(),
+                modifier = tall.fillMaxWidth().testTag("btn:deny"),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+            ) { Text("Deny") }
+            if (needsPw && hasSaved) {
+                TextButton(onClick = { hasSaved = false }, shapes = ButtonDefaults.shapes(), modifier = Modifier.fillMaxWidth()) {
+                    Text("Type the password instead")
+                }
+            }
+        }
+        }
+        SnackbarHost(snack, Modifier.align(Alignment.BottomCenter))
         }
     }
 
@@ -303,11 +358,17 @@ class ApprovalActivity : ComponentActivity() {
         private const val EXTRA_REBOOT = "reboot"
         private const val EXTRA_CHAT = "chat"
         private const val EXTRA_GRANT_HOURS = "grant_hours"
+        private const val EXTRA_TRUST_MIN = "trust_minutes"
+        private const val EXTRA_GRANT = "grant"
 
-        fun intent(ctx: Context, device: String, r: PendingRequest, answerNow: Boolean = false): Intent =
+        /** [grant] false = answer now with "Only this" (no trust); null = the broker's default (trust when on). */
+        fun intent(ctx: Context, device: String, r: PendingRequest, answerNow: Boolean = false, grant: Boolean? = null): Intent =
             Intent(ctx, ApprovalActivity::class.java)
                 // unique per request (and per button: PendingIntents ignore extras)
-                .setAction((if (answerNow) "dev.harshp.mcpgw.APPROVE_NOW:" else "dev.harshp.mcpgw.APPROVE:") + "$device:${r.id}")
+                .setAction((if (!answerNow) "dev.harshp.mcpgw.APPROVE:" else if (grant == false) "dev.harshp.mcpgw.APPROVE_ONLY:"
+                    else "dev.harshp.mcpgw.APPROVE_NOW:") + "$device:${r.id}")
+                .putExtra(EXTRA_GRANT, if (grant == false) 0 else -1)
+                .putExtra(EXTRA_TRUST_MIN, if (r.grants) r.trustMinutes ?: 0 else 0)
                 .putExtra(EXTRA_NOW, answerNow)
                 .putExtra(EXTRA_REBOOT, r.isReboot)
                 .putExtra(EXTRA_DEVICE, device)

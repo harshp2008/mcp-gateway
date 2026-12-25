@@ -40,6 +40,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.harshp.mcpgw.core.DeviceStore
@@ -55,6 +56,9 @@ import kotlinx.coroutines.withContext
 
 /** What History says when there is nothing to list (0.7.1). Pure, so the unit tests can use it. */
 object HistoryText {
+    /** Q6: what the "Ran without asking" filter keeps: bypass runs and runs of trusted chats. */
+    fun ranWithoutAsking(e: LogEntry) = e.how == "bypass" || e.how == "chat"
+
     /**
      * [computers]: the ones being shown; [failed]: how many of them could not be read; [rows]: entries to list.
      * null = say nothing (there is something to list, or nothing could be read).
@@ -70,24 +74,16 @@ object HistoryText {
 
 private data class HistoryRow(val computer: String, val e: LogEntry)
 
-private fun howLabel(how: String) = when (how) {
-    "phone" -> "Asked you"
-    "cached" -> "One tap"
-    "bypass" -> "Bypass"
-    "denied" -> "Denied"
-    "expired" -> "Expired"
-    "chat" -> "Chat allowed"
-    "timer" -> "Time limit"     // v0.4.1: bypass turned itself off (or got its limit after an update)
-    else -> how
-}
 
 /** v0.3.1: /v1/log of every paired computer merged, newest first; filter chips per computer. */
 @Composable
-fun HistoryScreen(nav: Nav, only: String?) {
+fun HistoryScreen(nav: Nav, only: String?, quiet: Boolean = false) {
     val ctx = LocalContext.current
     val devices = DeviceStore.all(ctx)
     var reload by remember { mutableIntStateOf(0) }
     var filter by remember { mutableStateOf(only) }
+    // 0.7.2 (Q6): the summary notification opens this with the "Ran without asking" filter on
+    var quietOnly by remember { mutableStateOf(quiet) }
     var rows by remember { mutableStateOf<List<HistoryRow>?>(null) }
     var errors by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var open by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -125,6 +121,8 @@ fun HistoryScreen(nav: Nav, only: String?) {
                     devices.forEach { d ->
                         FilterChip(selected = filter == d.name, onClick = { filter = d.name }, label = { Text(Discovery.friendly(d.name)) })
                     }
+                    FilterChip(selected = quietOnly, onClick = { quietOnly = !quietOnly }, label = { Text("Ran without asking") },
+                        modifier = Modifier.testTag("filter:quiet"))
                 }
             }
             errors.filterKeys { filter == null || it == filter }.forEach { (n, msg) ->
@@ -141,7 +139,7 @@ fun HistoryScreen(nav: Nav, only: String?) {
                     }
                 }
             } else {
-                val shown = list.filter { filter == null || it.computer == filter }
+                val shown = list.filter { (filter == null || it.computer == filter) && (!quietOnly || HistoryText.ranWithoutAsking(it.e)) }
                 // Not when the log could not be read: the error line above says that, and "none" would read as lost.
                 val asked = devices.map { it.name }.filter { filter == null || it == filter }
                 val empty = HistoryText.empty(asked.map(Discovery::friendly), asked.count { it in errors }, shown.size)
@@ -157,7 +155,7 @@ fun HistoryScreen(nav: Nav, only: String?) {
                         overlineContent = { Text(Discovery.friendly(row.computer)) },
                         supportingContent = {
                             Text(
-                                fmtAgo(e.time) + " · " + howLabel(e.how) + (e.exitCode?.let { " · exit $it" } ?: "") +
+                                fmtAgo(e.time) + " · " + SudoSettings.howLabel(e) + (e.exitCode?.let { " · exit $it" } ?: "") +
                                     (e.chat?.let { "\n$it" } ?: ""),
                                 color = when {
                                     e.how == "bypass" -> MaterialTheme.colorScheme.error

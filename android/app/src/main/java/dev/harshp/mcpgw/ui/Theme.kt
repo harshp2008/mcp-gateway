@@ -90,8 +90,10 @@ internal val DarkScheme = darkColorScheme(
  * The M3 type scale as it ships (bodyLarge 16, bodyMedium 14, titleMedium 16, labelLarge 14, ...), with one change:
  * the three roles below 14 sp (bodySmall, labelMedium, labelSmall) are raised to 14, so no text in the app, not even
  * one a component picks itself (a text field's floating label, an overline), is smaller than 14 sp. All sizes are sp,
- * so Android's font size setting applies. Which role where: card subtitles, body and help text use bodyLarge; only
- * technical detail (an address, a version, an error string) uses bodyMedium.
+ * so Android's font size setting applies. Which role where (0.7.2, Harsh's Q4 "16 over 14"): a card title, list
+ * headline or setting title is titleMedium (16); the line under it, a status line, one line of help and a snackbar
+ * are bodyMedium (14); a section header outside cards is titleSmall in primary (14); a command is bodyLarge
+ * monospace (16), a folder or chat id bodyMedium monospace (14); buttons and chips labelLarge (14).
  */
 internal val GatewayType = Typography().let { t ->
     fun TextStyle.floor() = copy(fontSize = 14.sp, lineHeight = 20.sp)
@@ -111,11 +113,26 @@ fun GatewayTheme(dark: Boolean = isSystemInDarkTheme(), content: @Composable () 
         shapes = Shapes(), typography = GatewayType, content = content)
 }
 
-/** Status colours, from the same palette (UScreen's success and warning tones). */
+/**
+ * 0.7.2 (Harsh, Q1: "never error red for a state he chose"): an amber add-on colour role, `caution`, for a state the
+ * user chose that needs keeping in mind (bypass on). M3 has no warning role (deviation D1); tertiary is green in this
+ * scheme and would read as "all good". From UScreen's warning tone; ThemeTest checks the pairs against WCAG AA.
+ */
+data class CautionColors(val caution: Color, val onCaution: Color, val container: Color, val onContainer: Color)
+
+internal val LightCaution = CautionColors(Color(0xFF7A5900), Color(0xFFFFFFFF), Color(0xFFFFDEA6), Color(0xFF261900))
+internal val DarkCaution = CautionColors(Color(0xFFF2C46D), Color(0xFF402D00), Color(0xFF5C4300), Color(0xFFFFDEA6))
+
+/** The caution role of the theme in use (read like MaterialTheme.colorScheme). */
+val caution: CautionColors
+    @Composable @ReadOnlyComposable get() =
+        if (MaterialTheme.colorScheme.surface.luminance() < 0.5f) DarkCaution else LightCaution
+
+/** Status colours, from the same palette (UScreen's success tone). Offline is an error; bypass is [caution]. */
 object StatusColors {
     private val dark @Composable get() = MaterialTheme.colorScheme.surface.luminance() < 0.5f
     val online @Composable get() = if (dark) Color(0xFF8FD6A3) else Color(0xFF1B6B3A)
-    val warn @Composable get() = if (dark) Color(0xFFF2C46D) else Color(0xFF7A5900)
+    val warn @Composable get() = caution.caution
     val offline @Composable get() = MaterialTheme.colorScheme.error
     val unknown @Composable get() = MaterialTheme.colorScheme.outline
 }
