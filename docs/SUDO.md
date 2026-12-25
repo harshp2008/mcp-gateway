@@ -273,7 +273,7 @@ All endpoints need the bearer token, as before.
 | `POST /v1/crash-login/answer` (0.1.4) | `{"id", "decision": "approve"\|"deny", "password" (approve only), "signature" (base64 DER ECDSA P-256 SHA-256), "key_id"}` over the text `mcpgw-crash-login-v1\nLAPTOP\nID\nNONCE\nDECISION\nEXPIRES` (expires_at as an integer). Errors: `feature_off`, `locked`, `not_found`, `expired`, `already_answered`, `no_key`, `bad_signature`, `password_needed`, `wrong_password`, `already_logged_in`, `helper_not_installed`. Success: `{"ok": true, "exit_code": 0, "mode", "message"}`; a deny: `{"ok": true}`. |
 | `POST /v1/crash-login/key` (0.1.4) | `{"public_key": base64 X.509 SPKI (P-256), "password"}` → `{"ok": true, "key_id"}`; again = rotation. Errors `bad_key`, `password_needed`, `wrong_password`, `locked`. |
 | `GET /v1/crash-login` (0.1.4) | `{"on", "camera", "mode", "key_id" (this phone's, or null), "laptop", "backend": {"supported", "level", "level_text", "reason", ...}}`. |
-| `GET /v1/crash-login/camera?id=REQ` (0.1.4) | `image/jpeg`, or JSON `{"ok": false, "error": "camera_off"\|"not_found"\|"camera_failed"\|"camera_busy"}`. |
+| `GET /v1/crash-login/camera?id=REQ` (0.1.4) | `{"ok": true, "jpeg": base64, "at"}`, or `{"ok": false, "error": "camera_off"\|"not_found"\|"camera_failed"\|"camera_busy"}`. |
 | `GET /v1/features` (0.1.4) | `{"features": {"remote_restart", "crash_login", "camera_peek"}, "names": {...}, "reboot": {support level}, "crash_login": {as above}}`. |
 | `POST /v1/features` (0.1.4) | `{"name", "on": true, "password"}` or `{"name", "on": false}`: on needs the password, off never does. |
 | `GET /v1/info` (0.1.4) | New `features` and `crash_login: {"available", "mode", "key"}`. |

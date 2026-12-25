@@ -150,7 +150,7 @@ The phone API fields are in docs/SUDO.md "Phone API fields".
 ## Camera peek
 
 Off by default. Only while a crash request waits, only when the phone asks: `GET /v1/crash-login/camera?id=REQ`
-returns one JPEG grabbed then (`ffmpeg -f v4l2 -i /dev/video0 -frames:v 1`), from the grabber's pipe straight to the
+returns one JPEG (base64 in JSON) grabbed then (`ffmpeg -f v4l2 -i /dev/video0 -frames:v 1`), from the grabber's pipe straight to the
 reply: nothing is written on the laptop, and the app saves nothing. The first view per request is logged.
 - The camera light comes on for each grab. On most laptops it is wired to the sensor's power and cannot be hidden.
 - With the lid closed the picture is black (or the camera is off); the app says so.
@@ -200,7 +200,7 @@ Windows (design only): `AutoAdminLogon=1` + `DefaultUserName` in `HKLM\...\Winlo
 
 ## Manual test of the crash log-in (for Harsh, once, on Main laptop)
 
-Not done by any run: it logs the laptop in and restarts the login screen. Needs app 0.8.0 on the phone.
+Not done by any run: it logs the laptop in and restarts the login screen. Needs the app built from this branch (next release) on the phone.
 1. On the laptop: `mcp-gateway-sudo self-update gateway-crash-login` (broker 0.1.4), then
    `sudo scripts/linux/reboot-once/install.sh harsh` from this branch (adds the relogin helper and the backend), then
    `mcp-gateway-sudo features crash_login on`.

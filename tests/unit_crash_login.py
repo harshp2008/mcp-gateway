@@ -120,7 +120,21 @@ def set_world(sessions=None, journal=None):
     write(JOURNAL, "\n".join(json.dumps(e) for e in (CRASH_LINES if journal is None else journal)) + "\n")
 
 
+# Made once with Java's SHA256withECDSA (what Android Keystore gives the app); the app's CrashLoginTest pins the
+# same vector, so the phone's signature format and the broker's verifier cannot drift apart.
+JAVA_SPKI = ("MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE5EcUctlMe/0tnlH53lPraMNCxX46sNsZe4PfAcKJzBluYBb4UCKUazsefUZcHVja"
+             "8vH7hJMAPFwd7g9QDW8uxw==")
+JAVA_SIG = "MEUCIALfxTlU1LnrRRKv+gaXyAfcsSwo4jDBv6cszF91aF3QAiEAlvIIcRtEzyrWnL/xtV55niMu68hY2xRXyGmIwuRQbcM="
+
+
 class P256(unittest.TestCase):
+    def test_java_signature(self):
+        spki, sig = base64.b64decode(JAVA_SPKI), base64.b64decode(JAVA_SIG)
+        text = CL.signed_text("Main laptop", "r42", "cd" * 32, "approve", 1766650000)
+        self.assertTrue(CL.verify(spki, text, sig))
+        self.assertFalse(CL.verify(spki, CL.signed_text("Main laptop", "r42", "cd" * 32, "deny", 1766650000), sig))
+        self.assertEqual(CL.key_id(spki), "976f1c2f0e7d5c04")
+
     def test_openssl_signature(self):
         if not shutil.which("openssl"):
             self.skipTest("no openssl")
@@ -522,6 +536,178 @@ class Protocol(unittest.TestCase):
             sb.save_conf(conf)
 
 
+class AuthorizedOnly(unittest.TestCase):
+    """Harsh, 25 Dec 13:41: remote log-in and remote commands only for authorized callers (his paired phone with his
+    approval, the paired hub through the gateway), never an open or unauthenticated path. docs/plans/safe-login.md 6."""
+
+    def setUp(self):
+        set_world()
+        self.b = reset_broker()
+        self.tok = pair(f"phone-{secrets.token_hex(3)}")
+        self.key = PhoneKey()
+        self.assertTrue(API.call("POST", "/v1/crash-login/key",
+                                 {"public_key": self.key.spki_b64, "password": "testpw"}, self.tok)["ok"])
+        self.rid = self.b.crash_tick()
+        self.req = dict(self.b.pending[self.rid])
+
+    def body(self, decision="approve", rid=None, nonce=None, laptop=None, expires=None, key=None):
+        key = key or self.key
+        rid = rid or self.rid
+        msg = CL.signed_text(laptop or sb.device_name(), rid, nonce or self.req["nonce"], decision,
+                             expires or self.req["expires_at"])
+        return {"id": rid, "decision": decision, "password": "testpw",
+                "signature": base64.b64encode(key.sign(msg)).decode(), "key_id": CL.key_id(key.spki)}
+
+    def helper_runs(self):
+        return CL_read(HELPER_LOG).decode().splitlines() if os.path.exists(HELPER_LOG) else []
+
+    def assert_nothing_happened(self):
+        self.assertEqual(self.helper_runs(), [])
+        self.assertIn(self.rid, self.b.pending)
+
+    # ---- an unpaired caller
+    def test_unpaired_caller_is_refused_everywhere(self):
+        removed = pair("phone-removed")
+        conf = sb.load_conf()
+        conf["phones"] = [p for p in conf["phones"] if p["token_sha256"] != hashlib.sha256(removed.encode()).hexdigest()]
+        sb.save_conf(conf)
+        good = self.body()
+        calls = [("GET", "/v1/pending", None), ("GET", "/v1/info", None), ("GET", "/v1/crash-login", None),
+                 ("GET", "/v1/features", None), ("GET", "/v1/crash-login/camera?id=" + self.rid, None),
+                 ("POST", "/v1/crash-login/answer", good),
+                 ("POST", "/v1/crash-login/key", {"public_key": PhoneKey().spki_b64, "password": "testpw"}),
+                 ("POST", "/v1/features", {"name": "camera_peek", "on": True, "password": "testpw"}),
+                 ("POST", "/v1/answer", {"id": self.rid, "action": "approve", "password": "testpw"})]
+        for tok in (None, "", secrets.token_urlsafe(32), removed, self.tok[:-1], self.tok + "x"):
+            for method, path, body in calls:
+                st, _, data = API.call(method, path, body, token=tok, raw=True)
+                self.assertEqual(st, 401, (tok, path, data))
+        self.assert_nothing_happened()
+        self.assertFalse(sb.load_conf()["features"].get("camera_peek"))
+        self.assertTrue(API.call("POST", "/v1/crash-login/answer", good, self.tok)["ok"])   # the paired phone can
+
+    def test_outside_the_tailnet_is_refused_even_with_a_good_token(self):
+        class Outside(sb.PhoneHandler):
+            def setup(self):
+                super().setup()
+                self.client_address = ("192.168.1.50", 40000)       # a LAN address, not 100.64.0.0/10
+        srv = sb.ThreadingHTTPServer(("127.0.0.1", 0), Outside)
+        srv.daemon_threads = True
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            api = Api(srv.server_address[1])
+            for method, path, body in (("GET", "/v1/pending", None), ("GET", "/v1/hello", None),
+                                       ("POST", "/v1/crash-login/answer", self.body()),
+                                       ("POST", "/v1/pair", {"password": "testpw", "name": "x"})):
+                st, _, data = api.call(method, path, body, token=self.tok, raw=True)
+                self.assertEqual(st, 403, (path, data))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        self.assert_nothing_happened()
+        h = sb.PhoneHandler.__new__(sb.PhoneHandler)
+        for ip, ok in (("100.101.102.103", True), ("fd7a:115c:a1e0::1", True), ("127.0.0.1", True),
+                       ("192.168.1.50", False), ("10.0.0.2", False), ("8.8.8.8", False), ("100.128.0.1", False)):
+            h.client_address = (ip, 1)
+            self.assertEqual(h._peer_ok(), ok, ip)
+
+    def test_no_http_path_starts_a_log_in(self):
+        """Only the laptop's own broker starts a crash log-in: no endpoint creates one, a token cannot."""
+        before = set(self.b.pending)
+        for path in ("/v1/crash-login", "/v1/crash-login/start", "/v1/crash-login/request", "/v1/submit", "/v1/run",
+                     "/v1/reboot-once"):
+            API.call("POST", path, {"action": "crash-login", "cmd": "x", "password": "testpw"}, self.tok, raw=True)
+        self.assertEqual(set(self.b.pending), before)
+        self.assertEqual(self.helper_runs(), [])
+
+    def test_hub_path_cannot_start_or_answer_a_log_in(self):
+        """The paired hub reaches the laptop only through the gateway's sudo backend, i.e. this socket (owner uid
+        only). It can ask for a command (the phone decides) but never create, answer or skip a crash log-in."""
+        path = os.path.join(TMP, f"sock-{secrets.token_hex(3)}")
+        srv = sb.LocalServer(path, sb.LocalHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        def ask(msg):
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+                c.settimeout(10)
+                c.connect(path)
+                c.sendall((json.dumps(msg) + "\n").encode())
+                return json.loads(c.makefile().readline())
+        try:
+            before = set(self.b.pending)
+            for msg in ({"action": "crash-login"}, {"action": "crash-login", "cmd": "x"},
+                        {"action": "answer", "id": self.rid, "decision": "approve", "password": "testpw"},
+                        {"op": "crash-answer", "id": self.rid}, {"action": "relogin"}):
+                self.assertEqual(ask(msg).get("error"), "bad_request", msg)
+            r = ask({"action": "run", "cmd": "/usr/local/sbin/mcpgw-relogin-once", "timeout": 5})
+            self.assertTrue(str(r.get("error", "")).startswith("blocked"), r)
+            self.assertEqual(set(self.b.pending), before)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        self.assert_nothing_happened()
+
+    # ---- a replayed request
+    def test_replayed_answer_is_refused(self):
+        good = self.body()
+        self.assertTrue(API.call("POST", "/v1/crash-login/answer", good, self.tok)["ok"])
+        for _ in range(3):
+            self.assertIn(API.call("POST", "/v1/crash-login/answer", good, self.tok)["error"],
+                          ("not_found", "already_answered"))
+        self.assertEqual(len(self.helper_runs()), 1)
+
+    def test_old_answer_does_not_fit_a_new_request(self):
+        old = self.body()
+        self.assertTrue(API.call("POST", "/v1/crash-login/answer", self.body("deny"), self.tok)["ok"])
+        # the next crash: a new request, a new nonce
+        b = reset_broker()
+        self.assertTrue(API.call("POST", "/v1/crash-login/key",
+                                 {"public_key": self.key.spki_b64, "password": "testpw"}, self.tok)["ok"])
+        rid2 = b.crash_tick()
+        self.assertNotEqual(b.pending[rid2]["nonce"], self.req["nonce"])
+        self.assertEqual(API.call("POST", "/v1/crash-login/answer", old, self.tok)["error"], "not_found")
+        moved = dict(old, id=rid2)                           # same signature, pointed at the new request
+        self.assertEqual(API.call("POST", "/v1/crash-login/answer", moved, self.tok)["error"], "bad_signature")
+        self.assertEqual(self.helper_runs(), [])
+        self.assertIn(rid2, b.pending)
+
+    def test_answer_for_another_laptop_or_time_is_refused(self):
+        for body in (self.body(laptop="OLD-LAPTOP"), self.body(nonce="00" * 32),
+                     self.body(expires=self.req["expires_at"] + 3600)):
+            self.assertEqual(API.call("POST", "/v1/crash-login/answer", body, self.tok)["error"], "bad_signature")
+        self.assert_nothing_happened()
+
+    def test_replay_after_expiry_is_refused(self):
+        good = self.body()
+        with self.b.lock:
+            self.b.pending[self.rid]["expires_at"] = time.time() - 1
+        self.assertEqual(API.call("POST", "/v1/crash-login/answer", good, self.tok)["error"], "expired")
+        self.assertEqual(self.helper_runs(), [])
+
+    # ---- a wrong key
+    def test_wrong_key_is_refused(self):
+        stranger = PhoneKey()
+        forged = self.body(key=stranger)
+        self.assertEqual(API.call("POST", "/v1/crash-login/answer", forged, self.tok)["error"], "bad_signature")
+        forged["key_id"] = CL.key_id(self.key.spki)          # claims to be the registered key
+        self.assertEqual(API.call("POST", "/v1/crash-login/answer", forged, self.tok)["error"], "bad_signature")
+        junk = dict(self.body(), signature=base64.b64encode(b"\x30\x06\x02\x01\x01\x02\x01\x01").decode())
+        self.assertEqual(API.call("POST", "/v1/crash-login/answer", junk, self.tok)["error"], "bad_signature")
+        self.assertEqual(API.call("POST", "/v1/crash-login/answer", dict(self.body(), signature="not base64!"),
+                                  self.tok)["error"], "bad_signature")
+        self.assert_nothing_happened()
+
+    def test_a_token_alone_cannot_swap_in_its_own_key(self):
+        """A stolen token without the laptop password cannot register a key it holds."""
+        thief = PhoneKey()
+        for pw in ("", "guess", "testpw2"):
+            r = API.call("POST", "/v1/crash-login/key", {"public_key": thief.spki_b64, "password": pw}, self.tok)
+            self.assertIn(r["error"], ("password_needed", "wrong_password", "locked"))
+        self.assertEqual(API.call("POST", "/v1/crash-login/answer", self.body(key=thief), self.tok)["error"],
+                         "bad_signature")
+        self.assertTrue(API.call("POST", "/v1/crash-login/answer", self.body(), self.tok)["ok"])  # his key still works
+
+
 class Features(unittest.TestCase):
     def setUp(self):
         set_world()
@@ -593,8 +779,8 @@ class Camera(unittest.TestCase):
     def test_picture_only_for_a_pending_request(self):
         before = sorted(os.listdir(HOME))
         st, ctype, data = self.get(self.rid)
-        self.assertEqual((st, ctype), (200, "image/jpeg"))
-        self.assertTrue(data.startswith(b"\xff\xd8"))
+        self.assertEqual(st, 200)
+        self.assertTrue(base64.b64decode(json.loads(data)["jpeg"]).startswith(b"\xff\xd8"))
         self.assertEqual(sorted(os.listdir(HOME)), before)        # nothing written (the log existed already)
         _, _, data = self.get("nope")
         self.assertEqual(json.loads(data)["error"], "not_found")

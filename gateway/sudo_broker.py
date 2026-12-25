@@ -1576,13 +1576,8 @@ class PhoneHandler(BaseHTTPRequestHandler):
             jpeg, err = BROKER.crash_camera(str(q.get("id", [""])[0]))
             if err:
                 return self._reply(200, {"ok": False, "error": err})
-            self.send_response(200)
-            self.send_header("Content-Type", "image/jpeg")
-            self.send_header("Content-Length", str(len(jpeg)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(jpeg)
-            return
+            # JSON with the picture in base64: the app's client speaks JSON only (no-store, never written anywhere)
+            return self._reply(200, {"ok": True, "jpeg": base64.b64encode(jpeg).decode(), "at": now()})
         self._reply(404, {"ok": False, "error": "not_found"})
 
     def do_POST(self):

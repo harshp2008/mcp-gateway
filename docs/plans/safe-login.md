@@ -147,19 +147,40 @@ A frozen kernel cannot run the broker. A watchdog forces a reboot; then the uncl
   3. systemd `RuntimeWatchdogSec=60s`, `RebootWatchdogSec=10min`.
 
 ## 6. Threat model
-| Who | What they could try | What stops it |
+
+Harsh, 25 Dec 13:41: "it can't just be like anyone can remotely hack in. It has to be authorized ... So like the TV
+box, if it's not hacked, then can call it." The rule: remote log-in and remote commands only for **authorized
+callers**, never an open port or an unauthenticated path.
+
+### 6.1 Who is authorized, and for what
+| Caller | How it proves who it is | What it can do |
 |---|---|---|
-| Someone with the stolen, unlocked phone | approve a pending request | the Keystore key needs his fingerprint for each signature, and the laptop password must be typed |
-| Someone with a stolen bearer token (copied off the phone) | answer a request | no signing key (it never leaves Keystore), no password |
-| Someone on the LAN | anything | the broker listens on the Tailscale address only, refuses non-tailnet sources |
-| Someone on the tailnet (another device of his, a shared node) | answer, or start a request | same-owner check; no way to start a request; no key, no password |
-| A program on the laptop running as him | fake a crash to get a prompt | it can only make the laptop **ask**; he still decides. It could already do anything he can (docs/SUDO.md) |
-| Someone at the laptop | wait at the login screen until he approves | camera peek shows who is there; the notification says what crashed and when; "Not now" |
-| Replay of a captured answer | resend it | WireGuard encrypts it; nonce is single-use; request expires in 10 min |
-| A chat with bypass on | have it approved | bypass and chat grants never cover a crash log-in |
+| His paired phone (Gateway app) | bearer token (only its SHA-256 is stored) over the tailnet; for a crash log-in also a signature from its Keystore key (his fingerprint each time) **and** the typed laptop password | answer requests; log the laptop back in after a crash |
+| The paired TV-box hub | its pairing keys on the device link (`tailscale serve`, port 8766, tailnet only), then the gateway's sudo backend on the laptop, which talks to the broker's unix socket (owner uid only) | **ask** for a sudo command or a planned reboot, which his phone then approves; it can never start, answer or skip a crash log-in |
+| The laptop's own broker | it is the process that watches the journal and the login screen | the only one that can **start** a crash log-in request |
+| Anyone else | nothing | nothing (below) |
+
+### 6.2 What an attacker could try, and what refuses it
+| Who | What they could try | What stops it | Test |
+|---|---|---|---|
+| Someone on the internet | reach the broker | it listens on the laptop's Tailscale address only (port 8768), never 0.0.0.0, never Funnel | (bind in `cmd_serve`) |
+| Someone on the LAN or another network | call the API | sources outside 100.64.0.0/10 and the tailnet's IPv6 range get 403, even with a good token | `AuthorizedOnly.test_outside_the_tailnet_is_refused_even_with_a_good_token` |
+| An unpaired caller on the tailnet (another device, a shared node, the hub itself) | read requests, answer, register a key, turn a feature on | every call except `/v1/hello` (name and version only) and `/v1/pair` (needs the laptop password, 5 tries per 10 min) needs a paired phone's token: no token, a random one, a removed phone's or a near miss all get 401 | `AuthorizedOnly.test_unpaired_caller_is_refused_everywhere` |
+| Anyone with a token | **start** a log-in | no endpoint creates a crash request; the socket refuses the action too | `test_no_http_path_starts_a_log_in`, `test_hub_path_cannot_start_or_answer_a_log_in` |
+| A stolen token (copied off the phone) | answer a crash request; register its own key | no signing key (it never leaves the Keystore) and no password; registering a key needs the password (lockout shared with sudo) | `test_a_token_alone_cannot_swap_in_its_own_key`, `Protocol.test_key_needs_the_password` |
+| The stolen, unlocked phone | approve a pending request | the key needs his fingerprint or face for each signature (no PIN fallback), and the laptop password must be typed | (Keystore; device step) |
+| A wrong key (another phone's, a stranger's, junk) | answer | the signature must verify against the key registered for that phone's token; claiming the right key id does not help; each forgery counts in the password lockout | `test_wrong_key_is_refused`, `Protocol.test_other_phones_key_does_not_work`, `Protocol.test_forgeries_count_toward_the_lockout` |
+| A replayed request | resend a captured answer | WireGuard encrypts it in transit; the nonce is single-use; the signed text names the laptop, the request, the nonce, the decision and the expiry, so it fits nowhere else; the request expires in 10 min | `test_replayed_answer_is_refused`, `test_old_answer_does_not_fit_a_new_request`, `test_answer_for_another_laptop_or_time_is_refused`, `test_replay_after_expiry_is_refused` |
+| **A hacked or stolen TV-box hub** | run commands, log the laptop in | it can only *ask* through the socket: a sudo command shows on his phone; the reboot/log-in helpers are blocked in `sudo_run`; a crash log-in cannot be started or answered from there. **Limit:** while bypass is on, every sudo command it asks for runs with no tap (that is what bypass means), and by his 24 Dec rule so does a planned "reboot and log in once" (Q3). Keep bypass short (audit D2) | `test_hub_path_cannot_start_or_answer_a_log_in`, `tests/unit_reboot_block.py` |
+| A chat with bypass on, or a chat grant | have a crash log-in approved | bypass and chat grants never cover it; `/v1/answer` refuses it | `Protocol.test_bypass_and_held_password_do_not_count`, `Protocol.test_plain_answer_endpoint_refuses` |
+| A program on the laptop running as him | fake a crash to get a prompt | it can only make the laptop **ask**; he still decides. It could already do anything he can (docs/SUDO.md) | |
+| Someone at the laptop | wait at the login screen until he approves | camera peek shows who is there; the notification says what crashed and when; "Not now" | |
 
 Limits: root can do anything once a root command runs; the block on plain sudo stops normal and tricky spellings, not
-a root command that rewrites the GDM file itself (docs/REBOOT.md "What the block does not stop").
+a root command that rewrites the GDM file itself (docs/REBOOT.md "What the block does not stop"). The hub's own
+pairing (device link keys) is the gateway's and is unchanged here (docs/ARCHITECTURE.md). The tests above all run in
+`tests/unit_crash_login.py` (class `AuthorizedOnly`, 10 tests) and were checked to fail when the tailnet check or the
+signature check is removed.
 
 ## 7. Test plan
 - Unit, no root, no real system: `tests/unit_login_backend.py` (backends in temp roots, fake systemctl/loginctl),
