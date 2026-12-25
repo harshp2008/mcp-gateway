@@ -97,6 +97,9 @@ latest release, or on the version the hub **pins**: hub first, devices follow, n
 - It never downgrades by itself. To go back for every computer: `mcp-gateway update pin 0.1.0` on the hub
   (`update unpin` to follow the latest again).
 - A device whose wire protocol the hub cannot serve is refused with "update needed ..." and updates itself at once.
+- The **sudo broker** is not in the updater. After a release that changes it (0.7.2 does: broker 0.1.5), run
+  `mcp-gateway-sudo self-update main` on each laptop; coming from a broker older than 0.1.4, run it twice
+  ([release notes](docs/release-notes/0.7.2.md)).
 - `mcp-gateway version`, `mcp-gateway update` (status), `mcp-gateway status` (a `version mismatch` line), and the
   website's Home page (each computer's version) show where everything stands.
 

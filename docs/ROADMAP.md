@@ -69,7 +69,7 @@ has TCC and SIP, launchd instead of systemd, and the keychain.
 
 ## 7. Safe log-in after a crash, and the reboot helper's setup
 
-**Status (2026-12-25): built on branch `gateway-crash-login` (draft PR, not merged, not released).** Plan:
+**Status (2026-12-26): merged (PR 29), released in v0.7.2, Experimental: the manual test has not been run.** Plan:
 [plans/safe-login.md](plans/safe-login.md); how it works, support table and the manual test: [REBOOT.md](REBOOT.md).
 Done: the block (plain `sudo_run` never reaches the reboot/log-in helpers), one login-backend interface with GDM built
 and SDDM/LightDM/greetd as Experimental stubs, support levels, `mcp-gateway setup reboot`, local feature switches and
