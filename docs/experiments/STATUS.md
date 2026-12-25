@@ -1,7 +1,7 @@
 # Status (newest record: 2026-12-25_0822_m3-audit.md)
 
 ## Done
-- [x] **Material 3 Expressive audit of app 0.7.1** (2026-12-25, docs only, branch `docs/gateway-m3-audit`): 31 gaps
+- [x] **Material 3 Expressive audit of app 0.7.1** (2026-12-25, docs only, branch `docs/gateway-m3-audit`): 32 gaps
       with file:line; Harsh's two complaints mapped (bypass shown in error colours: C1, C2, S1; title and text both
       16 sp: T1, T2, T3); 0.7.1 and 0.7.0 screenshots side by side (record 2026-12-25_0822).
 - [x] **Release `v0.7.1` published** (2026-12-25, PR 24): readable text in the app (16 sp body, nothing under 14 sp),
@@ -82,6 +82,8 @@
       `/tmp/w11c-sandbox.eTsyKG` and `/tmp/w11c-sandbox.rI9txV` on the box; `claude auth login` on the old laptop.
 
 ## Bugs
+- App 0.7.1: at the largest font on a phone, a trusted chat's id does not fit beside Revoke: its first line ends mid-word at "claude-cod"
+  (M3 audit gap L5, record 2026-12-25_0822).
 - App: Home re-reads each computer every 30 s, so a bypass turned off elsewhere can show for that long
   (pull down or Refresh updates it; 2026-12-24).
 - Fixed on `feat/easy-setup`: doctor crashed on a hub with no tools and no devices; a failed `join` left role "node"
