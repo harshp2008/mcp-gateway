@@ -1,12 +1,22 @@
 package dev.harshp.mcpgw.features.sudo
 
 import android.content.Context
+import androidx.core.content.edit
 import android.os.Handler
 import android.os.Looper
 import androidx.compose.runtime.mutableStateMapOf
 import dev.harshp.mcpgw.core.DeviceStore
 
 /** Latest /v1/info per computer, for the screens (Compose state, written on the main thread). */
+/** 0.7.2 (Q8): when each computer was last seen online (epoch s), kept across a phone restart. */
+object LastOnline {
+    private fun prefs(ctx: Context) = ctx.getSharedPreferences("mcpgw.lastonline", Context.MODE_PRIVATE)
+    fun mark(ctx: Context, name: String, at: Double = System.currentTimeMillis() / 1000.0) {
+        prefs(ctx).edit { putString(name, at.toString()) }
+    }
+    fun get(ctx: Context, name: String): Double? = runCatching { prefs(ctx).getString(name, null)?.toDouble() }.getOrNull()
+}
+
 object Infos {
     val map = mutableStateMapOf<String, Result<SudoInfo>>()
     private val main = Handler(Looper.getMainLooper())
@@ -20,6 +30,7 @@ object Infos {
                 } catch (e: Exception) {
                     Result.failure<SudoInfo>(e)
                 }
+                if (r.isSuccess) LastOnline.mark(ctx, d.name)
                 main.post { map[d.name] = r }
             }.start()
         }

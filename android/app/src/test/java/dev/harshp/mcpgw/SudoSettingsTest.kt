@@ -15,7 +15,7 @@ import org.junit.Test
 class SudoSettingsTest {
     private fun info(json: String) = SudoJson.info(JSONObject(json))
     private fun h(x: Double) = NoAsk.Hours(x)
-    private val standard = listOf(NoAsk.Off, h(0.5), h(1.0), h(4.0), h(24.0), NoAsk.NoLimit)
+    private val standard = listOf(NoAsk.Off, h(1.0), h(4.0), NoAsk.NoLimit)
 
     // broker 0.1.2+
     private val off = info("""{"bypass":{"on":false},"bypass_hours":2.0,"bypass_no_limit":true}""")
@@ -47,9 +47,10 @@ class SudoSettingsTest {
         assertEquals(listOf("15 min", "1 h", "12 h", "Until restart"), SudoSettings.REMEMBER_CHOICES.map { SudoSettings.rememberLabel(it) })
         assertEquals(SudoSettings.REMEMBER_CHOICES, SudoSettings.rememberChoices(null))
         assertEquals(SudoSettings.REMEMBER_CHOICES, SudoSettings.rememberChoices(0))
-        // 5 min (an older app) and 90 min (the API) keep their own chip, "Until restart" stays last
-        assertEquals(listOf(5, 15, 60, 720, 0), SudoSettings.rememberChoices(5))
-        assertEquals(listOf(15, 60, 90, 720, 0), SudoSettings.rememberChoices(90))
+        // 0.7.2: the quick four stay; 5 min (an older app) and 90 min (the API) get an extra chip under them
+        assertEquals(SudoSettings.REMEMBER_CHOICES, SudoSettings.rememberChoices(5))
+        assertEquals(listOf(5), SudoSettings.extraMinutes(SudoSettings.REMEMBER_CHOICES, 5, null))
+        assertEquals(listOf(90), SudoSettings.extraMinutes(SudoSettings.REMEMBER_CHOICES, 90, null))
         assertEquals("1 h 30 min", SudoSettings.rememberLabel(90))
         // every choice is inside the broker's range 0..1440
         assertTrue(SudoSettings.REMEMBER_CHOICES.all { it in 0..1440 })
@@ -62,12 +63,14 @@ class SudoSettingsTest {
         assertEquals(standard, SudoSettings.noAskChoices(off))
         assertEquals(standard, SudoSettings.noAskChoices(onFourHours))
         assertEquals(standard, SudoSettings.noAskChoices(onNoLimit))
-        assertEquals(listOf("Off", "30 min", "1 h", "4 h", "24 h", "No limit"), standard.map { SudoSettings.noAskLabel(it) })
+        assertEquals(listOf("Off", "1 h", "4 h", "No limit"), standard.map { SudoSettings.noAskLabel(it) })
         assertEquals(standard - NoAsk.NoLimit, SudoSettings.noAskChoices(old011Off))
         assertEquals(listOf(NoAsk.Off, NoAsk.NoLimit), SudoSettings.noAskChoices(old010Off))
-        // a running 2 h period (an older app) gets its own chip; when off it does not
-        assertEquals(listOf(NoAsk.Off, h(0.5), h(1.0), h(2.0), h(4.0), h(24.0), NoAsk.NoLimit), SudoSettings.noAskChoices(onTwoHours))
-        // every choice is inside the broker's range 0.5..24
+        // a running 2 h period (an older app) gets an extra chip; when off it does not
+        assertEquals(standard, SudoSettings.noAskChoices(onTwoHours))
+        assertEquals(listOf(h(2.0)), SudoSettings.noAskExtra(onTwoHours, null))
+        assertEquals(emptyList<NoAsk>(), SudoSettings.noAskExtra(off, null))
+        // every quick choice is inside every broker's range 0.5..24
         assertTrue(SudoSettings.NOASK_HOURS.all { it in 0.5..24.0 })
     }
 
@@ -105,10 +108,10 @@ class SudoSettingsTest {
     }
 
     @Test fun trustChoicesAndLabels() {
-        assertEquals(listOf("Off", "1 h", "4 h", "12 h", "24 h", "7 days"), SudoSettings.TRUST_CHOICES.map { SudoSettings.trustLabel(it) })
-        assertEquals(SudoSettings.TRUST_CHOICES, SudoSettings.trustChoices(12))
-        assertEquals(listOf(0, 1, 4, 12, 24, 48, 168), SudoSettings.trustChoices(48))
-        assertTrue(SudoSettings.TRUST_CHOICES.all { it in 0..168 })
+        // 0.7.2 (Q3): four quick choices in minutes; any other value is an extra chip (AppFixRulesTest)
+        assertEquals(listOf("Off", "1 h", "12 h", "24 h"), SudoSettings.TRUST_CHOICES.map { SudoSettings.trustLabel(it) })
+        assertEquals(listOf(2880), SudoSettings.extraMinutes(SudoSettings.TRUST_CHOICES, 2880, null))
+        assertTrue(SudoSettings.TRUST_CHOICES.all { it in 0..10080 })
     }
 
     @Test fun historyUsesTheNewNames() {

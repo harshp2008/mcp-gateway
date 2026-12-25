@@ -1,10 +1,11 @@
-# Status (newest record: 2026-12-25_1156_crash-login.md)
+# Status (newest record: 2026-12-25_2334_app-fix.md)
 
 ## Done
-- [x] On branch `gateway-crash-login` (draft PR, not released): safe log-in after a crash (broker 0.1.4, app crash
-      screen), the block on the reboot helpers, the login-backend interface with support levels, `mcp-gateway setup
-      reboot`, feature switches, watchdog plan. Every new part is Experimental / not tested on a real laptop until the
-      manual test in docs/REBOOT.md (record 2026-12-25_1156).
+- [x] **Release `v0.7.2`** (2026-12-26, PRs 29 and 30). App 0.7.2 + sudo broker 0.1.5: the design review's app fix
+      (amber "not asking" row with Turn off, "Approve + trust 12 h" / "Only this", a cut-off command never one tap,
+      any length with Custom…, Undo/Redo; record 2026-12-25_2334). Safe log-in after a crash, the block on the reboot
+      helpers, `mcp-gateway setup reboot`, feature switches, watchdog plan (record 2026-12-25_1156); every new part
+      is Experimental / not tested on a real laptop until the manual test in docs/REBOOT.md.
 - [x] **Release `v0.7.1` published** (2026-12-25, PR 24): readable text in the app (16 sp body, nothing under 14 sp),
       Material 3 Expressive, empty lists that say why. Installed on the tablet (record 2026-12-25_0255).
 - [x] **Release `v0.7.0` published** (2026-12-24): the Gateway app's three sudo settings renamed and explained, card
@@ -58,16 +59,23 @@
       hub + laptop timed in two containers on the old laptop (record 2026-12-24_0150).
 
 ## To do
+- [ ] **Release 0.7.2: needs Harsh** (merging ships PR 29's crash log-in too, and every laptop updates from `main`):
+      merge PR 29, then the `gateway-app-fix` PR, tag `v0.7.2`, `scripts/release.sh --publish-apk v0.7.2`, then
+      `mcp-gateway-sudo self-update main` on each laptop (broker 0.1.5). Record 2026-12-25_2334 "NEEDS_HARSH".
+- [ ] **0.7.2 on a device**: the demo screenshots on the tablet (`scripts/app-demo`, branch `docs/gateway-m3-audit`)
+      and a touch check of the connected button groups' end buttons (Robolectric's legacy shadow drops those touches;
+      native graphics does not). Needs `tablet-ok`.
 - [ ] **Crash log-in manual test on Main laptop** (docs/REBOOT.md "Manual test of the crash log-in"); needs broker
-      0.1.4, the reinstalled reboot helper and the app built from this branch on the phone. Then mark relogin Tested.
+      0.1.5, the reinstalled reboot helper and app 0.7.2 on the phone. Then mark relogin Tested.
 - [ ] **Watchdog on Main laptop: needs Harsh's yes** (`sudo scripts/linux/watchdog/install.sh --apply`).
 - [ ] App switches for the remote features (gateway-reboot-app-toggle); the rest of item 01m (other login screens,
       KWallet, Windows/macOS stubs in code).
-- [ ] **Phone (SM-A556E): update to app 0.7.1.** Open Gateway, menu, **Check for updates** (it had 0.7.0 on 25 Dec
-      01:14 IST; not reachable over wireless debugging). Then check that the text reads well.
+- [ ] **Phone (SM-A556E): update to app 0.7.2.** Open Gateway, menu, **Check for updates**. Then tap the first and
+      last button of each setting's group (the touch check above).
 - [ ] M3 audit of the app: password fields, overflow menu, screen transitions and predictive back, tablet layout, font
       (record 2026-12-25_0255, deviations 7 to 11).
-- [ ] **`mcp-gateway-sudo self-update main` on each laptop** (broker 0.1.3; the broker is not in the updater).
+- [ ] **`mcp-gateway-sudo self-update main` on each laptop, twice** (broker 0.1.5; the broker is not in the updater,
+      and a broker older than 0.1.4 does not fetch `crash_login.py` on the first run).
 - [ ] Try `setup hub` on the real TV box over SSH and `setup app` with a real phone (record 2026-12-24_0150).
 - [ ] Not yet seen on a device: a real Tailscale sign-in end to end (needs a fresh node) and a phone where Android
       blocks the return (record 2026-12-23_2346).

@@ -12,6 +12,8 @@ import android.net.NetworkCapabilities
 import android.provider.Settings
 import android.widget.Toast
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import kotlinx.coroutines.launch
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Card
 import androidx.compose.foundation.verticalScroll
@@ -112,14 +114,17 @@ fun CardColumn(modifier: Modifier = Modifier, content: @Composable ColumnScope.(
     Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
         Column(
             Modifier.widthIn(max = 640.dp).fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 32.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp), content = content,
+            // 0.7.2: 8 dp between cards (was 12; audit L1), so more fits on the first screen
+            verticalArrangement = Arrangement.spacedBy(8.dp), content = content,
         )
     }
 }
 
 /**
- * One choice of a single-choice setting (0.7.1): an M3 Expressive toggle button, which morphs from round to square
- * when chosen. [danger] paints the chosen one in the error colour. A screen reader reads it as a radio button.
+ * One choice of a single-choice setting: an M3 Expressive toggle button, which morphs to full round when chosen.
+ * [chosenRisk] paints the chosen one in the amber caution role (0.7.2: "Don't ask me for", a chosen risk; deviation
+ * D7), never in error red. [shapes]: the connected button group's shape for its place in the row. A screen reader
+ * reads it as a radio button.
  */
 @Composable
 fun ChoiceButton(
@@ -128,29 +133,77 @@ fun ChoiceButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
-    danger: Boolean = false,
+    chosenRisk: Boolean = false,
+    shapes: androidx.compose.material3.ToggleButtonShapes? = null,
 ) {
     val colors = MaterialTheme.colorScheme
+    val amber = caution
     ToggleButton(
         checked = selected,
         onCheckedChange = { onClick() },
         enabled = enabled,
+        shapes = shapes ?: ToggleButtonDefaults.shapesFor(androidx.compose.material3.ButtonDefaults.MinHeight),
         colors = ToggleButtonDefaults.colors(
             containerColor = colors.surfaceContainerHighest, contentColor = colors.onSurfaceVariant,
-            checkedContainerColor = if (danger) colors.error else colors.primary,
-            checkedContentColor = if (danger) colors.onError else colors.onPrimary,
+            checkedContainerColor = if (chosenRisk) amber.caution else colors.primary,
+            checkedContentColor = if (chosenRisk) amber.onCaution else colors.onPrimary,
         ),
         modifier = modifier.semantics { role = Role.RadioButton },
-    ) { Text(label) }
+    ) { Text(label, style = if (selected) MaterialTheme.typography.labelLargeEmphasized else MaterialTheme.typography.labelLarge,
+        maxLines = 2, textAlign = androidx.compose.ui.text.style.TextAlign.Center) }
 }
 
+/** 0.7.2: a section header outside the cards: titleSmall in primary, lined up with the cards' text (audit L2). */
 @Composable
 fun SectionTitle(text: String, modifier: Modifier = Modifier) {
     Text(
-        text, style = MaterialTheme.typography.titleMedium,
+        text, style = MaterialTheme.typography.titleSmall,
         color = MaterialTheme.colorScheme.primary,
-        modifier = modifier.padding(top = 20.dp, bottom = 8.dp, start = 4.dp)
+        modifier = modifier.padding(top = 16.dp, bottom = 0.dp, start = 16.dp)
     )
+}
+
+/** Where a row sits in a segmented list: the outer corners are 16 dp, the inner ones 4 dp (M3 Expressive lists). */
+enum class Segment { ONLY, FIRST, MIDDLE, LAST }
+
+fun segmentShape(s: Segment): androidx.compose.foundation.shape.RoundedCornerShape {
+    val big = 16.dp; val small = 4.dp
+    return when (s) {
+        Segment.ONLY -> androidx.compose.foundation.shape.RoundedCornerShape(big)
+        Segment.FIRST -> androidx.compose.foundation.shape.RoundedCornerShape(big, big, small, small)
+        Segment.MIDDLE -> androidx.compose.foundation.shape.RoundedCornerShape(small)
+        Segment.LAST -> androidx.compose.foundation.shape.RoundedCornerShape(small, small, big, big)
+    }
+}
+
+/**
+ * 0.7.2: one segmented row inside a card (the caution row of a computer that is not asking, the offline row): an
+ * icon, a headline (titleMedium) and a supporting line (bodyMedium) on [container], an optional action at the end.
+ * A tap on the row itself does [onClick] (announced as [onClickLabel]).
+ */
+@Composable
+fun SegmentedRow(
+    icon: @Composable () -> Unit,
+    headline: String,
+    supporting: String?,
+    container: Color,
+    content: Color,
+    segment: Segment,
+    modifier: Modifier = Modifier,
+    onClick: (() -> Unit)? = null,
+    onClickLabel: String? = null,
+    trailing: (@Composable () -> Unit)? = null,
+) {
+    val m = modifier.fillMaxWidth().padding(horizontal = 8.dp)
+        .background(container, segmentShape(segment))
+        .let { if (onClick != null) it.clickable(role = Role.Button, onClickLabel = onClickLabel, onClick = onClick) else it }
+    // At a large font size the action goes under the text, so the headline keeps the width (Q9: 200 %).
+    val below = androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.5f
+    IconRow(icon = icon, modifier = m, trailing = if (below) null else trailing) {
+        Text(headline, style = MaterialTheme.typography.titleMedium, color = content)
+        if (supporting != null) Text(supporting, style = MaterialTheme.typography.bodyMedium, color = content)
+        if (below && trailing != null) trailing()
+    }
 }
 
 @Composable
@@ -369,7 +422,7 @@ fun RememberRow(checked: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit)
             Text(
                 if (enabled) "Saved encrypted in the phone's keystore; unlocked by fingerprint or screen lock."
                 else "Set a screen lock on the phone to use this.",
-                style = MaterialTheme.typography.bodyLarge,
+                style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
@@ -378,8 +431,52 @@ fun RememberRow(checked: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit)
     }
 }
 
-/** A dialog's paragraph: 16 sp (a dialog would give it 14), and it scrolls when a large font does not fit. */
+/** A dialog's paragraph: bodyMedium 14 sp (0.7.2, M3's dialog body), and it scrolls when a large font does not fit. */
 @Composable
 fun DialogText(text: String) {
-    Text(text, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.verticalScroll(rememberScrollState()))
+    Text(text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.verticalScroll(rememberScrollState()))
+}
+
+/**
+ * Rule 15 on a screen: the snackbars that walk an action's Undo and Redo steps (one action per snackbar: the next
+ * step). [call] does one step on the broker (off the main thread) and returns its answer. A new [start] ends the
+ * walk before it (any new action on the screen clears the stack).
+ */
+class UndoSnackbars(
+    val host: androidx.compose.material3.SnackbarHostState,
+    private val scope: kotlinx.coroutines.CoroutineScope,
+    private val call: suspend (token: String, step: Int, redo: Boolean) -> dev.harshp.mcpgw.features.sudo.UndoReply,
+    private val after: () -> Unit = {},
+) {
+    private var job: kotlinx.coroutines.Job? = null
+
+    /** Show [message]; with [undo] (broker 0.1.5) the snackbar offers Undo, then each next step. */
+    fun start(message: String, undo: dev.harshp.mcpgw.features.sudo.UndoInfo?) {
+        job?.cancel()
+        job = scope.launch { walk(message, undo?.let { dev.harshp.mcpgw.features.sudo.UndoSteps(it) }) }
+    }
+
+    /** A plain message (no step to offer). */
+    fun say(message: String) = start(message, null)
+
+    private suspend fun walk(first: String, start: dev.harshp.mcpgw.features.sudo.UndoSteps?) {
+        var message = first
+        var steps = start
+        while (true) {
+            val action = steps?.action
+            val r = host.showSnackbar(message, actionLabel = action, withDismissAction = true,
+                duration = androidx.compose.material3.SnackbarDuration.Long)
+            if (r != androidx.compose.material3.SnackbarResult.ActionPerformed || steps == null) return
+            val (step, redo) = steps.next() ?: return
+            val reply = try { call(steps.info.token, step, redo) } catch (e: Exception) {
+                dev.harshp.mcpgw.features.sudo.UndoReply(false, "network", null, null, null)
+            }
+            after()
+            if (!reply.ok) { host.showSnackbar(dev.harshp.mcpgw.features.sudo.UndoSteps.refusal(reply), withDismissAction = true,
+                duration = androidx.compose.material3.SnackbarDuration.Long); return }
+            steps = if (redo) steps.afterRedo() else steps.afterUndo()
+            message = reply.text ?: if (redo) "Done again." else "Undone."
+        }
+    }
 }

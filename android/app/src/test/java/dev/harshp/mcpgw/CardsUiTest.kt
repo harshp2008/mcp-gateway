@@ -54,9 +54,11 @@ class CardsUiTest {
 
     private val laptops = listOf(
         HomeComputer("main", "Main laptop", true, null, notAsking),
-        HomeComputer("old", "OLD-LAPTOP", false, unreachable, null),
+        // seen 10 min ago: it goes to the top of Home (Q8)
+        HomeComputer("old", "OLD-LAPTOP", false, unreachable, null, lastOnlineAt = 400.0),
     )
     private val opened = mutableListOf<String>()
+    private val turnedOff = mutableListOf<String>()
 
     private fun show(dark: Boolean, content: @Composable () -> Unit) = compose.setContent {
         GatewayTheme(dark) { Surface(color = MaterialTheme.colorScheme.surface) { content() } }
@@ -64,7 +66,7 @@ class CardsUiTest {
 
     private fun home(computers: List<HomeComputer>, setup: List<String> = emptyList()): @Composable () -> Unit = {
         HomeContent(computers, setup, update = null, now = 1000.0, clock = { "tomorrow 01:01" },
-            actions = HomeActions(open = { opened.add(it) }))
+            actions = HomeActions(open = { opened.add(it) }, turnOff = { turnedOff.add(it) }))
     }
 
     private fun shot(name: String) {
@@ -101,21 +103,36 @@ class CardsUiTest {
 
     @Test fun homeWithBypassOnAndOneOffline() {
         show(dark = true, home(laptops))
-        compose.onNodeWithText("Main laptop is not asking").assertExists()
-        compose.onNodeWithText("1 h 52 min left, until tomorrow 01:01").assertExists()
-        compose.onNodeWithText("Offline").assertExists()
-        compose.onNodeWithText("Bypass is off").assertDoesNotExist()
+        // Q1: amber caution row with Turn off right there; Q8: the offline one at the top, its raw error not on Home
+        compose.onNodeWithText("Main laptop: not asking").assertExists()
+        compose.onNodeWithText("Ends tomorrow 01:01 (1 h 52 min left)").assertExists()
+        compose.onNodeWithText("OLD-LAPTOP can't reach you").assertExists()
+        compose.onNodeWithText(unreachable, substring = true).assertDoesNotExist()
+        compose.onNodeWithText("Nothing waiting", substring = true).assertDoesNotExist()
         assertAtMostThreeLines()
         shot("phone-home-bypass-dark")
         compose.onNodeWithTag("bypass:main").performClick()
         compose.onNodeWithTag("computer:old").performClick()
+        compose.onNodeWithTag("turnoff:main").performClick()
         assertEquals(listOf("main", "old"), opened)
+        assertEquals(listOf("main"), turnedOff)
+    }
+
+    /** Q8: offline for more than an hour: no row at the top, a grey line in its card. */
+    @Test fun longOfflineIsAGreyLineOnly() {
+        show(dark = false, home(listOf(HomeComputer("main", "Main laptop", true, null, asking),
+            HomeComputer("old", "OLD-LAPTOP", false, unreachable, null, lastOnlineAt = 1000.0 - 7200))))
+        compose.onNodeWithText("OLD-LAPTOP can't reach you").assertDoesNotExist()
+        compose.onNodeWithText("Offline since tomorrow 01:01").assertExists()
+        compose.onNodeWithText("Nothing waiting from Main laptop").assertExists()
+        assertAtMostThreeLines()
     }
 
     @Test fun homeWhenEveryComputerAsks() {
         show(dark = false, home(listOf(HomeComputer("main", "Main laptop", true, null, asking)),
             setup = listOf("Notifications are off", "Battery optimisation is on", "Tailscale is not signed in")))
-        compose.onNodeWithText("Bypass is off").assertExists()
+        compose.onNodeWithText("Nothing waiting").assertExists()
+        compose.onNodeWithText("not asking", substring = true).assertDoesNotExist()
         compose.onNodeWithText("2 chats allowed without asking").assertExists()
         compose.onNodeWithText("Password held until restart").assertExists()
         assertAtMostThreeLines()
@@ -211,10 +228,10 @@ class CardsUiTest {
     @Test fun homeWords() {
         assertEquals("Password held, 90 left", HomeText.password(info("""{"bypass":{"on":false},"cache":{"cached":true,"expires_in":90}}""")) { "$it" })
         assertEquals("No password held", HomeText.password(info("""{"bypass":{"on":false},"cache":{"cached":false}}""")) { "$it" })
-        assertEquals("Password held during bypass", HomeText.password(notAsking) { "$it" })
+        assertEquals("Password held while not asking", HomeText.password(notAsking) { "$it" })
         assertNull(HomeText.chats(notAsking))
         assertEquals("1 chat allowed without asking", HomeText.chats(info("""{"bypass":{"on":false},"chat_grants":{"hours":12,"active":1}}""")))
-        assertEquals("No limit: until you turn it off", HomeText.bypass(
+        assertEquals("No limit", HomeText.bypass(
             info("""{"bypass":{"on":true,"ready":true,"until":null},"bypass_hours":"none","bypass_no_limit":true}"""), 0.0, { "$it" }, { "c" }))
         assertEquals("Needs the password again. Tap to fix.", HomeText.bypass(
             info("""{"bypass":{"on":true,"ready":false,"until":50}}"""), 0.0, { "$it" }, { "c" }))

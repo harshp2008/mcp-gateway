@@ -81,6 +81,19 @@ import dev.harshp.mcpgw.features.sudo.Approver
 import dev.harshp.mcpgw.features.sudo.Infos
 import dev.harshp.mcpgw.features.sudo.PendingRequest
 import dev.harshp.mcpgw.features.sudo.PendingStore
+import dev.harshp.mcpgw.features.sudo.ApproveRule
+import dev.harshp.mcpgw.features.sudo.AnswerResult
+import dev.harshp.mcpgw.features.sudo.LastOnline
+import dev.harshp.mcpgw.features.sudo.OfflineRule
+import dev.harshp.mcpgw.features.sudo.SudoApi
+import dev.harshp.mcpgw.features.sudo.UndoInfo
+import androidx.compose.material.icons.outlined.Notifications
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.text.TextLayoutResult
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 
 /** 0.5.1: also false when notifications are switched off in the app's settings (any Android version). */
@@ -106,10 +119,34 @@ fun HomeScreen(nav: Nav) {
     var now by remember { mutableDoubleStateOf(nowSec()) }        // for the bypass time left
     LaunchedEffect(Unit) { while (true) { now = nowSec(); delay(15_000) } }
     val computers = devices.map { d ->
-        HomeComputer(d.name, Discovery.friendly(d.name), Infos.online(d.name), Infos.error(d.name), Infos.map[d.name]?.getOrNull())
+        HomeComputer(d.name, Discovery.friendly(d.name), Infos.online(d.name), Infos.error(d.name), Infos.map[d.name]?.getOrNull(),
+            lastOnlineAt = LastOnline.get(ctx, d.name))
+    }
+    // rule 15: Turn off and Approve + trust offer Undo; the computer of the last action answers the steps
+    val snack = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+    var undoDevice by remember { mutableStateOf<String?>(null) }
+    val undo = remember {
+        UndoSnackbars(snack, scope, call = { token, step, redo ->
+            val d = undoDevice?.let { DeviceStore.get(ctx, it) } ?: error("no computer")
+            withContext(Dispatchers.IO) { SudoApi(d.client()).undo(token, step, redo) }
+        }, after = { Infos.refresh(ctx); Live.bump() })
+    }
+    val main = remember { android.os.Handler(android.os.Looper.getMainLooper()) }
+    fun said(device: String, msg: String, u: UndoInfo?) { undoDevice = device; undo.start(msg, u) }
+    fun turnOff(name: String) {
+        val d = DeviceStore.get(ctx, name) ?: return
+        Thread {
+            val r = try { SudoApi(d.client()).offResult() } catch (e: Exception) { AnswerResult(false, null) }
+            main.post {
+                said(name, if (r.ok) "${Discovery.friendly(name)} asks again." else "Couldn't reach ${Discovery.friendly(name)}. Nothing changed.", r.undo)
+                Infos.refresh(ctx, name); Live.bump()
+            }
+        }.start()
     }
 
     Scaffold(
+        snackbarHost = { SnackbarHost(snack) },
         modifier = Modifier.nestedScroll(scroll.nestedScrollConnection),
         topBar = {
             LargeFlexibleTopAppBar(
@@ -137,18 +174,22 @@ fun HomeScreen(nav: Nav) {
                 open = { nav.push(Route.Computer(it)) }, history = { nav.push(Route.History()) },
                 add = { nav.push(Route.Add()) }, fixSetup = { nav.push(Route.Onboarding) },
                 update = { nav.push(Route.Updates) },
+                turnOff = { turnOff(it) },
             ),
             modifier = Modifier.padding(pad),
             status = { TailnetChip() },
             waiting = if (pending.isEmpty()) null else {
-                { pending.forEach { (device, r) -> key("$device/${r.id}") { RequestCard(device, r) } } }
+                { pending.forEach { (device, r) -> key("$device/${r.id}") { RequestCard(device, r) { m, u -> said(device, m, u) } } } }
             },
         )
     }
 }
 
-/** One computer as Home shows it. [info] is null until it has answered. */
-data class HomeComputer(val name: String, val friendly: String, val online: Boolean?, val error: String?, val info: SudoInfo?)
+/** One computer as Home shows it. [info] is null until it has answered. [lastOnlineAt]: epoch s, null = never seen. */
+data class HomeComputer(
+    val name: String, val friendly: String, val online: Boolean?, val error: String?, val info: SudoInfo?,
+    val lastOnlineAt: Double? = null,
+)
 
 /** Where Home's cards lead. */
 data class HomeActions(
@@ -157,6 +198,8 @@ data class HomeActions(
     val add: () -> Unit = {},
     val fixSetup: () -> Unit = {},
     val update: () -> Unit = {},
+    /** 0.7.2: Turn off on a computer's caution row (no dialog, no password; Undo in the snackbar). */
+    val turnOff: (computer: String) -> Unit = {},
 )
 
 /** What the watcher still needs, one short line each (empty = nothing). */
@@ -192,11 +235,11 @@ fun HomeContent(
         status()
         if (setup.isNotEmpty()) SectionCard {
             IconRow(
-                icon = { Icon(Icons.Filled.Warning, null, tint = StatusColors.warn) },
+                icon = { Icon(Icons.Filled.Warning, null, tint = caution.caution) },
                 trailing = { TextButton(onClick = actions.fixSetup, shapes = ButtonDefaults.shapes()) { Text("Fix it") } },
             ) {
                 Text("Finish setup", style = MaterialTheme.typography.titleMedium)
-                setup.forEach { Text(it, style = MaterialTheme.typography.bodyLarge, color = colors.onSurfaceVariant) }
+                setup.forEach { Text(it, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant) }
             }
         }
         if (update != null) SectionCard(onClick = actions.update) {
@@ -210,43 +253,62 @@ fun HomeContent(
             waiting()
         }
 
+        // 0.7.2: Q1 a computer that is not asking is an amber caution row with Turn off right there (never error red:
+        // it is a state the user chose); Q8 an offline one is at the top only if it was online in the last hour.
         val off = computers.filter { it.info?.bypassOn == true }
-        val allAsk = computers.isNotEmpty() && computers.all { it.info != null && !it.info.bypassOn }
-        // While a request waits above, the card only has something to say about bypass.
-        if (waiting == null || off.isNotEmpty() || allAsk) SectionCard {
-            Text("Approvals", style = MaterialTheme.typography.titleSmall, color = colors.primary,
-                // With a request above, the red "not asking" row follows the heading directly: keep them apart.
-                modifier = Modifier.padding(start = 16.dp, top = 12.dp, bottom = if (waiting == null) 0.dp else 8.dp))
-            if (waiting == null) IconRow(icon = { Icon(Icons.Filled.Check, null, tint = StatusColors.online) }) {
-                Text("Nothing waiting", style = MaterialTheme.typography.titleMedium)
-                Text("Requests appear here and as a notification.", style = MaterialTheme.typography.bodyLarge,
-                    color = colors.onSurfaceVariant)
+        val offlineTop = computers.filter { it.online == false && OfflineRule.atTop(now, it.lastOnlineAt) }
+        val asking = computers.filter { it.online == true && it.info != null && !it.info.bypassOn }
+        val rows = offlineTop.size + off.size
+        if (waiting == null || rows > 0) SectionCard(modifier = Modifier.testTag("approvals")) {
+            Text("Approvals", style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.padding(start = 16.dp, top = 12.dp, bottom = 8.dp))
+            var i = 0
+            fun seg(): Segment { val s = when { rows == 1 -> Segment.ONLY; i == 0 -> Segment.FIRST; i == rows - 1 -> Segment.LAST
+                else -> Segment.MIDDLE }; i++; return s }
+            offlineTop.forEach { c ->
+                SegmentedRow(
+                    icon = { Icon(Icons.Filled.Warning, null, tint = colors.error) },
+                    headline = OfflineRule.headline(c.friendly),
+                    supporting = OfflineRule.supporting(c.lastOnlineAt?.let(clock)),
+                    container = colors.surfaceContainerHigh, content = colors.onSurface, segment = seg(),
+                    onClick = { actions.open(c.name) }, onClickLabel = "Open ${c.friendly}",
+                    modifier = Modifier.padding(bottom = 2.dp).testTag("offline:${c.name}"),
+                )
             }
-            off.forEachIndexed { i, c ->
-                if (i > 0 || waiting == null) HorizontalDivider(color = colors.outlineVariant)
-                // 0.7.1: a computer that is not asking is marked by the error container, not by a red outline.
-                IconRow(
-                    icon = { Icon(Icons.Filled.Warning, null, tint = colors.onErrorContainer) },
-                    modifier = Modifier.background(colors.errorContainer).clickable { actions.open(c.name) }.testTag("bypass:${c.name}"),
-                    trailing = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = colors.onErrorContainer) },
-                ) {
-                    Text("${c.friendly} is not asking", style = MaterialTheme.typography.titleMedium, color = colors.onErrorContainer)
-                    Text(HomeText.bypass(c.info!!, now, ::fmtDuration, clock), style = MaterialTheme.typography.bodyLarge,
-                        color = colors.onErrorContainer)
+            off.forEach { c ->
+                val amber = caution
+                SegmentedRow(
+                    icon = { Icon(Icons.Outlined.Notifications, null, tint = amber.onContainer) },
+                    headline = "${c.friendly}: not asking",
+                    supporting = HomeText.bypass(c.info!!, now, ::fmtDuration, clock),
+                    container = amber.container, content = amber.onContainer, segment = seg(),
+                    onClick = { actions.open(c.name) }, onClickLabel = "Open ${c.friendly}",
+                    trailing = {
+                        TextButton(
+                            onClick = { actions.turnOff(c.name) }, shapes = ButtonDefaults.shapes(),
+                            colors = ButtonDefaults.textButtonColors(contentColor = amber.onContainer),
+                            modifier = Modifier.heightIn(min = 48.dp).testTag("turnoff:${c.name}"),
+                        ) { Text("Turn off") }
+                    },
+                    modifier = Modifier.padding(bottom = 2.dp).testTag("bypass:${c.name}"),
+                )
+            }
+            // "Nothing waiting" only for the computers that are online and asking (bug B5)
+            if (waiting == null && asking.isNotEmpty()) {
+                IconRow(icon = { Icon(Icons.Filled.Check, null, tint = StatusColors.online) }) {
+                    Text(if (asking.size == computers.size) "Nothing waiting"
+                        else "Nothing waiting from " + asking.joinToString(", ") { it.friendly },
+                        style = MaterialTheme.typography.titleMedium)
+                    Text("Requests appear here and as a notification.", style = MaterialTheme.typography.bodyMedium,
+                        color = colors.onSurfaceVariant)
                 }
-            }
-            if (allAsk) {
-                if (waiting == null) HorizontalDivider(color = colors.outlineVariant)
-                IconRow(icon = { Icon(Icons.Filled.Lock, null, tint = colors.primary) }) {
-                    Text("Bypass is off", style = MaterialTheme.typography.bodyLarge)
-                }
-            }
+            } else if (rows > 0) Spacer(Modifier.height(8.dp))
         }
 
         SectionTitle("Computers")
-        if (computers.isEmpty()) Text(HomeText.NO_COMPUTERS, style = MaterialTheme.typography.bodyLarge,
-            color = colors.onSurfaceVariant)
-        computers.forEach { c -> ComputerCard(c) { actions.open(c.name) } }
+        if (computers.isEmpty()) Text(HomeText.NO_COMPUTERS, style = MaterialTheme.typography.bodyMedium,
+            color = colors.onSurfaceVariant, modifier = Modifier.padding(start = 16.dp))
+        computers.forEach { c -> ComputerCard(c, OfflineRule.atTop(now, c.lastOnlineAt), clock) { actions.open(c.name) } }
         OutlinedButton(onClick = actions.add, shapes = ButtonDefaults.shapes(), modifier = Modifier.fillMaxWidth()) {
             Icon(Icons.Filled.Add, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Add a computer")
         }
@@ -257,7 +319,7 @@ fun HomeContent(
                 trailing = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = colors.onSurfaceVariant) },
             ) {
                 Text("Recent sudo uses", style = MaterialTheme.typography.titleMedium)
-                Text("Every computer, newest first", style = MaterialTheme.typography.bodyLarge,
+                Text("Every computer, newest first", style = MaterialTheme.typography.bodyMedium,
                     color = colors.onSurfaceVariant)
             }
         }
@@ -265,34 +327,46 @@ fun HomeContent(
 }
 
 @Composable
-private fun ComputerCard(c: HomeComputer, onClick: () -> Unit) {
+private fun ComputerCard(c: HomeComputer, offlineAtTop: Boolean, clock: (Double) -> String, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     SectionCard(onClick = onClick, modifier = Modifier.testTag("computer:${c.name}")) {
         IconRow(
             icon = {
-                StatusDot(when (c.online) { true -> StatusColors.online; false -> StatusColors.offline; null -> StatusColors.unknown }, 12)
+                StatusDot(when (c.online) {
+                    true -> StatusColors.online
+                    false -> if (offlineAtTop) StatusColors.offline else colors.outline    // long offline: grey (Q8)
+                    null -> StatusColors.unknown
+                }, 12)
             },
             trailing = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = colors.onSurfaceVariant) },
         ) {
             Text(c.friendly, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(HomeText.connection(c.online), style = MaterialTheme.typography.bodyLarge,
-                color = if (c.online == false) colors.error else colors.onSurfaceVariant)
-            if (c.online == false) c.error?.let {
-                Text(it, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant,
-                    maxLines = 2, overflow = TextOverflow.Ellipsis)
-            } else c.info?.let { info ->
-                Text(HomeText.password(info, ::fmtDuration), style = MaterialTheme.typography.bodyLarge,
+            if (c.online == false) {
+                // the raw exception is on the computer's screen, behind Details (design review 4A)
+                Text(OfflineRule.greyLine(c.lastOnlineAt?.let(clock)), style = MaterialTheme.typography.bodyMedium,
                     color = colors.onSurfaceVariant)
-                HomeText.chats(info)?.let {
-                    Text(it, style = MaterialTheme.typography.bodyLarge, color = colors.onSurfaceVariant)
+            } else {
+                Text(HomeText.connection(c.online), style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                c.info?.let { info ->
+                    Text(HomeText.password(info, ::fmtDuration), style = MaterialTheme.typography.bodyMedium,
+                        color = colors.onSurfaceVariant)
+                    HomeText.chats(info)?.let {
+                        Text(it, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                    }
                 }
             }
         }
     }
 }
 
+/**
+ * One waiting request on Home. 0.7.2 (Q2): two approve buttons of equal size, "Approve + trust 12 h" (the chat's trust
+ * length, named on the button) and "Only this"; Deny under them. SECURITY: a command that is cut off on the card
+ * (measured overflow, more than 3 lines or 240 characters: [ApproveRule]) can never be approved in one tap; the card
+ * then offers only Review, which opens the full request.
+ */
 @Composable
-private fun RequestCard(device: String, r: PendingRequest) {
+private fun RequestCard(device: String, r: PendingRequest, said: (String, UndoInfo?) -> Unit) {
     val act = LocalActivity.current as Activity
     liveTick() // saved password state
     var now by remember { mutableDoubleStateOf(nowSec()) }
@@ -300,75 +374,114 @@ private fun RequestCard(device: String, r: PendingRequest) {
     LaunchedEffect(r.id) { while (true) { now = nowSec(); delay(1000) } }
     val left = (r.expiresAt - now).toInt()
     val saved = r.needsPassword && PasswordVault.has(act, device)
-    fun done(res: dev.harshp.mcpgw.features.sudo.AnswerResult, approve: Boolean) {
+    fun done(res: AnswerResult, approve: Boolean) {
         busy = false
-        Toast.makeText(act, if (res.ok) (if (approve) "Approved" else "Denied") else Approver.errorText(res.error), Toast.LENGTH_SHORT).show()
+        if (!res.ok) { said(Approver.errorText(res.error), null); return }
+        val u = res.undo
+        said(if (!approve) "Denied." else if (u != null) "Approved. ${res.chatGrant?.chat ?: "The chat"} is trusted." else "Approved.", u)
     }
+    fun approve(grant: Boolean?) {
+        when {
+            r.isReboot -> act.startActivity(ApprovalActivity.intent(act, device, r))
+            !r.needsPassword -> { busy = true; Approver.send(act, device, r.id, true, null, grant) { done(it, true) } }
+            saved -> { busy = true; Approver.approveWithSaved(act, device, r.id, onStatus = {}, grant = grant) { done(it, true) } }
+            else -> act.startActivity(ApprovalActivity.intent(act, device, r))
+        }
+    }
+    RequestCardLayout(
+        friendly = Discovery.friendly(device), r = r, left = left, busy = busy, saved = saved,
+        onOpen = { act.startActivity(if (r.isCrash) CrashLoginActivity.intent(act, device, r) else ApprovalActivity.intent(act, device, r)) },
+        crash = { act.startActivity(CrashLoginActivity.intent(act, device, r)) },
+        review = { act.startActivity(ApprovalActivity.intent(act, device, r)) },
+        approve = { grant -> approve(grant) },
+        deny = { busy = true; Approver.send(act, device, r.id, false, null) { done(it, false) } },
+    )
+}
+
+/** What a waiting request looks like on Home; [left]: seconds until it expires. */
+@Composable
+fun RequestCardLayout(
+    friendly: String, r: PendingRequest, left: Int, busy: Boolean, saved: Boolean,
+    onOpen: () -> Unit, crash: () -> Unit, review: () -> Unit, approve: (Boolean?) -> Unit, deny: () -> Unit,
+) {
+    var overflow by remember(r.id) { mutableStateOf<Boolean?>(null) }
+    val c = MaterialTheme.colorScheme
     ElevatedCard(
-        onClick = { act.startActivity(if (r.isCrash) CrashLoginActivity.intent(act, device, r) else ApprovalActivity.intent(act, device, r)) },
-        colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
-        modifier = Modifier.fillMaxWidth(),
+        onClick = onOpen,
+        colors = CardDefaults.elevatedCardColors(containerColor = c.primaryContainer),
+        modifier = Modifier.fillMaxWidth().testTag("request:${r.id}"),
     ) {
         Column(Modifier.padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(Discovery.friendly(device), style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.weight(1f))
+                Text(friendly, style = MaterialTheme.typography.titleMedium,
+                    color = c.onPrimaryContainer, modifier = Modifier.weight(1f))
                 if (r.expiresAt > 0) Text(if (left > 0) "$left s" else "expired", style = MaterialTheme.typography.labelLarge,
-                    color = if (left < 15) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onPrimaryContainer)
+                    color = if (left < 15) c.error else c.onPrimaryContainer)
             }
             Spacer(Modifier.height(8.dp))
             if (r.isCrash) {
-                Text("At the login screen. Log it back in?", style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer)
+                Text("At the login screen. Log it back in?", style = MaterialTheme.typography.bodyMedium, color = c.onPrimaryContainer)
                 Spacer(Modifier.height(12.dp))
-                Button(onClick = { act.startActivity(CrashLoginActivity.intent(act, device, r)) }, shapes = ButtonDefaults.shapes(),
+                Button(onClick = crash, shapes = ButtonDefaults.shapes(),
                     modifier = Modifier.fillMaxWidth().heightIn(min = ButtonDefaults.MediumContainerHeight)) { Text("Answer") }
                 return@Column
             }
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-                Text(r.cmd, fontFamily = Mono, style = MaterialTheme.typography.bodyLarge,
-                    maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth().padding(12.dp))
-            }
+            RequestCardBody(r, overflow = { overflow = it })
             Spacer(Modifier.height(8.dp))
-            r.chat?.let { chat ->
-                Text(
-                    "Asked by $chat" + if (r.grants) ". Approve trusts it for ${r.grantHours}\u00a0h." else "",
-                    style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onPrimaryContainer,
-                )
-            }
+            r.chat?.let { chat -> Text("Asked by $chat", style = MaterialTheme.typography.bodyMedium, color = c.onPrimaryContainer) }
             Text(
                 when {
                     !r.needsPassword -> "The computer still has your password: one tap."
                     saved -> "Uses your saved password (fingerprint)."
                     else -> "Needs the password: opens the approval screen."
                 },
-                style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onPrimaryContainer,
+                style = MaterialTheme.typography.bodyMedium, color = c.onPrimaryContainer,
             )
             Spacer(Modifier.height(12.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(
-                    enabled = !busy, onClick = { busy = true; Approver.send(act, device, r.id, false, null) { done(it, false) } },
-                    shapes = ButtonDefaults.shapes(),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                    modifier = Modifier.weight(1f).heightIn(min = ButtonDefaults.MediumContainerHeight),
-                ) { Text("Deny") }
-                Button(
-                    enabled = !busy,
-                    shapes = ButtonDefaults.shapes(),
-                    onClick = {
-                        when {
-                            r.isReboot -> act.startActivity(ApprovalActivity.intent(act, device, r))
-                            !r.needsPassword -> { busy = true; Approver.send(act, device, r.id, true, null) { done(it, true) } }
-                            saved -> { busy = true; Approver.approveWithSaved(act, device, r.id, onStatus = {}) { done(it, true) } }
-                            else -> act.startActivity(ApprovalActivity.intent(act, device, r))
-                        }
-                    },
-                    modifier = Modifier.weight(1f).heightIn(min = ButtonDefaults.MediumContainerHeight),
-                ) {
-                    if (saved) { Icon(Icons.Filled.Lock, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)) }
-                    Text("Approve")
-                }
-            }
+            RequestButtons(r, oneTap = !r.isReboot && ApproveRule.oneTap(r.cmd, overflow ?: true), busy = busy, saved = saved,
+                review = review, approve = approve, deny = deny)
         }
+    }
+}
+
+/** The command as the card shows it (mono 16 sp, at most 3 lines); reports whether it is cut off. */
+@Composable
+fun RequestCardBody(r: PendingRequest, overflow: (Boolean) -> Unit) {
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+        Text(r.cmd, fontFamily = Mono, style = MaterialTheme.typography.bodyLarge,
+            maxLines = ApproveRule.CARD_MAX_LINES, overflow = TextOverflow.Ellipsis,
+            onTextLayout = { t: TextLayoutResult -> overflow(t.hasVisualOverflow) },
+            modifier = Modifier.fillMaxWidth().padding(12.dp).testTag("request-cmd"))
+    }
+}
+
+/**
+ * The buttons of a waiting request. [oneTap] false (the command is cut off, or not measured yet): only Review and
+ * Deny. With trust on: "Approve + trust <length>" and "Only this", the same size, then Deny; with trust off one Approve.
+ */
+@Composable
+fun RequestButtons(
+    r: PendingRequest, oneTap: Boolean, busy: Boolean, saved: Boolean,
+    review: () -> Unit, approve: (grant: Boolean?) -> Unit, deny: () -> Unit,
+) {
+    val tall = Modifier.heightIn(min = ButtonDefaults.MediumContainerHeight)
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (!oneTap) {
+            FilledTonalButton(onClick = review, enabled = !busy, shapes = ButtonDefaults.shapes(),
+                modifier = tall.fillMaxWidth().testTag("btn:review")) { Text(ApproveRule.REVIEW) }
+        } else Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(enabled = !busy, shapes = ButtonDefaults.shapes(), onClick = { approve(null) },
+                modifier = tall.weight(1f).testTag("btn:approve")) {
+                if (saved) { Icon(Icons.Filled.Lock, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)) }
+                Text(ApproveRule.approveLabel(if (r.grants) r.trustMinutes ?: 0 else 0), textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+            }
+            if (r.grants) FilledTonalButton(enabled = !busy, shapes = ButtonDefaults.shapes(), onClick = { approve(false) },
+                modifier = tall.weight(1f).testTag("btn:only")) { Text(ApproveRule.ONLY_THIS) }
+        }
+        OutlinedButton(
+            enabled = !busy, onClick = deny, shapes = ButtonDefaults.shapes(),
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+            modifier = tall.fillMaxWidth().testTag("btn:deny"),
+        ) { Text("Deny") }
     }
 }

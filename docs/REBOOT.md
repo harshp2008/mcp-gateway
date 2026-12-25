@@ -5,7 +5,7 @@ his phone says yes:
 
 - **Restart and log in once** (`reboot_and_log_in_once`, since 0.6.0): a chat asks for a restart; the phone approves
   (or bypass, by his rule of 24 Dec); the laptop turns auto-login on for one boot and restarts.
-- **Log back in after a crash** (sudo broker 0.1.4, this branch): after gnome-shell crashes, the kernel crashes, the
+- **Log back in after a crash** (sudo broker 0.1.4, released in v0.7.2): after gnome-shell crashes, the kernel crashes, the
   power goes or a watchdog resets a frozen laptop, the laptop's own broker asks the phone "Main laptop is at the login
   screen. Log it back in?". A signed answer plus the typed password logs it in once. The plan:
   [plans/safe-login.md](plans/safe-login.md).
@@ -200,10 +200,10 @@ Windows (design only): `AutoAdminLogon=1` + `DefaultUserName` in `HKLM\...\Winlo
 
 ## Manual test of the crash log-in (for Harsh, once, on Main laptop)
 
-Not done by any run: it logs the laptop in and restarts the login screen. Needs the app built from this branch (next release) on the phone.
-1. On the laptop: `mcp-gateway-sudo self-update gateway-crash-login` (broker 0.1.4), then
-   `sudo scripts/linux/reboot-once/install.sh harsh` from this branch (adds the relogin helper and the backend), then
-   `mcp-gateway-sudo features crash_login on`.
+Not done by any run: it logs the laptop in and restarts the login screen. Needs app 0.7.2 or newer on the phone.
+1. On the laptop: `mcp-gateway-sudo self-update main`, **twice** (a broker older than 0.1.4 does not fetch
+   `crash_login.py` on the first run), then `sudo scripts/linux/reboot-once/install.sh harsh` from a checkout of
+   v0.7.2 or later (adds the relogin helper and the backend), then `mcp-gateway-sudo features crash_login on`.
 2. In the app: the laptop's page → "Log back in after a crash" → Set up (fingerprint, then the laptop password).
    `mcp-gateway-sudo crash-login keys` lists the key.
 3. Save your work, then make the same kind of crash as on 25 Dec (a normal log-out does **not** count):

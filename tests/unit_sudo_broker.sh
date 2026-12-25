@@ -188,11 +188,11 @@ boff(){ api -X POST -d '{"action":"off"}' $U/v1/bypass >/dev/null; }
 stop(){ kill $SP 2>/dev/null; wait $SP 2>/dev/null; }
 start(){ env "$@" python3 -I "$REPO/gateway/sudo_broker.py" serve >> "$T/serve.log" 2>&1 & SP=$!; sleep 1.5; }
 [ "$(api $U/v1/info | J 'd["bypass_hours"] == 2 and d["bypass"]["until"] is None')" = True ] && ok "bypass_hours defaults to 2; no end while off" || bad "bypass default ($(api $U/v1/info))"
-badv=0; for v in 0.4 24.5 0 -1 true '"2"' null; do
+badv=0; for v in 0.08 168.5 0 -1 true '"2"' NaN Infinity null; do
   R=$(api -X POST -d "{\"bypass_hours\":$v,\"cache_minutes\":15}" $U/v1/settings)
   [ "$v" = null ] && { echo "$R" | grep -q '"ok": true' || badv=1; continue; }   # null = not set
   echo "$R" | grep -q '"ok": false' || { badv=1; echo "  accepted bypass_hours=$v: $R"; }; done
-[ $badv = 0 ] && ok "bypass_hours: 0.4, 24.5, 0, -1, true, \"2\" refused (no forever)" || bad "bypass_hours bounds"
+[ $badv = 0 ] && ok "bypass_hours: 0.08 (under 5 min), 168.5 (over 7 d), 0, -1, true, \"2\", NaN, Infinity refused (no forever)" || bad "bypass_hours bounds"
 api -X POST -d '{"bypass_hours":0.5}' $U/v1/settings | grep -q '"bypass_hours": 0.5' && \
   api -X POST -d '{"bypass_hours":24}' $U/v1/settings | grep -q '"bypass_hours": 24' && \
   api $U/v1/info | grep -q '"bypass_hours": 24' && ok "bypass_hours: 0.5 and 24 accepted, info reports it" || bad "bypass_hours edges"

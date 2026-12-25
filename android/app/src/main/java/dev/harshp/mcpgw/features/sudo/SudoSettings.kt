@@ -17,6 +17,11 @@ object SudoSettings {
         "\"No limit\".\nPartial: \"Until restart\" and \"4 h\": nothing asks for 4 hours, then you approve with a tap, " +
         "no password typing."
 
+    // 0.7.2 (Q5): one line under each title; the full text above is behind the (i).
+    const val REMEMBER_LINE = "So approving is one tap. Never saved to disk."
+    const val NOASK_LINE = "Every chat's sudo runs at once until the time is up."
+    const val TRUST_LINE = "Later commands from a chat you approved run without asking."
+
     const val TRUST_TITLE = "Trust a chat after one approval for"
     const val TRUST_HELP = "After you approve one command from a chat, later commands from that chat run without " +
         "asking for this long, as long as the laptop still remembers your password. It never covers a reboot."
@@ -26,8 +31,8 @@ object SudoSettings {
     const val CHATS_FAILED = "Couldn't load the trusted chats. Trying again."
 
     /** Under [NO_CHATS]: how a chat gets there. With trust off, approving trusts nothing. */
-    fun noChatsHow(hours: Int): String =
-        if (hours > 0) "A chat is trusted after you approve one of its commands."
+    fun noChatsHow(minutes: Int): String =
+        if (minutes > 0) "A chat is trusted after you approve one of its commands."
         else "Pick a time above; then approving a command trusts its chat."
 
     // ------------------------------------------------------------------ remember my password (cache_minutes)
@@ -35,13 +40,20 @@ object SudoSettings {
     /** Minutes; 0 = until restart. The broker accepts 0..1440. */
     val REMEMBER_CHOICES = listOf(15, 60, 720, 0)
 
-    /** A length set elsewhere (5 min from an older app) keeps its own chip; "Until restart" stays last. */
-    fun rememberChoices(current: Int?): List<Int> =
-        if (current == null || current in REMEMBER_CHOICES) REMEMBER_CHOICES
-        else (REMEMBER_CHOICES - 0 + current).sorted() + 0
+    /** 0.7.2: the four quick choices only; another length is the extra chip ([extraMinutes]). */
+    fun rememberChoices(@Suppress("UNUSED_PARAMETER") current: Int? = null): List<Int> = REMEMBER_CHOICES
 
     fun rememberLabel(minutes: Int): String =
-        if (minutes <= 0) "Until restart" else BypassLimit.label(minutes / 60.0)
+        if (minutes <= 0) "Until restart" else Lengths.label(minutes)
+
+    /**
+     * The extra chips beside a group of quick choices, in minutes: the remembered custom value, then the value in effect
+     * when it is neither a quick choice nor the remembered one (set by another phone or an older app).
+     */
+    fun extraMinutes(quick: List<Int>, current: Int?, remembered: Int?): List<Int> = buildList {
+        if (remembered != null && remembered !in quick) add(remembered)
+        if (current != null && current !in quick && current != remembered) add(current)
+    }
 
     // ------------------------------------------------------------------ don't ask me (bypass + bypass_hours)
 
@@ -50,36 +62,52 @@ object SudoSettings {
         data object Off : NoAsk
         data class Hours(val hours: Double) : NoAsk
         data object NoLimit : NoAsk
+        /** 0.7.2 (broker 0.1.5): until the next time the clock shows this minute of the day. */
+        data class Until(val minuteOfDay: Int) : NoAsk
     }
 
-    val NOASK_HOURS = listOf(0.5, 1.0, 4.0, 24.0)
+    /** 0.7.2 (Harsh, Q3): Off, 1 h, 4 h, No limit; any other length through Custom…. */
+    val NOASK_HOURS = listOf(1.0, 4.0)
 
     /** Broker 0.1.0 has no time limit: it can only be off, or on until turned off. */
     fun hasTimeLimit(info: SudoInfo): Boolean = info.bypassHours != null || info.bypassNoLimit
 
+    /** The connected button group: always these (No limit only when the broker offers it). */
     fun noAskChoices(info: SudoInfo): List<NoAsk> {
         if (!hasTimeLimit(info)) return listOf(NoAsk.Off, NoAsk.NoLimit)
-        var hours = NOASK_HOURS
-        // A running period of another length (2 h is the broker's default, and older apps offer it) gets its own chip.
-        val running = info.bypassHours
-        if (info.bypassOn && info.bypassUntil != null && running != null && running !in hours) {
-            hours = (hours + running).sorted()
-        }
         val noLimit = info.bypassNoLimitOk || (info.bypassOn && info.bypassUntil == null)
-        return listOf<NoAsk>(NoAsk.Off) + hours.map { NoAsk.Hours(it) } + if (noLimit) listOf(NoAsk.NoLimit) else emptyList()
+        return listOf<NoAsk>(NoAsk.Off) + NOASK_HOURS.map { NoAsk.Hours(it) } + if (noLimit) listOf(NoAsk.NoLimit) else emptyList()
+    }
+
+    /**
+     * The chips under the group: the remembered custom value, then the period running now when it is neither a quick
+     * choice nor the remembered one (2 h is the broker's default and older apps offer it). [zone] reads "until" ends.
+     */
+    fun noAskExtra(info: SudoInfo, remembered: Lengths.Custom?, zone: java.util.TimeZone = java.util.TimeZone.getDefault()): List<NoAsk> {
+        val quick = noAskChoices(info)
+        val rem = remembered?.let { toNoAsk(it) }?.takeIf { it !in quick }
+        val sel = noAskSelected(info, zone)?.takeIf { it !in quick && it != rem }
+        return listOfNotNull(rem, sel)
+    }
+
+    fun toNoAsk(c: Lengths.Custom): NoAsk = when (c) {
+        is Lengths.Custom.For -> NoAsk.Hours(c.minutes / 60.0)
+        is Lengths.Custom.Until -> NoAsk.Until(c.minuteOfDay)
     }
 
     /** The chip to show as chosen. null = on with an end, but the setting no longer says which length. */
-    fun noAskSelected(info: SudoInfo): NoAsk? = when {
+    fun noAskSelected(info: SudoInfo, zone: java.util.TimeZone = java.util.TimeZone.getDefault()): NoAsk? = when {
         !info.bypassOn -> NoAsk.Off
         info.bypassUntil == null -> NoAsk.NoLimit
+        info.bypassByEnd -> NoAsk.Until(Lengths.minuteOfDay(info.bypassUntil, zone))
         else -> info.bypassHours?.let { NoAsk.Hours(it) }
     }
 
-    fun noAskLabel(choice: NoAsk): String = when (choice) {
+    fun noAskLabel(choice: NoAsk, is24h: Boolean = true): String = when (choice) {
         NoAsk.Off -> "Off"
         is NoAsk.Hours -> BypassLimit.label(choice.hours)
         NoAsk.NoLimit -> "No limit"
+        is NoAsk.Until -> "Until " + Lengths.clockOf(choice.minuteOfDay, is24h)
     }
 
     /** What a tap on a chip does. */
@@ -97,11 +125,16 @@ object SudoSettings {
         return when (choice) {
             NoAsk.Off -> if (on) NoAskStep.TurnOff else NoAskStep.Nothing
             NoAsk.NoLimit -> if (on && info.bypassUntil == null) NoAskStep.Nothing else NoAskStep.Confirm(choice)
+            // "until a time" always starts a new period, so it goes through the warning and the password
+            is NoAsk.Until -> if (on && noAskSelected(info) == choice) NoAskStep.Nothing else NoAskStep.Confirm(choice)
             is NoAsk.Hours -> {
                 val set = info.bypassHours
                 when {
                     !on -> NoAskStep.Confirm(choice)
                     info.bypassUntil == null -> if (hasTimeLimit(info)) NoAskStep.Shorten(choice.hours) else NoAskStep.Nothing
+                    // an "until a time" period: a length that ends it sooner is applied at once, a later one confirms
+                    info.bypassByEnd -> if ((info.bypassSince ?: 0.0) + choice.hours * 3600 < info.bypassUntil)
+                        NoAskStep.Shorten(choice.hours) else NoAskStep.Confirm(choice)
                     set == choice.hours -> NoAskStep.Nothing
                     set != null && choice.hours < set -> NoAskStep.Shorten(choice.hours)
                     else -> NoAskStep.Confirm(choice)
@@ -112,17 +145,10 @@ object SudoSettings {
 
     // ------------------------------------------------------------------ trust a chat (chat_grant_hours)
 
-    /** Hours; 0 = off. The broker accepts 0..168, default 12. */
-    val TRUST_CHOICES = listOf(0, 1, 4, 12, 24, 168)
+    /** 0.7.2: minutes; 0 = off. Off, 1 h, 12 h, 24 h; any other length through Custom… (broker 0.1.5). */
+    val TRUST_CHOICES = listOf(0, 60, 720, 1440)
 
-    fun trustChoices(current: Int): List<Int> =
-        if (current in TRUST_CHOICES) TRUST_CHOICES else (TRUST_CHOICES + current).sorted()
-
-    fun trustLabel(hours: Int): String = when {
-        hours <= 0 -> "Off"
-        hours == 168 -> "7 days"
-        else -> "$hours h"
-    }
+    fun trustLabel(minutes: Int): String = if (minutes <= 0) "Off" else Lengths.label(minutes)
 
     // ------------------------------------------------------------------ history
 
@@ -133,6 +159,22 @@ object SudoSettings {
     )
 
     private const val REVOKED = "[per-chat approval revoked ("
+
+    /**
+     * History's "how" words. Bug B2 (design review): a change the user made on the phone ("[bypass turned off]",
+     * "[you undid: ...]") said "Asked you"; only a command the phone approved was asked.
+     */
+    fun howLabel(e: LogEntry): String = when (e.how) {
+        "phone" -> if (e.cmd.startsWith("[") && e.cmd.endsWith("]") && e.exitCode == null) "You" else "Asked you"
+        "cached" -> "One tap"
+        "bypass" -> "Ran without asking"
+        "denied" -> "Denied"
+        "expired" -> "Expired"
+        "chat" -> "Chat allowed"
+        "timer" -> "Time limit"     // v0.4.1: bypass turned itself off (or got its limit after an update)
+        "blocked" -> "Blocked"
+        else -> e.how
+    }
 
     /** The broker's log lines about these settings, in the app's words (old entries and old brokers included). */
     fun historyText(cmd: String): String {

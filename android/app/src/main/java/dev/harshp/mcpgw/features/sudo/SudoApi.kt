@@ -26,7 +26,36 @@ data class SudoInfo(
     val bypassNoLimitOk: Boolean = false,
     /** 0.6.0: the length setting is "No limit". */
     val bypassNoLimit: Boolean = false,
-)
+    /** Broker 0.1.5: any length in minutes, "until a time", undo/redo. false = older broker: no Custom…, no Undo. */
+    val customLengths: Boolean = false,
+    val undoOk: Boolean = false,
+    /** Broker 0.1.5: the trust length in minutes (0 = off); null = older broker (use [chatGrantHours]). */
+    val chatGrantMinutes: Int? = null,
+    /** Broker 0.1.5: the bypass length setting in minutes; null = older broker or No limit. */
+    val bypassMinutes: Int? = null,
+    /** Broker 0.1.5, while on: when it was turned on, whether "until a time", and what ran without asking since. */
+    val bypassSince: Double? = null,
+    val bypassByEnd: Boolean = false,
+    val bypassRan: Int = 0,
+    val bypassRecent: List<String> = emptyList(),
+    /** Broker 0.1.5: the bypass period that ended last (for "Bypass ended at 15:40 · 40 ran"). */
+    val bypassLast: BypassPeriod? = null,
+) {
+    /** The trust length in minutes, from whichever field the broker has (0 = off, null = no per-chat approval). */
+    val trustMinutes: Int? get() = chatGrantMinutes ?: chatGrantHours?.let { it * 60 }
+}
+
+/** Broker 0.1.5: a bypass period that ended. */
+data class BypassPeriod(val ended: Double, val ran: Int, val recent: List<String>)
+
+/** Broker 0.1.5: how to undo what was just done (docs/SUDO.md "Undo and redo"). */
+data class UndoInfo(val token: String, val expires: Double, val steps: List<UndoStep>, val cannotUndo: String? = null)
+
+/** One step of an action: "auto" = the broker's own follow-up, "you" = what the user did. */
+data class UndoStep(val step: Int, val by: String, val text: String)
+
+/** The answer to POST /v1/undo or /v1/redo. */
+data class UndoReply(val ok: Boolean, val error: String?, val text: String?, val nextUndo: Int?, val nextRedo: Int?)
 
 /** v0.4.1: bypass time limit (broker 0.1.1, docs/SUDO.md). Pure, so the unit tests can use it. */
 object BypassLimit {
@@ -85,6 +114,8 @@ data class PendingRequest(
     val chat: String? = null,
     /** v0.4: hours a yes allows this chat for (0 = no grant would be made); null = older broker. */
     val grantHours: Int? = null,
+    /** Broker 0.1.5: the same in minutes (exact); null = older broker. */
+    val grantMinutes: Int? = null,
     /** Broker 0.1.4, "log back in after a crash" only: what to sign and what happened. */
     val nonce: String? = null,
     val laptop: String? = null,
@@ -99,15 +130,18 @@ data class PendingRequest(
     val isReboot: Boolean get() = action == "reboot-once" || cmd.startsWith(REBOOT_CMD)
 
     /** Approving would also allow this chat for [grantHours] (so "Approve once" makes sense). */
-    val grants: Boolean get() = !isReboot && !isCrash && (grantHours ?: 0) > 0
+    val grants: Boolean get() = !isReboot && !isCrash && (trustMinutes ?: 0) > 0
+
+    /** The trust a yes makes, in minutes (0 = none). */
+    val trustMinutes: Int? get() = grantMinutes ?: grantHours?.let { it * 60 }
 
     companion object { const val REBOOT_CMD = "[reboot and log in once]" }
 }
 
 data class LogEntry(val time: Double, val cmd: String, val how: String, val exitCode: Int?, val chat: String? = null)
 
-/** v0.4: one live per-chat grant from GET /v1/grants. */
-data class ChatGrant(val id: String, val chat: String, val created: Double, val expires: Double)
+/** v0.4: one live per-chat grant from GET /v1/grants. [paused]: put back by an Undo while trust is off (0.1.5). */
+data class ChatGrant(val id: String, val chat: String, val created: Double, val expires: Double, val paused: Boolean = false)
 
 /** v0.4: GET /v1/grants. */
 data class Grants(val grants: List<ChatGrant>, val hours: Int)
@@ -118,6 +152,8 @@ data class AnswerResult(
     val triesLeft: Int? = null,
     /** v0.4: set when an approve created a chat grant. */
     val chatGrant: ChatGrant? = null,
+    /** Broker 0.1.5: how to undo it (null = nothing to undo, or an older broker). */
+    val undo: UndoInfo? = null,
 )
 
 data class ArmResult(val confirmAfter: Double, val armExpires: Double)
@@ -135,14 +171,37 @@ object SudoJson {
     fun grant(o: JSONObject?): ChatGrant? {
         if (o == null) return null
         val id = o.strOrNull("id") ?: return null
-        return ChatGrant(id, o.strOrNull("chat") ?: "a chat", o.dbl("created") ?: 0.0, o.dbl("expires") ?: 0.0)
+        return ChatGrant(id, o.strOrNull("chat") ?: "a chat", o.dbl("created") ?: 0.0, o.dbl("expires") ?: 0.0,
+            o.optBoolean("paused", false))
     }
+
+    private fun strings(o: JSONObject?, key: String): List<String> {
+        val a = o?.optJSONArray(key) ?: return emptyList()
+        return (0 until a.length()).map { a.optString(it) }
+    }
+
+    fun undo(o: JSONObject?): UndoInfo? {
+        if (o == null) return null
+        val token = o.strOrNull("token") ?: return null
+        val arr = o.optJSONArray("steps") ?: return null
+        val steps = (0 until arr.length()).mapNotNull { i ->
+            val s = arr.optJSONObject(i) ?: return@mapNotNull null
+            UndoStep(s.optInt("step", i + 1), s.optString("by", "you"), s.optString("text"))
+        }
+        if (steps.isEmpty()) return null
+        return UndoInfo(token, o.dbl("expires") ?: 0.0, steps, o.strOrNull("cannot_undo"))
+    }
+
+    fun undoReply(o: JSONObject) = UndoReply(
+        o.optBoolean("ok", false), o.strOrNull("error"), o.strOrNull("text"), o.intOrNull("next_undo"), o.intOrNull("next_redo"),
+    )
 
     fun result(o: JSONObject) = AnswerResult(
         o.optBoolean("ok", false),
         o.optString("error").takeIf { it.isNotEmpty() },
         o.intOrNull("tries_left"),
         grant(o.optJSONObject("chat_grant")),
+        undo(o.optJSONObject("undo")),
     )
 
     fun info(o: JSONObject): SudoInfo {
@@ -168,6 +227,15 @@ object SudoJson {
             bypassHours = (o.opt("bypass_hours") as? Number)?.toDouble(),
             bypassNoLimitOk = o.optBoolean("bypass_no_limit", false),
             bypassNoLimit = o.opt("bypass_hours") == BypassLimit.NO_LIMIT,
+            customLengths = o.optBoolean("custom_lengths", false),
+            undoOk = o.optBoolean("undo", false),
+            chatGrantMinutes = g?.intOrNull("minutes"),
+            bypassMinutes = (o.opt("bypass_minutes") as? Number)?.toInt(),
+            bypassSince = if (on) b.dbl("since") else null,
+            bypassByEnd = on && b.optBoolean("by_end", false),
+            bypassRan = if (on) b.optInt("ran", 0) else 0,
+            bypassRecent = if (on) strings(b, "recent") else emptyList(),
+            bypassLast = b.optJSONObject("last")?.let { BypassPeriod(it.dbl("ended") ?: 0.0, it.optInt("ran", 0), strings(it, "recent")) },
         )
     }
 
@@ -186,6 +254,7 @@ object SudoJson {
                 action = r.optString("action").takeIf { it.isNotEmpty() } ?: "run",
                 chat = r.strOrNull("chat"),
                 grantHours = r.intOrNull("grant_hours"),
+                grantMinutes = r.intOrNull("grant_minutes"),
                 nonce = r.strOrNull("nonce"),
                 laptop = r.strOrNull("laptop"),
                 crash = CrashLogin.parseCrash(r.optJSONObject("crash")),
@@ -215,6 +284,13 @@ object SudoJson {
         val list = (0 until arr.length()).mapNotNull { grant(arr.optJSONObject(it)) }
         return Grants(list.sortedBy { it.expires }, o.intOrNull("hours") ?: 0)
     }
+
+    /** Broker 0.1.5: POST /v1/settings body for the bypass length in minutes; null = No limit. */
+    fun bypassMinutesBody(minutes: Int?): JSONObject = JSONObject().put("bypass_minutes", minutes ?: BypassLimit.NO_LIMIT)
+
+    /** POST /v1/bypass confirm; [end] (broker 0.1.5) = "until a time", epoch s. */
+    fun confirmBody(password: String, end: Double?): JSONObject =
+        JSONObject().put("action", "confirm").put("password", password).also { if (end != null) it.put("bypass_end", end) }
 
     /** POST /v1/settings body for the bypass length; null = No limit. */
     fun bypassHoursBody(hours: Double?): JSONObject = JSONObject().put("bypass_hours", hours ?: BypassLimit.NO_LIMIT)
@@ -254,10 +330,17 @@ class SudoApi(private val c: GatewayClient) {
     }
 
     /** v0.3.1: confirm needs the sudo password; the broker keeps it while bypass is on. */
-    fun confirm(password: String): AnswerResult =
-        SudoJson.result(c.post("/v1/bypass", JSONObject().put("action", "confirm").put("password", password)))
+    fun confirm(password: String, end: Double? = null): AnswerResult =
+        SudoJson.result(c.post("/v1/bypass", SudoJson.confirmBody(password, end)))
 
-    fun off(): Boolean = c.post("/v1/bypass", JSONObject().put("action", "off")).optBoolean("ok", false)
+    fun off(): Boolean = offResult().ok
+
+    /** Turn bypass off; broker 0.1.5 answers with how to undo it. */
+    fun offResult(): AnswerResult = SudoJson.result(c.post("/v1/bypass", JSONObject().put("action", "off")))
+
+    /** Broker 0.1.5: undo or redo one step of an action this phone made. */
+    fun undo(token: String, step: Int, redo: Boolean = false): UndoReply =
+        SudoJson.undoReply(c.post(if (redo) "/v1/redo" else "/v1/undo", JSONObject().put("token", token).put("step", step)))
 
     /** Checks a password (shares the pairing lockout: errors wrong_password + tries_left, locked). */
     fun check(password: String): AnswerResult = SudoJson.result(c.post("/v1/check", JSONObject().put("password", password)))
@@ -277,6 +360,14 @@ class SudoApi(private val c: GatewayClient) {
     /** v0.4.1: how long bypass stays on before it turns itself off, 0.5..24 h (broker 0.1.1+); null = No limit (0.1.2+). */
     fun setBypassHours(hours: Double?): AnswerResult =
         SudoJson.result(c.post("/v1/settings", SudoJson.bypassHoursBody(hours)))
+
+    /** Broker 0.1.5: any bypass length, 5..10080 min; null = No limit. */
+    fun setBypassMinutes(minutes: Int?): AnswerResult =
+        SudoJson.result(c.post("/v1/settings", SudoJson.bypassMinutesBody(minutes)))
+
+    /** Broker 0.1.5: any trust length, 0..10080 min (0 = off; answers with how to undo it). */
+    fun setChatGrantMinutes(minutes: Int): AnswerResult =
+        SudoJson.result(c.post("/v1/settings", JSONObject().put("chat_grant_minutes", minutes)))
 
     /** v0.4: live chat grants; null when the broker has no such endpoint (older broker). */
     fun grants(): Grants? = try {

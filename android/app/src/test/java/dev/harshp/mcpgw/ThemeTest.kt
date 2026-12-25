@@ -60,6 +60,22 @@ class ThemeTest {
         assertTrue("$name under 4.5:1: $low", low.isEmpty())
     }
 
+    /** 0.7.2 (Q1): the amber caution role, as text on its fills and on the surfaces of cards and dialogs. */
+    private fun checkCaution(name: String, a: dev.harshp.mcpgw.ui.CautionColors, c: ColorScheme) {
+        val pairs = listOf(
+            "onCaution on caution" to (a.onCaution to a.caution),
+            "onContainer on container" to (a.onContainer to a.container),
+        ) + listOf(c.surface, c.surfaceContainerLow, c.surfaceContainer, c.surfaceContainerHigh, c.surfaceContainerHighest)
+            .mapIndexed { i, bg -> "caution on surface #$i" to (a.caution to bg) }
+        val low = pairs.map { (n, p) -> n to ratio(p.first, p.second) }.filter { it.second < 4.5f }
+        assertTrue("$name caution under 4.5:1: $low", low.isEmpty())
+    }
+
+    @Test fun cautionMeetsAA() {
+        checkCaution("light", dev.harshp.mcpgw.ui.LightCaution, LightScheme)
+        checkCaution("dark", dev.harshp.mcpgw.ui.DarkCaution, DarkScheme)
+    }
+
     @Test fun lightContrastMeetsAA() = check("light", LightScheme)
     @Test fun darkContrastMeetsAA() = check("dark", DarkScheme)
 }

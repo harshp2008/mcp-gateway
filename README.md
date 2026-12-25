@@ -97,6 +97,9 @@ latest release, or on the version the hub **pins**: hub first, devices follow, n
 - It never downgrades by itself. To go back for every computer: `mcp-gateway update pin 0.1.0` on the hub
   (`update unpin` to follow the latest again).
 - A device whose wire protocol the hub cannot serve is refused with "update needed ..." and updates itself at once.
+- The **sudo broker** is not in the updater. After a release that changes it (0.7.2 does: broker 0.1.5), run
+  `mcp-gateway-sudo self-update main` on each laptop; coming from a broker older than 0.1.4, run it twice
+  ([release notes](docs/release-notes/0.7.2.md)).
 - `mcp-gateway version`, `mcp-gateway update` (status), `mcp-gateway status` (a `version mismatch` line), and the
   website's Home page (each computer's version) show where everything stands.
 
@@ -329,16 +332,20 @@ Stops and removes the services, turns off only this gateway's Funnel paths, remo
 - Device links (hub to node) use the Tailscale network only (`tailscale serve`, port 8766), never Funnel. A hub also serves its approvals API there (bearer token), so a headless hub can be approved from your PC; never over Funnel.
 - WhatsApp sends are not filtered by dcg.
 - **Sudo from the phone** (optional, [docs/SUDO.md](docs/SUDO.md)): every command asks your phone, unless you say
-  otherwise in the Gateway app. Its three settings (0.7.0):
-  - **Remember my password for** 15 min / 1 h / 12 h / Until restart: how long the laptop keeps the password in
-    memory, so a yes is one tap. It never asks you less often.
-  - **Don't ask me for** Off / 30 min / 1 h / 4 h / 24 h / No limit (bypass): every admin command from every chat runs
-    with no tap. It turns itself off when the time is up; with **No limit**, anything running as you gets sudo until
-    you pick Off. It also covers "reboot and log in once".
-  - **Trust a chat after one approval for** 12 h by default (or Off): later commands from that chat run without asking.
-    Never covers a reboot.
+  otherwise in the Gateway app. Its three settings (0.7.0; any length since app 0.7.2 with broker 0.1.5):
+  - **Remember my password for** 15 min / 1 h / 12 h / Until restart, or Custom… (1 min to 24 h): how long the laptop
+    keeps the password in memory, so a yes is one tap. It never asks you less often.
+  - **Don't ask me for** Off / 1 h / 4 h / No limit, or Custom… (5 min to 7 days, or until a time) (bypass): every
+    admin command from every chat runs with no tap. It turns itself off when the time is up; with **No limit**,
+    anything running as you gets sudo until you pick Off. It also covers "reboot and log in once". While it is on, Home
+    shows an amber "Main laptop: not asking" row with **Turn off**, and one notification per laptop counts what ran.
+  - **Trust a chat after one approval for** Off / 1 h / 12 h / 24 h, or Custom… (1 min to 7 days): later commands
+    from that chat run without asking. Never covers a reboot.
 
-  A phone and a tablet paired to the same computer share these settings.
+  The broker checks every value itself (type, range, one key per setting); the app shows what it refused. Turn off,
+  trust Off, revoking a chat and "Approve + trust" can be undone for 30 s from the snackbar; time that has passed
+  cannot. **A command the phone cannot show whole is never approvable in one tap** (Home card or notification): it
+  opens the full request. A phone and a tablet paired to the same computer share these settings.
 - **The reboot helpers never run through plain sudo** (broker 0.1.4): `sudo_run` cannot reach
   `mcpgw-reboot-once` or the crash log-in helper by any spelling, bypass on or not; only their own phone-approved
   actions can. Root can still do anything else; the limits are in [docs/REBOOT.md](docs/REBOOT.md) "The block".
