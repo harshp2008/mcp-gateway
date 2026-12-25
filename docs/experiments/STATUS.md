@@ -1,6 +1,8 @@
-# Status (newest record: 2026-12-25_0255_text-size.md)
+# Status (newest record: 2026-12-25_0732_ux-audit-tablet.md)
 
 ## Done
+- [x] **UX audit of the app on the tablet** (2026-12-25, `docs/ux-audit-2026-12-24-devices.md`, no code changed).
+      To do: B1, the home card approves a command it shows only in part (record 2026-12-25_0732).
 - [x] **Release `v0.7.1` published** (2026-12-25, PR 24): readable text in the app (16 sp body, nothing under 14 sp),
       Material 3 Expressive, empty lists that say why. Installed on the tablet (record 2026-12-25_0255).
 - [x] **Release `v0.7.0` published** (2026-12-24): the Gateway app's three sudo settings renamed and explained, card
