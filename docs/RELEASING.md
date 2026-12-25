@@ -151,6 +151,14 @@ gh release delete vX.Y.Z -R harshp2008/mcp-gateway --yes
 git push origin :refs/tags/vX.Y.Z && git tag -d vX.Y.Z
 ```
 
+**What a pin does not roll back.** The phone app: Android refuses an older version, and uninstalling would lose the
+pairings and saved passwords, so fix forward with a newer release. The sudo broker (not in the updater): put the
+old file back from its tag and restart it, on each laptop (replace `vX.Y.Z`; run it in the clone):
+
+```bash
+git fetch --tags origin && git show vX.Y.Z:gateway/sudo_broker.py > ~/.local/lib/mcpgw-sudo/sudo_broker.py.new && chmod 755 ~/.local/lib/mcpgw-sudo/sudo_broker.py.new && mv ~/.local/lib/mcpgw-sudo/sudo_broker.py.new ~/.local/lib/mcpgw-sudo/sudo_broker.py && systemctl --user restart mcp-gateway-sudo
+```
+
 **Before 0.1.0** there is no release to pin: use the backup rollback in each install section.
 
 ---
