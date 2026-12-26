@@ -1,6 +1,13 @@
-# Status (newest record: 2026-12-26_1335_release-0.7.3.md)
+# Status (newest record: 2026-12-26_1652_crash-login-autofill.md)
 
 ## Done
+- [x] **Crash log-in manual test passed on Main laptop** (26 Dec 13:43 IST, password typed; gateway 0.7.2, broker
+      0.1.5): the relogin row in docs/REBOOT.md is Tested. The old laptop has the helper with `crash_login` on but no
+      test yet: Experimental there.
+- [x] On branch `gateway-crash-login-autofill` (draft PR, for the next release; not released): **the saved password
+      is filled in after a fingerprint everywhere the app asks for one** (crash log-in, its Set up on both screens,
+      the broker-forgot-it fix, pairing again); approval/Home text says "no prompt" for the bypass copy; two broker
+      refusal tests (record 2026-12-26_1652).
 - [x] **Release `v0.7.3` published** (2026-12-26, PRs 32 and 33). App only: an interrupted or cancelled app update
       can be retried at once; release notes drawn as Markdown; Download and install pinned; each duration row is one
       group of five with a pencil for Custom, a new "Custom time" sheet, and an old sudo helper says how to update
@@ -72,8 +79,10 @@
 - [ ] **0.7.2 on a device, the rest**: the home screen was seen on the tablet (26 Dec). Still open: the other screens
       (`scripts/app-demo`, branch `docs/gateway-m3-audit`) and a touch check of the connected button groups' end
       buttons (Robolectric's legacy shadow drops those touches; native graphics does not).
-- [ ] **Crash log-in manual test on Main laptop** (docs/REBOOT.md "Manual test of the crash log-in"); needs broker
-      0.1.5, the reinstalled reboot helper and app 0.7.2 or newer on the phone. Then mark relogin Tested.
+- [ ] **Next Gateway release (0.7.4) waits for Harsh's yes**: branch `gateway-crash-login-autofill`. After it, on the
+      phone: a crash log-in with the saved password (two fingerprint prompts) and "Set up with fingerprint" on the
+      computer page (docs/REBOOT.md manual test, step 4).
+- [ ] Crash log-in test on the old laptop (Ubuntu 26.04; helper installed 26 Dec with `libpam0g-dev`, not tested).
 - [ ] **Watchdog on Main laptop: needs Harsh's yes** (`sudo scripts/linux/watchdog/install.sh --apply`).
 - [ ] App switches for the remote features (gateway-reboot-app-toggle); the rest of item 01m (other login screens,
       KWallet, Windows/macOS stubs in code).
