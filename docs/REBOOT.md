@@ -184,7 +184,7 @@ Why it stays safe:
   log-in is no weaker than an ordinary approval. While bypass is on, the no-prompt bypass copy fills the password
   (no prompt for it); the signing fingerprint is still asked.
 
-### Log back in without asking (broker 0.1.6, app 0.7.4; not released yet)
+### Log back in without asking (broker 0.1.6, app 0.7.4)
 
 Harsh, 26 Dec 13:49 IST: a timer for the crash log-in "in the same way we have timer setup for everything", the last
 choice marked dangerous in red; "only when an AI agent asks to be logged into the device does it work... If no AI agent
@@ -286,7 +286,9 @@ phone.
    /etc/gdm3/custom.conf` shows it back off; the app History shows `[log back in after a crash (relogin)]`.
 6. Then mark the relogin row in the table above as Tested with the date (done for Main laptop, 26 Dec).
 
-**"Log back in without asking" (broker 0.1.6, app 0.7.4; not tested on a real laptop yet).** After steps 1 and 2:
+**"Log back in without asking" (broker 0.1.6, app 0.7.4; not tested on a real laptop yet).** First, on the laptop,
+`mcp-gateway-sudo self-update main && mcp-gateway backend restart sudo` (broker 0.1.6 and the new tool). Then, after
+steps 1 and 2:
 1. In the app, the laptop's page → "Log back in without asking" → 1 h (password or fingerprint). The row turns amber.
 2. Crash the session as in step 3 above and **don't tap anything on the phone**. After about 40 s the phone shows the
    usual "Main laptop is at the login screen": the crash watch asks you, it does not log in by itself.

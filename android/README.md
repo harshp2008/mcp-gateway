@@ -43,7 +43,7 @@ recovery note: `docs/RELEASING.md`, "Signing key".
   with appops, so the updater no longer sends you to Settings.
 - No stored data changed: no migration step (schema stays 3), pairings and saved passwords stay.
 
-**Next release (0.7.4, not released; branch `gateway-crash-login-autofill`)**: record
+**0.7.4 (v0.7.4)**: record
 [2026-12-26_1652](../docs/experiments/2026-12-26_1652_crash-login-autofill.md), screenshots
 [docs/screenshots/0.7.4/](../docs/screenshots/0.7.4/).
 - **Your fingerprint fills the saved password everywhere** (Harsh, 26 Dec: "my fingerprint is the pseudo password").
@@ -55,7 +55,7 @@ recovery note: `docs/RELEASING.md`, "Signing key".
 - One shared step: `features/sudo/SavedPassword.kt` (`SavedKind`, `PasswordStore`/`VaultStore`, `CrashAnswer`,
   `CrashSetUp`). Tests: `CrashAnswerTest` (fakes for the Keystore and both prompts, a real P-256 signature),
   `CrashLoginUiTest` (7 more cases). No stored data changed: the vault aliases and the crash key alias are the same.
-- **Log back in without asking** (branch `gateway-crash-login-bypass`, stacked on the one above; needs sudo helper
+- **Log back in without asking** (needs sudo helper
   0.1.6; record [2026-12-26_1744](../docs/experiments/2026-12-26_1744_crash-login-bypass.md)): a fourth duration row
   on the computer page, the same pattern as the others (Off, 1 h, 4 h, **No limit in red** with a one-line warning,
   pencil for Custom 5 min to 7 days). Turning it on or giving it more time asks for the password (saved one after a
@@ -539,6 +539,8 @@ A new feature gets its own package under `features/`, its own API class on top o
 
 ## Known limits / untested: the saved password after a fingerprint (0.7.4)
 
+- "Log back in without asking" has run only in tests (Robolectric, and a sandbox broker with a fake `sudo`):
+  not on a phone and not on a real laptop.
 - Robolectric renders and unit tests on the laptop; the two real prompts in a row (Keystore AES unlock, then the
   EC signature) are checked on an emulator only if the record says so. A crash log-in with the saved password on a
   real laptop is not tested yet.

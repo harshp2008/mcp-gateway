@@ -1,4 +1,4 @@
-# Screenshots of the next app release (0.7.4, not released): the saved password after a fingerprint
+# Screenshots of app 0.7.4: the saved password after a fingerprint
 
 Record: [2026-12-26_1652](../../experiments/2026-12-26_1652_crash-login-autofill.md). Halved and reduced to 256
 colours. Before: [0.7.2](../0.7.2/) (the crash screen always had a password field).

@@ -10,8 +10,8 @@ One MCP endpoint that fronts all your MCP servers (terminal, Figma, WhatsApp, an
 - **Back to your desktop after a crash, from your phone** (Linux + GDM; Tested on Main laptop on 26 Dec, Experimental
   elsewhere): when the desktop crashes to the login screen, the laptop asks your phone; a fingerprint-signed yes plus
   your password logs it back in once, without a reboot ([docs/REBOOT.md](docs/REBOOT.md)). Off until you turn it on.
-  From the next app release (0.7.4) a password saved on the phone is filled in after a fingerprint, here and in every
-  other password prompt of the app ([docs/SUDO.md](docs/SUDO.md)). Also in 0.7.4 (sudo helper 0.1.6), **Log back in
+  Since app 0.7.4 a password saved on the phone is filled in after a fingerprint, here and in every
+  other password prompt of the app ([docs/SUDO.md](docs/SUDO.md)). Also since 0.7.4 (sudo helper 0.1.6), **Log back in
   without asking**: a timer on the laptop page (Off, 1 h, 4 h, No limit in red, Custom). While it runs, a chat that
   asks through the gateway (`log_back_in_after_crash`) logs the laptop back in after a crash without your tap; with no
   chat asking it still waits for you, and it never logs in by itself because it crashed.
