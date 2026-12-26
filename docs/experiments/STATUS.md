@@ -1,6 +1,10 @@
-# Status (newest record: 2026-12-26_1744_crash-login-bypass.md)
+# Status (newest record: 2026-12-26_2339_release-0.7.4.md)
 
 ## Done
+- [x] **Release `v0.7.4` published** (2026-12-27 00:08 IST, PRs 35, 36 and 37): the saved password filled in after a
+      fingerprint everywhere, "Log back in without asking" (off until turned on), sudo broker 0.1.6, tool
+      `log_back_in_after_crash`. Assets and APK signature checked from a fresh download. Not installed on the tablet
+      (offline) or the phone yet (record 2026-12-26_2339).
 - [x] **Crash log-in manual test passed on Main laptop** (26 Dec 13:43 IST, password typed; gateway 0.7.2, broker
       0.1.5): the relogin row in docs/REBOOT.md is Tested. The old laptop has the helper with `crash_login` on but no
       test yet: Experimental there.
@@ -77,10 +81,13 @@
       hub + laptop timed in two containers on the old laptop (record 2026-12-24_0150).
 
 ## To do
-- [ ] **Phone (SM-A556E): update to app 0.7.3.** Open Gateway, menu, **Check for updates** (if it sticks on "Android
-      will ask you to confirm": Force stop in Android's app settings, open, retry). Then look at the duration rows and
-      the Custom time sheet, and tap the first and last button of each setting's group (the touch check below).
-- [ ] At the release after 0.7.3, on a device: the notes as Markdown, the pinned button, quit mid-download and retry.
+- [ ] **Sudo broker 0.1.6 on each laptop**, in a plain terminal: `mcp-gateway-sudo self-update main && mcp-gateway
+      backend restart sudo` (from a broker older than 0.1.4, run the self-update twice).
+- [ ] **Phone (SM-A556E): update to app 0.7.4.** Open Gateway, menu, **Check for updates** (from 0.7.2, if it sticks on
+      "Android will ask you to confirm": Force stop in Android's app settings, open, retry). Then look at the duration
+      rows and the Custom time sheet, and tap the first and last button of each setting's group (the touch check below).
+- [ ] **Tablet (SM-X616B): 0.7.4** (it was offline at the release); open it.
+- [ ] With the update to 0.7.4, on a device: the notes as Markdown, the pinned button, quit mid-download and retry.
 - [ ] **0.7.2 on a device, the rest**: the home screen was seen on the tablet (26 Dec). Still open: the other screens
       (`scripts/app-demo`, branch `docs/gateway-m3-audit`) and a touch check of the connected button groups' end
       buttons (Robolectric's legacy shadow drops those touches; native graphics does not).
@@ -95,9 +102,6 @@
       KWallet, Windows/macOS stubs in code).
 - [ ] M3 audit of the app: password fields, overflow menu, screen transitions and predictive back, tablet layout, font
       (record 2026-12-25_0255, deviations 7 to 11).
-- [ ] **Sudo broker on the old laptop: `mcp-gateway-sudo self-update main`, twice** if it is still older than 0.1.4
-      (the broker is not in the updater). Main laptop is on 0.1.5 (seen in the app 26 Dec); the old laptop was not
-      checked.
 - [ ] Try `setup hub` on the real TV box over SSH and `setup app` with a real phone (record 2026-12-24_0150).
 - [ ] Not yet seen on a device: a real Tailscale sign-in end to end (needs a fresh node) and a phone where Android
       blocks the return (record 2026-12-23_2346).
