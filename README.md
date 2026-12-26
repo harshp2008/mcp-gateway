@@ -332,15 +332,21 @@ Stops and removes the services, turns off only this gateway's Funnel paths, remo
 - Device links (hub to node) use the Tailscale network only (`tailscale serve`, port 8766), never Funnel. A hub also serves its approvals API there (bearer token), so a headless hub can be approved from your PC; never over Funnel.
 - WhatsApp sends are not filtered by dcg.
 - **Sudo from the phone** (optional, [docs/SUDO.md](docs/SUDO.md)): every command asks your phone, unless you say
-  otherwise in the Gateway app. Its three settings (0.7.0; any length since app 0.7.2 with broker 0.1.5):
-  - **Remember my password for** 15 min / 1 h / 12 h / Until restart, or Custom… (1 min to 24 h): how long the laptop
-    keeps the password in memory, so a yes is one tap. It never asks you less often.
-  - **Don't ask me for** Off / 1 h / 4 h / No limit, or Custom… (5 min to 7 days, or until a time) (bypass): every
+  otherwise in the Gateway app. Its three settings (0.7.0; any length since app 0.7.2 with broker 0.1.5). Each is one
+  row of four choices and a Custom button (a pencil in the next release, "Custom…" in 0.7.2):
+  - **Remember my password for** 15 min / 1 h / 12 h / Until restart, or Custom (1 minute to 24 hours): how long the
+    laptop keeps the password in memory, so a yes is one tap. It never asks you less often.
+  - **Don't ask me for** Off / 1 h / 4 h / No limit, or Custom (5 minutes to 7 days, or until a time) (bypass): every
     admin command from every chat runs with no tap. It turns itself off when the time is up; with **No limit**,
     anything running as you gets sudo until you pick Off. It also covers "reboot and log in once". While it is on, Home
     shows an amber "Main laptop: not asking" row with **Turn off**, and one notification per laptop counts what ran.
-  - **Trust a chat after one approval for** Off / 1 h / 12 h / 24 h, or Custom… (1 min to 7 days): later commands
+  - **Trust a chat after one approval for** Off / 1 h / 12 h / 24 h, or Custom (1 minute to 7 days): later commands
     from that chat run without asking. Never covers a reboot.
+
+  With a broker older than 0.1.5 there is no Custom; from the next release each row says so and gives the update
+  command (`mcp-gateway-sudo self-update main`, twice from before 0.1.4). Also in the next release: the app's update
+  screen draws the release notes as Markdown, keeps **Download and install** at the bottom, and lets you retry an
+  interrupted install.
 
   The broker checks every value itself (type, range, one key per setting); the app shows what it refused. Turn off,
   trust Off, revoking a chat and "Approve + trust" can be undone for 30 s from the snackbar; time that has passed
