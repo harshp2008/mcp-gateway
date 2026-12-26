@@ -1,6 +1,6 @@
 # "Log back in without asking": a bypass timer for the crash log-in, used only when an agent asks (2026-12-26)
 
-- **When:** 2026-12-26, started 17:44 IST. End time: 18:30 IST.
+- **When:** 2026-12-26, started 17:44 IST. End time: 18:23 IST.
 - **Where:** Main laptop, hostname `harsh`: Intel Core Ultra 7 155H (16 cores, 22 threads), 22 GiB RAM, Ubuntu 24.04.5
   LTS, GNOME Shell 46.0, kernel 7.0.0-56-generic.
 - **Run:** work-queue item `gateway-crash-login-bypass` (unattended), Claude Opus 5.5, attempt 1. Other runs at the
