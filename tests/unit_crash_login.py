@@ -956,6 +956,32 @@ class WithoutAsking(unittest.TestCase):
         self.assertTrue(r["ok"], r)
         self.assertEqual(len(self.helper_runs()), 1)
 
+    def test_the_gateway_tool(self):
+        """gateway/sudo_mcp.py log_back_in_after_crash, over the real socket: off -> 'tap it'; on -> logged in."""
+        path = os.path.join(TMP, f"sock-{secrets.token_hex(3)}")
+        srv = sb.LocalServer(path, sb.LocalHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        spec2 = importlib.util.spec_from_file_location("sudo_mcp", os.path.join(REPO, "gateway", "sudo_mcp.py"))
+        mcp = importlib.util.module_from_spec(spec2)
+        spec2.loader.exec_module(mcp)
+        mcp.SOCK = path
+        meta = {"mcpgw/chat": TAG, "mcpgw/chat_label": LABEL}
+        try:
+            self.assertIn("log_back_in_after_crash", [t["name"] for t in mcp.TOOLS])
+            self.hold()
+            text, err = mcp.call("log_back_in_after_crash", {}, meta)
+            self.assertTrue(err and "needs_tap" in text and "tap" in text, text)
+            self.assertTrue(self.timer()["ok"])
+            text, err = mcp.call("log_back_in_after_crash", {}, meta)
+            self.assertFalse(err, text)
+            self.assertIn("logged back in", text)
+            text, err = mcp.call("log_back_in_after_crash", {}, meta)
+            self.assertTrue(err and "no_crash" in text, text)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        self.assertEqual(len(self.helper_runs()), 1)
+
     def test_no_crash_or_logged_in_never_logs_in(self):
         self.assertTrue(self.timer()["ok"])
         self.hold()
