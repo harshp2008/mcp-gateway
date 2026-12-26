@@ -13,7 +13,9 @@ object Lengths {
     enum class Kind(val key: String, val min: Int, val max: Int, val rangeText: String) {
         NOASK("noask", 5, 7 * 24 * 60, "5 minutes to 7 days"),
         TRUST("trust", 1, 7 * 24 * 60, "1 minute to 7 days"),
-        REMEMBER("remember", 1, 24 * 60, "1 minute to 24 hours");
+        REMEMBER("remember", 1, 24 * 60, "1 minute to 24 hours"),
+        /** Broker 0.1.6: "Log back in without asking" (a length only; no "until a time"). */
+        CRASH("crash", 5, 7 * 24 * 60, "5 minutes to 7 days");
 
         /** The sheet shows a days card only where the range passes a day. */
         val hasDays: Boolean get() = max > 24 * 60

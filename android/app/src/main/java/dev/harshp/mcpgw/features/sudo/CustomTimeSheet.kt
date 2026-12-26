@@ -131,6 +131,7 @@ fun CustomLengthContent(
                 Lengths.Kind.NOASK -> SudoSettings.NOASK_TITLE
                 Lengths.Kind.TRUST -> SudoSettings.TRUST_TITLE
                 Lengths.Kind.REMEMBER -> SudoSettings.REMEMBER_TITLE
+                Lengths.Kind.CRASH -> WithoutAsking.TITLE
             },
             style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
@@ -168,7 +169,7 @@ fun CustomLengthContent(
         Text(
             shown ?: when {
                 until -> "Ends ${clock(end)}"
-                kind == Lengths.Kind.NOASK -> "Ends ${clock(now + total!! * 60.0)}"
+                kind == Lengths.Kind.NOASK || kind == Lengths.Kind.CRASH -> "Ends ${clock(now + total!! * 60.0)}"
                 else -> kind.rangeText.replaceFirstChar { it.uppercase() }
             },
             style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center,

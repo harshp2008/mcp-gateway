@@ -133,6 +133,9 @@ fun ComputerScreen(nav: Nav, name: String) {
     var now by remember { mutableDoubleStateOf(nowSec()) }
     // The choice of "Don't ask me for" being confirmed in the pop-up (null = no pop-up).
     var bypassDialog by remember { mutableStateOf<SudoSettings.NoAsk?>(null) }
+    // 0.7.4: the "Log back in without asking" choice waiting for its dialog, and a custom value waiting for it
+    var crashDialog by remember { mutableStateOf<WithoutAsking.Choice?>(null) }
+    var crashCustom by remember { mutableStateOf<Lengths.Custom?>(null) }
     var pwMode by remember { mutableStateOf<PwMode?>(null) }
     var pwBusy by remember { mutableStateOf(false) }
     var pwError by remember { mutableStateOf<String?>(null) }
@@ -311,6 +314,23 @@ fun ComputerScreen(nav: Nav, name: String) {
                         }
                     },
                     custom = { k -> customError = null; customBusy = false; customKind = k },
+                    crashNoAsk = { choice ->
+                        when (val step = info?.crashBypass?.let { WithoutAsking.step(it, choice) }) {
+                            null, WithoutAsking.Step.Nothing -> {}
+                            // the no-prompt copy goes at the watcher's next look (it also works for an Undo meanwhile)
+                            WithoutAsking.Step.TurnOff -> bgU { a ->
+                                val r = a.crashBypassOff()
+                                if (r.ok) "An agent's log-in after a crash asks you again." to r.undo
+                                else Lengths.brokerError(friendly, r.error) to null
+                            }
+                            is WithoutAsking.Step.Shorten -> bgU { a ->
+                                val r = a.crashBypassOn(step.minutes, null)
+                                if (r.ok) "Shortened: ends ${Lengths.label(step.minutes)} after it was turned on." to r.undo
+                                else Lengths.brokerError(friendly, r.error) to null
+                            }
+                            is WithoutAsking.Step.Confirm -> { crashCustom = null; crashDialog = step.choice }
+                        }
+                    },
                 ),
             is24h = is24h,
             forgetSaved = { PasswordVault.forget(ctx, name); Live.bump(); undo.say("Saved password forgotten.") },
@@ -339,6 +359,56 @@ fun ComputerScreen(nav: Nav, name: String) {
         )
     }
 
+    crashDialog?.let { choice ->
+        val store = remember(choice) { VaultStore(act, name) }
+        var saved by remember(choice) { mutableStateOf(store.kind()) }
+        var typing by remember(choice) { mutableStateOf(false) }
+        var pw by remember(choice) { mutableStateOf("") }
+        var busy by remember(choice) { mutableStateOf(false) }
+        var err by remember(choice) { mutableStateOf<String?>(null) }
+        val showsField = saved == SavedKind.NONE || typing
+        fun close() { pw = ""; crashDialog = null; crashCustom = null }
+        WithoutAskingDialog(
+            friendly = friendly, choice = choice, saved = saved, showsField = showsField, password = pw, busy = busy,
+            error = err, onPassword = { pw = it }, onTypeInstead = { typing = true; err = null }, onCancel = { close() },
+            onConfirm = {
+                err = null
+                SavedPassword.obtain(if (showsField) pw else "", store, "Fill the saved password for $friendly",
+                    onPassword = { p, fromSaved ->
+                        busy = true
+                        val api = SudoApi(device.client())
+                        Thread {
+                            val r = try { api.crashBypassOn(WithoutAsking.minutesOf(choice), p) }
+                                catch (e: Exception) { AnswerResult(false, null) }
+                            // the copy this phone sends for an agent's ask, with no fingerprint, while it is on
+                            val kept = r.ok && PasswordVault.saveCrash(ctx, name, p)
+                            mainHandler.post {
+                                busy = false
+                                when {
+                                    r.ok -> {
+                                        crashCustom?.let { CustomStore.put(ctx, name, Lengths.Kind.CRASH, it); remembered = CustomStore.get(ctx, name) }
+                                        val m = WithoutAsking.minutesOf(choice)
+                                        val msg = WithoutAsking.turnedOn(choice, m?.let { nowSec() + it * 60.0 }) { fmtClock(ctx, it) } +
+                                            if (kept) "" else " This phone could not keep a copy of the password, so an agent's ask needs your tap."
+                                        close(); undo.start(msg, r.undo)
+                                    }
+                                    fromSaved && r.error == "wrong_password" -> {
+                                        store.dropUsed(); saved = store.kind(); typing = saved != SavedKind.NONE
+                                        err = SavedPassword.refused(friendly)
+                                    }
+                                    r.error == null -> err = Lengths.brokerError(friendly, null)
+                                    else -> err = Approver.errorText(r.error, r.triesLeft).takeIf { r.error in setOf("wrong_password", "locked") }
+                                        ?: WithoutAsking.errorText(r.error)
+                                }
+                                Infos.refresh(ctx, name); Live.bump()
+                            }
+                        }.start()
+                    },
+                    onFail = { why -> if (why != null) err = why })
+            },
+        )
+    }
+
     customKind?.let { kind ->
         CustomLengthSheet(
             kind = kind, now = nowSec(), is24h = is24h, clock = { fmtClock(ctx, it) },
@@ -346,7 +416,28 @@ fun ComputerScreen(nav: Nav, name: String) {
             onDismiss = { customKind = null },
             onSet = { c ->
                 customError = null
-                if (kind == Lengths.Kind.NOASK) {
+                if (kind == Lengths.Kind.CRASH) {
+                    val choice = WithoutAsking.Choice.For((c as Lengths.Custom.For).minutes)
+                    when (val step = info?.crashBypass?.let { WithoutAsking.step(it, choice) }) {
+                        null, WithoutAsking.Step.Nothing, WithoutAsking.Step.TurnOff -> customKind = null
+                        is WithoutAsking.Step.Shorten -> {
+                            customBusy = true
+                            val api = SudoApi(device.client())
+                            Thread {
+                                val r = try { api.crashBypassOn(step.minutes, null) } catch (e: Exception) { AnswerResult(false, null) }
+                                mainHandler.post {
+                                    customBusy = false
+                                    if (r.ok) {
+                                        CustomStore.put(ctx, name, kind, c); remembered = CustomStore.get(ctx, name); customKind = null
+                                        undo.start("Shortened: ends ${Lengths.label(step.minutes)} after it was turned on.", r.undo)
+                                    } else customError = Lengths.brokerError(friendly, r.error)
+                                    Infos.refresh(ctx, name); Live.bump()
+                                }
+                            }.start()
+                        }
+                        is WithoutAsking.Step.Confirm -> { customKind = null; crashDialog = step.choice; crashCustom = c }
+                    }
+                } else if (kind == Lengths.Kind.NOASK) {
                     val choice = SudoSettings.toNoAsk(c)
                     when (val step = info?.let { SudoSettings.noAskStep(it, choice) }) {
                         null, SudoSettings.NoAskStep.Nothing, SudoSettings.NoAskStep.TurnOff -> customKind = null
