@@ -114,7 +114,7 @@ Deviations, each with its reason:
 - [x] App: the duration row (red No limit), turn-on dialog, the no-prompt copy, auto-fill and its notification, tests
 - [x] End-to-end shell test; screenshots
 - [x] Record, STATUS, README, android/README, ROADMAP (OpenCV camera check in the backlog)
-- [x] Draft PR #36 (18:33 IST, base `gateway-crash-login-autofill`), tracker entry, report
+- [x] Draft PR #36 (18:22 IST, base `gateway-crash-login-autofill`), tracker entry, report
 - [ ] After the release (his yes): the manual test in docs/REBOOT.md on Main laptop with the phone.
 
 ## Bugs
