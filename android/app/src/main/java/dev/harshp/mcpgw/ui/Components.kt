@@ -135,6 +135,8 @@ fun ChoiceButton(
     enabled: Boolean = true,
     chosenRisk: Boolean = false,
     shapes: androidx.compose.material3.ToggleButtonShapes? = null,
+    contentPadding: androidx.compose.foundation.layout.PaddingValues =
+        ToggleButtonDefaults.contentPaddingFor(androidx.compose.material3.ButtonDefaults.MinHeight),
 ) {
     val colors = MaterialTheme.colorScheme
     val amber = caution
@@ -148,6 +150,7 @@ fun ChoiceButton(
             checkedContainerColor = if (chosenRisk) amber.caution else colors.primary,
             checkedContentColor = if (chosenRisk) amber.onCaution else colors.onPrimary,
         ),
+        contentPadding = contentPadding,
         modifier = modifier.semantics { role = Role.RadioButton },
     ) { Text(label, style = if (selected) MaterialTheme.typography.labelLargeEmphasized else MaterialTheme.typography.labelLarge,
         maxLines = 2, textAlign = androidx.compose.ui.text.style.TextAlign.Center) }

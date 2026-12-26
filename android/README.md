@@ -43,6 +43,26 @@ recovery note: `docs/RELEASING.md`, "Signing key".
   with appops, so the updater no longer sends you to Settings.
 - No stored data changed: no migration step (schema stays 3), pairings and saved passwords stay.
 
+**Next release (on top of 0.7.2, not released yet)**: record
+[2026-12-26_1149](../docs/experiments/2026-12-26_1149_update-notes-markdown.md), screenshots
+[docs/screenshots/0.7.3/](../docs/screenshots/0.7.3/). Not yet run on a real phone or the tablet.
+- **An interrupted update can be retried.** Quitting mid-download, leaving Android's dialog with Home or Back, or
+  swiping the app away left both buttons off for as long as the process lived (the watcher keeps it alive). They now
+  work again 3 s after you are back on the screen with no answer from Android; a retry drops the old install session,
+  ignores its late answers, reuses the downloaded file and replaces a dialog left over from the earlier attempt.
+- **Release notes are drawn as Markdown** (headings, lists, bold, inline code, links, tables that wrap and scroll
+  sideways). Parser: commonmark-java 0.33.0 with its GFM tables module (`core/Markdown.kt`); drawing:
+  `ui/MarkdownText.kt`. HTML is stripped, images show their alt text, nothing is fetched; only `http(s)` links are
+  tappable.
+- **Download and install is pinned** at the bottom, with the mobile-data question and the install-permission step.
+- **Duration rows**: one connected button group of five per setting, four presets and a green pencil for Custom (two
+  rows only when a label would not fit, at large font sizes). A value that is no preset shows the pencil as chosen,
+  with "Custom: 2 h 30 min" under the row.
+- **Custom time** sheet: cards for days (where the range passes a day), hours and minutes with + and − (minutes in
+  fives, hold to repeat, any number can be typed), and one button, "Set 2 h 30 min". "Don't ask me for" also keeps
+  "Until" a clock time.
+- **A sudo helper older than 0.1.5** has no pencil; each row says Custom needs the newer helper and gives the command.
+
 **0.7.2 (released 2026-12-26, v0.7.2)**: the design review's fixes
 ([spec](../docs/design/2026-12-25_app-fix-spec.md) on branch `docs/gateway-design-review`; record
 [2026-12-25_2334](../docs/experiments/2026-12-25_2334_app-fix.md); screenshots
@@ -68,7 +88,7 @@ broker those are hidden and the rest works.
 - **Type**: card titles 16 sp, supporting text 14 sp, nothing under 14 sp; at 200 % font an action at the end of a
   row moves under its text. Amber caution colours (`ui/Theme.kt` `caution`), AA contrast in both themes.
 - Tests: `AppFixRulesTest`, `AppFixUiTest` (short, long, multi-line, very long command; notification actions; undo
-  walk), `Shots072*` (the screenshots). No stored data changed (schema stays 3).
+  walk), `Shots072*` (the screenshots, `ShotsTest.kt` today). No stored data changed (schema stays 3).
 
 **0.7.1 (2026-12-25)**: readable text, and Material 3 Expressive.
 - **Sizes** (`ui/Theme.kt` `GatewayType`): the Material 3 type scale as it ships, with `bodySmall`, `labelMedium` and
@@ -147,7 +167,8 @@ broker those are hidden and the rest works.
   run time, nothing hardcoded). Then a PackageInstaller session with `USER_ACTION_REQUIRED`:
   Android's own prompt is the confirmation. https only; every redirect must stay on `api.github.com`,
   `github.com` or `*.githubusercontent.com`. The first time, the app sends you to Settings >
-  Install unknown apps for Gateway. Release notes are shown as plain text.
+  Install unknown apps for Gateway. Release notes are drawn as Markdown (plain text up to 0.7.2); the
+  first 20,000 characters are shown.
 - **Per-chat approval** (broker API in `docs/SUDO.md`): the approval screen, the notification and
   the Home card show the asking chat's label and, when a yes would allow that chat, "Approving also
   lets this chat run sudo ... for N h"; the approval screen has **Approve once** (`"grant": false`).
@@ -459,7 +480,9 @@ app/src/main/java/dev/harshp/mcpgw/
   core/PasswordVault.kt       Keystore AES-GCM + BiometricPrompt for saved passwords (VaultAliases: never change)
   core/UpdateLogic.kt         v0.4 pure update rules (asset name, SHA256SUMS, versions, hosts, signer match)
   core/Updater.kt             v0.4 GitHub check, download, verification, PackageInstaller session, daily job
+  core/Markdown.kt            release notes: Markdown to blocks (commonmark), safe links only
   features/update/            UpdateScreen, UpdateJob (+ notifications), InstallReceiver
+  ui/MarkdownText.kt          draws those blocks (headings, lists, code, tables)
   core/Notifications.kt       channel ids
   ui/Theme.kt                 Material 3 theme (UScreen Pro colours, shapes, type), Live refresh tick, formatters
   ui/Components.kt            status dot, Tailscale chip/dialog, secure password dialog
@@ -467,8 +490,8 @@ app/src/main/java/dev/harshp/mcpgw/
   ui/HomeScreen.kt            Home (requests, computers, setup card)
   ui/OnboardingScreen.kt      onboarding steps, ComputerFinder, Add a computer
   features/sudo/              SudoApi, WatchService, Watchdog(+Receiver), ApprovalActivity,
-                              Approver, ComputerScreen, HistoryScreen, SudoState (Infos),
-                              DenyReceiver, PendingStore
+                              Approver, ComputerScreen, SudoSettingsSection, CustomTimeSheet,
+                              HistoryScreen, SudoState (Infos), DenyReceiver, PendingStore
   features/screen/            PLANNED: view a computer's screen remotely over Tailscale
   features/tools/             PLANNED: call gateway functions from the phone
   features/storage/           PLANNED: file/storage access
@@ -476,6 +499,15 @@ app/src/main/java/dev/harshp/mcpgw/
 
 A new feature gets its own package under `features/`, its own API class on top of
 `GatewayClient`, a `Route` in `ui/MainActivity.kt` and an entry on Home.
+
+## Known limits / untested: update screen and duration rows (next release)
+
+- The interrupted-install cases ran on an emulator (API 35) with Android's own installer, not on Samsung's: One UI's
+  install screen may behave differently when left or retried.
+- The duration rows and the Custom time sheet were checked as Robolectric renders at the A55's and the tablet's size,
+  not on a device. Holding + or − to repeat has only run in a test.
+- Until 0.7.2 is replaced, the fix is not on the phone: if 0.7.2 is stuck on "Android will ask you to confirm",
+  **Force stop** Gateway in Android's app settings, open it again and retry (the watcher restarts with it).
 
 ## Known limits / untested: crash log-in screen (v0.7.2)
 

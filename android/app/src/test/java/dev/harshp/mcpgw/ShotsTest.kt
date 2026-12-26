@@ -51,15 +51,17 @@ import java.io.File
 /**
  * 0.7.2 screenshots of every changed screen (no device: `tablet-ok` was absent), drawn from the real composables
  * with /v1/info JSON shaped as broker 0.1.5 answers. Each subclass is one size and font scale; each screen is taken
- * light and dark. Output: build/outputs/shots/0.7.2/<size>-<font>-<screen>-<theme>.png.
+ * light and dark. Output: build/outputs/shots/<size>-<font>-<screen>-<theme>.png.
  */
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-abstract class Shots072Base(private val size: String, private val font: String) {
+abstract class ShotsBase(private val size: String, private val font: String) {
     @get:Rule val compose = createEmptyComposeRule()
 
     private fun info(json: String) = SudoJson.info(JSONObject(json))
     private val asking = info("""{"version":"0.1.5","bypass":{"on":false},"bypass_hours":4,"bypass_minutes":240,"bypass_no_limit":true,"custom_lengths":true,"cache":{"minutes":15,"cached":true,"expires_in":840},"chat_grants":{"hours":12,"minutes":720,"active":1}}""")
     private val notAsking = info("""{"version":"0.1.5","bypass":{"on":true,"ready":true,"until":7720,"since":-6680,"ran":40,"recent":["apt-get update"]},"bypass_hours":4,"bypass_minutes":240,"bypass_no_limit":true,"custom_lengths":true,"cache":{"minutes":15,"cached":true,"expires_in":-1},"chat_grants":{"hours":12,"minutes":720,"active":0}}""")
+    private val ownValues = info("""{"version":"0.1.5","bypass":{"on":true,"ready":true,"until":8500,"since":-500},"bypass_hours":2.5,"bypass_minutes":150,"bypass_no_limit":true,"custom_lengths":true,"cache":{"minutes":90,"cached":true,"expires_in":-1},"chat_grants":{"hours":48,"minutes":2880,"active":0}}""")
+    private val oldHelper = info("""{"version":"0.1.3","bypass":{"on":false},"bypass_hours":4,"bypass_no_limit":true,"cache":{"minutes":15,"cached":true,"expires_in":840},"chat_grants":{"hours":12,"active":0}}""")
     private val laptops = listOf(
         HomeComputer("main", "Main laptop", true, null, notAsking),
         HomeComputer("old", "OLD-LAPTOP", false, "timeout", null, lastOnlineAt = 400.0),
@@ -71,7 +73,7 @@ abstract class Shots072Base(private val size: String, private val font: String) 
         "&& chown -R harsh:harsh /mnt/backup/projects\n&& find /mnt/backup -name '*.tmp' -delete\n&& sync\n&& echo done")
 
     private fun save(a: Activity, name: String) {
-        val dir = File("build/outputs/shots/0.7.2").apply { mkdirs() }
+        val dir = File("build/outputs/shots").apply { mkdirs() }
         val view = a.window.decorView
         val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
         view.draw(Canvas(bitmap))
@@ -123,26 +125,44 @@ abstract class Shots072Base(private val size: String, private val font: String) 
     @Test fun computerAsking() = shot("computer-asking", tall = true) {
         ComputerContent(ComputerState("Main laptop", true, info = asking,
             grants = Grants(listOf(ChatGrant("a", "claude-ai #3f9a1c", 500.0, 8200.0)), 12), passwordSaved = true),
-            now = 1000.0, clock = clock,
-            remembered = mapOf(Lengths.Kind.NOASK to Lengths.Custom.Until(18 * 60), Lengths.Kind.TRUST to Lengths.Custom.For(2880)))
+            now = 1000.0, clock = clock)
     }
 
     @Test fun computerNotAsking() = shot("computer-not-asking", tall = true) {
         ComputerContent(ComputerState("Main laptop", true, info = notAsking, grants = Grants(emptyList(), 12), passwordSaved = true),
-            now = 1000.0, clock = clock, remembered = mapOf(Lengths.Kind.NOASK to Lengths.Custom.For(150)))
+            now = 1000.0, clock = clock)
+    }
+
+    /** Values of one's own in effect: the pencil is the chosen one on each row. */
+    @Test fun computerOwnValues() = shot("computer-own-values", tall = true) {
+        ComputerContent(ComputerState("Main laptop", true, info = ownValues, grants = Grants(emptyList(), 48), passwordSaved = true),
+            now = 1000.0, clock = clock)
+    }
+
+    /** A sudo helper older than 0.1.5: no pencil, and each row says how to update. */
+    @Test fun computerOldHelper() = shot("computer-old-helper", tall = true) {
+        ComputerContent(ComputerState("Main laptop", true, info = oldHelper, grants = Grants(emptyList(), 12), passwordSaved = true),
+            now = 1000.0, clock = clock)
+    }
+
+    @Test fun customRemember() = shot("custom-remember") {
+        Column(Modifier.fillMaxWidth().wrapContentWidth().widthIn(max = 640.dp).padding(top = 24.dp)) {
+            CustomLengthContent(Lengths.Kind.REMEMBER, now = 1_766_750_000.0, is24h = true, clock = clock, error = null,
+                busy = false, onSet = {}, start = Lengths.Custom.For(90))
+        }
     }
 
     @Test fun customFor() = shot("custom-for") {
         Column(Modifier.fillMaxWidth().wrapContentWidth().widthIn(max = 640.dp).padding(top = 24.dp)) {   // the sheet's max width
             CustomLengthContent(Lengths.Kind.NOASK, now = 1_766_750_000.0, is24h = true, clock = clock, error = null, busy = false,
-                onSet = {}, onDismiss = {}, start = Lengths.Custom.For(150))
+                onSet = {}, start = Lengths.Custom.For(150))
         }
     }
 
     @Test fun customUntil() = shot("custom-until", tall = true) {
         Column(Modifier.fillMaxWidth().wrapContentWidth().widthIn(max = 640.dp).padding(top = 24.dp)) {   // the sheet's max width
             CustomLengthContent(Lengths.Kind.NOASK, now = 1_766_750_000.0, is24h = true, clock = clock, error = null, busy = false,
-                onSet = {}, onDismiss = {}, start = Lengths.Custom.Until(18 * 60))
+                onSet = {}, start = Lengths.Custom.Until(18 * 60))
         }
     }
 
@@ -150,7 +170,7 @@ abstract class Shots072Base(private val size: String, private val font: String) 
         Column(Modifier.fillMaxWidth().wrapContentWidth().widthIn(max = 640.dp).padding(top = 24.dp)) {   // the sheet's max width
             CustomLengthContent(Lengths.Kind.TRUST, now = 1_766_750_000.0, is24h = true, clock = clock,
                 error = Lengths.brokerError("Main laptop", "chat_grant_minutes must be 0..10080"), busy = false,
-                onSet = {}, onDismiss = {}, start = Lengths.Custom.For(2880))
+                onSet = {}, start = Lengths.Custom.For(2880))
         }
     }
 
@@ -168,16 +188,16 @@ abstract class Shots072Base(private val size: String, private val font: String) 
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w384dp-h832dp-450dpi")
-class Shots072PhoneTest : Shots072Base("phone", "default")
+class ShotsPhoneTest : ShotsBase("phone", "default")
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w384dp-h832dp-450dpi", fontScale = 2.0f)
-class Shots072PhoneLargeTest : Shots072Base("phone", "200")
+class ShotsPhoneLargeTest : ShotsBase("phone", "200")
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w1205dp-h753dp-340dpi")
-class Shots072TabletTest : Shots072Base("tablet", "default")
+class ShotsTabletTest : ShotsBase("tablet", "default")
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w1205dp-h753dp-340dpi", fontScale = 2.0f)
-class Shots072TabletLargeTest : Shots072Base("tablet", "200")
+class ShotsTabletLargeTest : ShotsBase("tablet", "200")

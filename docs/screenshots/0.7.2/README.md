@@ -2,8 +2,8 @@
 
 Robolectric renders of the real composables (native graphics), not device captures: device steps need
 `~/.local/share/work-queue/state/tablet-ok`, which was absent on 26 Dec 2026. Data is shaped like broker 0.1.5's
-`/v1/info`; the clock is a fixed "18:40". Made by `android/app/src/test/java/dev/harshp/mcpgw/Shots072Test.kt`
-(`./gradlew testDebugUnitTest --tests 'dev.harshp.mcpgw.Shots072*'`, output in `app/build/outputs/shots/0.7.2/`),
+`/v1/info`; the clock is a fixed "18:40". Made by `Shots072Test.kt` as it was at v0.7.2 (now `ShotsTest.kt`, same directory)
+(`./gradlew testDebugUnitTest --tests 'dev.harshp.mcpgw.Shots072*'` at that tag, output in `app/build/outputs/shots/0.7.2/`),
 then halved and reduced to 256 colours. Phone: 384 dp wide, 450 dpi (SM-A556E); tablet: 1205 dp, 340 dpi (SM-X616B).
 Computer screen and Until are full-page (tall window). "200" = Android's largest font size (2.0, non-linear).
 

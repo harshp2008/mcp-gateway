@@ -19,11 +19,13 @@ import android.os.Looper
 import android.provider.Settings
 import android.util.Log
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import dev.harshp.mcpgw.features.sudo.PendingStore
 import dev.harshp.mcpgw.features.update.InstallReceiver
 import dev.harshp.mcpgw.features.update.UpdateJob
+import dev.harshp.mcpgw.features.update.UpdateNotices
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -70,7 +72,37 @@ object Updater {
         var askMetered by mutableStateOf(false)
         var message by mutableStateOf<String?>(null)
         var progress by mutableStateOf(0f)
+        /** The install session of the current attempt, -1 when there is none. */
+        var sessionId by mutableIntStateOf(-1)
+        /** The session is committed: from here only Android answers, if it answers at all. */
+        var handedOver by mutableStateOf(false)
+        /** The user is back on the screen and Android has not answered: the buttons work again. */
+        var retryOffered by mutableStateOf(false)
+
+        /** Something is running that another tap must not interrupt. */
+        val busy: Boolean
+            get() = phase == Phase.CHECKING || phase == Phase.DOWNLOADING || phase == Phase.VERIFYING ||
+                (phase == Phase.INSTALLING && !retryOffered)
+
+        /** Back to a fresh process (unit tests: this object outlives a test). */
+        internal fun reset() {
+            phase = Phase.IDLE; release = null; meta = null; askMetered = false; message = null; progress = 0f
+            sessionId = -1; handedOver = false; retryOffered = false
+            abandoned.clear()
+            latest = { fetchLatest() }
+        }
     }
+
+    /** Where a check gets the newest release (GitHub); unit tests give their own. */
+    internal var latest: () -> UpdateLogic.Release? = { fetchLatest() }
+
+    const val CONFIRM_MESSAGE = "Android will ask you to confirm the update."
+    const val NO_ANSWER_MESSAGE = "Android hasn't answered. You can try again."
+    /** How long the screen waits for Android's answer before it offers to try again. */
+    const val ANSWER_GRACE_MS = 3_000L
+
+    /** Sessions this process gave up on: what Android still says about them is ignored. */
+    private val abandoned = java.util.Collections.synchronizedSet(mutableSetOf<Int>())
 
     private fun post(block: () -> Unit) = if (Looper.myLooper() == Looper.getMainLooper()) block() else { main.post(block); Unit }
 
@@ -244,12 +276,13 @@ object Updater {
 
     /** "Check for updates" (UI). */
     fun check(ctx: Context) {
-        if (State.phase == Phase.CHECKING || State.phase == Phase.DOWNLOADING || State.phase == Phase.VERIFYING) return
+        if (State.busy) return
+        dropInstall(ctx.applicationContext)
         State.phase = Phase.CHECKING; State.message = null
         val app = ctx.applicationContext
         Thread {
             try {
-                val r = fetchLatest()
+                val r = latest()
                 prefs(app).edit().putLong("last_check", System.currentTimeMillis()).apply()
                 val meta = r?.let { fetchMeta(it) }
                 val newer = r != null && UpdateLogic.isNewer(meta, r, currentVersionCode(app), currentVersionName(app))
@@ -258,6 +291,7 @@ object Updater {
                     State.meta = meta
                     State.askMetered = false
                     State.phase = if (newer) Phase.AVAILABLE else Phase.UP_TO_DATE
+                    if (!newer) cleanup(app)
                     State.message = when {
                         r == null -> "No app release found on GitHub."
                         newer -> null
@@ -287,18 +321,21 @@ object Updater {
      */
     fun downloadAndInstall(ctx: Context, allowMetered: Boolean = false) {
         val r = State.release ?: return
-        if (State.phase == Phase.DOWNLOADING || State.phase == Phase.VERIFYING || State.phase == Phase.INSTALLING) return
+        if (State.busy) return
         val app = ctx.applicationContext
         if (sudoWaiting()) {
             State.phase = Phase.ERROR
             State.message = "A sudo request is waiting on this phone. Answer it first, then update (the update would close it)."
             return
         }
-        if (!allowMetered && isMetered(app)) {
+        // A file kept from an attempt Android never answered needs no second download.
+        val kept = File(dir(app), "update.apk")
+        if (!allowMetered && !kept.exists() && isMetered(app)) {
             State.askMetered = true
             return
         }
         State.askMetered = false
+        dropInstall(app)
         val meta = State.meta
         State.phase = Phase.DOWNLOADING; State.progress = 0f; State.message = null
         Thread {
@@ -308,9 +345,11 @@ object Updater {
                 val expected = UpdateLogic.sumFor(getText(sumsUrl, "application/octet-stream", 64 * 1024), r.apkName)
                     ?: throw SecurityException("SHA256SUMS has no line for ${r.apkName}")
                 if (meta != null && meta.sha256 != expected) throw SecurityException("app.json and SHA256SUMS disagree about the APK")
-                cleanup(app)
                 val f = File(dir(app), "update.apk"); file = f
-                val got = download(r.apkUrl, f, r.apkSize)
+                val got = if (f.isFile && sha256(f) == expected) expected else {
+                    cleanup(app)
+                    download(r.apkUrl, f, r.apkSize)
+                }
                 post { State.phase = Phase.VERIFYING }
                 if (got != expected) throw SecurityException("SHA-256 doesn't match SHA256SUMS")
                 val info = archiveInfo(app, f.path) ?: throw SecurityException("Not a readable APK")
@@ -321,9 +360,9 @@ object Updater {
                 if (!UpdateLogic.signersMatch(ownSigners(app), archiveSigners(info), archiveHistory(info)))
                     throw SecurityException("The APK is signed with a different key than this app")
                 if (sudoWaiting()) throw IOException("A sudo request arrived; answer it first, then update")
-                post { State.phase = Phase.INSTALLING; State.message = "Android will ask you to confirm the update." }
+                post { State.phase = Phase.INSTALLING; State.message = CONFIRM_MESSAGE }
                 install(app, f, expected)
-            } catch (e: Exception) {
+            } catch (e: Throwable) {   // also an Error (out of memory): a dead thread must not leave the screen busy
                 Log.w(TAG, "update failed: ${e.javaClass.simpleName}: ${e.message}")
                 file?.delete()
                 post {
@@ -375,6 +414,7 @@ object Updater {
             if (Build.VERSION.SDK_INT >= 31) setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_REQUIRED)
         }
         val id = pi.createSession(params)
+        post { State.sessionId = id }
         val session = pi.openSession(id)
         try {
             val md = MessageDigest.getInstance("SHA-256")
@@ -397,16 +437,63 @@ object Updater {
             val flags = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
             session.commit(PendingIntent.getBroadcast(ctx, id, intent, flags).intentSender)
             session.close()
-        } catch (e: Exception) {
+            post { if (State.sessionId == id) State.handedOver = true }
+        } catch (e: Throwable) {
             runCatching { session.abandon() }
             throw e
-        } finally {
-            f.delete()
+        }
+        // The verified file stays until the update is in (or the next check finds nothing newer): a retry after a
+        // closed install screen then starts at once.
+    }
+
+    private fun sha256(f: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        f.inputStream().use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        return UpdateLogic.hex(md.digest())
+    }
+
+    /**
+     * Gives up on every install session this app still has (the current one and any an earlier process left): a new
+     * attempt, or a new check, starts clean.
+     */
+    private fun dropInstall(ctx: Context) {
+        val pi = ctx.packageManager.packageInstaller
+        val ids = runCatching { pi.mySessions.map { it.sessionId } }.getOrDefault(emptyList()) +
+            listOfNotNull(State.sessionId.takeIf { it >= 0 })
+        for (id in ids.distinct()) {
+            abandoned.add(id)
+            runCatching { pi.abandonSession(id) }
+        }
+        if (ids.isNotEmpty()) UpdateNotices.clearConfirm(ctx)
+        State.sessionId = -1; State.handedOver = false; State.retryOffered = false
+    }
+
+    /**
+     * The screen has been in front for [ANSWER_GRACE_MS] with session [id] unanswered. Android reports a tap on its
+     * Cancel button, but not a confirmation that was swiped away, left with Home, or never shown because the app was
+     * in the background. So the buttons work again; an answer that still comes is honoured.
+     */
+    fun noAnswer(id: Int) = post {
+        if (State.phase == Phase.INSTALLING && State.handedOver && State.sessionId == id) {
+            State.retryOffered = true
+            State.message = NO_ANSWER_MESSAGE
         }
     }
 
-    /** From [InstallReceiver]. */
-    fun onInstallResult(ok: Boolean, message: String?) = post {
+    /** Is what Android says about session [id] about the attempt on screen? */
+    fun isCurrent(id: Int): Boolean = id !in abandoned && (id < 0 || State.sessionId < 0 || id == State.sessionId)
+
+    /** From [InstallReceiver]; [id] is the install session (-1 = unknown). */
+    fun onInstallResult(id: Int, ok: Boolean, message: String?) = post {
+        if (!isCurrent(id)) return@post
+        State.sessionId = -1; State.handedOver = false; State.retryOffered = false
         State.phase = if (ok) Phase.UP_TO_DATE else Phase.ERROR
         State.message = message
     }

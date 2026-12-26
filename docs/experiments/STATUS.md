@@ -1,6 +1,10 @@
-# Status (newest record: 2026-12-26_0445_release-0.7.2.md)
+# Status (newest record: 2026-12-26_1149_update-notes-markdown.md)
 
 ## Done
+- [x] On branch `gateway-update-notes-markdown` (PR open, **not merged, not released**): an interrupted or cancelled
+      app update can be retried at once; release notes drawn as Markdown; Download and install pinned; each duration
+      row is one group of five with a pencil for Custom, a new "Custom time" sheet, and an old sudo helper says how to
+      update. 257 Android tests; checked on an emulator, not on a phone (record 2026-12-26_1149).
 - [x] **Release `v0.7.2`** (2026-12-26, PRs 29 and 30). App 0.7.2 + sudo broker 0.1.5: the design review's app fix
       (amber "not asking" row with Turn off, "Approve + trust 12 h" / "Only this", a cut-off command never one tap,
       any length with Custom…, Undo/Redo; record 2026-12-25_2334). Safe log-in after a crash, the block on the reboot
@@ -60,6 +64,9 @@
       hub + laptop timed in two containers on the old laptop (record 2026-12-24_0150).
 
 ## To do
+- [ ] Merge the app PR (record 2026-12-26_1149) and put it in the next release; then on the phone: update, quit
+      mid-download and retry, and look at the duration rows and the Custom time sheet.
+- [ ] `mcp-gateway app forget EMULATOR37X3X10X0` on Main laptop (a throwaway emulator the plug-in watcher recorded).
 - [ ] **0.7.2 on a device, the rest**: the home screen was seen on the tablet (26 Dec). Still open: the other screens
       (`scripts/app-demo`, branch `docs/gateway-m3-audit`) and a touch check of the connected button groups' end
       buttons (Robolectric's legacy shadow drops those touches; native graphics does not).
@@ -93,6 +100,8 @@
       `/tmp/w11c-sandbox.eTsyKG` and `/tmp/w11c-sandbox.rI9txV` on the box; `claude auth login` on the old laptop.
 
 ## Bugs
+- App **0.7.2 and older**: quitting during an update, or leaving Android's install dialog, can leave both buttons of
+  App updates off. Force stop Gateway, open it again, retry. Fixed on `gateway-update-notes-markdown`, not released.
 - App: for the first seconds after a cold start Home lists each computer as "Offline" while its Tailscale is still
   connecting (tablet, 26 Dec: "Offline" at 8 s, "Connected" by 35 s; cosmetic, not compared with 0.7.1).
 - App: Home re-reads each computer every 30 s, so a bypass turned off elsewhere can show for that long

@@ -27,6 +27,8 @@ class BootReceiver : BroadcastReceiver() {
                 }
                 Watchdog.schedule(context)
                 dev.harshp.mcpgw.core.Updater.schedule(context)
+                // the APK kept for a retry has done its job once the update is in
+                if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) dev.harshp.mcpgw.core.Updater.cleanup(context)
             }
         }
     }

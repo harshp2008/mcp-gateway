@@ -107,6 +107,10 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.10.1")
     // 0.5.2: the Tailscale sign-in page opens in a Custom Tab (same version as clipsync-lab).
     implementation("androidx.browser:browser:1.8.0")
+    // Release notes on the App updates screen: the Markdown parser (BSD-2-Clause, no dependencies of its own) and
+    // its GitHub tables. The app draws the result itself (ui/MarkdownText.kt): no WebView, no image loading.
+    implementation("org.commonmark:commonmark:0.33.0")
+    implementation("org.commonmark:commonmark-ext-gfm-tables:0.33.0")
     // The built-in Tailscale node (tsnet), prebuilt with gomobile, arm64 only. Copied unchanged from
     // clipsync-lab android/app/libs (source: clipsync-lab android/tsbridge, scripts/build_tsbridge.sh).
     // See android/NOTICE.

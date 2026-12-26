@@ -1,15 +1,18 @@
 package dev.harshp.mcpgw
 
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
-import androidx.compose.ui.test.assertIsSelected
-import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -17,6 +20,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.unit.dp
 import dev.harshp.mcpgw.features.sudo.ChatGrant
 import dev.harshp.mcpgw.features.sudo.Grants
 import dev.harshp.mcpgw.features.sudo.SudoInfo
@@ -27,6 +31,7 @@ import dev.harshp.mcpgw.features.sudo.SudoSettingsActions
 import dev.harshp.mcpgw.features.sudo.SudoSettingsSection
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -124,27 +129,91 @@ class SudoSettingsUiTest {
         assertEquals(listOf("remember 720", "remember 0", "forget", "noask 4 h", "noask No limit", "trust 0", "trust 1440"), calls)
     }
 
-    /** Q3: Custom… only on a broker that takes any length (0.1.5); the remembered value is an extra chip. */
-    @Test fun customChipsAndTheRememberedValue() {
-        compose.setContent {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
-                SudoSettingsSection(info = new015, grants = Grants(emptyList(), 12), now = 1000.0, clock = { "14:05" },
-                    actions = actions, remembered = mapOf(
-                        dev.harshp.mcpgw.features.sudo.Lengths.Kind.NOASK to dev.harshp.mcpgw.features.sudo.Lengths.Custom.For(150),
-                        dev.harshp.mcpgw.features.sudo.Lengths.Kind.TRUST to dev.harshp.mcpgw.features.sudo.Lengths.Custom.For(2880)))
-            }
+    private fun showNew(json: String, friendly: String = "Main laptop") = compose.setContent {
+        // the screen's own 16 dp margins, so the cards are as wide as in the app
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
+            SudoSettingsSection(info = info(json), grants = Grants(emptyList(), 12), now = 1000.0, clock = { "14:05" },
+                actions = actions, friendly = friendly)
         }
-        tag("noask:2 h 30 min").performScrollTo().assertIsNotSelected().performClick()
-        tag("trust:2880").performScrollTo().assertIsNotSelected()
-        compose.onNodeWithText(SudoSettings.trustLabel(2880)).assertExists()
-        assertEquals("2 d", SudoSettings.trustLabel(2880))
-        tag("custom:noask").performScrollTo().performClick()
-        tag("custom:trust").performScrollTo().performClick()
-        tag("custom:remember").performScrollTo().performClick()
-        assertEquals(listOf("noask 2 h 30 min", "custom noask", "custom trust", "custom remember"), calls)
     }
 
-    private val new015 = info("""{"bypass":{"on":false},"bypass_hours":2,"bypass_minutes":120,"bypass_no_limit":true,"custom_lengths":true,"cache":{"minutes":15,"cached":true,"expires_in":840},"chat_grants":{"hours":12,"minutes":720,"active":0}}""")
+    private val new015 = """{"version":"0.1.5","bypass":{"on":false},"bypass_hours":2,"bypass_minutes":120,"bypass_no_limit":true,"custom_lengths":true,"cache":{"minutes":15,"cached":true,"expires_in":840},"chat_grants":{"hours":12,"minutes":720,"active":0}}"""
+    /** 5 min of password, a 2 h 30 min period running, 2 days of trust: nothing here is a preset. */
+    private val own015 = """{"version":"0.1.5","bypass":{"on":true,"ready":true,"until":4600,"since":-4400},"bypass_hours":2.5,"bypass_minutes":150,"bypass_no_limit":true,"custom_lengths":true,"cache":{"minutes":5},"chat_grants":{"hours":48,"minutes":2880,"active":0}}"""
+    private val rows = listOf(
+        listOf("remember:15", "remember:60", "remember:720", "remember:0", "custom:remember"),
+        listOf("noask:Off", "noask:1 h", "noask:4 h", "noask:No limit", "custom:noask"),
+        listOf("trust:0", "trust:60", "trust:720", "trust:1440", "custom:trust"),
+    )
+
+    private fun top(t: String) = tag(t).fetchSemanticsNode().positionInRoot.y
+
+    /** Harsh's approved mockup: four presets and the pencil in one row, on his phone's width, 48 dp touch targets. */
+    @Config(qualifiers = "w384dp-h832dp-450dpi")
+    @Test fun oneRowOfFiveOnThePhone() {
+        showNew(new015)
+        for (row in rows) {
+            for (t in row) tag(t).assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
+            assertEquals(row.toString(), 1, row.map { top(it) }.toSet().size)
+        }
+        compose.onNodeWithText("Restart").assertExists()
+        compose.onNodeWithText("15 m").assertExists()
+        compose.onNodeWithContentDescription("Until restart").assertExists()     // what a screen reader says for it
+    }
+
+    /**
+     * Two rows only as the large-font fallback: three presets, then the fourth and "Custom" spelled out. A row whose
+     * labels still fit (Trust: Off, 1 h, 12 h, 24 h) stays one row; no label ever wraps.
+     */
+    @Config(qualifiers = "w384dp-h832dp-450dpi", fontScale = 2.0f)
+    @Test fun twoRowsAtTheLargestFont() {
+        showNew(new015)
+        for (row in rows) {
+            assertEquals(row.toString(), 1, row.take(3).map { top(it) }.toSet().size)
+            assertEquals(row.toString(), 1, row.drop(3).map { top(it) }.toSet().size)
+            for (t in row) tag(t).assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
+        }
+        val (remember, noask) = rows
+        for (row in listOf(remember, noask)) assertTrue(row.toString(), top(row[3]) > top(row[0]))
+        val words = compose.onAllNodesWithText("Custom", useUnmergedTree = true).fetchSemanticsNodes().size
+        assertEquals("a spelled Custom per split row", rows.count { top(it[3]) > top(it[0]) }, words)
+        for (label in listOf("15 m", "1 h", "12 h", "Restart", "Off", "4 h", "24 h", "No limit")) {
+            for (node in compose.onAllNodesWithText(label, useUnmergedTree = true).fetchSemanticsNodes()) {
+                val drawn = mutableListOf<TextLayoutResult>()
+                node.config[SemanticsActions.GetTextLayoutResult].action?.invoke(drawn)
+                assertEquals(label, 1, drawn.single().lineCount)
+            }
+        }
+    }
+
+    @Test fun thePencilOpensTheSheetAndIsNotChosenForAPreset() {
+        showNew(new015)
+        for (k in listOf("noask", "trust", "remember")) tag("custom:$k").performScrollTo().assertIsOff().performClick()
+        assertEquals(listOf("custom noask", "custom trust", "custom remember"), calls)
+        for (k in listOf("noask", "trust", "remember")) tag("own:$k").assertDoesNotExist()
+        for (k in listOf("noask", "trust", "remember")) tag("oldhelper:$k").assertDoesNotExist()
+    }
+
+    @Test fun aValueOfOnesOwnShowsThePencilAsChosenAndSaysIt() {
+        showNew(own015)
+        for (k in listOf("noask", "trust", "remember")) tag("custom:$k").assertIsOn()
+        compose.onNodeWithText("Custom: 2 h 30 min").assertExists()
+        compose.onNodeWithText("Custom: 2 d").assertExists()
+        compose.onNodeWithText("Custom: 5 min").assertExists()
+        for (row in rows) for (t in row.dropLast(1)) tag(t).assertIsOff()
+    }
+
+    /** Harsh, app 0.7.2 on a 0.1.3 helper: "no option to add custom time for each?" Each row now says why. */
+    @Test fun anOlderHelperSaysWhyThereIsNoCustomOnEachRow() {
+        showNew("""{"version":"0.1.3","bypass":{"on":false},"bypass_hours":2,"bypass_no_limit":true,"cache":{"minutes":15},"chat_grants":{"hours":12,"active":0}}""")
+        for (k in listOf("noask", "trust", "remember")) {
+            tag("custom:$k").assertDoesNotExist()
+            tag("oldhelper:$k").assertExists()
+        }
+        for (line in listOf("Custom needs the newer sudo helper. On Main laptop, run twice:", SudoSettings.SELF_UPDATE)) {
+            assertEquals(line, 3, compose.onAllNodesWithText(line).fetchSemanticsNodes().size)
+        }
+    }
 
     /** Q1: while on, an amber "Not asking" row at the top of the card, and the chosen choice in amber. */
     @Test fun whileOnTheCardSaysNotAsking() {
@@ -193,7 +262,7 @@ class SudoSettingsUiTest {
     @Test fun olderBrokerWithoutPerChatApprovalHidesIt() {
         show(info("""{"bypass":{"on":false},"cache":{"minutes":5}}"""))
         compose.onNodeWithText(SudoSettings.TRUST_TITLE).assertDoesNotExist()
-        tag("remember:5").assertIsSelected()       // a value an older app set keeps a chip of its own
+        compose.onNodeWithText("Set to 5 min").assertExists()     // a value an older app set is still shown
         tag("noask:No limit").assertIsEnabled()
         tag("noask:4 h").assertDoesNotExist()      // broker 0.1.0 has no time limit
     }

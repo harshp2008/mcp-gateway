@@ -88,12 +88,12 @@ class AppFixRulesTest {
 
     @Test fun rangeChecks() {
         assertNull(Lengths.check(Lengths.Kind.NOASK, 5)); assertNull(Lengths.check(Lengths.Kind.NOASK, 10080))
-        assertEquals("Pick 5 min to 7 days", Lengths.check(Lengths.Kind.NOASK, 4))
-        assertEquals("Pick 5 min to 7 days", Lengths.check(Lengths.Kind.NOASK, 10081))
-        assertEquals("Pick 5 min to 7 days", Lengths.check(Lengths.Kind.NOASK, null))
-        assertEquals("Pick 1 min to 24 h", Lengths.check(Lengths.Kind.REMEMBER, 1441))
+        assertEquals("Pick 5 minutes to 7 days", Lengths.check(Lengths.Kind.NOASK, 4))
+        assertEquals("Pick 5 minutes to 7 days", Lengths.check(Lengths.Kind.NOASK, 10081))
+        assertEquals("Pick 5 minutes to 7 days", Lengths.check(Lengths.Kind.NOASK, null))
+        assertEquals("Pick 1 minute to 24 hours", Lengths.check(Lengths.Kind.REMEMBER, 1441))
         assertNull(Lengths.check(Lengths.Kind.TRUST, 1))
-        assertEquals("Pick 1 min to 7 days", Lengths.check(Lengths.Kind.TRUST, 0))
+        assertEquals("Pick 1 minute to 7 days", Lengths.check(Lengths.Kind.TRUST, 0))
     }
 
     @Test fun parseFields() {
@@ -111,7 +111,7 @@ class AppFixRulesTest {
         assertEquals(now + 8 * 3600, Lengths.untilEnd(now, 7 * 60, utc), 0.001)
         assertEquals(now + 1800, Lengths.untilEnd(now, 23 * 60 + 30, utc), 0.001)
         assertEquals(now + 24 * 3600, Lengths.untilEnd(now, 23 * 60, utc), 0.001)     // the same minute: tomorrow
-        assertEquals("Pick a time at least 6 min from now", Lengths.checkUntil(now, now + 300))
+        assertEquals("Pick a time at least 6 minutes from now", Lengths.checkUntil(now, now + 300))
         assertNull(Lengths.checkUntil(now, now + 360))
         assertEquals(23 * 60, Lengths.minuteOfDay(now, utc))
     }
@@ -145,18 +145,54 @@ class AppFixRulesTest {
         assertTrue(new015Off.customLengths); assertTrue(new015Off.undoOk)
     }
 
-    @Test fun rememberedChipAndRunningChip() {
-        // remembered 2 h 30 min, nothing running: one extra chip
-        assertEquals(listOf(NoAsk.Hours(2.5)), SudoSettings.noAskExtra(new015Off, Lengths.Custom.For(150)))
-        // remembered is a quick choice: no extra chip
-        assertEquals(emptyList<NoAsk>(), SudoSettings.noAskExtra(new015Off, Lengths.Custom.For(60)))
-        // a 2 h period running (another phone set it), remembered "Until 18:00": both chips
-        val on2h = info("""{"bypass":{"on":true,"ready":true,"until":9000,"since":1800},"bypass_hours":2,"bypass_no_limit":true,"custom_lengths":true}""")
-        assertEquals(listOf(NoAsk.Until(1080), NoAsk.Hours(2.0)), SudoSettings.noAskExtra(on2h, Lengths.Custom.Until(1080), utc))
-        // the extra minutes chips of the other two settings
-        assertEquals(listOf(45), SudoSettings.extraMinutes(SudoSettings.TRUST_CHOICES, 720, 45))
-        assertEquals(listOf(45, 240), SudoSettings.extraMinutes(SudoSettings.TRUST_CHOICES, 240, 45))
-        assertEquals(listOf(45), SudoSettings.extraMinutes(SudoSettings.TRUST_CHOICES, 45, 45))
+    @Test fun cardsOfATotal() {
+        assertEquals(Triple(0, 2, 30), Lengths.parts(Lengths.Kind.NOASK, 150))
+        assertEquals(Triple(2, 0, 0), Lengths.parts(Lengths.Kind.TRUST, 2880))
+        // no days card where the range ends at a day: the hours say 24
+        assertEquals(Triple(0, 24, 0), Lengths.parts(Lengths.Kind.REMEMBER, 1440))
+        assertTrue(Lengths.Kind.NOASK.hasDays); assertTrue(Lengths.Kind.TRUST.hasDays); assertFalse(Lengths.Kind.REMEMBER.hasDays)
+        assertEquals(listOf("days", "hours", "minutes"), Lengths.Part.entries.map { it.word })
+    }
+
+    @Test fun steppersMoveByOneAndByFiveMinutes() {
+        fun step(total: Int, part: Lengths.Part, up: Boolean, kind: Lengths.Kind = Lengths.Kind.NOASK) = Lengths.step(kind, total, part, up)
+        assertEquals(120, step(60, Lengths.Part.HOURS, true))
+        assertEquals(1500, step(60, Lengths.Part.DAYS, true))
+        assertEquals(65, step(60, Lengths.Part.MINUTES, true))
+        assertEquals(55, step(60, Lengths.Part.MINUTES, false))
+        // a typed minute snaps to the next multiple of five
+        assertEquals(10, step(7, Lengths.Part.MINUTES, true))
+        assertEquals(5, step(7, Lengths.Part.MINUTES, false))
+    }
+
+    @Test fun steppersStayInTheRange() {
+        val t = Lengths.Kind.TRUST
+        assertEquals(5, Lengths.step(Lengths.Kind.NOASK, 5, Lengths.Part.MINUTES, false))
+        assertEquals(1, Lengths.step(t, 5, Lengths.Part.MINUTES, false))
+        assertEquals(5, Lengths.step(t, 1, Lengths.Part.MINUTES, true))
+        assertEquals(10080, Lengths.step(t, 10080, Lengths.Part.DAYS, true))
+        assertEquals(10080, Lengths.step(t, 9000, Lengths.Part.DAYS, true))
+        assertEquals(1440, Lengths.step(Lengths.Kind.REMEMBER, 1440, Lengths.Part.HOURS, true))
+        // − on an empty card must not wipe the others: 30 minutes, "less hours" and "less days" change nothing
+        assertEquals(30, Lengths.step(t, 30, Lengths.Part.HOURS, false))
+        assertEquals(90, Lengths.step(t, 90, Lengths.Part.DAYS, false))
+        assertEquals(30, Lengths.step(t, 90, Lengths.Part.HOURS, false))
+        // every step from every edge stays inside
+        for (kind in Lengths.Kind.entries) for (from in listOf(0, kind.min, kind.max, kind.max + 500)) {
+            for (part in Lengths.Part.entries) for (up in listOf(true, false)) {
+                val to = Lengths.step(kind, from, part, up)
+                assertTrue("$kind $from $part $up -> $to", to == from || to in kind.min..kind.max)
+            }
+        }
+    }
+
+    @Test fun theOldHelperNoteGivesTheExactStep() {
+        assertEquals("Custom needs the newer sudo helper. On Main laptop, run twice:",
+            SudoSettings.oldHelperNote("Main laptop", "0.1.3"))
+        assertEquals("Custom needs the newer sudo helper. On Main laptop, run:",
+            SudoSettings.oldHelperNote("Main laptop", "0.1.4"))
+        assertTrue(SudoSettings.oldHelperNote("x", "").contains("run twice"))
+        assertEquals("mcp-gateway-sudo self-update main", SudoSettings.SELF_UPDATE)
     }
 
     @Test fun untilSelectedAndTapped() {
