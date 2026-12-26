@@ -79,6 +79,8 @@ data class SudoSettingsActions(
     val revokeAll: () -> Unit = {},
     /** 0.7.2: open the Custom time sheet of one setting. */
     val custom: (Lengths.Kind) -> Unit = {},
+    /** 0.7.4 (broker 0.1.6): a choice of "Log back in without asking". */
+    val crashNoAsk: (WithoutAsking.Choice) -> Unit = {},
 )
 
 /**
@@ -103,6 +105,8 @@ fun SudoSettingsSection(
         SettingCard { NoAskSetting(info, friendly, now, clock, actions, is24h) }
         val trust = info?.trustMinutes
         if (trust != null) SettingCard { TrustSetting(info, friendly, trust, grants, grantsFailed, now, actions) }
+        val crash = info?.crashBypass
+        if (crash != null) SettingCard { CrashNoAskSetting(info, crash, friendly, now, clock, actions) }
     }
 }
 
@@ -178,6 +182,7 @@ private fun <T> DurationGroup(
     custom: CustomButton?,
     spoken: (T) -> String = label,
     chosenRisk: (T) -> Boolean = { false },
+    danger: (T) -> Boolean = { false },
 ) {
     val measurer = rememberTextMeasurer()
     val style = MaterialTheme.typography.labelLargeEmphasized
@@ -204,7 +209,7 @@ private fun <T> DurationGroup(
                         val words = spoken(item)
                         ChoiceButton(
                             label = label(item), selected = selected(item), enabled = enabled, onClick = { onClick(item) },
-                            chosenRisk = chosenRisk(item), shapes = connectedShapes(i, count),
+                            chosenRisk = chosenRisk(item), danger = danger(item), shapes = connectedShapes(i, count),
                             contentPadding = PaddingValues(horizontal = ButtonInset, vertical = 8.dp),
                             modifier = Modifier.weight(1f).fillMaxHeight().heightIn(min = 48.dp).testTag(tag(item))
                                 .semantics { if (words != label(item)) contentDescription = words },
@@ -335,6 +340,49 @@ private fun NoAskSetting(
         )
     }
     DurationLines(info, friendly, Lengths.Kind.NOASK, own)
+}
+
+/**
+ * 0.7.4 (broker 0.1.6): "Log back in without asking", the same pattern as the rows above. No limit is drawn in the error
+ * red and the warning line under the row says why, in plain words (Harsh, 26 Dec 13:49 IST). While on, the amber state row
+ * at the top says until when, as "Don't ask me for" does. Hidden for an older broker; off while the crash log-in is off.
+ */
+@Composable
+private fun CrashNoAskSetting(
+    info: SudoInfo, b: CrashBypass, friendly: String, now: Double, clock: (Double) -> String, actions: SudoSettingsActions,
+) {
+    SettingHeader(WithoutAsking.TITLE, WithoutAsking.LINE, WithoutAsking.HELP)
+    val amber = caution
+    if (b.on) SegmentedRow(
+        icon = { Icon(Icons.Outlined.Notifications, null, tint = amber.onContainer) },
+        headline = "Logs back in without asking",
+        supporting = WithoutAsking.state(b, now, ::fmtDuration, clock),
+        container = amber.container, content = amber.onContainer, segment = Segment.ONLY,
+        modifier = Modifier.padding(bottom = 8.dp).testTag("crashnoask:state"),
+    )
+    val enabled = info.crashLoginOn || b.on
+    val selected = WithoutAsking.selected(b)
+    val own = selected.takeIf { it !in WithoutAsking.CHOICES }?.let { WithoutAsking.label(it) }
+    Column(Modifier.selectableGroup()) {
+        DurationGroup(
+            WithoutAsking.CHOICES, { WithoutAsking.label(it) }, { selected == it }, enabled, { actions.crashNoAsk(it) },
+            { WithoutAsking.tag(it) },
+            customButton(info, Lengths.Kind.CRASH, WithoutAsking.TITLE, own, actions, risk = true)?.takeIf { enabled },
+            chosenRisk = { it != WithoutAsking.Choice.Off },
+            danger = { it == WithoutAsking.Choice.NoLimit },
+            spoken = { if (it == WithoutAsking.Choice.NoLimit) "No limit, dangerous" else WithoutAsking.label(it) },
+        )
+    }
+    if (own != null) Note("Custom: $own", Modifier.testTag("own:crash").padding(top = 4.dp))
+    Text(
+        WithoutAsking.danger(friendly), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error,
+        modifier = Modifier.padding(start = 16.dp, top = 8.dp, end = 16.dp).testTag("crashnoask:danger"),
+    )
+    if (!info.crashLoginOn) Column(Modifier.testTag("crashnoask:needs").padding(start = 16.dp, top = 8.dp, end = 16.dp)) {
+        val color = MaterialTheme.colorScheme.onSurfaceVariant
+        Text(WithoutAsking.NEEDS_CRASH_LOGIN, style = MaterialTheme.typography.bodyMedium, color = color)
+        Text(WithoutAsking.CRASH_LOGIN_ON, style = MaterialTheme.typography.bodyMedium, color = color, fontFamily = Mono)
+    }
 }
 
 @Composable

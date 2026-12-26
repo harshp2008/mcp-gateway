@@ -71,7 +71,9 @@ has TCC and SIP, launchd instead of systemd, and the keychain.
 
 **Status (2026-12-26): merged (PR 29), released in v0.7.2. The relogin path is Tested on Main laptop (manual test
 passed 26 Dec 13:43 IST); the saved password filled in after a fingerprint is on branch `gateway-crash-login-autofill`
-for the next app release (record 2026-12-26_1652).** Plan:
+for the next app release (record 2026-12-26_1652), and "Log back in without asking" (a timer: while it runs, a
+chat asking through the gateway logs in after a crash without the tap; broker 0.1.6) on branch
+`gateway-crash-login-bypass` (record 2026-12-26_1744).** Plan:
 [plans/safe-login.md](plans/safe-login.md); how it works, support table and the manual test: [REBOOT.md](REBOOT.md).
 Done: the block (plain `sudo_run` never reaches the reboot/log-in helpers), one login-backend interface with GDM built
 and SDDM/LightDM/greetd as Experimental stubs, support levels, `mcp-gateway setup reboot`, local feature switches and
@@ -88,6 +90,8 @@ code (item 01m's later run). Record: `docs/experiments/2026-12-25_1156_crash-log
   approvals) above the AI's stated reason or transcript. Stage 3: remembered approvals per project or command
   pattern. It never auto-allows and never auto-denies: it holds the request and asks the phone, showing the session
   ID, the AI's reason and the reviewer's notes. If the reviewer fails, the human is asked.
+- **Camera check around an automatic log-in (OpenCV)**: use the existing camera peek with OpenCV to check whether
+  anyone is around before or after a "without asking" log-in (item `gateway-crash-login-bypass`, later backlog).
 - **AirDrop-style LAN pairing** with a short code, plus a desktop GUI.
 - **Screen share over Tailscale**, peer to peer.
 - **Open decisions from the 2026-12-23 audit** (`docs/experiments/2026-12-23_1833_security-audit.md`):

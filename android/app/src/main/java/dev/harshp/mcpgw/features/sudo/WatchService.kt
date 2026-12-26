@@ -24,6 +24,9 @@ import dev.harshp.mcpgw.core.PasswordVault
 import dev.harshp.mcpgw.ui.MainActivity
 import dev.harshp.mcpgw.ui.nowSec
 
+/** 0.7.4: what [WatchService] could do with an agent's ask (see autoFill). */
+private enum class Fill { SENT, LOCKED, NO_COPY }
+
 /**
  * Foreground service (type dataSync) that watches every paired computer:
  * - one long-poll loop on /v1/pending per computer -> heads-up notification per new request
@@ -32,6 +35,8 @@ import dev.harshp.mcpgw.ui.nowSec
  * - v0.3.1: with bypass on, if the broker lost the password (restart: info.bypass.ready false) or a
  *   non-reboot request still needs it, the saved bypass copy is re-sent without asking (only while
  *   the phone is unlocked; retried on unlock). Reboot requests are never answered automatically.
+ * - 0.7.4: with "Log back in without asking" on, a crash request an AI agent asked for is answered with the
+ *   no-prompt crash copy of the password (no fingerprint), with a notification while it runs.
  * Call [start] again after pairing/removing a computer; it re-syncs the loops.
  */
 class WatchService : Service() {
@@ -193,6 +198,47 @@ class WatchService : Service() {
             if (!info.bypassReady) resupply()
         }
 
+        /** 0.7.4: "Log back in without asking" is off (or the broker is older): the no-prompt crash copy goes. */
+        private fun checkCrashCopy(info: SudoInfo) {
+            if (info.crashBypass?.on != true && PasswordVault.hasCrash(ctx, device.name)) PasswordVault.forgetCrash(ctx, device.name)
+        }
+
+        private fun clockOf(t: Double): String =
+            java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date((t * 1000).toLong()))
+
+        /**
+         * 0.7.4 (broker 0.1.6): an AI agent asked the laptop to log back in after a crash and "Log back in without
+         * asking" is on, so the laptop marked the request with a fill nonce: send the no-prompt copy, with no
+         * fingerprint, and say so in a notification. LOCKED: the phone is locked (tried again at the next poll, the
+         * crash notification is up meanwhile); NO_COPY: nothing to send, his tap is needed. The call runs off the poll
+         * thread (the log-in takes up to a few minutes).
+         */
+        private fun autoFill(r: PendingRequest): Fill {
+            val name = device.name
+            val nonce = r.fillNonce ?: return Fill.NO_COPY
+            val pw = when (val read = PasswordVault.readCrash(ctx, name)) {
+                is PasswordVault.Read.Ok -> read.password
+                PasswordVault.Read.Locked -> return Fill.LOCKED
+                else -> return Fill.NO_COPY
+            }
+            val laptop = Discovery.friendly(name)
+            val nid = Notifications.requestNotifId(name, r.id)
+            nm.notify(nid, Notification.Builder(ctx, Notifications.CH_QUIET)
+                .setSmallIcon(R.drawable.ic_stat_gateway)
+                .setContentTitle(WithoutAsking.fillingTitle(laptop))
+                .setContentText(WithoutAsking.fillingText(r, ::clockOf))
+                .setStyle(Notification.BigTextStyle().bigText(WithoutAsking.fillingText(r, ::clockOf)))
+                .setOngoing(true).setOnlyAlertOnce(true)
+                .build())
+            Thread({
+                val a = try { api.crashFill(r.id, nonce, pw) } catch (e: Exception) { AnswerResult(false, "network error") }
+                if (a.error == "wrong_password") PasswordVault.forgetCrash(ctx, name)
+                nm.cancel(nid)
+                quiet(WithoutAsking.fillingTitle(laptop), WithoutAsking.fillResult(laptop, a))
+            }, "crash-fill").start()
+            return Fill.SENT
+        }
+
         /** true = the broker took the password. Never retries a rejected password (shared lockout). */
         private fun resupply(): Boolean = synchronized(resupplyLock) {
             val name = device.name
@@ -247,6 +293,8 @@ class WatchService : Service() {
             var backoff = 1_000L
             val seen = HashSet<String>()
             val auto = HashSet<String>()
+            val filled = HashSet<String>()      // fill nonces this phone already answered (one per agent's ask)
+            val shown = HashSet<String>()       // fill nonces whose crash notification is up while the phone is locked
             while (running) {
                 try {
                     // With something on screen, ask without waiting: another phone's answer (or an older
@@ -257,7 +305,17 @@ class WatchService : Service() {
                     backoff = 1_000L
                     val ids = reqs.map { it.id }.toSet()
                     reqs.filter { it.id !in seen }.forEach { r ->
+                        if (r.isCrash && r.fillNonce != null) return@forEach      // below
                         if (r.id !in auto && autoAnswer(r)) auto.add(r.id) else notifyRequest(r)
+                    }
+                    // an agent's ask can come to a request already on screen: each new fill nonce once
+                    reqs.filter { it.isCrash && it.fillNonce != null && it.fillNonce !in filled }.forEach { r ->
+                        val n = r.fillNonce!!
+                        when (autoFill(r)) {
+                            Fill.SENT -> filled.add(n)
+                            Fill.LOCKED -> if (shown.add(n)) notifyRequest(r)
+                            Fill.NO_COPY -> { filled.add(n); notifyRequest(r) }
+                        }
                     }
                     auto.retainAll(ids)
                     (seen - ids).forEach { nm.cancel(Notifications.requestNotifId(device.name, it)) }
@@ -297,8 +355,9 @@ class WatchService : Service() {
                             if (info.bypassOn && wasOn == false) tally.clear()
                             wasOn = info.bypassOn
                             checkBypass(info)
+                            checkCrashCopy(info)
                         }
-                    } else checkBypass(api.info())
+                    } else api.info().let { checkBypass(it); checkCrashCopy(it) }
                     // First poll ever (mark < 0) only sets the baseline: no flood of old entries.
                     if (newest > mark) DeviceStore.setLogMark(ctx, device.name, newest)
                     else if (mark < 0) DeviceStore.setLogMark(ctx, device.name, 0.0)
@@ -372,15 +431,16 @@ class WatchService : Service() {
         private fun notifyCrash(r: PendingRequest) {
             val nid = Notifications.requestNotifId(device.name, r.id)
             val open = PendingIntent.getActivity(
-                ctx, nid, CrashLoginActivity.intent(ctx, device.name, r),
+                ctx, nid, CrashLoginActivity.intent(ctx, device.name, r, WithoutAsking.askedLine(r, ::clockOf)),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             val laptop = Discovery.friendly(device.name)
             val b = Notification.Builder(ctx, Notifications.CH_REQUESTS)
                 .setSmallIcon(R.drawable.ic_stat_gateway)
                 .setContentTitle("$laptop is at the login screen")
-                .setContentText("Log it back in? Tap to answer.")
-                .setStyle(Notification.BigTextStyle().bigText(CrashLogin.whatHappened(r.crash, laptop) + "\nTap to answer."))
+                .setContentText(r.askedBy?.let { "$it asks to log it back in. Tap to answer." } ?: "Log it back in? Tap to answer.")
+                .setStyle(Notification.BigTextStyle().bigText(CrashLogin.whatHappened(r.crash, laptop) +
+                    (WithoutAsking.askedLine(r.copy(fillNonce = null), ::clockOf)?.let { "\n$it" } ?: "") + "\nTap to answer."))
                 .setContentIntent(open)
                 .setAutoCancel(true)
                 .setCategory(Notification.CATEGORY_REMINDER)

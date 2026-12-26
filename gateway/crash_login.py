@@ -220,6 +220,7 @@ class Ledger:
             self.d = {}
         self.d.setdefault("boots", [])
         self.d.setdefault("handled", [])
+        self.d.setdefault("closed", [])        # 0.1.6: someone logged in after it (never logged in again for it)
 
     def save(self):
         tmp = self.path + ".tmp"
@@ -264,3 +265,14 @@ class Ledger:
         if incident not in self.d["handled"]:
             self.d["handled"] = (self.d["handled"] + [incident])[-50:]
             self.save()
+
+    def close(self, incident):
+        """Someone logged in after this incident (he did at the laptop, or a crash log-in worked): the crash watch
+        never asks about it again, and an agent's ask never logs in for it again (docs/plans/safe-login.md 3.8)."""
+        self.mark(incident)
+        if incident not in self.d["closed"]:
+            self.d["closed"] = (self.d["closed"] + [incident])[-50:]
+            self.save()
+
+    def closed(self, incident):
+        return incident in self.d["closed"]

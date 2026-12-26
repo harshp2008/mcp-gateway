@@ -1,4 +1,4 @@
-# Status (newest record: 2026-12-26_1652_crash-login-autofill.md)
+# Status (newest record: 2026-12-26_1744_crash-login-bypass.md)
 
 ## Done
 - [x] **Crash log-in manual test passed on Main laptop** (26 Dec 13:43 IST, password typed; gateway 0.7.2, broker
@@ -8,6 +8,11 @@
       is filled in after a fingerprint everywhere the app asks for one** (crash log-in, its Set up on both screens,
       the broker-forgot-it fix, pairing again); approval/Home text says "no prompt" for the bypass copy; two broker
       refusal tests (record 2026-12-26_1652).
+- [x] On branch `gateway-crash-login-bypass` (draft PR #36, stacked on #35, for the next release; not released): **Log
+      back in without asking** (sudo broker 0.1.6, app row with No limit in red): while its timer runs, a chat asking
+      through the gateway (`log_back_in_after_crash`) logs the laptop back in after a crash without his tap; never by
+      itself; unpaired callers, replays and wrong keys refused; threat model in safe-login.md 3.8/6.4, REBOOT.md,
+      SUDO.md (record 2026-12-26_1744).
 - [x] **Release `v0.7.3` published** (2026-12-26, PRs 32 and 33). App only: an interrupted or cancelled app update
       can be retried at once; release notes drawn as Markdown; Download and install pinned; each duration row is one
       group of five with a pencil for Custom, a new "Custom time" sheet, and an old sudo helper says how to update
@@ -82,6 +87,9 @@
 - [ ] **Next Gateway release (0.7.4) waits for Harsh's yes**: branch `gateway-crash-login-autofill`, draft PR #35. After it, on the
       phone: a crash log-in with the saved password (two fingerprint prompts) and "Set up with fingerprint" on the
       computer page (docs/REBOOT.md manual test, step 4).
+- [ ] **"Log back in without asking" on a device** (after 0.7.4 and sudo helper 0.1.6 on Main laptop): turn it on for
+      1 h, crash GNOME (docs/REBOOT.md manual test), ask from a chat with `log_back_in_after_crash`; check the phone's
+      "Logging Main laptop back in" notification, then turn it off. Not tested on a real laptop or phone yet.
 - [ ] Crash log-in test on the old laptop (Ubuntu 26.04; helper installed 26 Dec with `libpam0g-dev`, not tested).
 - [ ] **Watchdog on Main laptop: needs Harsh's yes** (`sudo scripts/linux/watchdog/install.sh --apply`).
 - [ ] App switches for the remote features (gateway-reboot-app-toggle); the rest of item 01m (other login screens,

@@ -40,10 +40,20 @@ data class SudoInfo(
     val bypassRecent: List<String> = emptyList(),
     /** Broker 0.1.5: the bypass period that ended last (for "Bypass ended at 15:40 · 40 ran"). */
     val bypassLast: BypassPeriod? = null,
+    /** Broker 0.1.4: "log back in after a crash" is on at the laptop (features.crash_login). */
+    val crashLoginOn: Boolean = false,
+    /** Broker 0.1.6: "Log back in without asking"; null = an older broker (the row is hidden). */
+    val crashBypass: CrashBypass? = null,
 ) {
     /** The trust length in minutes, from whichever field the broker has (0 = off, null = no per-chat approval). */
     val trustMinutes: Int? get() = chatGrantMinutes ?: chatGrantHours?.let { it * 60 }
 }
+
+/**
+ * Broker 0.1.6, "Log back in without asking" (docs/plans/safe-login.md 3.8): while [on], a crash log-in an AI agent asks
+ * for through the gateway goes through without a tap. [minutes] is the length setting; null = No limit.
+ */
+data class CrashBypass(val on: Boolean, val since: Double?, val until: Double?, val minutes: Int?)
 
 /** Broker 0.1.5: a bypass period that ended. */
 data class BypassPeriod(val ended: Double, val ran: Int, val recent: List<String>)
@@ -118,6 +128,12 @@ data class PendingRequest(
     val grantMinutes: Int? = null,
     /** Broker 0.1.4, "log back in after a crash" only: what to sign and what happened. */
     val nonce: String? = null,
+    /** Broker 0.1.6: who asked for this crash log-in ("claude-code #c12c3e"); null = the laptop's own crash watch. */
+    val askedBy: String? = null,
+    /** Broker 0.1.6: set while an agent's ask waits for this phone to fill the password ("Log back in without asking"). */
+    val fillNonce: String? = null,
+    /** Broker 0.1.6: when "Log back in without asking" ends (epoch s), while it is on; null = off or no limit. */
+    val bypassUntil: Double? = null,
     val laptop: String? = null,
     val crash: CrashInfo? = null,
     val camera: Boolean = false,
@@ -236,8 +252,27 @@ object SudoJson {
             bypassRan = if (on) b.optInt("ran", 0) else 0,
             bypassRecent = if (on) strings(b, "recent") else emptyList(),
             bypassLast = b.optJSONObject("last")?.let { BypassPeriod(it.dbl("ended") ?: 0.0, it.optInt("ran", 0), strings(it, "recent")) },
+            crashLoginOn = o.optJSONObject("features")?.optBoolean("crash_login", false) == true,
+            crashBypass = o.optJSONObject("crash_login")?.optJSONObject("bypass")?.let { crashBypass(it) },
         )
     }
+
+    /** Broker 0.1.6: `crash_login.bypass` of /v1/info (and /v1/crash-login). */
+    fun crashBypass(o: JSONObject): CrashBypass {
+        val on = o.optBoolean("on", false)
+        return CrashBypass(
+            on = on, since = if (on) o.dbl("since") else null, until = if (on) o.dbl("until") else null,
+            minutes = (o.opt("minutes") as? Number)?.toInt(),
+        )
+    }
+
+    /** POST /v1/crash-login/bypass "on": [minutes] null = No limit; the password goes only when the step needs it. */
+    fun crashBypassOnBody(minutes: Int?, password: String?): JSONObject =
+        JSONObject().put("action", "on").put("minutes", minutes ?: BypassLimit.NO_LIMIT)
+            .also { if (password != null) it.put("password", password) }
+
+    fun crashFillBody(id: String, fillNonce: String, password: String): JSONObject =
+        JSONObject().put("id", id).put("fill_nonce", fillNonce).put("password", password)
 
     fun pending(o: JSONObject): List<PendingRequest> {
         val arr = o.optJSONArray("requests") ?: return emptyList()
@@ -260,6 +295,9 @@ object SudoJson {
                 crash = CrashLogin.parseCrash(r.optJSONObject("crash")),
                 camera = r.optBoolean("camera", false),
                 mode = r.strOrNull("mode"),
+                askedBy = r.strOrNull("asked_by"),
+                fillNonce = r.strOrNull("fill_nonce"),
+                bypassUntil = r.dbl("bypass_until"),
             )
         }
     }
@@ -394,6 +432,16 @@ class SudoApi(private val c: GatewayClient) {
     fun crashAnswer(id: String, approve: Boolean, password: String?, signatureB64: String, keyId: String): AnswerResult =
         SudoJson.result(c.post("/v1/crash-login/answer", CrashLogin.answerBody(id, approve, password, signatureB64, keyId),
             readTimeoutMs = 200_000))
+
+    /** Broker 0.1.6: "Log back in without asking" on for [minutes] (null = No limit); more time needs [password]. */
+    fun crashBypassOn(minutes: Int?, password: String?): AnswerResult =
+        SudoJson.result(c.post("/v1/crash-login/bypass", SudoJson.crashBypassOnBody(minutes, password)))
+
+    fun crashBypassOff(): AnswerResult = SudoJson.result(c.post("/v1/crash-login/bypass", JSONObject().put("action", "off")))
+
+    /** Broker 0.1.6: the saved password for an agent's ask, with no fingerprint, while that timer runs. */
+    fun crashFill(id: String, fillNonce: String, password: String): AnswerResult =
+        SudoJson.result(c.post("/v1/crash-login/fill", SudoJson.crashFillBody(id, fillNonce, password), readTimeoutMs = 200_000))
 
     /** One camera picture (JPEG bytes) while a crash request waits, or the broker's error. Nothing is saved. */
     fun crashCamera(id: String): Pair<ByteArray?, String?> {

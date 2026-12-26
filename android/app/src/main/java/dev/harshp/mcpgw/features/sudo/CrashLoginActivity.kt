@@ -95,6 +95,8 @@ data class CrashScreenState(
     /** "Remember for this computer" (shown only while typing with nothing saved). */
     val remember: Boolean = false,
     val canRemember: Boolean = false,
+    /** 0.7.4 (broker 0.1.6): "Asked by claude-code #c12c3e." when an AI agent asked for this log-in. */
+    val asked: String? = null,
 )
 
 /** Whether the screen shows the password field (else the saved password is used). */
@@ -124,13 +126,14 @@ class CrashLoginActivity : ComponentActivity() {
         val laptopName = intent.getStringExtra(EXTRA_LAPTOP) ?: return finish()
         val crash = intent.getStringExtra(EXTRA_KIND)?.let { CrashInfo(it, null, intent.getStringExtra(EXTRA_TEXT) ?: "") }
         val mode = intent.getStringExtra(EXTRA_MODE)
+        val asked = intent.getStringExtra(EXTRA_ASKED)
         val requestedAt = intent.getDoubleExtra(EXTRA_REQUESTED, 0.0)
         val expiresAt = intent.getDoubleExtra(EXTRA_EXPIRES, 0.0)
         val camera = intent.getBooleanExtra(EXTRA_CAMERA, false)
         setContent {
             GatewayTheme {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
-                    Screen(device, id, nonce, laptopName, crash, mode, requestedAt, expiresAt, camera)
+                    Screen(device, id, nonce, laptopName, crash, mode, requestedAt, expiresAt, camera, asked)
                 }
             }
         }
@@ -153,7 +156,7 @@ class CrashLoginActivity : ComponentActivity() {
     @Composable
     private fun Screen(
         device: String, id: String, nonce: String, laptopName: String, crash: CrashInfo?, mode: String?,
-        requestedAt: Double, expiresAt: Double, camera: Boolean,
+        requestedAt: Double, expiresAt: Double, camera: Boolean, asked: String?,
     ) {
         var now by remember { mutableDoubleStateOf(nowSec()) }
         var busy by remember { mutableStateOf(false) }
@@ -299,7 +302,8 @@ class CrashLoginActivity : ComponentActivity() {
 
         CrashLoginContent(
             CrashScreenState(laptop, crash, mode, requestedAt, expiresAt, now, camera, hasKey, busy, gone, status,
-                note = note, saved = saved, typing = typing, remember = rememberIt, canRemember = canRemember),
+                note = note, saved = saved, typing = typing, remember = rememberIt, canRemember = canRemember,
+                asked = asked),
             password = typed.value, onPassword = { typed.value = it },
             onApprove = { answer(true) }, onDeny = { answer(false) }, onSetUp = { setUp() },
             onTypeInstead = { typing = true; status = null }, onRemember = { rememberIt = it },
@@ -319,8 +323,9 @@ class CrashLoginActivity : ComponentActivity() {
         private const val EXTRA_REQUESTED = "requested_at"
         private const val EXTRA_EXPIRES = "expires_at"
         private const val EXTRA_CAMERA = "camera"
+        private const val EXTRA_ASKED = "asked"
 
-        fun intent(ctx: Context, device: String, r: PendingRequest): Intent =
+        fun intent(ctx: Context, device: String, r: PendingRequest, asked: String? = null): Intent =
             Intent(ctx, CrashLoginActivity::class.java)
                 .setAction("dev.harshp.mcpgw.CRASH_LOGIN:$device:${r.id}")
                 .putExtra(EXTRA_DEVICE, device)
@@ -333,6 +338,7 @@ class CrashLoginActivity : ComponentActivity() {
                 .putExtra(EXTRA_REQUESTED, r.requestedAt)
                 .putExtra(EXTRA_EXPIRES, r.expiresAt)
                 .putExtra(EXTRA_CAMERA, r.camera)
+                .putExtra(EXTRA_ASKED, asked)
     }
 }
 
@@ -368,6 +374,10 @@ fun CrashLoginContent(
         Text("Log back in after a crash", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
         Text("${s.laptop} is at the login screen", style = MaterialTheme.typography.headlineMedium)
         Text(CrashLogin.whatHappened(s.crash, s.laptop), style = MaterialTheme.typography.bodyLarge)
+        s.asked?.let {
+            Text(it, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.testTag("crash:asked"))
+        }
         if (!s.crash?.text.isNullOrBlank()) {
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHighest),
                 modifier = Modifier.fillMaxWidth()) {

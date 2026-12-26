@@ -142,6 +142,8 @@ fun ChoiceButton(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     chosenRisk: Boolean = false,
+    /** 0.7.4 (Harsh, 26 Dec 13:49: "a dangerous option with a red color"): the error role, chosen or not. */
+    danger: Boolean = false,
     shapes: androidx.compose.material3.ToggleButtonShapes? = null,
     contentPadding: androidx.compose.foundation.layout.PaddingValues =
         ToggleButtonDefaults.contentPaddingFor(androidx.compose.material3.ButtonDefaults.MinHeight),
@@ -153,7 +155,10 @@ fun ChoiceButton(
         onCheckedChange = { onClick() },
         enabled = enabled,
         shapes = shapes ?: ToggleButtonDefaults.shapesFor(androidx.compose.material3.ButtonDefaults.MinHeight),
-        colors = ToggleButtonDefaults.colors(
+        colors = if (danger) ToggleButtonDefaults.colors(
+            containerColor = colors.surfaceContainerHighest, contentColor = colors.error,
+            checkedContainerColor = colors.error, checkedContentColor = colors.onError,
+        ) else ToggleButtonDefaults.colors(
             containerColor = colors.surfaceContainerHighest, contentColor = colors.onSurfaceVariant,
             checkedContainerColor = if (chosenRisk) amber.caution else colors.primary,
             checkedContentColor = if (chosenRisk) amber.onCaution else colors.onPrimary,

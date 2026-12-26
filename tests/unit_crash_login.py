@@ -658,9 +658,14 @@ class AuthorizedOnly(unittest.TestCase):
                 return json.loads(c.makefile().readline())
         try:
             before = set(self.b.pending)
+            # 0.1.6: an agent may ASK (log_back_in_after_crash); with "Log back in without asking" off that only
+            # puts the request on his phone, which it already is: it never answers or skips it
             for msg in ({"action": "crash-login"}, {"action": "crash-login", "cmd": "x"},
-                        {"action": "answer", "id": self.rid, "decision": "approve", "password": "testpw"},
-                        {"op": "crash-answer", "id": self.rid}, {"action": "relogin"}):
+                        {"action": "crash-login", "chat": "tag-1", "chat_label": "claude-code #c12c3e"}):
+                self.assertTrue(str(ask(msg).get("error", "")).startswith("needs_tap"), msg)
+            for msg in ({"action": "answer", "id": self.rid, "decision": "approve", "password": "testpw"},
+                        {"op": "crash-answer", "id": self.rid}, {"action": "relogin"},
+                        {"action": "crash-login-fill", "id": self.rid, "password": "testpw"}):
                 self.assertEqual(ask(msg).get("error"), "bad_request", msg)
             r = ask({"action": "run", "cmd": "/usr/local/sbin/mcpgw-relogin-once", "timeout": 5})
             self.assertTrue(str(r.get("error", "")).startswith("blocked"), r)
@@ -729,6 +734,368 @@ class AuthorizedOnly(unittest.TestCase):
         self.assertEqual(API.call("POST", "/v1/crash-login/answer", self.body(key=thief), self.tok)["error"],
                          "bad_signature")
         self.assertTrue(API.call("POST", "/v1/crash-login/answer", self.body(), self.tok)["ok"])  # his key still works
+
+
+TAG = "a" * 32                     # a well-formed chat tag, as the gateway puts in _meta
+LABEL = "claude-code #c12c3e"
+
+
+class WithoutAsking(unittest.TestCase):
+    """0.1.6, "Log back in without asking" (Harsh, 26 Dec 13:49 IST; docs/plans/safe-login.md 3.8): a timer like
+    bypass, used only when an AI agent asks through the gateway. Off, or no agent asking: his tap. On: an agent's ask
+    logs in, with the broker's held password, else the phone's saved one with no fingerprint. Never by itself."""
+
+    def setUp(self):
+        set_world()
+        self.b = reset_broker()
+        for k in ("crash_bypass_on", "crash_bypass_since", "crash_bypass_until", "crash_bypass_minutes"):
+            conf = sb.load_conf(); conf.pop(k, None); sb.save_conf(conf)
+        self.b = reset_broker()
+        self.tok = pair(f"phone-{secrets.token_hex(3)}")
+        self.key = PhoneKey()
+        self.assertTrue(API.call("POST", "/v1/crash-login/key",
+                                 {"public_key": self.key.spki_b64, "password": "testpw"}, self.tok)["ok"])
+        os.environ.pop("MCPGW_SUDO_TEST_CRASH_BYPASS_SECONDS", None)
+
+    def tearDown(self):
+        os.environ.pop("MCPGW_SUDO_TEST_CRASH_BYPASS_SECONDS", None)
+
+    def helper_runs(self):
+        return CL_read(HELPER_LOG).decode().splitlines() if os.path.exists(HELPER_LOG) else []
+
+    def timer(self, action="on", minutes=60, pw="testpw", tok=None):
+        body = {"action": action, "minutes": minutes}
+        if pw is not None:
+            body["password"] = pw
+        return API.call("POST", "/v1/crash-login/bypass", body, tok or self.tok)
+
+    def hold(self):
+        with self.b.lock:
+            self.b.remember("testpw")
+
+    def ask(self, chat=TAG, wait=5.0):
+        return self.b.crash_agent_ask("pid 1 (test)", chat=chat, chat_label=LABEL if chat else None, wait=wait)
+
+    def crash_req(self):
+        return next((r for r in API.call("GET", "/v1/pending", token=self.tok)["requests"]
+                     if r["action"] == "crash-login"), None)
+
+    def fill(self, req, pw="testpw", nonce=None, tok=None):
+        return API.call("POST", "/v1/crash-login/fill", {"id": req["id"], "fill_nonce": nonce or req["fill_nonce"],
+                                                          "password": pw}, tok or self.tok)
+
+    def ask_in_background(self, wait=10.0):
+        out = {}
+        th = threading.Thread(target=lambda: out.update(r=self.ask(wait=wait)), daemon=True)
+        th.start()
+        for _ in range(100):
+            r = self.crash_req()
+            if r and r.get("fill_nonce"):
+                return th, out, r
+            time.sleep(0.05)
+        self.fail("the ask never reached the phone")
+
+    # ---- the five cases of the item
+    def test_off_waits_for_a_tap(self):
+        self.hold()                                    # even with the password in memory
+        r = self.ask()
+        self.assertTrue(r["error"].startswith("needs_tap"), r)
+        self.assertEqual(self.helper_runs(), [])
+        req = self.crash_req()
+        self.assertEqual(req["asked_by"], LABEL)       # his phone shows who asked
+        self.assertIsNone(req["fill_nonce"])           # nothing for the phone to fill
+        msg = CL.signed_text(sb.device_name(), req["id"], req["nonce"], "approve", req["expires_at"])
+        body = {"id": req["id"], "decision": "approve", "password": "testpw",
+                "signature": base64.b64encode(self.key.sign(msg)).decode(), "key_id": CL.key_id(self.key.spki)}
+        self.assertTrue(API.call("POST", "/v1/crash-login/answer", body, self.tok)["ok"])    # his tap logs in
+        self.assertEqual(len(self.helper_runs()), 1)
+
+    def test_on_with_an_agent_ask_logs_in_with_the_held_password(self):
+        self.assertTrue(self.timer()["ok"])
+        self.hold()
+        r = self.ask()
+        self.assertTrue(r["ok"], r)
+        self.assertIn("held", r["approved_by"])
+        self.assertEqual(self.helper_runs(), ["relogin argv=0 pwlen=6"])
+        e = sb.read_log(1)[-1]
+        self.assertEqual((e["how"], e["chat"]), ("agent-bypass", LABEL))
+        self.assertIsNone(self.crash_req())            # the request on the phone is gone
+        self.assertTrue(self.ask()["error"].startswith("no_crash"))      # never twice for the same crash
+        self.assertEqual(len(self.helper_runs()), 1)
+
+    def test_on_with_an_agent_ask_the_phone_fills_without_a_fingerprint(self):
+        self.assertTrue(self.timer()["ok"])
+        with self.b.lock:
+            self.b.forget()                            # e.g. after an unclean boot: no password in memory
+        th, out, req = self.ask_in_background()
+        self.assertEqual(req["asked_by"], LABEL)
+        self.assertIsNotNone(req["bypass_until"])
+        f = self.fill(req)
+        self.assertTrue(f["ok"], f)
+        th.join(10)
+        self.assertTrue(out["r"]["ok"], out)
+        self.assertIn("phone filled", out["r"]["approved_by"])
+        self.assertEqual(sb.read_log(1)[-1]["how"], "phone-fill")
+        self.assertEqual(len(self.helper_runs()), 1)
+
+    def test_on_refuses_an_unpaired_caller(self):
+        self.assertTrue(self.timer()["ok"])
+        th, out, req = self.ask_in_background(wait=3.0)
+        removed = pair("phone-removed")
+        conf = sb.load_conf()
+        conf["phones"] = [p for p in conf["phones"] if p["token_sha256"] != hashlib.sha256(removed.encode()).hexdigest()]
+        sb.save_conf(conf)
+        for tok in (None, "", secrets.token_urlsafe(32), removed, self.tok[:-1]):
+            for path, body in (("/v1/crash-login/fill", {"id": req["id"], "fill_nonce": req["fill_nonce"],
+                                                          "password": "testpw"}),
+                               ("/v1/crash-login/bypass", {"action": "on", "minutes": "none", "password": "testpw"}),
+                               ("/v1/crash-login/bypass", {"action": "off"})):
+                st, _, data = API.call("POST", path, body, token=tok, raw=True)
+                self.assertEqual(st, 401, (tok, path, data))
+        # a paired phone that was never set up for the crash log-in (no key) cannot fill either
+        other = pair("tablet-not-set-up")
+        self.assertEqual(self.fill(req, tok=other)["error"], "no_key")
+        th.join(10)
+        self.assertTrue(out["r"]["error"].startswith("phone_did_not_answer"), out)
+        self.assertEqual(self.helper_runs(), [])
+        self.assertTrue(self.b.crash_bypass_on)
+
+    def test_on_refuses_a_replay(self):
+        self.assertTrue(self.timer()["ok"])
+        th, out, req = self.ask_in_background()
+        self.assertTrue(self.fill(req)["ok"])
+        th.join(10)
+        for _ in range(3):
+            self.assertIn(self.fill(req)["error"], ("not_found", "already_answered"))
+        self.assertEqual(len(self.helper_runs()), 1)
+        # the next crash: an old fill does not fit the new ask (a new fill nonce each time)
+        b = reset_broker()
+        self.assertTrue(API.call("POST", "/v1/crash-login/key",
+                                 {"public_key": self.key.spki_b64, "password": "testpw"}, self.tok)["ok"])
+        self.assertTrue(self.timer()["ok"])
+        self.b = b
+        th, out, req2 = self.ask_in_background(wait=3.0)
+        self.assertEqual(self.fill(dict(req2, fill_nonce=req["fill_nonce"]))["error"], "bad_fill")
+        self.assertEqual(self.fill(dict(req2, fill_nonce="00" * 32))["error"], "bad_fill")
+        th.join(10)
+        self.assertEqual(self.helper_runs(), [])      # the new broker's helper log was reset; nothing ran
+
+    def test_on_refuses_a_wrong_key_or_password(self):
+        self.assertTrue(self.timer()["ok"])
+        th, out, req = self.ask_in_background(wait=4.0)
+        stranger = PhoneKey()
+        msg = CL.signed_text(sb.device_name(), req["id"], req["nonce"], "approve", req["expires_at"])
+        forged = {"id": req["id"], "decision": "approve", "password": "testpw",
+                  "signature": base64.b64encode(stranger.sign(msg)).decode(), "key_id": CL.key_id(self.key.spki)}
+        self.assertEqual(API.call("POST", "/v1/crash-login/answer", forged, self.tok)["error"], "bad_signature")
+        self.assertEqual(self.fill(req, pw="nope")["error"], "wrong_password")
+        self.assertEqual(self.fill(req, pw="")["error"], "password_needed")
+        th.join(10)
+        self.assertEqual(self.helper_runs(), [])
+        self.assertIsNotNone(self.crash_req())        # still waiting for him
+
+    def test_the_timer_running_out_turns_it_off(self):
+        os.environ["MCPGW_SUDO_TEST_CRASH_BYPASS_SECONDS"] = "0.3"
+        self.assertTrue(self.timer()["ok"])
+        self.assertTrue(API.call("GET", "/v1/info", token=self.tok)["crash_login"]["bypass"]["on"])
+        time.sleep(0.5)
+        bp = API.call("GET", "/v1/crash-login", token=self.tok)["bypass"]
+        self.assertFalse(bp["on"])
+        self.assertIn(sb.CRASH_BYPASS_TIMEOUT_CMD, [e["cmd"] for e in sb.read_log(5)])
+        self.assertFalse(sb.load_conf()["crash_bypass_on"])
+        self.hold()
+        self.assertTrue(self.ask()["error"].startswith("needs_tap"))
+        self.assertEqual(self.helper_runs(), [])
+
+    def test_the_timer_running_out_stops_a_waiting_fill(self):
+        os.environ["MCPGW_SUDO_TEST_CRASH_BYPASS_SECONDS"] = "1.0"
+        self.assertTrue(self.timer()["ok"])
+        th, out, req = self.ask_in_background(wait=2.0)
+        time.sleep(1.1)
+        self.assertEqual(self.fill(req)["error"], "timer_off")
+        th.join(10)
+        self.assertEqual(self.helper_runs(), [])
+
+    def test_a_crash_with_no_request_never_logs_in(self):
+        self.assertTrue(self.timer(minutes="none")["ok"])
+        self.hold()
+        for _ in range(5):
+            self.b.crash_tick()
+        req = self.crash_req()
+        self.assertIsNotNone(req)                      # the phone is asked, as always
+        self.assertIsNone(req["fill_nonce"])           # but nothing to fill: no agent asked
+        self.assertIsNone(req["asked_by"])
+        self.assertEqual(self.fill(dict(req, fill_nonce="00" * 32))["error"], "not_asked")
+        time.sleep(0.3)
+        self.assertEqual(self.helper_runs(), [])
+
+    # ---- who may ask, and what counts as a crash
+    def test_an_ask_not_through_the_gateway_needs_a_tap(self):
+        self.assertTrue(self.timer()["ok"])
+        self.hold()
+        r = self.ask(chat=None)                        # the plain CLI or a program without the gateway's chat tag
+        self.assertTrue(r["error"].startswith("needs_tap"), r)
+        self.assertEqual(self.crash_req()["asked_by"], "a program on this laptop (not through the gateway)")
+        self.assertEqual(self.helper_runs(), [])
+
+    def test_the_socket_ask_with_the_gateway_tag(self):
+        self.assertTrue(self.timer()["ok"])
+        self.hold()
+        path = os.path.join(TMP, f"sock-{secrets.token_hex(3)}")
+        srv = sb.LocalServer(path, sb.LocalHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+                c.settimeout(20)
+                c.connect(path)
+                c.sendall((json.dumps({"action": "crash-login", "chat": TAG, "chat_label": LABEL}) + "\n").encode())
+                r = json.loads(c.makefile().readline())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(len(self.helper_runs()), 1)
+
+    def test_the_gateway_tool(self):
+        """gateway/sudo_mcp.py log_back_in_after_crash, over the real socket: off -> 'tap it'; on -> logged in."""
+        path = os.path.join(TMP, f"sock-{secrets.token_hex(3)}")
+        srv = sb.LocalServer(path, sb.LocalHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        spec2 = importlib.util.spec_from_file_location("sudo_mcp", os.path.join(REPO, "gateway", "sudo_mcp.py"))
+        mcp = importlib.util.module_from_spec(spec2)
+        spec2.loader.exec_module(mcp)
+        mcp.SOCK = path
+        meta = {"mcpgw/chat": TAG, "mcpgw/chat_label": LABEL}
+        try:
+            self.assertIn("log_back_in_after_crash", [t["name"] for t in mcp.TOOLS])
+            self.hold()
+            text, err = mcp.call("log_back_in_after_crash", {}, meta)
+            self.assertTrue(err and "needs_tap" in text and "tap" in text, text)
+            self.assertTrue(self.timer()["ok"])
+            text, err = mcp.call("log_back_in_after_crash", {}, meta)
+            self.assertFalse(err, text)
+            self.assertIn("logged back in", text)
+            text, err = mcp.call("log_back_in_after_crash", {}, meta)
+            self.assertTrue(err and "no_crash" in text, text)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        self.assertEqual(len(self.helper_runs()), 1)
+
+    def test_no_crash_or_logged_in_never_logs_in(self):
+        self.assertTrue(self.timer()["ok"])
+        self.hold()
+        set_world(journal=LOGOUT_LINES)                # a plain log-out
+        self.assertTrue(self.ask()["error"].startswith("no_crash"))
+        set_world(sessions=GREETER + [{"Name": OWNER, "Type": "wayland", "Class": "user", "State": "active",
+                                       "Seat": "seat0"}])
+        self.assertTrue(self.ask()["error"].startswith("already_logged_in"))
+        self.assertEqual(self.helper_runs(), [])
+
+    def test_he_logged_in_meanwhile_closes_the_crash(self):
+        self.assertTrue(self.timer()["ok"])
+        self.hold()
+        set_world(sessions=GREETER + [{"Name": OWNER, "Type": "wayland", "Class": "user", "State": "active",
+                                       "Seat": "seat0"}])
+        self.b.crash_tick()                            # he logged in at the laptop
+        set_world()                                    # then a plain log-out back to the login screen
+        self.assertTrue(self.ask()["error"].startswith("no_crash"))
+        self.assertEqual(self.helper_runs(), [])
+
+    def test_not_now_on_the_phone_needs_his_tap_again(self):
+        self.assertTrue(self.timer()["ok"])
+        self.hold()
+        rid = self.b.crash_tick()
+        req = dict(self.b.pending[rid])
+        msg = CL.signed_text(sb.device_name(), rid, req["nonce"], "deny", req["expires_at"])
+        body = {"id": rid, "decision": "deny", "signature": base64.b64encode(self.key.sign(msg)).decode(),
+                "key_id": CL.key_id(self.key.spki)}
+        self.assertTrue(API.call("POST", "/v1/crash-login/answer", body, self.tok)["ok"])
+        r = self.ask()
+        self.assertIn("Not now", r["error"])
+        self.assertEqual(self.helper_runs(), [])
+        self.assertIsNotNone(self.crash_req())        # asked again on the phone
+
+    # ---- the timer itself
+    def test_on_needs_the_password_less_time_and_off_do_not(self):
+        self.assertEqual(self.timer(pw=None)["error"], "password_needed")
+        self.assertEqual(self.timer(pw="nope")["error"], "wrong_password")
+        self.assertEqual(self.timer(minutes=4)["error"][:7], "minutes")
+        self.assertEqual(self.timer(minutes="forever")["error"][:7], "minutes")
+        r = self.timer(minutes=240)
+        self.assertTrue(r["ok"], r)
+        until = r["until"]
+        self.assertAlmostEqual(until - time.time(), 240 * 60, delta=5)
+        r = self.timer(minutes=60, pw=None)            # less time: no password
+        self.assertTrue(r["ok"], r)
+        self.assertLess(r["until"], until)
+        self.assertEqual(self.timer(minutes="none", pw=None)["error"], "password_needed")     # more: password
+        self.assertTrue(self.timer(minutes="none")["ok"])
+        bp = API.call("GET", "/v1/info", token=self.tok)["crash_login"]["bypass"]
+        self.assertEqual((bp["on"], bp["until"], bp["minutes"]), (True, None, "none"))
+        self.assertTrue(self.timer("off", pw=None)["ok"])
+        self.assertFalse(self.b.crash_bypass_on)
+        self.assertEqual(self.timer("off", pw=None), {"ok": True})        # already off: nothing to undo
+
+    def test_it_survives_a_restart_and_the_crash_log_in_off_turns_it_off(self):
+        self.assertTrue(self.timer(minutes=120)["ok"])
+        until = self.b.crash_bypass_until
+        b = sb.Broker()
+        self.assertEqual((b.crash_bypass_on, b.crash_bypass_until), (True, until))
+        sb.BROKER = self.b
+        r = API.call("POST", "/v1/features", {"name": "crash_login", "on": False}, self.tok)
+        self.assertTrue(r["ok"])
+        self.assertFalse(self.b.crash_bypass_on)
+        self.assertFalse(sb.load_conf()["crash_bypass_on"])
+        self.assertEqual(self.timer()["error"], "feature_off")
+
+    def test_the_laptop_cli_turns_it_off(self):
+        self.assertTrue(self.timer(minutes="none")["ok"])
+        old = sys.argv
+        sys.argv = ["mcp-gateway-sudo", "crash-login", "without-asking", "off"]
+        try:
+            import contextlib, io
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                sb.cmd_crash_login(sys.argv[2:])
+        finally:
+            sys.argv = old
+        self.assertIn("off", out.getvalue())
+        self.hold()
+        self.assertTrue(self.ask()["error"].startswith("needs_tap"))
+        self.assertFalse(API.call("GET", "/v1/crash-login", token=self.tok)["bypass"]["on"])
+        self.assertEqual(self.helper_runs(), [])
+
+    def test_undo_and_redo(self):
+        r = self.timer(minutes=60)
+        self.assertEqual([s["by"] for s in r["undo"]["steps"]], ["you"])     # one step: his own action
+        until = r["until"]
+        off = self.timer("off", pw=None)
+        u = API.call("POST", "/v1/undo", {"token": off["undo"]["token"], "step": 1}, self.tok)
+        self.assertTrue(u["ok"], u)
+        self.assertEqual((self.b.crash_bypass_on, self.b.crash_bypass_until), (True, until))   # the same end
+        rd = API.call("POST", "/v1/redo", {"token": off["undo"]["token"], "step": 1}, self.tok)
+        self.assertTrue(rd["ok"], rd)
+        self.assertFalse(self.b.crash_bypass_on)
+        # undo of the turn-on: off again
+        u = API.call("POST", "/v1/undo", {"token": r["undo"]["token"], "step": 1}, self.tok)
+        self.assertTrue(u["ok"], u)
+        self.assertFalse(self.b.crash_bypass_on)
+        # time that has passed is never put back
+        os.environ["MCPGW_SUDO_TEST_CRASH_BYPASS_SECONDS"] = "0.3"
+        self.assertTrue(self.timer()["ok"])
+        off = self.timer("off", pw=None)
+        time.sleep(0.4)
+        u = API.call("POST", "/v1/undo", {"token": off["undo"]["token"], "step": 1}, self.tok)
+        self.assertEqual(u["error"], "undo_past")
+        self.assertIn("can't be undone", u["text"])
+        self.assertFalse(self.b.crash_bypass_on)
+        # another phone cannot use this phone's undo
+        other = pair("phone-other")
+        off = None
+        self.assertTrue(self.timer(minutes=60)["ok"])
+        off = self.timer("off", pw=None)
+        self.assertEqual(API.call("POST", "/v1/undo", {"token": off["undo"]["token"], "step": 1}, other)["error"],
+                         "undo_unknown")
 
 
 class Features(unittest.TestCase):

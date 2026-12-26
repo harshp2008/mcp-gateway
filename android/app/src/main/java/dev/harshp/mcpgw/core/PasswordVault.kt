@@ -44,6 +44,8 @@ object VaultAliases {
         return "mcpgw_pw_" + h.take(12).joinToString("") { "%02x".format(it) }
     }
     fun bypass(device: String): String = locked(device) + "_b"
+    /** 0.7.4: the no-prompt copy kept while "Log back in without asking" is on. */
+    fun crash(device: String): String = locked(device) + "_c"
 }
 
 object PasswordVault {
@@ -69,6 +71,7 @@ object PasswordVault {
         prefs(ctx).edit().remove("pw:$device").remove("remember:$device").apply()
         runCatching { keyStore().deleteEntry(alias(device)) }
         forgetBypass(ctx, device)
+        forgetCrash(ctx, device)
     }
 
     /** Drops only the fingerprint copy. */
@@ -162,6 +165,75 @@ object PasswordVault {
         } catch (e: Exception) {
             // Most likely locked between the check and the call (UserNotAuthenticated / KeyStore error).
             Log.w(TAG, "vault: bypass read failed (${e.javaClass.simpleName})")
+            Read.Locked
+        }
+    }
+
+    // ------------------------------------------------------------------ 0.7.4 crash copy
+    // While "Log back in without asking" is on for a computer (broker 0.1.6), a third copy of its password is kept
+    // under its own hardware-backed AES-GCM key WITHOUT per-use authentication, like the bypass copy: the watcher sends
+    // it, with no fingerprint, only when an AI agent asked the laptop to log back in after a crash and the laptop marked
+    // the request for it (docs/plans/safe-login.md 3.8). setUnlockedDeviceRequired(true): a locked phone cannot send
+    // it. Saved when the timer is turned on in the app; dropped when the watcher sees the timer off.
+
+    fun hasCrash(ctx: Context, device: String): Boolean = prefs(ctx).contains("cpw:$device")
+
+    fun forgetCrash(ctx: Context, device: String) {
+        prefs(ctx).edit().remove("cpw:$device").apply()
+        runCatching { keyStore().deleteEntry(VaultAliases.crash(device)) }
+    }
+
+    private fun noPromptKey(alias: String, create: Boolean): SecretKey? {
+        val ks = keyStore()
+        (ks.getKey(alias, null) as? SecretKey)?.let { return it }
+        if (!create) return null
+        val b = KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .setUnlockedDeviceRequired(true)
+        val g = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, STORE)
+        g.init(b.build())
+        return g.generateKey()
+    }
+
+    /** No prompt. Returns false if the keystore refused. */
+    fun saveCrash(ctx: Context, device: String, password: String): Boolean {
+        val plain = password.toByteArray(Charsets.UTF_8)
+        return try {
+            val k = noPromptKey(VaultAliases.crash(device), create = true) ?: return false
+            val c = Cipher.getInstance("AES/GCM/NoPadding")
+            c.init(Cipher.ENCRYPT_MODE, k)
+            val ct = c.doFinal(plain)
+            prefs(ctx).edit().putString("cpw:$device", Base64.encodeToString(c.iv, Base64.NO_WRAP) + "." +
+                Base64.encodeToString(ct, Base64.NO_WRAP)).apply()
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "vault: crash copy save failed (${e.javaClass.simpleName})")
+            false
+        } finally {
+            plain.fill(0)
+        }
+    }
+
+    /** No prompt; [Read.Locked] while the phone is locked (the copy is kept). */
+    fun readCrash(ctx: Context, device: String): Read {
+        val stored = prefs(ctx).getString("cpw:$device", null) ?: return Read.None
+        if (ctx.getSystemService(KeyguardManager::class.java)?.isDeviceLocked == true) return Read.Locked
+        val parts = stored.split('.')
+        if (parts.size != 2) { forgetCrash(ctx, device); return Read.Broken }
+        return try {
+            val k = noPromptKey(VaultAliases.crash(device), create = false) ?: run { forgetCrash(ctx, device); return Read.Broken }
+            val c = Cipher.getInstance("AES/GCM/NoPadding")
+            c.init(Cipher.DECRYPT_MODE, k, GCMParameterSpec(128, Base64.decode(parts[0], Base64.NO_WRAP)))
+            val plain = c.doFinal(Base64.decode(parts[1], Base64.NO_WRAP))
+            val s = String(plain, Charsets.UTF_8)
+            plain.fill(0)
+            Read.Ok(s)
+        } catch (e: KeyPermanentlyInvalidatedException) {
+            forgetCrash(ctx, device); Read.Broken
+        } catch (e: Exception) {
+            Log.w(TAG, "vault: crash copy read failed (${e.javaClass.simpleName})")
             Read.Locked
         }
     }

@@ -7,7 +7,7 @@ one on the phone (Gateway app). Pieces:
 | Piece | What it does |
 | --- | --- |
 | `gateway/sudo_broker.py serve` | Unix socket `~/.mcp-gateway/sudo.sock` (mode 600, peer uid must be the owner) for callers; HTTP on this computer's Tailscale address, port 8768, for the phone only. Runs `sudo -S -k -- /bin/bash -c CMD` with the password on a pipe. |
-| `gateway/sudo_mcp.py` | Stdio MCP backend with `sudo_run(command, cwd, timeout)` and `reboot_and_log_in_once`. Talks to the socket only; it can approve nothing. |
+| `gateway/sudo_mcp.py` | Stdio MCP backend with `sudo_run(command, cwd, timeout)`, `reboot_and_log_in_once` and (broker 0.1.6) `log_back_in_after_crash`. Talks to the socket only; it can approve nothing. |
 | `mcp-gateway-sudo run -- CMD` | The plain CLI client (same socket). |
 | Gateway app | Lists pending requests, approves or denies them, pairs, bypass mode, settings, history. |
 
@@ -18,7 +18,10 @@ password for" time (`cache_minutes`; while bypass is on, until it goes off) and 
 The `reboot-once` action asks the phone, except while bypass is on; a per-chat grant never covers it.
 Since broker 0.1.4: plain `sudo_run` can never reach the reboot/log-in helpers (the block), each laptop has local
 on/off switches for its remote features, and the broker can ask the phone to log the laptop back in after a crash
-(signed answer, always asks, even in bypass). All three: [REBOOT.md](REBOOT.md).
+(signed answer, always asks, even in bypass). All three: [REBOOT.md](REBOOT.md). Since broker 0.1.6 (not released
+yet) one exception, which he turns on himself: **"Log back in without asking"**, a timer on the laptop page; while it
+runs, an AI agent's ask through the gateway logs the laptop back in after a detected crash without his tap
+([REBOOT.md](REBOOT.md) "Log back in without asking").
 
 ## The saved password and your fingerprint (app 0.7.4, next release)
 
@@ -37,6 +40,7 @@ nothing is saved. The broker cannot tell a filled password from a typed one and 
 | "Saved. Tap Fix once" (a 0.3.0 save while bypass is on) | Fix: one prompt, no typing | 0.7.4 |
 | Pairing a computer again | "Fill with fingerprint" in the password dialog | 0.7.4 |
 | Feature switches | not in the app yet; when they come they use the same step (`SavedPassword.obtain`) | |
+| "Log back in without asking" (turn on, more time) | filled in after a fingerprint; then a no-prompt copy is kept while it is on | 0.7.4 |
 
 While bypass is on, the no-prompt bypass copy is used instead (the screens say "no prompt"). A password the laptop
 refuses (changed there) is dropped from the phone and the field comes back. For the crash log-in the broker's held
@@ -103,6 +107,10 @@ Found in the 2026-12-23 security audit (`docs/experiments/2026-12-23_1833_securi
   the password was given) close the easy shortcuts, not this. Treat "same user" as "can do what you can do". The
   real fix (broker as a system service with root-owned code and state, secrets out of the user's reach) is on the
   roadmap, not done.
+- **"Log back in without asking" logs in without you (broker 0.1.6).** While that timer is on, anyone who controls a
+  trusted chat or device (your phone, your tablet, Duet, the hub, or a program running as you that sends a chat tag)
+  can have the laptop log back in after a crash it detected, with no tap and no fingerprint. **No limit keeps that
+  open until you turn it off.** docs/plans/safe-login.md 6.4.
 - **Bypass approves everything.** With bypass on, every `sudo_run` command runs without the phone, **including the
   reboot-and-log-in-once action** (since 2026-12-24, owner's call), editing `/etc/gdm3/custom.conf`, adding users,
   anything root can do. A per-chat grant never covers the reboot action. Keep bypass for short, deliberate windows and
@@ -351,10 +359,12 @@ All endpoints need the bearer token, as before.
 | `POST /v1/crash-login/answer` (0.1.4) | `{"id", "decision": "approve"\|"deny", "password" (approve only; typed, or the phone's saved one since app 0.7.4), "signature" (base64 DER ECDSA P-256 SHA-256), "key_id"}` over the text `mcpgw-crash-login-v1\nLAPTOP\nID\nNONCE\nDECISION\nEXPIRES` (expires_at as an integer). Errors: `feature_off`, `locked`, `not_found`, `expired`, `already_answered`, `no_key`, `bad_signature`, `password_needed`, `wrong_password`, `already_logged_in`, `helper_not_installed`. Success: `{"ok": true, "exit_code": 0, "mode", "message"}`; a deny: `{"ok": true}`. |
 | `POST /v1/crash-login/key` (0.1.4) | `{"public_key": base64 X.509 SPKI (P-256), "password"}` → `{"ok": true, "key_id"}`; again = rotation. Errors `bad_key`, `password_needed`, `wrong_password`, `locked`. |
 | `GET /v1/crash-login` (0.1.4) | `{"on", "camera", "mode", "key_id" (this phone's, or null), "laptop", "backend": {"supported", "level", "level_text", "reason", ...}}`. |
+| `POST /v1/crash-login/bypass` (0.1.6) | "Log back in without asking". `{"action": "on", "minutes": 5..10080 \| "none" \| null (the length setting), "password"}` or `{"action": "off"}`. On and more time need the password (lockout); less time and off do not. → `{"ok": true, "until", "undo": {token, steps}}`; errors `password_needed`, `wrong_password`, `locked`, `feature_off`, `minutes must be ...`. |
+| `POST /v1/crash-login/fill` (0.1.6) | The phone's no-fingerprint answer to an agent's ask while that timer runs: `{"id", "fill_nonce", "password"}`. Errors `feature_off`, `locked`, `timer_off`, `not_found`, `expired`, `already_answered`, `not_asked` (no agent asked), `bad_fill` (wrong or old fill nonce, counted in the lockout), `no_key`, `password_needed`, `wrong_password`, `already_logged_in`. Success as for a signed answer. |
 | `GET /v1/crash-login/camera?id=REQ` (0.1.4) | `{"ok": true, "jpeg": base64, "at"}`, or `{"ok": false, "error": "camera_off"\|"not_found"\|"camera_failed"\|"camera_busy"}`. |
 | `GET /v1/features` (0.1.4) | `{"features": {"remote_restart", "crash_login", "camera_peek"}, "names": {...}, "reboot": {support level}, "crash_login": {as above}}`. |
 | `POST /v1/features` (0.1.4) | `{"name", "on": true, "password"}` or `{"name", "on": false}`: on needs the password, off never does. |
-| `GET /v1/info` (0.1.4) | New `features` and `crash_login: {"available", "mode", "key"}`. |
+| `GET /v1/info` (0.1.4) | New `features` and `crash_login: {"available", "mode", "key"}`; 0.1.6 adds `crash_login.bypass: {"on", "since", "until", "minutes" (setting, or "none"), "limits"}` (also in `GET /v1/crash-login`). A `crash-login` request in `/v1/pending` has `asked_by` (the chat's label, or null when the crash watch asked), `fill_nonce` (only while an agent's ask waits for the phone and the timer is on) and `bypass_until`. |
 
 Suggested app wording: on a request with `grant_hours > 0`, show the chat label and "Approving also lets this chat run
 sudo for 12 h without asking", with an "Approve once" option that sends `"grant": false`. A screen listing

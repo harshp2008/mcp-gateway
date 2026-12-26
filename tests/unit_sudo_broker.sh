@@ -570,6 +570,48 @@ EOF
 while IFS= read -r line; do case "$line" in "PASS "*) ok "${line#PASS }";; *) bad "${line#FAIL }";; esac; done \
   < <(cd /tmp && MCPGW_HOME="$T/home5" python3 -I "$T/hold.py" "$REPO/gateway/sudo_broker.py" 2>&1)
 grep -q testpw "$T/home5/sudo-broker.json" "$T/home5/logs/sudo.jsonl" && bad "password leaked (hold test)" || ok "hold test: no password in any file"
+
+# 10: "log back in without asking" (broker 0.1.6), end to end: the real serve, the gateway tool over stdio, the phone's
+# HTTP calls (docs/plans/safe-login.md 3.8). Fake loginctl/journal/helper; a real P-256 key made with openssl.
+if command -v openssl >/dev/null; then
+  printf '[{"Name":"gdm","Type":"wayland","Class":"greeter","State":"active","Seat":"seat0"}]' > "$T/sessions.json"
+  NOW=$(date +%s)
+  printf '{"MESSAGE":"org.gnome.Shell@wayland.service: Main process exited, code=dumped, status=5/TRAP","SYSLOG_IDENTIFIER":"systemd","__REALTIME_TIMESTAMP":"%s000000"}\n' $((NOW-60)) > "$T/journal.json"
+  printf '#!/usr/bin/env bash\nIFS= read -r pw\necho "relogin pwlen=${#pw}" >> "%s/relogin.log"\n' "$T" > "$T/bin/fake-relogin"
+  chmod +x "$T/bin/fake-relogin"
+  restart MCPGW_SUDO_TEST_SESSIONS="$T/sessions.json" MCPGW_SUDO_TEST_JOURNAL="$T/journal.json" \
+    MCPGW_SUDO_TEST_RELOGIN_HELPER="$T/bin/fake-relogin" MCPGW_SUDO_TEST_CRASH_SETTLE=0 MCPGW_SUDO_TEST_CRASH_POLL=0.3 \
+    MCPGW_SUDO_TEST_BOOT_ID=boot-e2e-1 MCPGW_SUDO_TEST_BOOT_TIME=$((NOW-3600)) MCPGW_SUDO_TEST_CRASH_AGENT_WAIT=20 \
+    MCPGW_SUDO_TEST_LOGIN_BACKEND="$T/no-backend"
+  B features crash_login on >/dev/null
+  openssl ecparam -genkey -name prime256v1 -noout -out "$T/k.pem" 2>/dev/null
+  PUB=$(openssl pkey -in "$T/k.pem" -pubout -outform DER 2>/dev/null | base64 -w0)
+  api -X POST -d "{\"public_key\":\"$PUB\",\"password\":\"testpw\"}" $U/v1/crash-login/key | grep -q '"ok": true' && ok "e2e: phone key registered" || bad "e2e key"
+  for i in $(seq 1 30); do api "$U/v1/pending?wait=0" | grep -q crash-login && break; sleep 0.3; done
+  api "$U/v1/pending?wait=0" | grep -q '"asked_by": null' && ok "e2e: the crash watch asks the phone by itself (no agent)" || bad "e2e crash watch"
+  MC $TA "" log_back_in_after_crash > "$T/lb1" 2>&1
+  grep -q "needs_tap" "$T/lb1" && [ ! -f "$T/relogin.log" ] && ok "e2e: timer off, the agent's ask needs his tap" || bad "e2e off ($(cat $T/lb1))"
+  api "$U/v1/pending?wait=0" | grep -q '"asked_by": "test-chat #aa"' && ok "e2e: the phone sees who asked" || bad "e2e asked_by"
+  R=$(api -X POST -d '{"action":"on","minutes":60,"password":"testpw"}' $U/v1/crash-login/bypass)
+  echo "$R" | grep -q '"ok": true' && ok "e2e: timer on with the password" || bad "e2e on ($R)"
+  ( MC $TA "" log_back_in_after_crash > "$T/lb2" 2>&1 ) & BG=$!
+  FN=""
+  for i in $(seq 1 40); do
+    FN=$(api "$U/v1/pending?wait=0" | python3 -I -c 'import json,sys;r=[x for x in json.load(sys.stdin)["requests"] if x.get("fill_nonce")];print(r[0]["id"]+" "+r[0]["fill_nonce"] if r else "")')
+    [ -n "$FN" ] && break; sleep 0.3
+  done
+  RID=${FN%% *}; FNC=${FN#* }
+  R=$(api -X POST -d "{\"id\":\"$RID\",\"fill_nonce\":\"$FNC\",\"password\":\"testpw\"}" $U/v1/crash-login/fill); wait $BG
+  echo "$R" | grep -q '"ok": true' && grep -q "logged back in" "$T/lb2" && grep -q "relogin pwlen=6" "$T/relogin.log" && ok "e2e: timer on, the agent's ask logs in after the phone's no-fingerprint fill" || bad "e2e fill ($R / $(cat $T/lb2))"
+  R=$(api -X POST -d "{\"id\":\"$RID\",\"fill_nonce\":\"$FNC\",\"password\":\"testpw\"}" $U/v1/crash-login/fill)
+  echo "$R" | grep -qE 'not_found|already_answered' && [ "$(wc -l < "$T/relogin.log")" = 1 ] && ok "e2e: a replayed fill is refused" || bad "e2e replay ($R)"
+  MC $TA "" log_back_in_after_crash > "$T/lb3" 2>&1
+  grep -q "no_crash" "$T/lb3" && [ "$(wc -l < "$T/relogin.log")" = 1 ] && ok "e2e: the same crash never logs in twice" || bad "e2e twice ($(cat $T/lb3))"
+  api "$U/v1/log?limit=10" | grep -q '"how": "phone-fill"' && ok "e2e: logged as phone-fill" || bad "e2e log"
+  grep -q testpw "$T/home/sudo-broker.json" "$T/home/logs/sudo.jsonl" "$T/serve.log" "$T/lb1" "$T/lb2" "$T/lb3" && bad "e2e: password leaked" || ok "e2e: no password in any file"
+else
+  bad "openssl missing: e2e of log back in without asking not run"
+fi
 kill $SP 2>/dev/null; wait $SP 2>/dev/null
 [ "$fails" = 0 ] && rm -rf -- "$T" || { echo "kept $T"; cat "$T/serve.log"; }
 echo "fails=$fails"; exit $fails

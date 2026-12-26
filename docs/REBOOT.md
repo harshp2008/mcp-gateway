@@ -184,6 +184,28 @@ Why it stays safe:
   log-in is no weaker than an ordinary approval. While bypass is on, the no-prompt bypass copy fills the password
   (no prompt for it); the signing fingerprint is still asked.
 
+### Log back in without asking (broker 0.1.6, app 0.7.4; not released yet)
+
+Harsh, 26 Dec 13:49 IST: a timer for the crash log-in "in the same way we have timer setup for everything", the last
+choice marked dangerous in red; "only when an AI agent asks to be logged into the device does it work... If no AI agent
+is asking, then you need to click a button on your phone".
+
+- **Where:** the laptop page in the app, row "Log back in without asking": Off, 1 h, 4 h, **No limit** (red, with
+  "No limit: any trusted chat can log this laptop in after a crash until you turn this off."), pencil for Custom.
+  On or more time needs the password (saved one after a fingerprint, or typed); less time and Off do not; Undo after
+  each change. It turns itself off at its end. At the laptop: `mcp-gateway-sudo crash-login without-asking off`.
+- **Off, or no agent asking:** exactly as before. The crash watch asks the phone and waits for his Log back in.
+- **On:** an agent asks with the tool `log_back_in_after_crash` (through the gateway: `sudo_log_back_in_after_crash`).
+  The laptop logs in without his tap, with the password the broker still holds in memory, or else with the password
+  saved on his phone, which the app sends with no fingerprint (only while the timer is on; the app shows a
+  notification while it does).
+- **Never:** by itself because something crashed; for a crash he logged in after; while someone is logged in; for a
+  crash he said Not now to; from an unpaired phone, a replayed or foreign fill, a phone with no crash log-in key, or a
+  wrong password. The password is never written to the laptop's disk.
+- **The risk, plainly:** while it is on, anyone who controls a trusted chat or device (his phone, his tablet, Duet, the
+  hub) can log the laptop in without his tap, and **No limit keeps that open until he turns it off**. Threat model:
+  docs/plans/safe-login.md 6.4; protocol and tests: 3.8.
+
 ## Camera peek
 
 Off by default. Only while a crash request waits, only when the phone asks: `GET /v1/crash-login/camera?id=REQ`
@@ -263,6 +285,16 @@ phone.
    `journalctl -t mcpgw-login-backend -b` shows "auto-login armed for one log-in"; `grep AutomaticLogin
    /etc/gdm3/custom.conf` shows it back off; the app History shows `[log back in after a crash (relogin)]`.
 6. Then mark the relogin row in the table above as Tested with the date (done for Main laptop, 26 Dec).
+
+**"Log back in without asking" (broker 0.1.6, app 0.7.4; not tested on a real laptop yet).** After steps 1 and 2:
+1. In the app, the laptop's page → "Log back in without asking" → 1 h (password or fingerprint). The row turns amber.
+2. Crash the session as in step 3 above and **don't tap anything on the phone**. After about 40 s the phone shows the
+   usual "Main laptop is at the login screen": the crash watch asks you, it does not log in by itself.
+3. From a chat that uses the gateway: "log Main laptop back in after the crash" (tool `log_back_in_after_crash`).
+   Expected: the phone shows "Logging Main laptop back in" with no prompt (or, if the broker still held the password,
+   nothing at all), the laptop logs in within about 15 s, History shows `[log back in after a crash (relogin) for
+   <chat>]`, and the chat gets "logged back in after the crash".
+4. Turn the row Off. `mcp-gateway-sudo crash-login keys` shows "log back in without asking: off".
 
 Reboot mode and the watchdog path (`echo c > /proc/sysrq-trigger` after the watchdog is on) are separate steps for
 later, each with his yes.

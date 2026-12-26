@@ -6,6 +6,9 @@
   `docs/experiments/2026-12-25_1156_crash-login.md`, `docs/experiments/2026-12-26_1652_crash-login-autofill.md`.
 - **Changed 26 Dec on Harsh's ask (app 0.7.4, not released yet):** the password saved on the phone is filled in after
   a fingerprint instead of being typed (question 2 below, section 6.3).
+- **Added 26 Dec on Harsh's ask (broker 0.1.6 + app 0.7.4, not released yet):** "Log back in without asking", a
+  timer like bypass for the crash log-in, used only when an AI agent asks through the gateway (section 3.8; threat
+  model 6.4). Record `docs/experiments/2026-12-26_1744_crash-login-bypass.md`.
 - **Asked for by:** Harsh, 25 Dec 01:19 IST (backlog), and 11:48 IST, after gnome-shell crashed on Main laptop at
   11:45 and dropped him to the login screen ("we need to build that auto login after crash screen also").
 - **Built on:** the reboot-once helper (`scripts/linux/reboot-once/`) and its portable interface from the same run
@@ -45,8 +48,9 @@ Nothing on this screen is red: a crash is not his fault and "Not now" is a norma
 ## 3. Protocol
 
 ### 3.1 Who may start a request
-Only the broker on the laptop, from its own crash watch (`Broker.crash_watch`). There is no HTTP endpoint, socket
-action or CLI command that creates a crash log-in request. A phone, a chat, the hub or anyone on the tailnet can only
+Only the broker on the laptop, from its own crash detection: its crash watch (`Broker.crash_watch`), and since broker
+0.1.6 an AI agent's ask through the gateway (3.8), which is turned into a request only for a crash the broker detected
+itself. There is no HTTP endpoint that creates a crash log-in request. A phone or anyone on the tailnet can only
 **answer** a request the laptop made.
 
 ### 3.2 When the laptop asks (detection, `gateway/crashwatch.py`)
@@ -131,6 +135,59 @@ mcpgw-crash-login-v1
 | Laptop offline from the tailnet | nothing can be asked; it keeps waiting at the login screen |
 | Feature off | no request; the answer endpoint returns `feature_off` |
 
+### 3.8 Log back in without asking (broker 0.1.6, app 0.7.4; not released yet)
+Harsh, 26 Dec 13:49 IST: "have a timer setup in the same way we have timer setup for everything, and have a for last
+option as a dangerous option with a red color. For bypass mode... It's not that it auto logs back in after a crash.
+That's not how it works. Only when an AI agent asks to be logged into the device does it work... If... no AI agent is
+asking, then you need to click a button on your phone to log back in if it has detected a crash."
+
+**The setting.** The laptop page of the app has a fourth duration row, "Log back in without asking", in the same
+pattern as the other three: Off, 1 h, 4 h, No limit and the pencil for Custom (5 min to 7 days, or until a time).
+No limit is the dangerous choice: drawn in the error red, with the line "No limit: any trusted chat can log this laptop
+in after a crash until you turn this off." Turning it on, or giving it more time, needs the password (typed, or the
+saved one after a fingerprint; checked with sudo, counted in the lockout); less time and Off never do. It turns itself
+off at its end, and when the crash log-in feature is turned off. Its state is persisted like bypass (on, since,
+until); the password never is. At the laptop: `mcp-gateway-sudo crash-login without-asking off` (only off).
+
+**The agent's ask.** Tool `log_back_in_after_crash` (gateway name `sudo_log_back_in_after_crash`), socket action
+`crash-login` with the chat tag the gateway sets (`Broker.crash_agent_ask`):
+1. Refused unless the crash log-in is on, nobody is logged in to a desktop, and the broker detected a crash it is
+   waiting on (the same detection as 3.2; a crash after which someone logged in is "closed" in the boot ledger and
+   never logs in again). So a plain log-out, or an agent asking while he is at the desktop, never logs in.
+2. **Timer off**, or the ask has no gateway chat tag (the plain CLI, a program on the laptop), or he said "Not now" to
+   this crash: the request goes on his phone as from the crash watch, with "Asked by claude-code #c12c3e", and the
+   agent is told `needs_tap`. It logs in only after his Log back in (fingerprint), as before.
+3. **Timer on:** the broker's **held** password (from an approval in the "Remember my password for" time, or bypass)
+   logs in at once. Without one (e.g. after an unclean boot the broker restarted and forgot it), the request gets a
+   fresh **fill nonce**, and his phone answers it from its saved password **with no fingerprint**:
+   `POST /v1/crash-login/fill {"id", "fill_nonce", "password"}`. The agent's ask waits up to 90 s for that.
+4. The fill is accepted only with a paired phone's token, from a phone set up for the crash log-in (it has a key),
+   while the timer runs, with the current fill nonce of that request (single use, new for each ask, cleared when the
+   timer ends) and the right password (sudo, lockout). A wrong fill nonce counts in the lockout. There is no fill nonce
+   on a request the crash watch made by itself, so the phone never fills one nobody asked for.
+
+**The phone.** Turning the timer on saves a second copy of the password with no prompt (like the bypass copy: a
+hardware-backed key that only works while the phone is unlocked); it is dropped when the timer is off. While an agent's
+ask waits, the app fills it from that copy and shows a notification: "Logging Main laptop back in: claude-code #c12c3e
+asked. Log back in without asking is on until 18:00." A locked phone cannot fill (the key needs it unlocked); the ask
+then waits and the request stays on the phone for his tap.
+
+**What it never does.** It never logs in because something crashed: the crash watch only asks the phone, timer on or
+off (`test_a_crash_with_no_request_never_logs_in`). It never logs in twice for one crash, never while someone is
+logged in, and never for a crash he said Not now to.
+
+| Test (`tests/unit_crash_login.py`, class `WithoutAsking`, 19 tests) | What it shows |
+|---|---|
+| `test_off_waits_for_a_tap` | off: the agent's ask, even with the password held, only asks the phone; his signed tap logs in |
+| `test_on_with_an_agent_ask_logs_in_with_the_held_password`, `..._the_phone_fills_without_a_fingerprint` | on: an authorized ask logs in |
+| `test_on_refuses_an_unpaired_caller`, `test_on_refuses_a_replay`, `test_on_refuses_a_wrong_key_or_password` | unpaired tokens (401), a phone with no key, replayed or foreign fill nonces, a forged signature, a wrong password: refused |
+| `test_the_timer_running_out_turns_it_off`, `..._stops_a_waiting_fill` | the end turns it off and an ask needs a tap again |
+| `test_a_crash_with_no_request_never_logs_in` | timer on (No limit) and the password held: the crash watch still only asks |
+| `test_an_ask_not_through_the_gateway_needs_a_tap`, `test_no_crash_or_logged_in_never_logs_in`, `test_he_logged_in_meanwhile_closes_the_crash`, `test_not_now_on_the_phone_needs_his_tap_again` | who may ask and what counts |
+| `test_on_needs_the_password_less_time_and_off_do_not`, `test_it_survives_a_restart_and_the_crash_log_in_off_turns_it_off`, `test_the_laptop_cli_turns_it_off`, `test_undo_and_redo`, `test_the_gateway_tool`, `test_the_socket_ask_with_the_gateway_tag` | the timer, undo, the tool |
+
+Seven of the guards were checked by mutation (each removed in turn; the tests above failed each time).
+
 ## 4. Camera peek
 - Off by default, per laptop (`features.camera_peek`). Only while a crash log-in request is pending, only on demand:
   `GET /v1/crash-login/camera?id=REQ` returns one JPEG grabbed then (`ffmpeg -f v4l2 -frames:v 1`, or
@@ -164,7 +221,7 @@ callers**, never an open port or an unauthenticated path.
 | Caller | How it proves who it is | What it can do |
 |---|---|---|
 | His paired phone (Gateway app) | bearer token (only its SHA-256 is stored) over the tailnet; for a crash log-in also a signature from its Keystore key (his fingerprint each time) **and** the laptop password (typed, or saved on the phone and filled in after a fingerprint, 0.7.4) | answer requests; log the laptop back in after a crash |
-| The paired TV-box hub | its pairing keys on the device link (`tailscale serve`, port 8766, tailnet only), then the gateway's sudo backend on the laptop, which talks to the broker's unix socket (owner uid only) | **ask** for a sudo command or a planned reboot, which his phone then approves; it can never start, answer or skip a crash log-in |
+| The paired TV-box hub, and chats through it (Claude on the phone, the tablet, Duet) | its pairing keys on the device link (`tailscale serve`, port 8766, tailnet only), then the gateway's sudo backend on the laptop, which talks to the broker's unix socket (owner uid only); the gateway tags each chat's calls | **ask** for a sudo command or a planned reboot, which his phone then approves; since 0.1.6 **ask** to log back in after a detected crash: his phone decides, unless "Log back in without asking" is on (6.4). It can never answer a crash log-in |
 | The laptop's own broker | it is the process that watches the journal and the login screen | the only one that can **start** a crash log-in request |
 | Anyone else | nothing | nothing (below) |
 
@@ -181,7 +238,8 @@ callers**, never an open port or an unauthenticated path.
 | A wrong key (another phone's, a stranger's, junk) | answer | the signature must verify against the key registered for that phone's token; claiming the right key id does not help; each forgery counts in the password lockout | `test_wrong_key_is_refused`, `Protocol.test_other_phones_key_does_not_work`, `Protocol.test_forgeries_count_toward_the_lockout` |
 | A replayed request | resend a captured answer | WireGuard encrypts it in transit; the nonce is single-use; the signed text names the laptop, the request, the nonce, the decision and the expiry, so it fits nowhere else; the request expires in 10 min | `test_replayed_answer_is_refused`, `test_old_answer_does_not_fit_a_new_request`, `test_answer_for_another_laptop_or_time_is_refused`, `test_replay_after_expiry_is_refused` |
 | **A hacked or stolen TV-box hub** | run commands, log the laptop in | it can only *ask* through the socket: a sudo command shows on his phone; the reboot/log-in helpers are blocked in `sudo_run`; a crash log-in cannot be started or answered from there. **Limit:** while bypass is on, every sudo command it asks for runs with no tap (that is what bypass means), and by his 24 Dec rule so does a planned "reboot and log in once" (Q3). Keep bypass short (audit D2) | `test_hub_path_cannot_start_or_answer_a_log_in`, `tests/unit_reboot_block.py` |
-| A chat with bypass on, or a chat grant | have a crash log-in approved | bypass and chat grants never cover it; the broker's held password does not count (the password must come in the signed answer); `/v1/answer` refuses it | `Protocol.test_bypass_and_held_password_do_not_count`, `Protocol.test_plain_answer_endpoint_refuses` |
+| A chat with bypass on, or a chat grant | have a crash log-in approved | bypass and chat grants never cover it; the broker's held password does not count for a phone's answer (the password must come in the signed answer); `/v1/answer` refuses it. **Exception since 0.1.6:** while "Log back in without asking" runs, an agent's ask uses the held password (6.4) | `Protocol.test_bypass_and_held_password_do_not_count`, `Protocol.test_plain_answer_endpoint_refuses` |
+| An agent or program asking to log in (0.1.6) | log the laptop in without his tap | only for a crash the broker detected and nobody logged in after; timer off, no gateway chat tag, or a "Not now": his phone is asked; the phone's no-fingerprint fill needs the fill nonce of that ask, a key, the token and the password | `WithoutAsking` (3.8) |
 | A "Not now" that carries a password | get the password used or kept | a deny never runs a helper and the broker does not keep a password sent with it | `Protocol.test_signed_deny_with_a_password_uses_no_password` |
 | A program on the laptop running as him | fake a crash to get a prompt | it can only make the laptop **ask**; he still decides. It could already do anything he can (docs/SUDO.md) | |
 | Someone at the laptop | wait at the login screen until he approves | camera peek shows who is there; the notification says what crashed and when; "Not now" | |
@@ -191,6 +249,23 @@ a root command that rewrites the GDM file itself (docs/REBOOT.md "What the block
 pairing (device link keys) is the gateway's and is unchanged here (docs/ARCHITECTURE.md). The tests above all run in
 `tests/unit_crash_login.py` (class `AuthorizedOnly`, 10 tests) and were checked to fail when the tailnet check or the
 signature check is removed.
+
+### 6.4 While "Log back in without asking" is on (broker 0.1.6, app 0.7.4)
+Plainly: **while this timer is on, anyone who controls a trusted chat or device can log the laptop in after a crash
+without his tap.** That is a chat through the gateway (Claude on his phone or tablet, Duet, any chat connected to the
+hub), the hub itself, or any program running as him on the laptop (the broker checks that a chat tag has the
+gateway's form, not where it came from, so such a program can send one; it could already do anything he can,
+docs/SUDO.md "What it does NOT protect against"). **The red No limit choice keeps that open
+until he turns it off** (or turns the crash log-in off at the laptop). It needs a crash the laptop detected, the laptop
+at the login screen, and either the password still held by the broker or his phone online and unlocked; but it needs
+no fingerprint and no tap. Whoever is at the laptop then gets his logged-in desktop. That is the reason for the later
+camera check (backlog: OpenCV on the camera peek, to see whether anyone is around before or after an automatic
+log-in). Keep the timer short; Off, Undo and the time limit work as for bypass.
+
+What still holds while it is on: no open port (tailnet only, paired tokens), no log-in without a detected crash, never
+while someone is logged in, never twice for one crash, never after his "Not now", the password checked with sudo every
+time (lockout), never written to the laptop's disk (memory only, as before), the phone's copy usable only while the
+phone is unlocked, and the plain CLI (no chat tag) still needs his tap.
 
 ### 6.3 The saved password (app 0.7.4)
 Harsh, 26 Dec 13:41 IST: "for log back in after a crash, it doesn't auto type in up with a fingerprint"; 13:45 IST:

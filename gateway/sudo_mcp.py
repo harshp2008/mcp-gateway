@@ -49,6 +49,18 @@ TOOLS = [
             "computer drops for about a minute."),
         "inputSchema": {"type": "object", "properties": {}},
     },
+    {
+        "name": "log_back_in_after_crash",
+        "description": (
+            "Ask this computer to log the owner back in after a crash, when it is stuck at the login screen (GNOME "
+            "crashed, or it restarted without shutting down) and you need the desktop back. It only works for a crash "
+            "the computer detected itself; it never logs in after a plain log-out or while someone is logged in. "
+            "If the owner turned on 'Log back in without asking' on their phone, it logs in at once (or after their "
+            "phone fills the saved password, up to 90 s). Otherwise their phone is asked and it logs in only after "
+            "they tap Log back in: tell the user to tap it, and do not call this in a loop. Your connection may drop "
+            "for about a minute while the login screen restarts."),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
 ]
 
 
@@ -90,6 +102,15 @@ def call(name, args, meta=None):
         r = ask({"action": "run", "cmd": cmd, "cwd": cwd, "timeout": t, **chat}, TTL + t + 30)
     elif name == "reboot_and_log_in_once":
         r = ask({"action": "reboot-once", **chat}, TTL + 60)       # bypass covers it, a chat grant never does
+    elif name == "log_back_in_after_crash":
+        # the chat tag is what tells the broker an agent asks through the gateway (docs/plans/safe-login.md 3.8)
+        r = ask({"action": "crash-login", **chat}, 90 + 240)
+        if "error" in r:
+            return f"not logged in: {r['error']}", True
+        if r.get("ok"):
+            return (f"logged back in after the crash ({r.get('mode', 'relogin')}; approved by "
+                    f"{r.get('approved_by', '?')}). The desktop comes back in about a minute."), False
+        return f"not logged in: the log-in helper failed (exit code {r.get('exit_code')}): {r.get('message', '')}", True
     else:
         return f"unknown tool {name}", True
     if "error" in r:
@@ -127,7 +148,8 @@ def main():
         if meth == "initialize":
             res = {"protocolVersion": p.get("protocolVersion", "2025-06-18"), "capabilities": {"tools": {}},
                    "serverInfo": {"name": "mcpgw-sudo", "version": "0.1.0"},
-                   "instructions": "sudo is supported on this computer through the sudo_run tool (phone approval)."}
+                   "instructions": "sudo is supported on this computer through the sudo_run tool (phone approval). "
+                                   "After a crash to the login screen, log_back_in_after_crash asks to log back in."}
         elif meth == "tools/list":
             res = {"tools": TOOLS}
         elif meth == "tools/call":
