@@ -20,12 +20,15 @@ class InstallReceiver : BroadcastReceiver() {
         if (intent.action != ACTION) return
         val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
         val msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
+        val id = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1)
+        // A session given up for a new attempt still reports: it must not end the new one, or open its dialog.
+        if (!Updater.isCurrent(id)) return
         when (status) {
             PackageInstaller.STATUS_PENDING_USER_ACTION -> {
                 val confirm = if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
                     else @Suppress("DEPRECATION") intent.getParcelableExtra(Intent.EXTRA_INTENT)
                 if (confirm == null || !isSystemScreen(context, confirm)) {
-                    Updater.onInstallResult(false, "Android's install screen could not be opened")
+                    Updater.onInstallResult(id, false, "Android's install screen could not be opened")
                     return
                 }
                 confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -38,9 +41,9 @@ class InstallReceiver : BroadcastReceiver() {
                     Log.w("mcpgw.update", "confirm screen: ${e.javaClass.simpleName}")
                 }
             }
-            PackageInstaller.STATUS_SUCCESS -> { UpdateNotices.clearConfirm(context); Updater.onInstallResult(true, "Updated.") }
-            PackageInstaller.STATUS_FAILURE_ABORTED -> { UpdateNotices.clearConfirm(context); Updater.onInstallResult(false, "Update cancelled.") }
-            else -> { UpdateNotices.clearConfirm(context); Updater.onInstallResult(false, "Android didn't install it" + (msg?.let { ": $it" } ?: "") + ".") }
+            PackageInstaller.STATUS_SUCCESS -> { UpdateNotices.clearConfirm(context); Updater.onInstallResult(id, true, "Updated.") }
+            PackageInstaller.STATUS_FAILURE_ABORTED -> { UpdateNotices.clearConfirm(context); Updater.onInstallResult(id, false, "Update cancelled.") }
+            else -> { UpdateNotices.clearConfirm(context); Updater.onInstallResult(id, false, "Android didn't install it" + (msg?.let { ": $it" } ?: "") + ".") }
         }
     }
 
