@@ -1,6 +1,6 @@
 # Fingerprint fills the saved password everywhere the app asks for it (2026-12-26)
 
-- **When:** 2026-12-26, started 16:52 IST. End time: (running).
+- **When:** 2026-12-26, started 16:52 IST. End time: about 17:55 IST.
 - **Where:** Main laptop, hostname `harsh`: Intel Core Ultra 7 155H (16 cores, 22 threads), 22 GiB RAM, Ubuntu 24.04.5
   LTS, GNOME Shell 46.0, kernel 7.0.0-56-generic.
 - **Run:** work-queue item `gateway-crash-login-autofill` (unattended), Claude Opus 5.5, attempt 1. Other runs on the
@@ -100,8 +100,9 @@ the approval screen's "no prompt" line, a saved password the laptop refuses (cov
 screenshots of the FLAG_SECURE screens and the system prompt are black, as they should be; the UI text above was read
 with `uiautomator`. Screenshots: docs/screenshots/0.7.4/.
 
-Fixed during the check: the set-up dialog named the laptop by the broker's name ("harsh") while the crash screen and
-the prompts said "Harsh"; it now uses the same name as the rest of the app.
+Found during the check and fixed after it (not re-run on the emulator; `CrashLoginUiTest` covers the dialog): the
+set-up dialog named the laptop by the broker's name ("harsh") while the crash screen and the prompts said "Harsh"; it
+now uses the same name as the rest of the app.
 
 ## Done
 - Baseline before any change: `unit_crash_login` 58 OK, `unit_login_backend` 36 OK (1 skipped), `unit_reboot_block`
@@ -113,11 +114,14 @@ the prompts said "Harsh"; it now uses the same name as the rest of the app.
   6.3, question 2 answered), SUDO.md (table of every password prompt), README, ROADMAP, app README.
 
 - Emulator check: every step above passed. `CardsUiTest` +1 (Fix button).
+- Final runs (17:50 IST): `unit_crash_login` 60 OK, `unit_login_backend` 36 OK (1 skipped), `unit_reboot_block` 7 OK,
+  `unit_setup_reboot` 4 OK; app `testDebugUnitTest --rerun-tasks` **279 tests, 0 failed, 0 skipped** (24 classes,
+  45 s of test time). No timing measurements were taken (none needed), so the QUIET file was not used.
 - Screenshots: docs/screenshots/0.7.4/ with its README.
 - STATUS.md updated.
 
 ## To do
-- Tracker, draft PR, report.
+- Draft PR, report (below, at the end of the run).
 - After the release (Harsh's yes): on the phone, a crash log-in with the saved password; "Set up with fingerprint".
 
 ## Bugs
@@ -157,3 +161,12 @@ the prompts said "Harsh"; it now uses the same name as the rest of the app.
   key accepts a fingerprint from the last ~10 s instead of one per signature (and each phone sets up again once).
   Suggested: keep two (as built).
 - **Publishing the next Gateway version** (0.7.4) waits for his yes (as the item says).
+
+## Revert
+Nothing is released or installed anywhere. To drop the work: close the draft PR and delete branch
+`gateway-crash-login-autofill`. After a merge: `git revert` the merge commit (app and docs only; the broker code is
+unchanged, only its tests grew). The emulator, its AVD, the sandbox broker and the private adb server were stopped;
+their files are in `/tmp/w11c-sandbox.vlERsx/emu` (throwaway).
+
+## Tracker entry
+Written to `~/Documents/project-tracker.md` on Main laptop (append only).
