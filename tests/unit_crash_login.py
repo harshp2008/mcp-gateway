@@ -486,6 +486,29 @@ class Protocol(unittest.TestCase):
         self.assertEqual(self.answer(pw="")["error"], "password_needed")
         self.assertEqual(self.helper_runs(), [])
 
+    def test_unsigned_answer_with_the_right_password_is_refused(self):
+        # App 0.7.4 fills the saved password after a fingerprint (Harsh, 26 Dec): the right password alone,
+        # with no signature or a missing key id, must still do nothing and burn nothing.
+        self.set_key()
+        base = {"id": self.rid, "decision": "approve", "password": "testpw"}
+        for body in (base, dict(base, signature=""), dict(base, signature="", key_id=CL.key_id(self.key.spki)),
+                     dict(base, signature=None, key_id=None), dict(base, signature=123, key_id=[])):
+            self.assertEqual(API.call("POST", "/v1/crash-login/answer", body, self.tok)["error"], "bad_signature",
+                             body)
+        self.assertEqual(self.helper_runs(), [])
+        self.assertIn(self.rid, self.b.pending)
+        with sb._pair_lock:                                   # each counted like a wrong password: reset, then
+            sb._pair_fails.clear()                            # the signed answer still works
+            sb._pair_locked_until = 0
+        self.assertTrue(self.answer()["ok"])
+
+    def test_signed_deny_with_a_password_uses_no_password(self):
+        # "Not now" never carries the password, even if a client sends one: the helper never runs
+        self.set_key()
+        self.assertTrue(self.answer("deny", pw="testpw")["ok"])
+        self.assertEqual(self.helper_runs(), [])
+        self.assertFalse(self.b.cached())                       # and the broker did not keep it
+
     def test_deny(self):
         self.set_key()
         self.assertTrue(self.answer("deny", pw="")["ok"])
