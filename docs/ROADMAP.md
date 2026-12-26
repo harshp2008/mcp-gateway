@@ -70,10 +70,9 @@ has TCC and SIP, launchd instead of systemd, and the keychain.
 ## 7. Safe log-in after a crash, and the reboot helper's setup
 
 **Status (2026-12-26): merged (PR 29), released in v0.7.2. The relogin path is Tested on Main laptop (manual test
-passed 26 Dec 13:43 IST); the saved password filled in after a fingerprint is on branch `gateway-crash-login-autofill`
-for the next app release (record 2026-12-26_1652), and "Log back in without asking" (a timer: while it runs, a
-chat asking through the gateway logs in after a crash without the tap; broker 0.1.6) on branch
-`gateway-crash-login-bypass` (record 2026-12-26_1744).** Plan:
+passed 26 Dec 13:43 IST). Released in v0.7.4: the saved password filled in after a fingerprint (PR 35, record
+2026-12-26_1652), and "Log back in without asking" (a timer, off by default: while it runs, a chat asking through the
+gateway logs in after a crash without the tap; broker 0.1.6; PR 36, record 2026-12-26_1744).** Plan:
 [plans/safe-login.md](plans/safe-login.md); how it works, support table and the manual test: [REBOOT.md](REBOOT.md).
 Done: the block (plain `sudo_run` never reaches the reboot/log-in helpers), one login-backend interface with GDM built
 and SDDM/LightDM/greetd as Experimental stubs, support levels, `mcp-gateway setup reboot`, local feature switches and
