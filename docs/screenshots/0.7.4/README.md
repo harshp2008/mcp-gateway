@@ -28,3 +28,20 @@ idle).
 
 The screens with FLAG_SECURE (crash screen, dialogs, Android's fingerprint prompt) were checked by their UI text on the
 emulator instead (record, "Emulator check").
+
+## "Log back in without asking" (`CrashNoAskUiTest`; phone 384 dp at 450 dpi)
+
+Record: [2026-12-26_1744](../../experiments/2026-12-26_1744_crash-login-bypass.md). The fourth row on the laptop page.
+No limit is red (the error role) chosen or not, with a one-line warning under the row.
+
+| off (light) | on with no limit (dark) | on for 4 h (light) |
+|---|---|---|
+| ![](without-asking-off-light.png) | ![](without-asking-nolimit-dark.png) | ![](without-asking-4h-light.png) |
+
+| turn-on dialog for No limit (red confirm) | crash screen: who asked |
+|---|---|
+| ![](without-asking-dialog-nolimit-light.png) | ![](without-asking-crash-screen-asked-light.png) |
+
+The renders are cut at the phone's height, so the row's warning line under the 4 h and No limit rows is just off
+screen there (it is in the off render). The typed-password variant of the dialog cannot be rendered under
+Robolectric (a text field in a dialog window never goes idle); its text and state are checked in `WithoutAskingTest`.

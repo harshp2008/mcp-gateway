@@ -164,7 +164,10 @@ class CrashNoAskUiTest {
         compose.onNodeWithTag("crashdialog:confirm").performClick()
         compose.onNodeWithText("Type the password instead").performClick()
         assertEquals(listOf("on", "type"), calls)
-        shot("dialog-nolimit-light")
+        // a dialog has its own window: the dialog node itself, not the activity's window
+        val img = compose.onNode(androidx.compose.ui.test.isDialog()).captureToImage().asAndroidBitmap()
+        File(File("build/outputs/shots").apply { mkdirs() }, "crashnoask-dialog-nolimit-light.png").outputStream()
+            .use { img.compress(Bitmap.CompressFormat.PNG, 100, it) }
     }
 
     // The typed variant (a password field in the dialog) is not drawn here: under Robolectric a text field in a dialog
