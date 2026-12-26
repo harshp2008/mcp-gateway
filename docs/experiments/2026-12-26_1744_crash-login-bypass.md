@@ -60,7 +60,8 @@ this worktree with plain tools (rule 9: the graph would have returned stale code
   usable only while the phone is unlocked), saved when the timer is turned on, dropped when it is off (the watcher
   checks every 30 s), on Forget and after a refused password.
 - `WatchService`: a crash request with a `fill_nonce` is answered from that copy with an ongoing quiet notification
-  "Logging X back in" and a result notification; a locked phone shows "Unlock to log X back in" once and retries.
+  "Logging X back in" and a result notification. On a locked phone the copy cannot be read: the usual crash
+  notification ("<chat> asks to log it back in") is shown once and the fill is tried again at each poll.
 - Crash notification and screen: "Asked by <chat>." (and that the phone will send the password by itself).
 
 ### Threat model (docs)
@@ -124,7 +125,7 @@ Deviations, each with its reason:
 3. Limit, not fixed: the phone drops its no-fingerprint copy up to 30 s after the timer goes off (the watcher's poll),
    not at once. The broker refuses any fill once the timer is off, so the copy cannot be used in that time.
 4. Limit, not fixed: a locked phone cannot send the copy (Keystore key needs an unlocked phone); the ask waits up to
-   90 s, the phone says "Unlock to log X back in", and the agent gets `phone_did_not_answer` after that.
+   90 s with the crash notification up (a tap still works), then the agent gets `phone_did_not_answer`.
 5. Not a bug in the app: the typed-password variant of the new dialog cannot be rendered under Robolectric (same
    limit as record 2026-12-26_1652 bug 6).
 
