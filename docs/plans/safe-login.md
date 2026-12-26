@@ -1,8 +1,11 @@
 # Plan: safe log-in after a crash
 
-- **Status (2026-12-26):** built (PR 29), released in v0.7.2: laptop side and app screen.
-  Nothing of it has run on a real laptop yet: every part is **Experimental / not tested** until the manual test in
-  [the test plan](#7-test-plan) passes on Main laptop. Record: `docs/experiments/2026-12-25_1156_crash-login.md`.
+- **Status (2026-12-26):** built (PR 29), released in v0.7.2: laptop side and app screen. The relogin path is
+  **Tested on Main laptop** (manual test passed 26 Dec 13:43 IST, password typed; docs/REBOOT.md); everything else
+  (reboot mode, other laptops, the watchdog) stays Experimental / not tested. Records:
+  `docs/experiments/2026-12-25_1156_crash-login.md`, `docs/experiments/2026-12-26_1652_crash-login-autofill.md`.
+- **Changed 26 Dec on Harsh's ask (app 0.7.4, not released yet):** the password saved on the phone is filled in after
+  a fingerprint instead of being typed (question 2 below, section 6.3).
 - **Asked for by:** Harsh, 25 Dec 01:19 IST (backlog), and 11:48 IST, after gnome-shell crashed on Main laptop at
   11:45 and dropped him to the login screen ("we need to build that auto login after crash screen also").
 - **Built on:** the reboot-once helper (`scripts/linux/reboot-once/`) and its portable interface from the same run
@@ -32,6 +35,10 @@ On the phone (Gateway app, its own screen, opened from a high-priority notificat
 
 "Log back in" asks for his fingerprint (the signing key needs it), then sends the signed answer and the password. The
 laptop logs him in once, and the screen says what happened ("Logged in at 11:47" or the reason it could not).
+
+Since app 0.7.4, when the phone has this laptop's password saved, the password field is replaced by "Your saved
+password for Main laptop is filled in after your fingerprint (or screen lock)" and "Type the password instead". Log
+back in then shows two prompts: the first unlocks the saved password, the second signs the answer.
 
 Nothing on this screen is red: a crash is not his fault and "Not now" is a normal choice (design review finding 1).
 
@@ -98,8 +105,9 @@ mcpgw-crash-login-v1
 2. The request exists, is a crash log-in, is not expired, and its nonce was never used. The nonce is burned on the
    first answer whose signature checks, approve or deny: a second answer gets `already_answered`.
 3. The phone has a key, `key_id` matches it, the signature verifies over the text above.
-4. Approve only: a **typed** password, checked with sudo (lockout counted). A held or cached password never counts,
-   bypass on or not, and a chat grant never covers it.
+4. Approve only: the password **in the answer**, checked with sudo (lockout counted): typed, or (app 0.7.4) the
+   phone's saved one, filled in after a fingerprint. The password the broker holds never counts, bypass on or not,
+   and a chat grant never covers it.
 5. Right before acting: still nobody logged in graphically (else `already_logged_in`, nothing done).
 
 ### 3.6 What the laptop does on approval
@@ -155,7 +163,7 @@ callers**, never an open port or an unauthenticated path.
 ### 6.1 Who is authorized, and for what
 | Caller | How it proves who it is | What it can do |
 |---|---|---|
-| His paired phone (Gateway app) | bearer token (only its SHA-256 is stored) over the tailnet; for a crash log-in also a signature from its Keystore key (his fingerprint each time) **and** the typed laptop password | answer requests; log the laptop back in after a crash |
+| His paired phone (Gateway app) | bearer token (only its SHA-256 is stored) over the tailnet; for a crash log-in also a signature from its Keystore key (his fingerprint each time) **and** the laptop password (typed, or saved on the phone and filled in after a fingerprint, 0.7.4) | answer requests; log the laptop back in after a crash |
 | The paired TV-box hub | its pairing keys on the device link (`tailscale serve`, port 8766, tailnet only), then the gateway's sudo backend on the laptop, which talks to the broker's unix socket (owner uid only) | **ask** for a sudo command or a planned reboot, which his phone then approves; it can never start, answer or skip a crash log-in |
 | The laptop's own broker | it is the process that watches the journal and the login screen | the only one that can **start** a crash log-in request |
 | Anyone else | nothing | nothing (below) |
@@ -168,11 +176,13 @@ callers**, never an open port or an unauthenticated path.
 | An unpaired caller on the tailnet (another device, a shared node, the hub itself) | read requests, answer, register a key, turn a feature on | every call except `/v1/hello` (name and version only) and `/v1/pair` (needs the laptop password, 5 tries per 10 min) needs a paired phone's token: no token, a random one, a removed phone's or a near miss all get 401 | `AuthorizedOnly.test_unpaired_caller_is_refused_everywhere` |
 | Anyone with a token | **start** a log-in | no endpoint creates a crash request; the socket refuses the action too | `test_no_http_path_starts_a_log_in`, `test_hub_path_cannot_start_or_answer_a_log_in` |
 | A stolen token (copied off the phone) | answer a crash request; register its own key | no signing key (it never leaves the Keystore) and no password; registering a key needs the password (lockout shared with sudo) | `test_a_token_alone_cannot_swap_in_its_own_key`, `Protocol.test_key_needs_the_password` |
-| The stolen, unlocked phone | approve a pending request | the key needs his fingerprint or face for each signature (no PIN fallback), and the laptop password must be typed | (Keystore; device step) |
+| The stolen, unlocked phone | approve a pending request | the key needs his fingerprint or face for each signature (no PIN fallback); the laptop password must be typed or unlocked from the phone's store, which needs the fingerprint, face or screen lock again (0.7.4) | (Keystore; device step) |
+| A client that has the password (filled or typed) but no signature | answer with the right password only | the signature and key id are checked before the password; an unsigned answer is `bad_signature`, burns nothing and counts in the lockout | `Protocol.test_unsigned_answer_with_the_right_password_is_refused` |
 | A wrong key (another phone's, a stranger's, junk) | answer | the signature must verify against the key registered for that phone's token; claiming the right key id does not help; each forgery counts in the password lockout | `test_wrong_key_is_refused`, `Protocol.test_other_phones_key_does_not_work`, `Protocol.test_forgeries_count_toward_the_lockout` |
 | A replayed request | resend a captured answer | WireGuard encrypts it in transit; the nonce is single-use; the signed text names the laptop, the request, the nonce, the decision and the expiry, so it fits nowhere else; the request expires in 10 min | `test_replayed_answer_is_refused`, `test_old_answer_does_not_fit_a_new_request`, `test_answer_for_another_laptop_or_time_is_refused`, `test_replay_after_expiry_is_refused` |
 | **A hacked or stolen TV-box hub** | run commands, log the laptop in | it can only *ask* through the socket: a sudo command shows on his phone; the reboot/log-in helpers are blocked in `sudo_run`; a crash log-in cannot be started or answered from there. **Limit:** while bypass is on, every sudo command it asks for runs with no tap (that is what bypass means), and by his 24 Dec rule so does a planned "reboot and log in once" (Q3). Keep bypass short (audit D2) | `test_hub_path_cannot_start_or_answer_a_log_in`, `tests/unit_reboot_block.py` |
-| A chat with bypass on, or a chat grant | have a crash log-in approved | bypass and chat grants never cover it; `/v1/answer` refuses it | `Protocol.test_bypass_and_held_password_do_not_count`, `Protocol.test_plain_answer_endpoint_refuses` |
+| A chat with bypass on, or a chat grant | have a crash log-in approved | bypass and chat grants never cover it; the broker's held password does not count (the password must come in the signed answer); `/v1/answer` refuses it | `Protocol.test_bypass_and_held_password_do_not_count`, `Protocol.test_plain_answer_endpoint_refuses` |
+| A "Not now" that carries a password | get the password used or kept | a deny never runs a helper and the broker does not keep a password sent with it | `Protocol.test_signed_deny_with_a_password_uses_no_password` |
 | A program on the laptop running as him | fake a crash to get a prompt | it can only make the laptop **ask**; he still decides. It could already do anything he can (docs/SUDO.md) | |
 | Someone at the laptop | wait at the login screen until he approves | camera peek shows who is there; the notification says what crashed and when; "Not now" | |
 
@@ -182,13 +192,28 @@ pairing (device link keys) is the gateway's and is unchanged here (docs/ARCHITEC
 `tests/unit_crash_login.py` (class `AuthorizedOnly`, 10 tests) and were checked to fail when the tailnet check or the
 signature check is removed.
 
+### 6.3 The saved password (app 0.7.4)
+Harsh, 26 Dec 13:41 IST: "for log back in after a crash, it doesn't auto type in up with a fingerprint"; 13:45 IST:
+"my fingerprint is the pseudo password". The answer to question 2 is therefore "fill it", and it changes rule 3.5.4
+from "typed" to "in the answer". Why it stays safe:
+- The saved password never leaves the Keystore unencrypted except between its prompt and the one call; the Keystore
+  key needs the user for each decryption and is dropped when fingerprints or the screen lock change.
+- A yes still needs a fresh fingerprint for the signature, the nonce, the expiry and an authorized caller; the laptop
+  still checks the password with sudo; the broker's own held password still never counts.
+- New exposure: the unlocked phone plus his fingerprint no longer needs to know the password. That is already true for
+  every ordinary sudo approval (saved passwords since app 0.3), so the crash log-in is now as strong as an approval,
+  not stronger. While bypass is on, the bypass copy (no prompt) fills it; the signature prompt remains.
+- App tests: `CrashAnswerTest` (saved + fingerprint fills and logs in; either prompt cancelled sends nothing; nothing
+  saved falls back to typing; a refused saved password is dropped; Not now never carries one), `CrashLoginUiTest`.
+
 ## 7. Test plan
 - Unit, no root, no real system: `tests/unit_login_backend.py` (backends in temp roots, fake systemctl/loginctl),
   `tests/unit_crash_login.py` (detection on real journal lines from 25 Dec, protocol, signatures, nonce, expiry,
   replay, lockout, toggles, camera with a fake grabber), `tests/unit_reboot_block.py` (every bypass spelling),
   `tests/unit_sudo_broker.sh` (existing), app unit tests (`CrashLoginTest`), CI.
 - Container: GDM file edits and the installer in a throwaway Ubuntu 24.04 container with fake systemctl.
-- **Manual, on Main laptop, needs Harsh (not done):** see docs/REBOOT.md "Manual test of the crash log-in".
+- **Manual, on Main laptop:** docs/REBOOT.md "Manual test of the crash log-in": **passed 26 Dec 13:43 IST** (password
+  typed). The 0.7.4 variant (saved password, two fingerprint prompts) is not tested on a real laptop yet.
 
 ## 8. Size and order
 About 1,500 lines of Python and shell with tests, 600 lines of Kotlin. Built in this order: plan; block; portable
@@ -201,6 +226,7 @@ docs.
    *Suggested:* `relogin` (default here), `reboot` as the fallback setting.
 2. **Password every time?** Example: you tap "Log back in", touch the fingerprint and type the password. Should the
    app fill the password from its fingerprint-locked store instead? *Suggested:* type it (as built); it is rare.
+   **Answered 26 Dec 13:41 IST: fill it** ("my fingerprint is the pseudo password"); built in app 0.7.4 (6.3).
 3. **Planned reboot under bypass.** On 24 Dec you said bypass covers `reboot_and_log_in_once`; the reboot-setup plan
    says it always asks. *Kept:* your 24 Dec rule for the planned reboot; the crash log-in always asks. Say if the
    planned reboot should always ask too (one setting, `reboot_once_bypass`).

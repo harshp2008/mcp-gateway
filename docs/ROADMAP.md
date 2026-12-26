@@ -69,12 +69,15 @@ has TCC and SIP, launchd instead of systemd, and the keychain.
 
 ## 7. Safe log-in after a crash, and the reboot helper's setup
 
-**Status (2026-12-26): merged (PR 29), released in v0.7.2, Experimental: the manual test has not been run.** Plan:
+**Status (2026-12-26): merged (PR 29), released in v0.7.2. The relogin path is Tested on Main laptop (manual test
+passed 26 Dec 13:43 IST); the saved password filled in after a fingerprint is on branch `gateway-crash-login-autofill`
+for the next app release (record 2026-12-26_1652).** Plan:
 [plans/safe-login.md](plans/safe-login.md); how it works, support table and the manual test: [REBOOT.md](REBOOT.md).
 Done: the block (plain `sudo_run` never reaches the reboot/log-in helpers), one login-backend interface with GDM built
 and SDDM/LightDM/greetd as Experimental stubs, support levels, `mcp-gateway setup reboot`, local feature switches and
 the remote on/off API, crash detection (session crash and unclean boot), the signed phone answer, camera peek, the app
-screen, the watchdog plan (not applied). Left: the manual test on Main laptop; Harsh's yes for the watchdog; the
+screen, the watchdog plan (not applied). Left: a crash test on the old laptop (helper installed 26 Dec, not tested);
+the 0.7.4 saved-password variant on a real laptop; Harsh's yes for the watchdog; the
 app's feature switches (gateway-reboot-app-toggle); SDDM/LightDM/greetd/KWallet backends; Windows and macOS stubs in
 code (item 01m's later run). Record: `docs/experiments/2026-12-25_1156_crash-login.md`.
 

@@ -43,6 +43,19 @@ recovery note: `docs/RELEASING.md`, "Signing key".
   with appops, so the updater no longer sends you to Settings.
 - No stored data changed: no migration step (schema stays 3), pairings and saved passwords stay.
 
+**Next release (0.7.4, not released; branch `gateway-crash-login-autofill`)**: record
+[2026-12-26_1652](../docs/experiments/2026-12-26_1652_crash-login-autofill.md), screenshots
+[docs/screenshots/0.7.4/](../docs/screenshots/0.7.4/).
+- **Your fingerprint fills the saved password everywhere** (Harsh, 26 Dec: "my fingerprint is the pseudo password").
+  Log back in after a crash: no field when the password is saved, two prompts (unlock it, sign the answer); Set up this
+  phone (crash screen and the computer page): "Set up with fingerprint"; "X needs the password" after a broker
+  restart and the "Fix" of a 0.3.0 save: one prompt; pairing a computer again: "Fill with fingerprint". Typing stays
+  possible ("Type the password instead"); nothing saved means typing, with "Remember for this computer".
+- The approval screen and the Home card say "no prompt" when only the bypass copy is saved (they said fingerprint).
+- One shared step: `features/sudo/SavedPassword.kt` (`SavedKind`, `PasswordStore`/`VaultStore`, `CrashAnswer`,
+  `CrashSetUp`). Tests: `CrashAnswerTest` (fakes for the Keystore and both prompts, a real P-256 signature),
+  `CrashLoginUiTest` (7 more cases). No stored data changed: the vault aliases and the crash key alias are the same.
+
 **0.7.3 (2026-12-26, v0.7.3)**: record
 [2026-12-26_1149](../docs/experiments/2026-12-26_1149_update-notes-markdown.md), screenshots
 [docs/screenshots/0.7.3/](../docs/screenshots/0.7.3/). Released app on the tablet (26 Dec): opens, the new rows
@@ -425,9 +438,11 @@ broker runs it without asking.
 request with `action` `crash-login` opens its own screen (`features/sudo/CrashLoginActivity.kt`), never the normal
 approval screen, and has no quick actions in its notification. The answer is `POST /v1/crash-login/answer` with an
 ECDSA P-256 signature from the Keystore key `mcpgw-crash:<device>` (`CrashKey.kt`: fingerprint or face every use,
-BIOMETRIC_STRONG only, StrongBox when the phone has it) over `CrashLogin.signedText`, plus the typed password for a
-yes. Bypass, the approval window, a saved password and chat grants never answer it. The computer page has a card
-for it (on/off at the laptop, support level, "Set up this phone" = `POST /v1/crash-login/key` with the password). With
+BIOMETRIC_STRONG only, StrongBox when the phone has it) over `CrashLogin.signedText`, plus the password for a yes:
+typed, or (0.7.4) the one saved on this phone, unlocked by its own prompt first (`CrashAnswer`). Bypass, the
+laptop's held password and chat grants never answer it. The computer page has a card for it (on/off at the laptop,
+support level, "Set up this phone" = `POST /v1/crash-login/key` with the password, the saved one after a
+fingerprint since 0.7.4). With
 camera peek on, "Show the camera" fetches one picture about every 1.5 s while the screen is open
 (`GET /v1/crash-login/camera`); it is kept in memory only, and the screen has FLAG_SECURE.
 
@@ -512,6 +527,16 @@ A new feature gets its own package under `features/`, its own API class on top o
   first seen at the next release.
 - The update **from** 0.7.2 still runs 0.7.2's updater, without the fix: if 0.7.2 is stuck on "Android will ask you
   to confirm", **Force stop** Gateway in Android's app settings, open it again and retry (the watcher restarts with it).
+
+## Known limits / untested: the saved password after a fingerprint (0.7.4)
+
+- Robolectric renders and unit tests on the laptop; the two real prompts in a row (Keystore AES unlock, then the
+  EC signature) are checked on an emulator only if the record says so. A crash log-in with the saved password on a
+  real laptop is not tested yet.
+- The typed variant of the "Set up this phone" dialog cannot be rendered under Robolectric (a text field in a dialog
+  window never goes idle); 0.7.3's dialog had the same field and works on the tablet.
+- Two fingerprint prompts for a crash log-in with a saved password: one prompt would need the signing key to accept a
+  recent fingerprint (a time window) instead of one per signature. Kept per signature (record, NEEDS_HARSH).
 
 ## Known limits / untested: crash log-in screen (v0.7.2)
 

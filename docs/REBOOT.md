@@ -7,7 +7,8 @@ his phone says yes:
   (or bypass, by his rule of 24 Dec); the laptop turns auto-login on for one boot and restarts.
 - **Log back in after a crash** (sudo broker 0.1.4, released in v0.7.2): after gnome-shell crashes, the kernel crashes, the
   power goes or a watchdog resets a frozen laptop, the laptop's own broker asks the phone "Main laptop is at the login
-  screen. Log it back in?". A signed answer plus the typed password logs it in once. The plan:
+  screen. Log it back in?". A signed answer plus the laptop password logs it in once. Since app 0.7.4 the password
+  saved on the phone is filled in after a fingerprint (else it is typed). The plan:
   [plans/safe-login.md](plans/safe-login.md).
 
 Files: `scripts/linux/reboot-once/` (root helpers and installer), `gateway/sudo_broker.py` and
@@ -22,7 +23,8 @@ tested", so a failure there is expected up front). The level is in the code (`mc
 | System | Login screen | Feature | Backend | Level | Last tested | Where |
 |---|---|---|---|---|---|---|
 | Ubuntu 24.04 + GNOME 46 | GDM 46 | Restart and log in once | `gdm`, reboot mode | **Tested** | 2026-12-24 02:33 IST | Main laptop (harsh): Core Ultra 7 155H, 22 GiB, Ubuntu 24.04.5, kernel 7.0 |
-| Ubuntu 24.04 + GNOME 46 | GDM 46 | Log back in after a crash | `gdm`, relogin mode | Experimental / not tested | container only (2026-12-25) | needs the manual test below |
+| Ubuntu 24.04 + GNOME 46 | GDM 46 | Log back in after a crash | `gdm`, relogin mode | **Tested** | 2026-12-26 13:43 IST | Main laptop (harsh), gateway 0.7.2 + sudo broker 0.1.5, password typed in the app (manual test below, record 2026-12-26_1652) |
+| Ubuntu 26.04 + GNOME | GDM | Log back in after a crash | `gdm`, relogin mode | Experimental / not tested | never | old laptop: helper installed with `crash_login` on 26 Dec (needed `libpam0g-dev`), no crash test yet |
 | Ubuntu 24.04 + GNOME 46 | GDM | Keyring unlock at the one auto-login | gnome-keyring (PAM module + TPM seal) | **Tested** | 2026-12-24 | Main laptop |
 | Ubuntu 24.04, no TPM | GDM | Keyring: apps wait, the phone sends the password | gnome-keyring fallback | **Tested** (simulated no-TPM) | 2026-12-24 10:01 IST | Main laptop |
 | Fedora, Debian, Arch, other GDM systems | GDM (`/etc/gdm/custom.conf`) | both | `gdm` | Experimental / not tested | never | |
@@ -33,8 +35,9 @@ tested", so a failure there is expected up front). The level is in the code (`mc
 | Windows | | both | AutoAdminLogon + LSA secret | design only | never | |
 | macOS | | both | kcpassword | design only; FileVault blocks it | never | |
 
-The old laptop runs the same Ubuntu 24.04 + GNOME/GDM, but no record shows a reboot-once test there, so it is not
-listed as Tested.
+The old laptop now runs Ubuntu 26.04 + GNOME/GDM. Harsh installed the reboot helper there with `crash_login` on
+(26 Dec; building the PAM module needed `libpam0g-dev`), but no record shows a reboot-once or crash log-in test there,
+so nothing is listed as Tested for it.
 
 ## One interface, a backend per login screen
 
@@ -119,8 +122,9 @@ Per laptop, kept in `~/.mcp-gateway/sudo-broker.json` under `"features"`:
 | `camera_peek` | off | the camera endpoint answers `camera_off` |
 
 - At the laptop: `mcp-gateway-sudo features` (list), `mcp-gateway-sudo features crash_login on|off`.
-- From the phone: `GET /v1/features`; `POST /v1/features {"name", "on": true, "password"}`. **On needs the typed
-  password** (checked with sudo, counted in the lockout); **off never needs one**.
+- From the phone: `GET /v1/features`; `POST /v1/features {"name", "on": true, "password"}`. **On needs the laptop
+  password** (checked with sudo, counted in the lockout; when the app gets these switches it fills a saved password
+  after a fingerprint, as everywhere else); **off never needs one**.
 - Every change is logged (`[log back in after a crash turned on]`).
 - The Gateway app's switch for these comes in a later app run (gateway-reboot-app-toggle); the crash log-in screen
   itself is in this one.
@@ -137,8 +141,10 @@ Per laptop, kept in `~/.mcp-gateway/sudo-broker.json` under `"features"`:
    logs in by hand, and never asked again for that incident. Nothing outside the broker can create one.
 3. **Answer** (`POST /v1/crash-login/answer`): ECDSA P-256 signature from the phone's Android Keystore key (needs his
    fingerprint each time) over `mcpgw-crash-login-v1`, laptop, request id, nonce, decision, expiry; single-use nonce;
-   the typed password (a held or cached password, bypass and chat grants never count). `/v1/answer` refuses crash
-   requests. Forgeries count toward the password lockout.
+   the password sent with the answer: typed, or since app 0.7.4 the one saved on the phone, filled in after a
+   fingerprint (the laptop cannot tell the two apart and checks it with sudo either way). The password the broker
+   holds, bypass and chat grants still never count. `/v1/answer` refuses crash requests. Forgeries count toward the
+   password lockout. See "Saved password on the phone (0.7.4)" below.
 4. **Log in:** `mcpgw-relogin-once` (or `mcpgw-reboot-once` in reboot mode) through sudo with the password, sealed to
    the TPM for the one auto-login; the reset service turns auto-login off once the session is up; the broker checks the
    keyring afterwards.
@@ -146,6 +152,37 @@ Per laptop, kept in `~/.mcp-gateway/sudo-broker.json` under `"features"`:
    `mcp-gateway-sudo crash-login keys`, `forget-key PHONE`; unpairing a phone drops its key.
 
 The phone API fields are in docs/SUDO.md "Phone API fields".
+
+### Saved password on the phone (app 0.7.4)
+
+**Changed on Harsh's ask.** Until 0.7.3 a crash log-in needed the password typed every time ("a held or cached password
+never counts"). Harsh, 26 Dec 13:41 IST: "for log back in after a crash, it doesn't auto type in up with a
+fingerprint. So add that to the backlog", and 13:45 IST: "my fingerprint is the pseudo password... fingerprints for
+anything pseudo password related". So since app 0.7.4:
+
+- If this phone has the laptop's password saved, the crash screen shows "Your saved password for Main laptop is filled
+  in after your fingerprint (or screen lock)" instead of a field. Log back in: the first prompt unlocks the saved
+  password, the second (fingerprint or face only) signs the answer, then one call goes to the laptop. Cancel either
+  prompt and nothing is sent. "Type the password instead" brings the field back.
+- Nothing saved: the field, as before, with "Remember for this computer" (after a yes, one more prompt saves it).
+- The laptop refuses the saved password (changed there): the copy is dropped and the field comes back.
+- "Set up this phone" (crash screen and the computer page's card) uses the saved password the same way
+  ("Set up with fingerprint").
+
+Why it stays safe:
+- The saved password is AES-256-GCM encrypted under a Keystore key that never leaves the phone's secure hardware and
+  needs the user for **each** decryption (fingerprint, face or screen lock). It exists in memory only between that
+  prompt and the call, and it travels over the tailnet (WireGuard) as before.
+- A yes still needs a **fresh fingerprint** for the signature (BIOMETRIC_STRONG, the PIN does not count), the
+  single-use nonce, the 10-minute expiry and a paired phone's token from inside the tailnet. A saved password without
+  the signature is refused (`bad_signature`, counted in the lockout; `test_unsigned_answer_with_the_right_password_is_refused`).
+- The **broker's** held password still does not count: the password has to come in the signed answer
+  (`test_bypass_and_held_password_do_not_count`). The laptop cannot tell a filled password from a typed one; both are
+  checked with sudo.
+- What it adds: someone with the unlocked phone **and** his fingerprint no longer has to know the password. They could
+  already approve sudo requests that way (the approval screen has filled the saved password since 0.3), so the crash
+  log-in is no weaker than an ordinary approval. While bypass is on, the no-prompt bypass copy fills the password
+  (no prompt for it); the signing fingerprint is still asked.
 
 ## Camera peek
 
@@ -200,22 +237,32 @@ Windows (design only): `AutoAdminLogon=1` + `DefaultUserName` in `HKLM\...\Winlo
 
 ## Manual test of the crash log-in (for Harsh, once, on Main laptop)
 
-Not done by any run: it logs the laptop in and restarts the login screen. Needs app 0.7.2 or newer on the phone.
+**Passed on Main laptop, 26 Dec 2026** (Harsh, 13:45 IST, "after the manual crash test passed"): the test command
+crashed gnome-shell (user journal: SIGABRT sent 13:41:45, `Main process exited, code=dumped, status=6/ABRT` 13:42:20),
+the phone notification came after about 40 s, he typed the password, `mcpgw-relogin-once` ran through sudo at 13:43:17
+and GNOME Shell was running again at 13:43:19. Gateway 0.7.2 with sudo broker 0.1.5 on the laptop; the app was 0.7.2
+or the 0.7.3 check build (0.7.3 was published at 14:01 IST). With app 0.7.4 step 4 needs no typing when the password
+is saved on the phone (two fingerprint prompts instead); that variant is not tested on a real laptop yet.
+
+It logs the laptop in and restarts the login screen, so no unattended run does it. Needs app 0.7.2 or newer on the
+phone.
 1. On the laptop: `mcp-gateway-sudo self-update main`, **twice** (a broker older than 0.1.4 does not fetch
    `crash_login.py` on the first run), then `sudo scripts/linux/reboot-once/install.sh harsh` from a checkout of
    v0.7.2 or later (adds the relogin helper and the backend), then `mcp-gateway-sudo features crash_login on`.
-2. In the app: the laptop's page → "Log back in after a crash" → Set up (fingerprint, then the laptop password).
+2. In the app: the laptop's page → "Log back in after a crash" → Set up this phone: with the password saved on the
+   phone (0.7.4), "Set up with fingerprint"; else type the laptop password.
    `mcp-gateway-sudo crash-login keys` lists the key.
 3. Save your work, then make the same kind of crash as on 25 Dec (a normal log-out does **not** count):
    `systemctl --user kill --signal=SIGABRT org.gnome.Shell@wayland.service`. On Wayland this ends the session and
    the journal gets `Main process exited, code=dumped, status=6/ABRT`. Background work (tmux, user services) keeps
    running.
 4. Wait about 40 s at the login screen: the phone shows "Main laptop is at the login screen". Tap the camera card if
-   camera peek is on. Type the password, Log back in, fingerprint.
+   camera peek is on. Log back in: with the password saved on the phone (0.7.4), two fingerprint prompts; else type
+   the password, Log back in, fingerprint.
 5. Expected: GDM restarts and logs you in within about 15 s, no keyring prompt, tmux sessions still there;
    `journalctl -t mcpgw-login-backend -b` shows "auto-login armed for one log-in"; `grep AutomaticLogin
    /etc/gdm3/custom.conf` shows it back off; the app History shows `[log back in after a crash (relogin)]`.
-6. Then mark the relogin row in the table above as Tested with the date.
+6. Then mark the relogin row in the table above as Tested with the date (done for Main laptop, 26 Dec).
 
 Reboot mode and the watchdog path (`echo c > /proc/sysrq-trigger` after the watchdog is on) are separate steps for
 later, each with his yes.

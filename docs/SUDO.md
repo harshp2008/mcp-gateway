@@ -20,6 +20,29 @@ Since broker 0.1.4: plain `sudo_run` can never reach the reboot/log-in helpers (
 on/off switches for its remote features, and the broker can ask the phone to log the laptop back in after a crash
 (signed answer, always asks, even in bypass). All three: [REBOOT.md](REBOOT.md).
 
+## The saved password and your fingerprint (app 0.7.4, next release)
+
+Harsh, 26 Dec 13:45 IST: "my fingerprint is the pseudo password... fingerprints for anything pseudo password related".
+Every place in the app that needs a laptop's sudo password uses the one saved on the phone (if there is one) after a
+fingerprint, face or screen lock; typing stays possible ("Type the password instead"), and is the only way when
+nothing is saved. The broker cannot tell a filled password from a typed one and checks both with sudo.
+
+| Where | With a saved password | Since |
+|---|---|---|
+| Approval screen, Home card Approve | unlocked after a fingerprint and sent | 0.3 |
+| "Don't ask me for" (bypass) dialog | filled in after a fingerprint when the password step shows | 0.4 |
+| Log back in after a crash | no field; two prompts: unlock the password, then sign the answer | 0.7.4 |
+| Set up this phone (crash screen, computer page card) | "Set up with fingerprint" | 0.7.4 |
+| "X needs the password" (the broker restarted under bypass) | the fingerprint copy is sent after one prompt | 0.7.4 |
+| "Saved. Tap Fix once" (a 0.3.0 save while bypass is on) | Fix: one prompt, no typing | 0.7.4 |
+| Pairing a computer again | "Fill with fingerprint" in the password dialog | 0.7.4 |
+| Feature switches | not in the app yet; when they come they use the same step (`SavedPassword.obtain`) | |
+
+While bypass is on, the no-prompt bypass copy is used instead (the screens say "no prompt"). A password the laptop
+refuses (changed there) is dropped from the phone and the field comes back. For the crash log-in the broker's held
+password still never counts: the password must come in the phone's signed answer (docs/REBOOT.md "Saved password on
+the phone").
+
 ## The three settings in the Gateway app (app 0.7.0; rows since 0.7.3)
 
 Tap a computer. Each setting is a card with one line of help under its name and the full text behind an (i) button
@@ -325,7 +348,7 @@ All endpoints need the bearer token, as before.
 | `POST /v1/forget` | Also revokes every grant. |
 | `GET /v1/pending` (0.1.4) | Every request has `action` (`run`, `reboot-once`, `keyring`, `crash-login`). A `crash-login` request also has `nonce` (64 hex), `crash` (`{"kind": "session"\|"boot", "at", "text"}`), `laptop` (the name to sign), `camera` (bool), `mode` (`relogin`\|`reboot`); `needs_password` is always true and `grant_hours` 0. |
 | `POST /v1/answer` (0.1.4) | Refuses a `crash-login` request: `{"ok": false, "error": "needs_signed_answer"}`. |
-| `POST /v1/crash-login/answer` (0.1.4) | `{"id", "decision": "approve"\|"deny", "password" (approve only), "signature" (base64 DER ECDSA P-256 SHA-256), "key_id"}` over the text `mcpgw-crash-login-v1\nLAPTOP\nID\nNONCE\nDECISION\nEXPIRES` (expires_at as an integer). Errors: `feature_off`, `locked`, `not_found`, `expired`, `already_answered`, `no_key`, `bad_signature`, `password_needed`, `wrong_password`, `already_logged_in`, `helper_not_installed`. Success: `{"ok": true, "exit_code": 0, "mode", "message"}`; a deny: `{"ok": true}`. |
+| `POST /v1/crash-login/answer` (0.1.4) | `{"id", "decision": "approve"\|"deny", "password" (approve only; typed, or the phone's saved one since app 0.7.4), "signature" (base64 DER ECDSA P-256 SHA-256), "key_id"}` over the text `mcpgw-crash-login-v1\nLAPTOP\nID\nNONCE\nDECISION\nEXPIRES` (expires_at as an integer). Errors: `feature_off`, `locked`, `not_found`, `expired`, `already_answered`, `no_key`, `bad_signature`, `password_needed`, `wrong_password`, `already_logged_in`, `helper_not_installed`. Success: `{"ok": true, "exit_code": 0, "mode", "message"}`; a deny: `{"ok": true}`. |
 | `POST /v1/crash-login/key` (0.1.4) | `{"public_key": base64 X.509 SPKI (P-256), "password"}` → `{"ok": true, "key_id"}`; again = rotation. Errors `bad_key`, `password_needed`, `wrong_password`, `locked`. |
 | `GET /v1/crash-login` (0.1.4) | `{"on", "camera", "mode", "key_id" (this phone's, or null), "laptop", "backend": {"supported", "level", "level_text", "reason", ...}}`. |
 | `GET /v1/crash-login/camera?id=REQ` (0.1.4) | `{"ok": true, "jpeg": base64, "at"}`, or `{"ok": false, "error": "camera_off"\|"not_found"\|"camera_failed"\|"camera_busy"}`. |
