@@ -43,9 +43,9 @@ recovery note: `docs/RELEASING.md`, "Signing key".
   with appops, so the updater no longer sends you to Settings.
 - No stored data changed: no migration step (schema stays 3), pairings and saved passwords stay.
 
-**Next release (on top of 0.7.2, not released yet)**: record
+**0.7.3 (2026-12-26, v0.7.3)**: record
 [2026-12-26_1149](../docs/experiments/2026-12-26_1149_update-notes-markdown.md), screenshots
-[docs/screenshots/0.7.3/](../docs/screenshots/0.7.3/). Not yet run on a real phone or the tablet.
+[docs/screenshots/0.7.3/](../docs/screenshots/0.7.3/). Not yet run on a real phone.
 - **An interrupted update can be retried.** Quitting mid-download, leaving Android's dialog with Home or Back, or
   swiping the app away left both buttons off for as long as the process lived (the watcher keeps it alive). They now
   work again 3 s after you are back on the screen with no answer from Android; a retry drops the old install session,
@@ -500,13 +500,13 @@ app/src/main/java/dev/harshp/mcpgw/
 A new feature gets its own package under `features/`, its own API class on top of
 `GatewayClient`, a `Route` in `ui/MainActivity.kt` and an entry on Home.
 
-## Known limits / untested: update screen and duration rows (next release)
+## Known limits / untested: update screen and duration rows (0.7.3)
 
 - The interrupted-install cases ran on an emulator (API 35) with Android's own installer, not on Samsung's: One UI's
   install screen may behave differently when left or retried.
 - The duration rows and the Custom time sheet were checked as Robolectric renders at the A55's and the tablet's size,
   not on a device. Holding + or − to repeat has only run in a test.
-- Until 0.7.2 is replaced, the fix is not on the phone: if 0.7.2 is stuck on "Android will ask you to confirm",
+- The update **from** 0.7.2 still runs 0.7.2's updater, without the fix: if 0.7.2 is stuck on "Android will ask you to confirm",
   **Force stop** Gateway in Android's app settings, open it again and retry (the watcher restarts with it).
 
 ## Known limits / untested: crash log-in screen (v0.7.2)

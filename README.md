@@ -333,7 +333,7 @@ Stops and removes the services, turns off only this gateway's Funnel paths, remo
 - WhatsApp sends are not filtered by dcg.
 - **Sudo from the phone** (optional, [docs/SUDO.md](docs/SUDO.md)): every command asks your phone, unless you say
   otherwise in the Gateway app. Its three settings (0.7.0; any length since app 0.7.2 with broker 0.1.5). Each is one
-  row of four choices and a Custom button (a pencil in the next release, "Custom…" in 0.7.2):
+  row of four choices and a Custom button (a green pencil since app 0.7.3; "Custom…" in 0.7.2):
   - **Remember my password for** 15 min / 1 h / 12 h / Until restart, or Custom (1 minute to 24 hours): how long the
     laptop keeps the password in memory, so a yes is one tap. It never asks you less often.
   - **Don't ask me for** Off / 1 h / 4 h / No limit, or Custom (5 minutes to 7 days, or until a time) (bypass): every
@@ -343,8 +343,8 @@ Stops and removes the services, turns off only this gateway's Funnel paths, remo
   - **Trust a chat after one approval for** Off / 1 h / 12 h / 24 h, or Custom (1 minute to 7 days): later commands
     from that chat run without asking. Never covers a reboot.
 
-  With a broker older than 0.1.5 there is no Custom; from the next release each row says so and gives the update
-  command (`mcp-gateway-sudo self-update main`, twice from before 0.1.4). Also in the next release: the app's update
+  With a broker older than 0.1.5 there is no Custom; since app 0.7.3 each row says so and gives the update
+  command (`mcp-gateway-sudo self-update main`, twice from before 0.1.4). Also since 0.7.3: the app's update
   screen draws the release notes as Markdown, keeps **Download and install** at the bottom, and lets you retry an
   interrupted install.
 

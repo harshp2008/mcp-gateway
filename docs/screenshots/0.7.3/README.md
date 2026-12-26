@@ -1,4 +1,4 @@
-# Screenshots after app 0.7.2 (next release)
+# Screenshots of app 0.7.3
 
 ## App updates (emulator)
 
