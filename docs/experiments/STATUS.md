@@ -8,7 +8,7 @@
       is filled in after a fingerprint everywhere the app asks for one** (crash log-in, its Set up on both screens,
       the broker-forgot-it fix, pairing again); approval/Home text says "no prompt" for the bypass copy; two broker
       refusal tests (record 2026-12-26_1652).
-- [x] On branch `gateway-crash-login-bypass` (draft PR, stacked on #35, for the next release; not released): **Log
+- [x] On branch `gateway-crash-login-bypass` (draft PR #36, stacked on #35, for the next release; not released): **Log
       back in without asking** (sudo broker 0.1.6, app row with No limit in red): while its timer runs, a chat asking
       through the gateway (`log_back_in_after_crash`) logs the laptop back in after a crash without his tap; never by
       itself; unpaired callers, replays and wrong keys refused; threat model in safe-login.md 3.8/6.4, REBOOT.md,

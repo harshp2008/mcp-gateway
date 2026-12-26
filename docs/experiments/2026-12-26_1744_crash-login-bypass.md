@@ -114,7 +114,7 @@ Deviations, each with its reason:
 - [x] App: the duration row (red No limit), turn-on dialog, the no-prompt copy, auto-fill and its notification, tests
 - [x] End-to-end shell test; screenshots
 - [x] Record, STATUS, README, android/README, ROADMAP (OpenCV camera check in the backlog)
-- [ ] Draft PR, tracker, report (next)
+- [x] Draft PR #36 (18:33 IST, base `gateway-crash-login-autofill`), tracker entry, report
 - [ ] After the release (his yes): the manual test in docs/REBOOT.md on Main laptop with the phone.
 
 ## Bugs
@@ -160,7 +160,7 @@ Deviations, each with its reason:
 
 ## Revert
 Nothing is released or installed: the live broker (`~/.local/lib/mcpgw-sudo`, 0.1.5) and the gateway were not touched.
-To drop the work: close the draft PR and delete branch `gateway-crash-login-bypass`. After a merge: `git revert` the
+To drop the work: close draft PR #36 and delete branch `gateway-crash-login-bypass`. After a merge: `git revert` the
 merge commit. If 0.1.6 was installed somewhere: `mcp-gateway-sudo crash-login without-asking off` on that laptop
 (or turn the row Off), then self-update to the older version; the `crash_bypass_*` keys left in `sudo-broker.json`
 are ignored by 0.1.5. The app's extra copy is dropped by Forget in the app.
