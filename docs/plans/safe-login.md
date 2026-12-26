@@ -4,9 +4,9 @@
   **Tested on Main laptop** (manual test passed 26 Dec 13:43 IST, password typed; docs/REBOOT.md); everything else
   (reboot mode, other laptops, the watchdog) stays Experimental / not tested. Records:
   `docs/experiments/2026-12-25_1156_crash-login.md`, `docs/experiments/2026-12-26_1652_crash-login-autofill.md`.
-- **Changed 26 Dec on Harsh's ask (app 0.7.4, not released yet):** the password saved on the phone is filled in after
+- **Changed 26 Dec on Harsh's ask (app 0.7.4):** the password saved on the phone is filled in after
   a fingerprint instead of being typed (question 2 below, section 6.3).
-- **Added 26 Dec on Harsh's ask (broker 0.1.6 + app 0.7.4, not released yet):** "Log back in without asking", a
+- **Added 26 Dec on Harsh's ask (broker 0.1.6 + app 0.7.4):** "Log back in without asking", a
   timer like bypass for the crash log-in, used only when an AI agent asks through the gateway (section 3.8; threat
   model 6.4). Record `docs/experiments/2026-12-26_1744_crash-login-bypass.md`.
 - **Asked for by:** Harsh, 25 Dec 01:19 IST (backlog), and 11:48 IST, after gnome-shell crashed on Main laptop at
@@ -135,7 +135,7 @@ mcpgw-crash-login-v1
 | Laptop offline from the tailnet | nothing can be asked; it keeps waiting at the login screen |
 | Feature off | no request; the answer endpoint returns `feature_off` |
 
-### 3.8 Log back in without asking (broker 0.1.6, app 0.7.4; not released yet)
+### 3.8 Log back in without asking (broker 0.1.6, app 0.7.4)
 Harsh, 26 Dec 13:49 IST: "have a timer setup in the same way we have timer setup for everything, and have a for last
 option as a dangerous option with a red color. For bypass mode... It's not that it auto logs back in after a crash.
 That's not how it works. Only when an AI agent asks to be logged into the device does it work... If... no AI agent is

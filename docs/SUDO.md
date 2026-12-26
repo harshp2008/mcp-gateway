@@ -18,12 +18,12 @@ password for" time (`cache_minutes`; while bypass is on, until it goes off) and 
 The `reboot-once` action asks the phone, except while bypass is on; a per-chat grant never covers it.
 Since broker 0.1.4: plain `sudo_run` can never reach the reboot/log-in helpers (the block), each laptop has local
 on/off switches for its remote features, and the broker can ask the phone to log the laptop back in after a crash
-(signed answer, always asks, even in bypass). All three: [REBOOT.md](REBOOT.md). Since broker 0.1.6 (not released
-yet) one exception, which he turns on himself: **"Log back in without asking"**, a timer on the laptop page; while it
+(signed answer, always asks, even in bypass). All three: [REBOOT.md](REBOOT.md). Since broker 0.1.6
+one exception, which he turns on himself: **"Log back in without asking"**, a timer on the laptop page; while it
 runs, an AI agent's ask through the gateway logs the laptop back in after a detected crash without his tap
 ([REBOOT.md](REBOOT.md) "Log back in without asking").
 
-## The saved password and your fingerprint (app 0.7.4, next release)
+## The saved password and your fingerprint (app 0.7.4)
 
 Harsh, 26 Dec 13:45 IST: "my fingerprint is the pseudo password... fingerprints for anything pseudo password related".
 Every place in the app that needs a laptop's sudo password uses the one saved on the phone (if there is one) after a
