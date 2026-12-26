@@ -35,23 +35,84 @@ behind `origin/main`), so code was read from this worktree instead (rule 9: it w
 | Pairing | `OnboardingScreen` | n/a: nothing is saved for an unpaired laptop |
 | Feature switches | none in the app yet | the broker has `POST /v1/features`; the app has no switch (separate item) |
 
+## What changed
+
+### Backend (broker): no code change needed, two refusal tests added
+The broker already checks the signature and key id before it looks at the password, and never uses its held password
+for a crash log-in. It cannot tell a filled password from a typed one, so nothing there changes. Added to
+`tests/unit_crash_login.py` (`Protocol`):
+- `test_unsigned_answer_with_the_right_password_is_refused`: the right password with no signature, an empty one, a
+  null or a wrong-typed one, with or without the key id: `bad_signature`, the helper never runs, the request stays.
+  Checked to fail when the signature check is removed (mutation run: `FAILED (errors=1)`, then restored).
+- `test_signed_deny_with_a_password_uses_no_password`: a signed "Not now" that carries a password runs nothing and
+  the broker does not keep it.
+
+### App
+- New `features/sudo/SavedPassword.kt`: `SavedKind` (NONE, FINGERPRINT, NO_PROMPT), `PasswordStore` with `VaultStore`
+  on `PasswordVault`, `SavedPassword.obtain` (typed, else the saved one after its prompt, else "Type the password
+  first."), `CrashAnswer` (password first, then the signing fingerprint, then one call) and `CrashSetUp`.
+- Crash log-in screen: with a saved password the field is replaced by a card "Your saved password for Main laptop is
+  filled in after your fingerprint (or screen lock)" + "Type the password instead"; the text under it says "Two
+  fingerprint prompts: the first fills the saved password, the second signs the answer." Nothing saved: the field
+  (its old line "Typed every time for this; a saved password is never used." is gone) and "Remember for this
+  computer". Progress and success lines are no longer drawn in the error colour (`note` beside `status`).
+- Computer page, "Set up this phone" (the 16:49 report): uses the saved password ("Set up with fingerprint"); the
+  dialog is now `CrashSetUpDialog` (drawn by the tests).
+- Computer page: "X needs the password" after a broker restart under bypass first sends the fingerprint copy (one
+  prompt) and keeps the no-prompt copy; the 0.3.0 case "Saved. Tap Change once" became "Tap Fix once (your
+  fingerprint)" with a Fix button.
+- Pairing a computer again: "Fill with fingerprint" in the password dialog (`PasswordDialog(fill = ...)`).
+- Approval screen and Home card: say "no prompt (bypass is on)" when only the bypass copy is saved; they said
+  fingerprint although no prompt came.
+- `PasswordVault.unlock` takes the prompt's title.
+
 ## Done
 - Baseline before any change: `unit_crash_login` 58 OK, `unit_login_backend` 36 OK (1 skipped), `unit_reboot_block`
   7 OK, `unit_setup_reboot` 4 OK.
+- Backend tests: `unit_crash_login` 60 OK (2 new).
+- App: `testDebugUnitTest` 278 tests, 0 failures, 0 skipped (new: `CrashAnswerTest` 15, `CrashLoginUiTest` +7).
+- Docs: REBOOT.md (relogin row Tested on Main laptop with the journal times; old laptop row Experimental; section
+  "Saved password on the phone (app 0.7.4)"; manual test steps), plans/safe-login.md (status, 3.5.4, threat model rows,
+  6.3, question 2 answered), SUDO.md (table of every password prompt), README, ROADMAP, app README.
 
 ## To do
-- Backend: tests that a password from the phone's store is still only a password (unsigned, replayed refused).
-- App: one shared "saved password after a fingerprint" step; crash log-in, both set-up places, resupply use it.
-- Tests (app): saved + fingerprint fills and logs in; fingerprint cancelled sends nothing; no saved password falls
-  back to typing.
-- Docs: safe-login plan, REBOOT.md (manual test row Tested), SUDO.md, threat model, app README, STATUS.
-- Screenshots of each screen that mentions a fingerprint.
+- Emulator: the two real prompts in a row against a sandbox broker; screenshots of each screen.
+- Screenshots into docs/screenshots/0.7.4/ with an index; STATUS; tracker; draft PR; report.
 
 ## Bugs
-- (none yet)
+1. **Fixed: the computer page's "Set up this phone" said fingerprint but only took a typed password** (Harsh, 16:49
+   IST, on 0.7.3). It now uses the saved password after a fingerprint.
+2. **Fixed: the crash screen typed the password every time** (by design until now; changed on his ask).
+3. **Fixed: "X needs the password" (broker restarted under bypass) asked to type a password the phone had saved**
+   with a fingerprint (only the bypass copy was tried).
+4. **Fixed: approval screen and Home card said "fingerprint" when only the no-prompt bypass copy was saved** (no prompt
+   came).
+5. **Fixed: success and progress lines on the crash screen were drawn in the error colour** ("This phone is set up.
+   Now log back in." in red).
+6. Not a bug in the app: under Robolectric a text field inside a dialog window never goes idle (with or without a
+   manual clock), so the typed variant of the set-up dialog is not rendered there.
 
 ## Choices (each with its undo)
-- (none yet)
+1. **Two prompts for a crash log-in with a saved password** (unlock the password, then sign), not one. One prompt
+   would need the signing key (or a new password copy) to accept any fingerprint from the last few seconds instead of
+   one per signature, and every set-up phone would need a new key. Undo: none needed; to get one prompt, see NEEDS_HARSH.
+2. **Password first, then the signature.** A Keystore problem with the saved copy shows the field before anything is
+   signed; a cancel at either prompt sends nothing. Undo: swap the two calls in `CrashAnswer.approve`.
+3. **The no-prompt bypass copy counts as "saved" for the crash log-in while bypass is on** (as for approvals); the
+   signature still needs a fresh fingerprint. Undo: return `FINGERPRINT`/`NONE` only in `VaultStore.kind()` for crash
+   screens.
+4. **Prompt on tap, not when the screen opens** (the crash screen has the camera card to look at first). The bypass
+   dialog keeps filling as soon as its password step shows. Undo: call `answer(true)`'s unlock from a `LaunchedEffect`.
+5. **"Remember for this computer" on the crash screen and the set-up dialog when nothing is saved** (default on with
+   a screen lock), so the next time is fingerprint only. Undo: drop the `RememberRow` calls and `keepTyped`.
+6. **A refused saved password is dropped** (fingerprint copy forgotten, or the bypass copy), as approvals already do.
+   Undo: remove `dropUsed()` calls in `CrashAnswer`/`CrashSetUp`.
+7. **No version bump**: the app shows 0.7.4-dev builds; the release run sets 0.7.4. Undo: none needed.
+8. **Gortex not used for reading**: it indexes the main checkout at `3138d4a`, 40+ commits behind; files were read in
+   the worktree. Undo: none needed.
 
 ## NEEDS_HARSH
-- (none yet)
+- (not blocking) **One fingerprint instead of two** for a crash log-in with a saved password? It would mean the signing
+  key accepts a fingerprint from the last ~10 s instead of one per signature (and each phone sets up again once).
+  Suggested: keep two (as built).
+- **Publishing the next Gateway version** (0.7.4) waits for his yes (as the item says).
