@@ -5,7 +5,7 @@
   LTS, GNOME Shell 46.0, kernel 7.0.0-56-generic.
 - **Run:** work-queue item `gateway-crash-login-autofill` (unattended), Claude Opus 5.5, attempt 1. Other runs on the
   laptop at the start: `uscreen-alpha`, `uscreen-decoder-failures` (tmux); 12 claude processes; load 1.0.
-- **Repo:** `harshp2008/mcp-gateway`, branch `gateway-crash-login-autofill` from `origin/main` `aff67e9` (v0.7.3),
+- **Repo:** `harshp2008/mcp-gateway`, branch `gateway-crash-login-autofill` (draft PR #35) from `origin/main` `aff67e9` (v0.7.3),
   worktree `/tmp/w11c-sandbox.vlERsx/wt`. The main checkout was not switched.
 - **Tools:** Python 3.12.3, OpenJDK 25.0.5.1, Compose BOM 2026.12.00 (material3 1.5.0).
 - **Request:** Harsh, 26 Dec 13:41 IST: "for other things, when you click the 24 hours or whatever, if the password is
@@ -121,7 +121,7 @@ now uses the same name as the rest of the app.
 - STATUS.md updated.
 
 ## To do
-- Draft PR, report (below, at the end of the run).
+- Draft PR #35 opened 17:47 IST; report and the done mark follow.
 - After the release (Harsh's yes): on the phone, a crash log-in with the saved password; "Set up with fingerprint".
 
 ## Bugs
