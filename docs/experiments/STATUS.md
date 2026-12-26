@@ -1,10 +1,11 @@
-# Status (newest record: 2026-12-26_1149_update-notes-markdown.md)
+# Status (newest record: 2026-12-26_1335_release-0.7.3.md)
 
 ## Done
-- [x] On branch `gateway-update-notes-markdown` (PR open, **not merged, not released**): an interrupted or cancelled
-      app update can be retried at once; release notes drawn as Markdown; Download and install pinned; each duration
-      row is one group of five with a pencil for Custom, a new "Custom time" sheet, and an old sudo helper says how to
-      update. 257 Android tests; checked on an emulator, not on a phone (record 2026-12-26_1149).
+- [x] **Release `v0.7.3` published** (2026-12-26, PRs 32 and 33). App only: an interrupted or cancelled app update
+      can be retried at once; release notes drawn as Markdown; Download and install pinned; each duration row is one
+      group of five with a pencil for Custom, a new "Custom time" sheet, and an old sudo helper says how to update
+      (record 2026-12-26_1149). Released app installed on the tablet, not yet on the phone (record 2026-12-26_1335).
+- [x] The stray emulator record `EMULATOR37X3X10X0` removed from Main laptop's phone list (2026-12-26).
 - [x] **Release `v0.7.2`** (2026-12-26, PRs 29 and 30). App 0.7.2 + sudo broker 0.1.5: the design review's app fix
       (amber "not asking" row with Turn off, "Approve + trust 12 h" / "Only this", a cut-off command never one tap,
       any length with Custom…, Undo/Redo; record 2026-12-25_2334). Safe log-in after a crash, the block on the reboot
@@ -64,23 +65,23 @@
       hub + laptop timed in two containers on the old laptop (record 2026-12-24_0150).
 
 ## To do
-- [ ] Merge the app PR (record 2026-12-26_1149) and put it in the next release; then on the phone: update, quit
-      mid-download and retry, and look at the duration rows and the Custom time sheet.
-- [ ] `mcp-gateway app forget EMULATOR37X3X10X0` on Main laptop (a throwaway emulator the plug-in watcher recorded).
+- [ ] **Phone (SM-A556E): update to app 0.7.3.** Open Gateway, menu, **Check for updates** (if it sticks on "Android
+      will ask you to confirm": Force stop in Android's app settings, open, retry). Then look at the duration rows and
+      the Custom time sheet, and tap the first and last button of each setting's group (the touch check below).
+- [ ] At the release after 0.7.3, on a device: the notes as Markdown, the pinned button, quit mid-download and retry.
 - [ ] **0.7.2 on a device, the rest**: the home screen was seen on the tablet (26 Dec). Still open: the other screens
       (`scripts/app-demo`, branch `docs/gateway-m3-audit`) and a touch check of the connected button groups' end
       buttons (Robolectric's legacy shadow drops those touches; native graphics does not).
 - [ ] **Crash log-in manual test on Main laptop** (docs/REBOOT.md "Manual test of the crash log-in"); needs broker
-      0.1.5, the reinstalled reboot helper and app 0.7.2 on the phone. Then mark relogin Tested.
+      0.1.5, the reinstalled reboot helper and app 0.7.2 or newer on the phone. Then mark relogin Tested.
 - [ ] **Watchdog on Main laptop: needs Harsh's yes** (`sudo scripts/linux/watchdog/install.sh --apply`).
 - [ ] App switches for the remote features (gateway-reboot-app-toggle); the rest of item 01m (other login screens,
       KWallet, Windows/macOS stubs in code).
-- [ ] **Phone (SM-A556E): update to app 0.7.2.** Open Gateway, menu, **Check for updates**. Then tap the first and
-      last button of each setting's group (the touch check above).
 - [ ] M3 audit of the app: password fields, overflow menu, screen transitions and predictive back, tablet layout, font
       (record 2026-12-25_0255, deviations 7 to 11).
-- [ ] **`mcp-gateway-sudo self-update main` on each laptop, twice** (broker 0.1.5; the broker is not in the updater,
-      and a broker older than 0.1.4 does not fetch `crash_login.py` on the first run).
+- [ ] **Sudo broker on the old laptop: `mcp-gateway-sudo self-update main`, twice** if it is still older than 0.1.4
+      (the broker is not in the updater). Main laptop is on 0.1.5 (seen in the app 26 Dec); the old laptop was not
+      checked.
 - [ ] Try `setup hub` on the real TV box over SSH and `setup app` with a real phone (record 2026-12-24_0150).
 - [ ] Not yet seen on a device: a real Tailscale sign-in end to end (needs a fresh node) and a phone where Android
       blocks the return (record 2026-12-23_2346).
@@ -101,7 +102,7 @@
 
 ## Bugs
 - App **0.7.2 and older**: quitting during an update, or leaving Android's install dialog, can leave both buttons of
-  App updates off. Force stop Gateway, open it again, retry. Fixed on `gateway-update-notes-markdown`, not released.
+  App updates off. Force stop Gateway, open it again, retry. Fixed in 0.7.3.
 - App: for the first seconds after a cold start Home lists each computer as "Offline" while its Tailscale is still
   connecting (tablet, 26 Dec: "Offline" at 8 s, "Connected" by 35 s; cosmetic, not compared with 0.7.1).
 - App: Home re-reads each computer every 30 s, so a bypass turned off elsewhere can show for that long
