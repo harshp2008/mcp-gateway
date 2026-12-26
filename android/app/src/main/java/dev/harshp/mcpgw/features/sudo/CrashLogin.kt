@@ -7,7 +7,8 @@ import org.json.JSONObject
  * `app/src/test` can run them.
  *
  * The laptop's broker starts the request; the phone answers it with an ECDSA P-256 signature from its
- * Keystore key ([CrashKey]) over [signedText], plus the typed password for an approve. The text must match
+ * Keystore key ([CrashKey]) over [signedText], plus the password for an approve (typed, or since 0.7.4 the one saved
+ * on this phone, filled in after a fingerprint: [CrashAnswer]). The text must match
  * `gateway/crash_login.py signed_text` byte for byte (pinned by CrashLoginTest).
  */
 object CrashLogin {
@@ -47,6 +48,35 @@ object CrashLogin {
         if (mode == "reboot") "Log back in restarts $laptop and logs you in once, with your keyring unlocked."
         else "Log back in restarts only the login screen and logs you in once, with your keyring unlocked. " +
             "Nothing that is still running is stopped."
+
+    /** 0.7.4: the password field's supporting line. */
+    fun fieldHint(saved: SavedKind, hasKey: Boolean): String =
+        if (saved == SavedKind.NONE) "The laptop checks it with sudo" + (if (hasKey) " before it logs you in." else " once.")
+        else "Typed for this time only; the saved password stays on this phone."
+
+    /** 0.7.4: which prompts a yes shows, so the text matches what happens. */
+    fun promptsForYes(saved: SavedKind, showsField: Boolean): String = when {
+        showsField -> "Your fingerprint then signs the answer."
+        saved == SavedKind.FINGERPRINT -> "Two fingerprint prompts: the first fills the saved password, the second signs the answer."
+        else -> "Your fingerprint signs the answer."
+    }
+
+    /** 0.7.4: what "Set up this phone" does, and where its one password comes from. */
+    fun setUpText(laptop: String, saved: SavedKind, showsField: Boolean): String =
+        "This phone is not set up for $laptop yet. Setting up makes a key that only your fingerprint can use and " +
+            "gives the laptop its public half. The laptop checks the password once: " + when {
+                showsField -> "type it above."
+                saved == SavedKind.FINGERPRINT -> "your saved one, filled in after your fingerprint."
+                else -> "your saved one, filled in from this phone."
+            }
+
+    /** 0.7.4: the computer page's "Set up this phone" dialog. */
+    fun setUpDialogText(laptop: String): String =
+        "This phone makes a key that only your fingerprint can use, and $laptop keeps its public half. " +
+            "$laptop checks the password once and does not keep it."
+
+    fun setUpButton(saved: SavedKind, showsField: Boolean): String =
+        if (!showsField && saved == SavedKind.FINGERPRINT) "Set up with fingerprint" else "Set up"
 
     /** The computer page's card: on or off, the support level, and whether this phone can answer. */
     fun cardText(s: CrashStatus, phoneKeyId: String?): String {

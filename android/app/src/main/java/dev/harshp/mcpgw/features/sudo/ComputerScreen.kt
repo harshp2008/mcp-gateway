@@ -22,6 +22,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -61,6 +62,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -177,7 +179,40 @@ fun ComputerScreen(nav: Nav, name: String) {
     fun setLength(a: SudoApi, hours: Double): AnswerResult =
         if (custom) a.setBypassMinutes(Math.round(hours * 60).toInt()) else a.setBypassHours(hours)
 
-    /** Bypass on, broker lost the password: re-send the saved copy, or ask for it. */
+    /**
+     * 0.7.4: hand the fingerprint copy to the broker (one prompt) instead of asking to type it, and keep the no-prompt
+     * bypass copy so the next broker restart needs nothing. Also the "Fix" of a 0.3.0 save while bypass is on.
+     * Cancelled: nothing is sent. Refused: the copy is dropped and the typed dialog opens.
+     */
+    fun resupplyFromFingerprint() {
+        PasswordVault.unlock(act, name, title = "Send the saved password to $friendly",
+            onPassword = { pw ->
+                val api = SudoApi(device.client())
+                Thread {
+                    val res = try {
+                        if (info?.bypassOn == true && info.bypassReady == false) api.resupply(pw) else api.check(pw)
+                    } catch (e: Exception) { AnswerResult(false, e.message ?: "network error") }
+                    mainHandler.post {
+                        when {
+                            res.ok -> {
+                                if (info?.bypassOn == true) PasswordVault.saveBypass(ctx, name, pw)
+                                undo.say("Saved password sent to $friendly.")
+                            }
+                            res.error == "wrong_password" -> {
+                                PasswordVault.forgetLocked(ctx, name)
+                                pwError = SavedPassword.refused(friendly); pwMode = PwMode.RESUPPLY
+                            }
+                            else -> undo.say("Not sent: ${Approver.errorText(res.error, res.triesLeft)}")
+                        }
+                        Infos.refresh(ctx, name); Live.bump()
+                    }
+                }.start()
+            },
+            onFail = { why -> if (why != SavedPassword.CANCELLED) undo.say(why) })
+    }
+
+    /** Bypass on, broker lost the password: re-send the saved copy (no prompt, else the
+     * fingerprint copy after a fingerprint), or ask for it. */
     fun fixBypass() {
         val r = PasswordVault.readBypass(ctx, name)
         if (r is PasswordVault.Read.Ok && !PasswordVault.isRejected(ctx, name)) {
@@ -188,8 +223,9 @@ fun ComputerScreen(nav: Nav, name: String) {
                     "Not accepted: ${Approver.errorText(res.error, res.triesLeft)}"
                 }
             }
-        } else { pwError = null; pwMode = PwMode.RESUPPLY }
+        } else if (PasswordVault.hasLocked(ctx, name)) resupplyFromFingerprint() else { pwError = null; pwMode = PwMode.RESUPPLY }
     }
+
 
     /** Bypass off: drop the no-prompt copy; keep (or create, one prompt) the fingerprint copy if "remember". */
     fun afterBypassOff() {
@@ -279,6 +315,7 @@ fun ComputerScreen(nav: Nav, name: String) {
             is24h = is24h,
             forgetSaved = { PasswordVault.forget(ctx, name); Live.bump(); undo.say("Saved password forgotten.") },
             setPassword = { pwError = null; pwMode = PwMode.SET },
+            fixBypassCopy = { resupplyFromFingerprint() },
             history = { nav.push(Route.History(name)) },
             crashLogin = { CrashLoginCard(name) },
             remove = { confirmRemove = true },
@@ -360,7 +397,7 @@ fun ComputerScreen(nav: Nav, name: String) {
             message = if (mode == PwMode.SET) "Checked with $friendly before it's saved on this phone."
                 else "The broker restarted and forgot it, so bypass can't run sudo. It's checked, handed back and saved.",
             busy = pwBusy, error = pwError, confirmLabel = "Save",
-            onSubmit = { _, pw, remember ->
+            onSubmit = { _, pw, remember, _ ->
                 pwBusy = true; pwError = null
                 val api = SudoApi(device.client())
                 val bypassOn = info?.bypassOn == true
@@ -423,6 +460,8 @@ fun ComputerContent(
     actions: SudoSettingsActions = SudoSettingsActions(),
     forgetSaved: () -> Unit = {},
     setPassword: () -> Unit = {},
+    /** 0.7.4: a password saved by 0.3.0 while bypass is on: send it once after a fingerprint (no typing). */
+    fixBypassCopy: () -> Unit = {},
     history: () -> Unit = {},
     /** Broker 0.1.4: the "Log back in after a crash" card (it hides itself for an older broker). */
     crashLogin: (@Composable () -> Unit)? = null,
@@ -469,14 +508,16 @@ fun ComputerContent(
                 Text(
                     when {
                         state.passwordRejected -> "${state.friendly} rejected the saved password. Change it."
-                        state.needsBypassCopy -> "Saved. Tap Change once, so a broker restart is fixed without asking you."
+                        state.needsBypassCopy -> "Saved. Tap Fix once (your fingerprint), so a broker restart is fixed without asking you."
                         state.passwordSaved -> "Saved, encrypted"
                         else -> "Not saved on this phone. Tap Set to save it."
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     color = if (state.passwordRejected) colors.error else colors.onSurfaceVariant,
                 )
-                Row {
+                FlowRow {
+                    if (state.needsBypassCopy) TextButton(enabled = info != null, onClick = fixBypassCopy,
+                        shapes = ButtonDefaults.shapes(), modifier = Modifier.testTag("btn:fix")) { Text("Fix") }
                     TextButton(enabled = info != null, onClick = setPassword, shapes = ButtonDefaults.shapes()) {
                         Text(if (state.passwordSaved) "Change" else "Set")
                     }

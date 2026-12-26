@@ -55,6 +55,9 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.key
 import androidx.compose.ui.platform.testTag
 import dev.harshp.mcpgw.features.sudo.HomeText
+import dev.harshp.mcpgw.features.sudo.SavedKind
+import dev.harshp.mcpgw.features.sudo.SavedPassword
+import dev.harshp.mcpgw.features.sudo.VaultStore
 import dev.harshp.mcpgw.features.sudo.SudoInfo
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -390,6 +393,7 @@ private fun RequestCard(device: String, r: PendingRequest, said: (String, UndoIn
     }
     RequestCardLayout(
         friendly = Discovery.friendly(device), r = r, left = left, busy = busy, saved = saved,
+        savedKind = if (saved) VaultStore(act, device).kind() else SavedKind.NONE,
         onOpen = { act.startActivity(if (r.isCrash) CrashLoginActivity.intent(act, device, r) else ApprovalActivity.intent(act, device, r)) },
         crash = { act.startActivity(CrashLoginActivity.intent(act, device, r)) },
         review = { act.startActivity(ApprovalActivity.intent(act, device, r)) },
@@ -402,6 +406,7 @@ private fun RequestCard(device: String, r: PendingRequest, said: (String, UndoIn
 @Composable
 fun RequestCardLayout(
     friendly: String, r: PendingRequest, left: Int, busy: Boolean, saved: Boolean,
+    savedKind: SavedKind = if (saved) SavedKind.FINGERPRINT else SavedKind.NONE,
     onOpen: () -> Unit, crash: () -> Unit, review: () -> Unit, approve: (Boolean?) -> Unit, deny: () -> Unit,
 ) {
     var overflow by remember(r.id) { mutableStateOf<Boolean?>(null) }
@@ -432,7 +437,7 @@ fun RequestCardLayout(
             Text(
                 when {
                     !r.needsPassword -> "The computer still has your password: one tap."
-                    saved -> "Uses your saved password (fingerprint)."
+                    saved -> SavedPassword.cardLine(savedKind)
                     else -> "Needs the password: opens the approval screen."
                 },
                 style = MaterialTheme.typography.bodyMedium, color = c.onPrimaryContainer,
