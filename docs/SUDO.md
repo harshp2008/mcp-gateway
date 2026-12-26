@@ -20,10 +20,12 @@ Since broker 0.1.4: plain `sudo_run` can never reach the reboot/log-in helpers (
 on/off switches for its remote features, and the broker can ask the phone to log the laptop back in after a crash
 (signed answer, always asks, even in bypass). All three: [REBOOT.md](REBOOT.md).
 
-## The three settings in the Gateway app (app 0.7.0; 0.7.2 layout)
+## The three settings in the Gateway app (app 0.7.0; rows since 0.7.3)
 
 Tap a computer. Each setting is a card with one line of help under its name and the full text behind an (i) button
-(0.7.2), four quick choices, and Custom… on broker 0.1.5.
+(0.7.2), four quick choices, and on broker 0.1.5 Custom: a green pencil that opens the **Custom time** sheet (0.7.3;
+"Custom…" in 0.7.2). Pictures of the 0.7.3 rows and sheet: [screenshots/0.7.3/](screenshots/0.7.3/); the three below are
+0.7.2.
 
 | Home, not asking | The computer screen | The same, not asking |
 | --- | --- | --- |
