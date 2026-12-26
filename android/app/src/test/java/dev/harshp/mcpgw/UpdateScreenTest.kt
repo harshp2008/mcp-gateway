@@ -1,7 +1,13 @@
 package dev.harshp.mcpgw
 
+import android.app.Application
+import android.app.NotificationManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInfo
 import android.content.pm.PackageInstaller
 import android.net.ConnectivityManager
 import android.net.NetworkInfo
@@ -232,6 +238,30 @@ class UpdateScreenTest {
         report(PackageInstaller.STATUS_FAILURE_ABORTED, id)
         compose.onNodeWithText("Update cancelled.").assertIsDisplayed()
         assertFalse(state.retryOffered)
+    }
+
+    /**
+     * Found on an emulator: a dialog left from an earlier attempt keeps the installer's task alive, a plain
+     * NEW_TASK start only brings it forward, and its "Update" approves the abandoned session. Both ways of
+     * opening the dialog (at once, and from the notification) must replace that task.
+     */
+    @Test fun theConfirmDialogReplacesOneLeftFromAnEarlierAttempt() {
+        val dialog = ComponentName("com.android.packageinstaller", "com.android.packageinstaller.Confirm")
+        shadowOf(app.packageManager).installPackage(PackageInfo().apply {
+            packageName = dialog.packageName
+            applicationInfo = ApplicationInfo().apply { packageName = dialog.packageName; flags = ApplicationInfo.FLAG_SYSTEM }
+            activities = arrayOf(ActivityInfo().also { it.packageName = dialog.packageName; it.name = dialog.className; it.applicationInfo = applicationInfo })
+        })
+        var id = 0
+        show()
+        compose.runOnUiThread { id = handOver() }
+        report(PackageInstaller.STATUS_PENDING_USER_ACTION, id, Intent("x.CONFIRM").setComponent(dialog))
+        val want = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+        val opened = shadowOf(app as Application).nextStartedActivity
+        assertEquals(dialog, opened.component)
+        assertEquals(want, opened.flags and want)
+        val notice = shadowOf(app.getSystemService(NotificationManager::class.java)).allNotifications.single()
+        assertEquals(want, shadowOf(notice.contentIntent).savedIntent.flags and want)
     }
 
     @Test fun refreshAfterNoAnswerStartsClean() {

@@ -31,7 +31,9 @@ class InstallReceiver : BroadcastReceiver() {
                     Updater.onInstallResult(id, false, "Android's install screen could not be opened")
                     return
                 }
-                confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                // CLEAR_TASK: a dialog left over from an earlier attempt stays in the installer's task, and
+                // NEW_TASK alone only brings it forward. Its "Update" then approves a session that is gone.
+                confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
                 // If Android blocks opening it from the background (the app was left during the
                 // download), a quiet notification opens the same confirmation.
                 UpdateNotices.confirm(context, confirm)
