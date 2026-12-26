@@ -19,6 +19,7 @@ import android.os.Looper
 import android.provider.Settings
 import android.util.Log
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import dev.harshp.mcpgw.features.sudo.PendingStore
@@ -72,7 +73,7 @@ object Updater {
         var message by mutableStateOf<String?>(null)
         var progress by mutableStateOf(0f)
         /** The install session of the current attempt, -1 when there is none. */
-        var sessionId by mutableStateOf(-1)
+        var sessionId by mutableIntStateOf(-1)
         /** The session is committed: from here only Android answers, if it answers at all. */
         var handedOver by mutableStateOf(false)
         /** The user is back on the screen and Android has not answered: the buttons work again. */

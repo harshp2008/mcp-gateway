@@ -5,15 +5,48 @@ import java.util.TimeZone
 
 /**
  * Q3 (Harsh, 25 Dec 12:13: "the bypass length being a set number... isn't that restrictive?"): any length, or for
- * bypass "until a time", picked in the Custom… sheet; the last one is remembered per computer as an extra chip. The
+ * bypass "until a time", picked in the Custom time sheet; the sheet opens on the last one, kept per computer. The
  * broker checks every value itself (broker 0.1.5); the check here only gives the message before sending. Pure.
  */
 object Lengths {
     /** The three settings, with the range the broker accepts for a custom value (minutes). */
     enum class Kind(val key: String, val min: Int, val max: Int, val rangeText: String) {
-        NOASK("noask", 5, 7 * 24 * 60, "5 min to 7 days"),
-        TRUST("trust", 1, 7 * 24 * 60, "1 min to 7 days"),
-        REMEMBER("remember", 1, 24 * 60, "1 min to 24 h"),
+        NOASK("noask", 5, 7 * 24 * 60, "5 minutes to 7 days"),
+        TRUST("trust", 1, 7 * 24 * 60, "1 minute to 7 days"),
+        REMEMBER("remember", 1, 24 * 60, "1 minute to 24 hours");
+
+        /** The sheet shows a days card only where the range passes a day. */
+        val hasDays: Boolean get() = max > 24 * 60
+    }
+
+    /** One card of the Custom time sheet. [word] is its label, always spelled in full (Harsh read "min" as "minimum"). */
+    enum class Part(val word: String, val minutes: Int) {
+        DAYS("days", 24 * 60), HOURS("hours", 60), MINUTES("minutes", 1),
+    }
+
+    /** What each card shows for a total; without a days card the hours run on (24 hours). */
+    fun parts(kind: Kind, total: Int): Triple<Int, Int, Int> {
+        val t = total.coerceAtLeast(0)
+        val d = if (kind.hasDays) t / Part.DAYS.minutes else 0
+        val rest = t - d * Part.DAYS.minutes
+        return Triple(d, rest / 60, rest % 60)
+    }
+
+    /**
+     * A card's + or −: days and hours move by one, minutes to the next multiple of 5 (typing allows any minute). The
+     * result stays inside the row's range. A day or hour that cannot be taken away changes nothing, so − on an empty
+     * card never wipes the other cards.
+     */
+    fun step(kind: Kind, total: Int, part: Part, up: Boolean): Int {
+        val t = total.toLong()
+        val next = when {
+            part == Part.MINUTES && up -> (t / 5 + 1) * 5
+            part == Part.MINUTES -> ((t + 4) / 5 - 1) * 5
+            up -> t + part.minutes
+            t - part.minutes < kind.min -> return total
+            else -> t - part.minutes
+        }
+        return next.coerceIn(kind.min.toLong(), kind.max.toLong()).toInt()
     }
 
     /** "Until a time" must end at least this far ahead: the broker's 5 min plus the 25 s countdown and a margin. */
@@ -57,7 +90,7 @@ object Lengths {
     }
 
     fun checkUntil(now: Double, end: Double): String? =
-        if (end - now < UNTIL_MIN_SECONDS) "Pick a time at least 6 min from now" else null
+        if (end - now < UNTIL_MIN_SECONDS) "Pick a time at least 6 minutes from now" else null
 
     /** The minute of the day of an epoch time, in [zone]. */
     fun minuteOfDay(epoch: Double, zone: TimeZone = TimeZone.getDefault()): Int {

@@ -46,13 +46,25 @@ object SudoSettings {
     fun rememberLabel(minutes: Int): String =
         if (minutes <= 0) "Until restart" else Lengths.label(minutes)
 
-    /**
-     * The extra chips beside a group of quick choices, in minutes: the remembered custom value, then the value in effect
-     * when it is neither a quick choice nor the remembered one (set by another phone or an older app).
-     */
-    fun extraMinutes(quick: List<Int>, current: Int?, remembered: Int?): List<Int> = buildList {
-        if (remembered != null && remembered !in quick) add(remembered)
-        if (current != null && current !in quick && current != remembered) add(current)
+    /** The label inside the button group, short enough for five in one row (Harsh, 26 Dec: "Restart"). */
+    fun rememberShort(minutes: Int): String = when {
+        minutes <= 0 -> "Restart"
+        minutes == 15 -> "15 m"
+        else -> Lengths.label(minutes)
+    }
+
+    // ------------------------------------------------------------------ a sudo helper too old for Custom
+
+    /** The exact update step, shown on its own line under [oldHelperNote]. */
+    const val SELF_UPDATE = "mcp-gateway-sudo self-update main"
+
+    /** Said on each duration row where the broker cannot take any length (older than 0.1.5), above [SELF_UPDATE]. */
+    fun oldHelperNote(friendly: String, version: String): String {
+        val parts = version.split('.').map { it.toIntOrNull() ?: 0 }
+        val v = parts.getOrElse(0) { 0 } * 1_000_000 + parts.getOrElse(1) { 0 } * 1000 + parts.getOrElse(2) { 0 }
+        // brokers before 0.1.4 update only one of their two files on the first run
+        val twice = if (v < 1004) " twice" else ""
+        return "Custom needs the newer sudo helper. On $friendly, run$twice:"
     }
 
     // ------------------------------------------------------------------ don't ask me (bypass + bypass_hours)
@@ -66,7 +78,7 @@ object SudoSettings {
         data class Until(val minuteOfDay: Int) : NoAsk
     }
 
-    /** 0.7.2 (Harsh, Q3): Off, 1 h, 4 h, No limit; any other length through Custom…. */
+    /** 0.7.2 (Harsh, Q3): Off, 1 h, 4 h, No limit; any other length through the pencil (Custom time). */
     val NOASK_HOURS = listOf(1.0, 4.0)
 
     /** Broker 0.1.0 has no time limit: it can only be off, or on until turned off. */
@@ -77,17 +89,6 @@ object SudoSettings {
         if (!hasTimeLimit(info)) return listOf(NoAsk.Off, NoAsk.NoLimit)
         val noLimit = info.bypassNoLimitOk || (info.bypassOn && info.bypassUntil == null)
         return listOf<NoAsk>(NoAsk.Off) + NOASK_HOURS.map { NoAsk.Hours(it) } + if (noLimit) listOf(NoAsk.NoLimit) else emptyList()
-    }
-
-    /**
-     * The chips under the group: the remembered custom value, then the period running now when it is neither a quick
-     * choice nor the remembered one (2 h is the broker's default and older apps offer it). [zone] reads "until" ends.
-     */
-    fun noAskExtra(info: SudoInfo, remembered: Lengths.Custom?, zone: java.util.TimeZone = java.util.TimeZone.getDefault()): List<NoAsk> {
-        val quick = noAskChoices(info)
-        val rem = remembered?.let { toNoAsk(it) }?.takeIf { it !in quick }
-        val sel = noAskSelected(info, zone)?.takeIf { it !in quick && it != rem }
-        return listOfNotNull(rem, sel)
     }
 
     fun toNoAsk(c: Lengths.Custom): NoAsk = when (c) {
@@ -145,7 +146,7 @@ object SudoSettings {
 
     // ------------------------------------------------------------------ trust a chat (chat_grant_hours)
 
-    /** 0.7.2: minutes; 0 = off. Off, 1 h, 12 h, 24 h; any other length through Custom… (broker 0.1.5). */
+    /** 0.7.2: minutes; 0 = off. Off, 1 h, 12 h, 24 h; any other length through the pencil (broker 0.1.5). */
     val TRUST_CHOICES = listOf(0, 60, 720, 1440)
 
     fun trustLabel(minutes: Int): String = if (minutes <= 0) "Off" else Lengths.label(minutes)

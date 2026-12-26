@@ -1,69 +1,60 @@
-@file:OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, ExperimentalMaterial3ExpressiveApi::class)
+@file:OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 
 package dev.harshp.mcpgw.features.sudo
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Notifications
-import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RichTooltip
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TimePicker
+import androidx.compose.material3.ToggleButton
+import androidx.compose.material3.ToggleButtonDefaults
+import androidx.compose.material3.ToggleButtonShapes
 import androidx.compose.material3.TooltipAnchorPosition
 import androidx.compose.material3.TooltipBox
 import androidx.compose.material3.TooltipDefaults
-import androidx.compose.material3.rememberModalBottomSheetState
-import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.material3.rememberTooltipState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.harshp.mcpgw.ui.ChoiceButton
@@ -86,15 +77,15 @@ data class SudoSettingsActions(
     val trust: (minutes: Int) -> Unit = {},
     val revoke: (ChatGrant) -> Unit = {},
     val revokeAll: () -> Unit = {},
-    /** 0.7.2: open the Custom… sheet of one setting. */
+    /** 0.7.2: open the Custom time sheet of one setting. */
     val custom: (Lengths.Kind) -> Unit = {},
 )
 
 /**
- * The three sudo settings of one computer. 0.7.2 (design review Q3-Q5): each card has its title (16 sp) with an (i)
- * for the full explanation, one line of help (14 sp), a connected group of four quick choices, and a chip row with the
- * remembered custom value and Custom… (broker 0.1.5). [info] is null while the computer has not answered: the
- * choices are then off. [remembered] is the last custom value per setting on this phone. [is24h]: the phone's clock.
+ * The three sudo settings of one computer. Each card has its title with an (i) for the full explanation, one line of
+ * help, and one connected group: four presets and, on a sudo helper that takes any length (0.1.5), a pencil for Custom
+ * (Harsh approved the mockup, 26 Dec 2026). An older helper gets a line saying how to update it instead. [info] is null
+ * while the computer has not answered: the choices are then off. [is24h]: the phone's clock.
  */
 @Composable
 fun SudoSettingsSection(
@@ -104,16 +95,14 @@ fun SudoSettingsSection(
     clock: (Double) -> String,
     actions: SudoSettingsActions,
     grantsFailed: Boolean = false,
-    remembered: Map<Lengths.Kind, Lengths.Custom?> = emptyMap(),
+    friendly: String = "the computer",
     is24h: Boolean = true,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        SettingCard { RememberSetting(info, actions, (remembered[Lengths.Kind.REMEMBER] as? Lengths.Custom.For)?.minutes) }
-        SettingCard { NoAskSetting(info, now, clock, actions, remembered[Lengths.Kind.NOASK], is24h) }
+        SettingCard { RememberSetting(info, friendly, actions) }
+        SettingCard { NoAskSetting(info, friendly, now, clock, actions, is24h) }
         val trust = info?.trustMinutes
-        if (trust != null) SettingCard {
-            TrustSetting(info, trust, grants, grantsFailed, now, actions, (remembered[Lengths.Kind.TRUST] as? Lengths.Custom.For)?.minutes)
-        }
+        if (trust != null) SettingCard { TrustSetting(info, friendly, trust, grants, grantsFailed, now, actions) }
     }
 }
 
@@ -163,86 +152,141 @@ private fun Note(text: String, modifier: Modifier = Modifier) {
     )
 }
 
+/** The pencil at the end of a duration group; [selected] while a value of the user's own is in effect. */
+private class CustomButton(
+    val tag: String, val about: String, val selected: Boolean, val risk: Boolean, val onClick: () -> Unit,
+)
+
+/** Padding tightened so that five fit in one row at the app's own text size (Harsh, 26 Dec 11:48). */
+private val ButtonInset = 4.dp
+private val GroupInset = 12.dp
+private val PencilWidth = 48.dp
+
 /**
- * The connected button group (M3 Expressive): the quick choices on one row, each the same width, the selected one
- * morphs to full round. Labels wrap to two lines at a large font size rather than being cut.
+ * The connected button group (M3 Expressive): the presets and the pencil in one row, the presets each the same width,
+ * the selected one morphs to full round. Only when a label would not fit on one line (large font sizes) it becomes two
+ * rows: three presets, then the rest and "Custom" spelled out.
  */
 @Composable
-private fun <T> QuickGroup(
+private fun <T> DurationGroup(
     items: List<T>,
     label: (T) -> String,
     selected: (T) -> Boolean,
     enabled: Boolean,
     onClick: (T) -> Unit,
     tag: (T) -> String,
+    custom: CustomButton?,
+    spoken: (T) -> String = label,
     chosenRisk: (T) -> Boolean = { false },
 ) {
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
-        // one height for the whole group, also when one label wraps to two lines
-        modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min).padding(horizontal = 16.dp),
-    ) {
-        items.forEachIndexed { i, item ->
-            val shapes = when (i) {
-                0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
-                items.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()
-                else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
+    val measurer = rememberTextMeasurer()
+    val style = MaterialTheme.typography.labelLargeEmphasized
+    val density = LocalDensity.current
+    val gap = ButtonGroupDefaults.ConnectedSpaceBetween
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = GroupInset)) {
+        val pencil = if (custom != null) PencilWidth + gap else 0.dp
+        val each = (maxWidth - pencil - gap * (items.size - 1)) / items.size
+        val oneRow = items.all {
+            val text = measurer.measure(label(it), style, softWrap = false, maxLines = 1).size.width
+            with(density) { text.toDp() } + ButtonInset * 2 <= each
+        }
+        val rows = if (oneRow) listOf(items) else listOf(items.take(3), items.drop(3))
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            rows.forEachIndexed { r, row ->
+                val last = custom?.takeIf { r == rows.lastIndex }
+                val count = row.size + if (last != null) 1 else 0
+                if (count > 0) Row(
+                    horizontalArrangement = Arrangement.spacedBy(gap),
+                    // one height for the whole group, also when one label wraps
+                    modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+                ) {
+                    row.forEachIndexed { i, item ->
+                        val words = spoken(item)
+                        ChoiceButton(
+                            label = label(item), selected = selected(item), enabled = enabled, onClick = { onClick(item) },
+                            chosenRisk = chosenRisk(item), shapes = connectedShapes(i, count),
+                            contentPadding = PaddingValues(horizontal = ButtonInset, vertical = 8.dp),
+                            modifier = Modifier.weight(1f).fillMaxHeight().heightIn(min = 48.dp).testTag(tag(item))
+                                .semantics { if (words != label(item)) contentDescription = words },
+                        )
+                    }
+                    if (last != null) Pencil(
+                        last, enabled, word = !oneRow, shapes = connectedShapes(row.size, count),
+                        modifier = (if (oneRow) Modifier.width(PencilWidth) else Modifier.weight(1f))
+                            .fillMaxHeight().heightIn(min = 48.dp),
+                    )
+                }
             }
-            ChoiceButton(
-                label = label(item), selected = selected(item), enabled = enabled, onClick = { onClick(item) },
-                chosenRisk = chosenRisk(item), shapes = shapes,
-                modifier = Modifier.weight(1f).fillMaxHeight().heightIn(min = 48.dp).testTag(tag(item)),
-            )
         }
     }
 }
 
-/** The chip row under the group: extra values (remembered, or in effect elsewhere), then Custom…. */
+/** The connected group's shape for place [i] of [count]; a button alone keeps the toggle button's own. */
 @Composable
-private fun ChipRow(content: @Composable () -> Unit) {
-    FlowRow(
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-    ) { content() }
+private fun connectedShapes(i: Int, count: Int): ToggleButtonShapes? = when {
+    count == 1 -> null
+    i == 0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
+    i == count - 1 -> ButtonGroupDefaults.connectedTrailingButtonShapes()
+    else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
 }
 
+/** Green: a brand-green pencil on the green tonal role until chosen, then like any chosen button (amber for a risk). */
 @Composable
-private fun ValueChip(label: String, selected: Boolean, enabled: Boolean, tag: String, risk: Boolean = false, onClick: () -> Unit) {
+private fun Pencil(button: CustomButton, enabled: Boolean, word: Boolean, shapes: ToggleButtonShapes?, modifier: Modifier) {
+    val colors = MaterialTheme.colorScheme
     val amber = caution
-    FilterChip(
-        selected = selected, onClick = onClick, enabled = enabled, label = { Text(label) },
-        colors = if (risk) FilterChipDefaults.filterChipColors(selectedContainerColor = amber.caution, selectedLabelColor = amber.onCaution)
-            else FilterChipDefaults.filterChipColors(),
-        modifier = Modifier.heightIn(min = 48.dp).testTag(tag),
-    )
-}
-
-@Composable
-private fun CustomChip(kind: Lengths.Kind, enabled: Boolean, actions: SudoSettingsActions) {
-    FilterChip(
-        selected = false, onClick = { actions.custom(kind) }, enabled = enabled,
-        label = { Text("Custom…") },
-        leadingIcon = { Icon(Icons.Filled.Edit, null, Modifier.size(FilterChipDefaults.IconSize)) },
-        modifier = Modifier.heightIn(min = 48.dp).testTag("custom:${kind.key}"),
-    )
-}
-
-@Composable
-private fun RememberSetting(info: SudoInfo?, actions: SudoSettingsActions, remembered: Int?) {
-    SettingHeader(SudoSettings.REMEMBER_TITLE, SudoSettings.REMEMBER_LINE, SudoSettings.REMEMBER_HELP)
-    Column(Modifier.selectableGroup()) {
-        QuickGroup(
-            SudoSettings.REMEMBER_CHOICES, { SudoSettings.rememberLabel(it) }, { info?.cacheMinutes == it }, info != null,
-            { actions.remember(it) }, { "remember:$it" },
-        )
-        val extra = SudoSettings.extraMinutes(SudoSettings.REMEMBER_CHOICES, info?.cacheMinutes, remembered)
-        if (extra.isNotEmpty() || info?.customLengths == true) ChipRow {
-            extra.forEach { m ->
-                ValueChip(SudoSettings.rememberLabel(m), info?.cacheMinutes == m, info != null, "remember:$m") { actions.remember(m) }
-            }
-            if (info?.customLengths == true) CustomChip(Lengths.Kind.REMEMBER, true, actions)
-        }
+    ToggleButton(
+        checked = button.selected,
+        onCheckedChange = { button.onClick() },
+        enabled = enabled,
+        shapes = shapes ?: ToggleButtonDefaults.shapesFor(ButtonDefaults.MinHeight),
+        colors = ToggleButtonDefaults.colors(
+            containerColor = colors.secondaryContainer, contentColor = colors.primary,
+            checkedContainerColor = if (button.risk) amber.caution else colors.primary,
+            checkedContentColor = if (button.risk) amber.onCaution else colors.onPrimary,
+        ),
+        contentPadding = PaddingValues(horizontal = ButtonInset),
+        modifier = modifier.testTag(button.tag).semantics { role = Role.RadioButton; contentDescription = button.about },
+    ) {
+        Icon(Icons.Filled.Edit, null, Modifier.size(20.dp))
+        if (word) Text("Custom", style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(start = 4.dp), maxLines = 1)
     }
+}
+
+/** The pencil of one setting; none on a sudo helper that cannot take any length (never a Custom that cannot work). */
+private fun customButton(
+    info: SudoInfo?, kind: Lengths.Kind, title: String, own: String?, actions: SudoSettingsActions, risk: Boolean = false,
+): CustomButton? = if (info?.customLengths != true) null else CustomButton(
+    "custom:${kind.key}", "Custom time for $title" + (own?.let { ", now $it" } ?: ""), own != null, risk,
+) { actions.custom(kind) }
+
+/** Under a group: the value of one's own that is in effect, and why there is no Custom here. */
+@Composable
+private fun DurationLines(info: SudoInfo?, friendly: String, kind: Lengths.Kind, own: String?) {
+    if (info == null) return
+    if (own != null) Note(
+        (if (info.customLengths) "Custom: " else "Set to ") + own, Modifier.testTag("own:${kind.key}").padding(top = 4.dp),
+    )
+    if (!info.customLengths) Column(Modifier.testTag("oldhelper:${kind.key}").padding(start = 16.dp, top = 4.dp, end = 16.dp, bottom = 8.dp)) {
+        val color = MaterialTheme.colorScheme.onSurfaceVariant
+        Text(SudoSettings.oldHelperNote(friendly, info.version), style = MaterialTheme.typography.bodyMedium, color = color)
+        Text(SudoSettings.SELF_UPDATE, style = MaterialTheme.typography.bodyMedium, color = color, fontFamily = Mono)
+    }
+}
+
+@Composable
+private fun RememberSetting(info: SudoInfo?, friendly: String, actions: SudoSettingsActions) {
+    SettingHeader(SudoSettings.REMEMBER_TITLE, SudoSettings.REMEMBER_LINE, SudoSettings.REMEMBER_HELP)
+    val own = info?.cacheMinutes?.takeIf { it !in SudoSettings.REMEMBER_CHOICES }?.let { SudoSettings.rememberLabel(it) }
+    Column(Modifier.selectableGroup()) {
+        DurationGroup(
+            SudoSettings.REMEMBER_CHOICES, { SudoSettings.rememberShort(it) }, { info?.cacheMinutes == it }, info != null,
+            { actions.remember(it) }, { "remember:$it" },
+            customButton(info, Lengths.Kind.REMEMBER, SudoSettings.REMEMBER_TITLE, own, actions),
+            spoken = { SudoSettings.rememberLabel(it) },
+        )
+    }
+    DurationLines(info, friendly, Lengths.Kind.REMEMBER, own)
     if (info == null) return
     val line = when {
         !info.cached -> "No password held: the next sudo needs it typed."
@@ -260,7 +304,7 @@ private fun RememberSetting(info: SudoInfo?, actions: SudoSettingsActions, remem
 
 @Composable
 private fun NoAskSetting(
-    info: SudoInfo?, now: Double, clock: (Double) -> String, actions: SudoSettingsActions, remembered: Lengths.Custom?, is24h: Boolean,
+    info: SudoInfo?, friendly: String, now: Double, clock: (Double) -> String, actions: SudoSettingsActions, is24h: Boolean,
 ) {
     SettingHeader(SudoSettings.NOASK_TITLE, SudoSettings.NOASK_LINE, SudoSettings.NOASK_HELP + "\n\n" + SudoSettings.NOASK_EXAMPLE)
     val on = info?.bypassOn == true
@@ -280,38 +324,32 @@ private fun NoAskSetting(
     val quick = info?.let { SudoSettings.noAskChoices(it) }
         ?: (listOf<SudoSettings.NoAsk>(SudoSettings.NoAsk.Off) + SudoSettings.NOASK_HOURS.map { SudoSettings.NoAsk.Hours(it) } + SudoSettings.NoAsk.NoLimit)
     val selected = info?.let { SudoSettings.noAskSelected(it) }
+    // a period that is no preset (the pencil's, or set by an older app): the pencil shows as chosen
+    val own = selected?.takeIf { it !in quick }?.let { SudoSettings.noAskLabel(it, is24h).replaceFirstChar(Char::lowercase) }
     Column(Modifier.selectableGroup()) {
-        QuickGroup(
+        DurationGroup(
             quick, { SudoSettings.noAskLabel(it, is24h) }, { selected == it }, info != null, { actions.noAsk(it) },
-            { "noask:" + SudoSettings.noAskLabel(it) }, chosenRisk = { it != SudoSettings.NoAsk.Off },
+            { "noask:" + SudoSettings.noAskLabel(it) },
+            customButton(info, Lengths.Kind.NOASK, SudoSettings.NOASK_TITLE, own, actions, risk = true),
+            chosenRisk = { it != SudoSettings.NoAsk.Off },
         )
-        val extra = info?.let { SudoSettings.noAskExtra(it, remembered) } ?: emptyList()
-        if (extra.isNotEmpty() || info?.customLengths == true) ChipRow {
-            extra.forEach { c ->
-                ValueChip(SudoSettings.noAskLabel(c, is24h), selected == c, info != null, "noask:" + SudoSettings.noAskLabel(c), risk = true) {
-                    actions.noAsk(c)
-                }
-            }
-            if (info?.customLengths == true) CustomChip(Lengths.Kind.NOASK, true, actions)
-        }
     }
+    DurationLines(info, friendly, Lengths.Kind.NOASK, own)
 }
 
 @Composable
 private fun TrustSetting(
-    info: SudoInfo, minutes: Int, grants: Grants?, failed: Boolean, now: Double, actions: SudoSettingsActions, remembered: Int?,
+    info: SudoInfo, friendly: String, minutes: Int, grants: Grants?, failed: Boolean, now: Double, actions: SudoSettingsActions,
 ) {
     SettingHeader(SudoSettings.TRUST_TITLE, SudoSettings.TRUST_LINE, SudoSettings.TRUST_HELP)
+    val own = minutes.takeIf { it !in SudoSettings.TRUST_CHOICES }?.let { SudoSettings.trustLabel(it) }
     Column(Modifier.selectableGroup()) {
-        QuickGroup(
-            SudoSettings.TRUST_CHOICES, { SudoSettings.trustLabel(it) }, { minutes == it }, true, { actions.trust(it) }, { "trust:$it" },
+        DurationGroup(
+            SudoSettings.TRUST_CHOICES, { SudoSettings.trustLabel(it) }, { minutes == it }, true, { actions.trust(it) },
+            { "trust:$it" }, customButton(info, Lengths.Kind.TRUST, SudoSettings.TRUST_TITLE, own, actions),
         )
-        val extra = SudoSettings.extraMinutes(SudoSettings.TRUST_CHOICES, minutes, remembered)
-        if (extra.isNotEmpty() || info.customLengths) ChipRow {
-            extra.forEach { m -> ValueChip(SudoSettings.trustLabel(m), minutes == m, true, "trust:$m") { actions.trust(m) } }
-            if (info.customLengths) CustomChip(Lengths.Kind.TRUST, true, actions)
-        }
     }
+    DurationLines(info, friendly, Lengths.Kind.TRUST, own)
     SectionTitle("Trusted chats", Modifier.padding(top = 4.dp))
     Spacer(Modifier.height(4.dp))
     val list = grants?.grants
@@ -358,126 +396,4 @@ fun middleCut(label: String, max: Int = 22): String {
     val tail = if (hash >= 0 && label.length - hash <= 10) label.substring(hash) else label.takeLast(7)
     val head = label.take((max - tail.length - 1).coerceAtLeast(3))
     return "$head…$tail"
-}
-
-// ------------------------------------------------------------------------------------------------ the Custom… sheet
-
-/**
- * Q3's picker: a modal bottom sheet. "For": days / hours / min fields in the style of M3's TimeInput (there is no M3
- * duration picker: deviation D6), with a preview of when it ends. "Until" (bypass only): M3's TimePicker dial; a time
- * earlier than now means tomorrow. The app's own range check gives the message; the broker has the last word
- * ([error] shows what it said). [onSet] gets the value; the sheet stays open until the caller closes it.
- */
-@Composable
-fun CustomLengthSheet(
-    kind: Lengths.Kind,
-    friendly: String,
-    now: Double,
-    is24h: Boolean,
-    clock: (Double) -> String,
-    error: String?,
-    busy: Boolean,
-    onSet: (Lengths.Custom) -> Unit,
-    onDismiss: () -> Unit,
-    start: Lengths.Custom? = null,
-) {
-    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ModalBottomSheet(onDismissRequest = { if (!busy) onDismiss() }, sheetState = sheet, modifier = Modifier.testTag("custom-sheet")) {
-        CustomLengthContent(kind, now, is24h, clock, error, busy, onSet, onDismiss, start)
-    }
-}
-
-/** The sheet's content; opens on [start] (the remembered value), else empty "For". */
-@Composable
-fun CustomLengthContent(
-    kind: Lengths.Kind,
-    now: Double,
-    is24h: Boolean,
-    clock: (Double) -> String,
-    error: String?,
-    busy: Boolean,
-    onSet: (Lengths.Custom) -> Unit,
-    onDismiss: () -> Unit,
-    start: Lengths.Custom? = null,
-) {
-    val startFor = (start as? Lengths.Custom.For)?.minutes
-    val startUntil = (start as? Lengths.Custom.Until)?.minuteOfDay
-    var until by remember { mutableStateOf(startUntil != null && kind == Lengths.Kind.NOASK) }
-    fun part(v: Int?) = v?.takeIf { it > 0 }?.toString() ?: ""
-    val d0 = if (kind == Lengths.Kind.REMEMBER) 0 else (startFor ?: 0) / 1440
-    var days by remember { mutableStateOf(part(d0)) }
-    var hours by remember { mutableStateOf(part(startFor?.let { (it - d0 * 1440) / 60 })) }
-    var mins by remember { mutableStateOf(part(startFor?.let { it % 60 })) }
-    val time = rememberTimePickerState(initialHour = (startUntil ?: 18 * 60) / 60, initialMinute = (startUntil ?: 0) % 60, is24Hour = is24h)
-    val title = when (kind) {
-        Lengths.Kind.NOASK -> SudoSettings.NOASK_TITLE
-        Lengths.Kind.TRUST -> SudoSettings.TRUST_TITLE
-        Lengths.Kind.REMEMBER -> SudoSettings.REMEMBER_TITLE
-    }
-    val minutes = Lengths.parse(days, hours, mins)
-    val forError = if (days.isBlank() && hours.isBlank() && mins.isBlank()) null else Lengths.check(kind, minutes)
-    val end = Lengths.untilEnd(now, time.hour * 60 + time.minute)
-    val untilError = Lengths.checkUntil(now, end)
-    val valid = if (until) untilError == null else (minutes != null && Lengths.check(kind, minutes) == null)
-    run {
-        Column(
-            Modifier.verticalScroll(rememberScrollState()).padding(start = 24.dp, end = 24.dp, bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Text(title, style = MaterialTheme.typography.titleMedium)
-            Text(kind.rangeText.replaceFirstChar { it.uppercase() } + if (kind == Lengths.Kind.NOASK) ", or until a time" else "",
-                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (kind == Lengths.Kind.NOASK) Row(horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween)) {
-                ChoiceButton("For", !until, { until = false }, shapes = ButtonGroupDefaults.connectedLeadingButtonShapes(),
-                    modifier = Modifier.weight(1f).testTag("sheet:for"))
-                ChoiceButton("Until", until, { until = true }, shapes = ButtonGroupDefaults.connectedTrailingButtonShapes(),
-                    modifier = Modifier.weight(1f).testTag("sheet:until"))
-            }
-            if (!until) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.Top) {
-                    if (kind != Lengths.Kind.REMEMBER) NumberField(days, { days = it }, "days", Modifier.weight(1f).testTag("sheet:days"))
-                    NumberField(hours, { hours = it }, "hours", Modifier.weight(1f).testTag("sheet:hours"))
-                    NumberField(mins, { mins = it }, "min", Modifier.weight(1f).testTag("sheet:min"))
-                }
-                val shown = error ?: forError
-                Text(
-                    shown ?: minutes?.takeIf { it > 0 }?.let {
-                        if (kind == Lengths.Kind.NOASK) "Ends ${clock(now + it * 60.0)}" else Lengths.label(it)
-                    } ?: "Pick ${kind.rangeText}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = if (shown != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.testTag("sheet:preview"),
-                )
-            } else {
-                TimePicker(state = time, modifier = Modifier.align(Alignment.CenterHorizontally))
-                Text(
-                    error ?: untilError ?: "Until ${clock(end)} (${Lengths.label(((end - now) / 60).toInt())})",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = if (error != null || untilError != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.testTag("sheet:preview"),
-                )
-            }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
-                TextButton(onClick = onDismiss, enabled = !busy, shapes = ButtonDefaults.shapes()) { Text("Cancel") }
-                Button(
-                    enabled = valid && !busy, shapes = ButtonDefaults.shapes(), modifier = Modifier.testTag("sheet:set"),
-                    onClick = {
-                        onSet(if (until) Lengths.Custom.Until(time.hour * 60 + time.minute) else Lengths.Custom.For(minutes!!))
-                    },
-                ) { Text(if (busy) "Setting…" else if (kind == Lengths.Kind.NOASK) "Next" else "Set") }
-            }
-            Spacer(Modifier.width(1.dp))
-        }
-    }
-}
-
-@Composable
-private fun NumberField(value: String, onChange: (String) -> Unit, label: String, modifier: Modifier) {
-    OutlinedTextField(
-        value = value, onValueChange = { v -> onChange(v.filter(Char::isDigit).take(5)) }, singleLine = true,
-        label = { Text(label) },
-        textStyle = MaterialTheme.typography.headlineMedium,
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-        modifier = modifier,
-    )
 }

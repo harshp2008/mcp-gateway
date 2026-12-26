@@ -276,7 +276,7 @@ fun ComputerScreen(nav: Nav, name: String) {
                     },
                     custom = { k -> customError = null; customBusy = false; customKind = k },
                 ),
-            remembered = remembered, is24h = is24h,
+            is24h = is24h,
             forgetSaved = { PasswordVault.forget(ctx, name); Live.bump(); undo.say("Saved password forgotten.") },
             setPassword = { pwError = null; pwMode = PwMode.SET },
             history = { nav.push(Route.History(name)) },
@@ -304,7 +304,7 @@ fun ComputerScreen(nav: Nav, name: String) {
 
     customKind?.let { kind ->
         CustomLengthSheet(
-            kind = kind, friendly = friendly, now = nowSec(), is24h = is24h, clock = { fmtClock(ctx, it) },
+            kind = kind, now = nowSec(), is24h = is24h, clock = { fmtClock(ctx, it) },
             error = customError, busy = customBusy, start = remembered[kind],
             onDismiss = { customKind = null },
             onSet = { c ->
@@ -427,7 +427,6 @@ fun ComputerContent(
     /** Broker 0.1.4: the "Log back in after a crash" card (it hides itself for an older broker). */
     crashLogin: (@Composable () -> Unit)? = null,
     remove: () -> Unit = {},
-    remembered: Map<Lengths.Kind, Lengths.Custom?> = emptyMap(),
     is24h: Boolean = true,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -461,7 +460,7 @@ fun ComputerContent(
 
         // ---- the three sudo settings
         SudoSettingsSection(info = info, grants = state.grants, now = now, clock = clock, actions = actions,
-            grantsFailed = state.grantsFailed, remembered = remembered, is24h = is24h)
+            grantsFailed = state.grantsFailed, friendly = state.friendly, is24h = is24h)
 
         // ---- the password on this phone
         SectionCard {

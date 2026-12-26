@@ -2,7 +2,6 @@ package dev.harshp.mcpgw.ui
 
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -47,12 +46,13 @@ import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
 import dev.harshp.mcpgw.core.Markdown
 
 /** Opens a tapped link in the browser. Only http(s) gets here ([Markdown.safeLink]). */
 fun openLink(ctx: Context, url: String) {
     try {
-        ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE)
+        ctx.startActivity(Intent(Intent.ACTION_VIEW, url.toUri()).addCategory(Intent.CATEGORY_BROWSABLE)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     } catch (e: Exception) {
         Toast.makeText(ctx, "No app can open that link.", Toast.LENGTH_SHORT).show()

@@ -47,10 +47,9 @@ class SudoSettingsTest {
         assertEquals(listOf("15 min", "1 h", "12 h", "Until restart"), SudoSettings.REMEMBER_CHOICES.map { SudoSettings.rememberLabel(it) })
         assertEquals(SudoSettings.REMEMBER_CHOICES, SudoSettings.rememberChoices(null))
         assertEquals(SudoSettings.REMEMBER_CHOICES, SudoSettings.rememberChoices(0))
-        // 0.7.2: the quick four stay; 5 min (an older app) and 90 min (the API) get an extra chip under them
         assertEquals(SudoSettings.REMEMBER_CHOICES, SudoSettings.rememberChoices(5))
-        assertEquals(listOf(5), SudoSettings.extraMinutes(SudoSettings.REMEMBER_CHOICES, 5, null))
-        assertEquals(listOf(90), SudoSettings.extraMinutes(SudoSettings.REMEMBER_CHOICES, 90, null))
+        // the short labels in the five-button row
+        assertEquals(listOf("15 m", "1 h", "12 h", "Restart"), SudoSettings.REMEMBER_CHOICES.map { SudoSettings.rememberShort(it) })
         assertEquals("1 h 30 min", SudoSettings.rememberLabel(90))
         // every choice is inside the broker's range 0..1440
         assertTrue(SudoSettings.REMEMBER_CHOICES.all { it in 0..1440 })
@@ -66,10 +65,8 @@ class SudoSettingsTest {
         assertEquals(listOf("Off", "1 h", "4 h", "No limit"), standard.map { SudoSettings.noAskLabel(it) })
         assertEquals(standard - NoAsk.NoLimit, SudoSettings.noAskChoices(old011Off))
         assertEquals(listOf(NoAsk.Off, NoAsk.NoLimit), SudoSettings.noAskChoices(old010Off))
-        // a running 2 h period (an older app) gets an extra chip; when off it does not
+        // a running 2 h period (an older app) is no preset: the pencil shows it (SudoSettingsUiTest)
         assertEquals(standard, SudoSettings.noAskChoices(onTwoHours))
-        assertEquals(listOf(h(2.0)), SudoSettings.noAskExtra(onTwoHours, null))
-        assertEquals(emptyList<NoAsk>(), SudoSettings.noAskExtra(off, null))
         // every quick choice is inside every broker's range 0.5..24
         assertTrue(SudoSettings.NOASK_HOURS.all { it in 0.5..24.0 })
     }
@@ -108,9 +105,8 @@ class SudoSettingsTest {
     }
 
     @Test fun trustChoicesAndLabels() {
-        // 0.7.2 (Q3): four quick choices in minutes; any other value is an extra chip (AppFixRulesTest)
+        // 0.7.2 (Q3): four quick choices in minutes; any other value is the pencil's (SudoSettingsUiTest)
         assertEquals(listOf("Off", "1 h", "12 h", "24 h"), SudoSettings.TRUST_CHOICES.map { SudoSettings.trustLabel(it) })
-        assertEquals(listOf(2880), SudoSettings.extraMinutes(SudoSettings.TRUST_CHOICES, 2880, null))
         assertTrue(SudoSettings.TRUST_CHOICES.all { it in 0..10080 })
     }
 
