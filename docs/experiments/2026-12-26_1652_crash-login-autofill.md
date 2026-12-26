@@ -32,7 +32,8 @@ behind `origin/main`), so code was read from this worktree instead (rule 9: it w
 | Computer page, crash card "Set up this phone" dialog | `CrashLoginCard` | **no** (the 16:49 complaint) |
 | "needs the password" dialog (broker forgot it under bypass) | `ComputerScreen` PasswordDialog RESUPPLY | bypass copy only; the fingerprint copy **no** |
 | "Password for X" (save a password) | `ComputerScreen` PasswordDialog SET | n/a: it is where a password is first saved |
-| Pairing | `OnboardingScreen` | n/a: nothing is saved for an unpaired laptop |
+| Pairing a new computer | `OnboardingScreen` | n/a: nothing is saved for an unpaired laptop |
+| Pairing a paired computer again | `OnboardingScreen` | **no** (typed) |
 | Feature switches | none in the app yet | the broker has `POST /v1/features`; the app has no switch (separate item) |
 
 ## What changed
@@ -66,6 +67,42 @@ for a crash log-in. It cannot tell a filled password from a typed one, so nothin
   fingerprint although no prompt came.
 - `PasswordVault.unlock` takes the prompt's title.
 
+## Emulator check (17:15 to 17:45 IST)
+
+Android 15 emulator (API 35, google_apis x86_64, emulator 37.3.10) sized like the SM-A556E (1080x2340, 450 dpi), on a
+private adb server (`adb -P 5038 --one-device none`, ports 5600/5601: the live adb server listed nothing), PIN 1234
+and one enrolled emulator fingerprint. App: this branch's debug build (`0.7.4-dev`, commit `c3f9bff`, clean tree).
+Laptop side: a **sandbox broker** (`gateway/sudo_broker.py` loaded by the unit test module: fake sudo that takes
+`testpw`, fake relogin helper that logs its argument count and password length, fake journal and greeter session, a
+fake login backend reporting GDM as supported) on `127.0.0.1:8768`, under `/tmp/w11c-sandbox.vlERsx/emu`. The app
+refuses plain HTTP to a non-Tailscale address (correct), so on the rooted emulator image an iptables rule sent
+`100.64.77.77:8768` to the host (`10.0.2.2:8768`). Nothing on the laptop's live gateway or broker was touched.
+
+| Step | Seen | Result |
+|---|---|---|
+| Pair (typed `testpw`, Remember on) | "Save the password for harsh" prompt, fingerprint | paired, password saved |
+| Computer page, crash card | "On. This phone is not set up to answer yet." + Set up this phone | ok |
+| Set up this phone | dialog: "Your saved password for harsh is filled in after your fingerprint (or screen lock)." / Type the password instead / **Set up with fingerprint** | no field |
+| Set up with fingerprint | one prompt "Fill the saved password for harsh", fingerprint | broker log `[crash log-in key set ...]`, card "This phone can answer (fingerprint)" |
+| Crash request (`crash_tick`) | Home card "At the login screen. Log it back in?" / Answer | ok |
+| Crash screen | saved-password card, "Two fingerprint prompts: the first fills the saved password, the second signs the answer." | no field |
+| **Log back in** | prompt 1 "Fill the saved password for Harsh" (fingerprint, face or PIN), prompt 2 "Log Harsh back in" (fingerprint or face, Cancel) | broker `phone-signed`, exit 0; helper `relogin argv=0 pwlen=6` |
+| Pair again (paired entry in the list) | "Fill with fingerprint" → dots + "Filled from this phone", Pair | re-paired, no second save prompt |
+| Log back in, **cancel prompt 2** | back on the screen, no error line | request still pending, helper not run |
+| Log back in, **cancel prompt 1** (Back) | back on the screen | request still pending, helper not run |
+| Type the password instead | field, "Typed for this time only; the saved password stays on this phone.", "Your fingerprint then signs the answer." | one prompt, helper ran |
+| Forget the saved password, new crash | field + Remember, "The laptop checks it with sudo before it logs you in." | Log back in with an empty field: "Type the password first." |
+| Typed + Remember on | sign prompt, then "Save the password for harsh" | logged in, then saved |
+| Not now with a saved password | only "Say no to Harsh" | broker `denied`, helper not run |
+
+Not checked on the device: the "X needs the password" path (needs bypass on, a broker restart and no bypass copy),
+the approval screen's "no prompt" line, a saved password the laptop refuses (covered by `CrashAnswerTest`). Device
+screenshots of the FLAG_SECURE screens and the system prompt are black, as they should be; the UI text above was read
+with `uiautomator`. Screenshots: docs/screenshots/0.7.4/.
+
+Fixed during the check: the set-up dialog named the laptop by the broker's name ("harsh") while the crash screen and
+the prompts said "Harsh"; it now uses the same name as the rest of the app.
+
 ## Done
 - Baseline before any change: `unit_crash_login` 58 OK, `unit_login_backend` 36 OK (1 skipped), `unit_reboot_block`
   7 OK, `unit_setup_reboot` 4 OK.
@@ -75,9 +112,13 @@ for a crash log-in. It cannot tell a filled password from a typed one, so nothin
   "Saved password on the phone (app 0.7.4)"; manual test steps), plans/safe-login.md (status, 3.5.4, threat model rows,
   6.3, question 2 answered), SUDO.md (table of every password prompt), README, ROADMAP, app README.
 
+- Emulator check: every step above passed. `CardsUiTest` +1 (Fix button).
+- Screenshots: docs/screenshots/0.7.4/ with its README.
+- STATUS.md updated.
+
 ## To do
-- Emulator: the two real prompts in a row against a sandbox broker; screenshots of each screen.
-- Screenshots into docs/screenshots/0.7.4/ with an index; STATUS; tracker; draft PR; report.
+- Tracker, draft PR, report.
+- After the release (Harsh's yes): on the phone, a crash log-in with the saved password; "Set up with fingerprint".
 
 ## Bugs
 1. **Fixed: the computer page's "Set up this phone" said fingerprint but only took a typed password** (Harsh, 16:49

@@ -38,6 +38,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import dev.harshp.mcpgw.core.DeviceStore
+import dev.harshp.mcpgw.core.Discovery
 import dev.harshp.mcpgw.core.PasswordVault
 import dev.harshp.mcpgw.ui.RememberRow
 import dev.harshp.mcpgw.ui.IconRow
@@ -87,7 +88,7 @@ fun CrashLoginCard(device: String) {
         val canRemember = remember { PasswordVault.canRemember(act) }
         var rememberIt by remember { mutableStateOf(canRemember) }
         val showsField = saved == SavedKind.NONE || typing
-        val laptop = s.laptop.ifEmpty { "the laptop" }
+        val laptop = Discovery.friendly(device)   // as the crash screen and the prompts name it
         fun close() { pw = ""; dialog = false }
         fun setUp() {
             val notReady = CrashKey.biometricsReady(act)
