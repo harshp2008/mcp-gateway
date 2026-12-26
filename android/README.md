@@ -43,7 +43,7 @@ recovery note: `docs/RELEASING.md`, "Signing key".
   with appops, so the updater no longer sends you to Settings.
 - No stored data changed: no migration step (schema stays 3), pairings and saved passwords stay.
 
-**0.7.4 (v0.7.4)**: record
+**0.7.4 (2026-12-27, v0.7.4)**: record
 [2026-12-26_1652](../docs/experiments/2026-12-26_1652_crash-login-autofill.md), screenshots
 [docs/screenshots/0.7.4/](../docs/screenshots/0.7.4/).
 - **Your fingerprint fills the saved password everywhere** (Harsh, 26 Dec: "my fingerprint is the pseudo password").
