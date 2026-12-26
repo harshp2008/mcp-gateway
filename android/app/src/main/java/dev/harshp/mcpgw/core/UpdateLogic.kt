@@ -17,7 +17,7 @@ object UpdateLogic {
     const val APP_ID = "dev.harshp.mcpgw"
     /** The APK is ~45 MB; anything far bigger is not ours. */
     const val MAX_APK_BYTES = 200L * 1024 * 1024
-    const val MAX_NOTES_CHARS = 4000
+    const val MAX_NOTES_CHARS = 20_000
 
     private val APK_RE = Regex("""^mcp-gateway-android-([0-9][0-9A-Za-z.\-]*)\.apk$""")
     private val HEX64 = Regex("^[0-9a-fA-F]{64}$")
@@ -25,7 +25,7 @@ object UpdateLogic {
     data class Release(
         val tag: String,
         val title: String,
-        /** Release notes as plain text (never rendered as Markdown or HTML). */
+        /** Release notes, GitHub Markdown (drawn by [Markdown]: no HTML, no remote loads). */
         val notes: String,
         val version: String,
         val apkName: String,
@@ -123,7 +123,7 @@ object UpdateLogic {
         return Release(
             tag = tag,
             title = o.optString("name").ifBlank { tag },
-            notes = o.optString("body").let { if (it == "null") "" else it }.replace("\r\n", "\n").trim().take(MAX_NOTES_CHARS),
+            notes = clipNotes(o.optString("body").let { if (it == "null") "" else it }.replace("\r\n", "\n").trim()),
             version = version,
             apkName = apk.optString("name"),
             apkUrl = apk.optString("browser_download_url"),
@@ -131,6 +131,16 @@ object UpdateLogic {
             sumsUrl = sums,
             appJsonUrl = appJson,
         )
+    }
+
+    /**
+     * Notes longer than [max] are cut at a line end, never inside a table row or a link, and say so.
+     */
+    fun clipNotes(notes: String, max: Int = MAX_NOTES_CHARS): String {
+        if (notes.length <= max) return notes
+        val head = notes.take(max)
+        val kept = head.substringBeforeLast('\n', head).trimEnd()
+        return "$kept\n\n*The notes are cut here; the rest is on the release's GitHub page.*"
     }
 
     /** The newest release that carries an app APK, from a `/releases` list. */
