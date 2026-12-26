@@ -55,6 +55,15 @@ recovery note: `docs/RELEASING.md`, "Signing key".
 - One shared step: `features/sudo/SavedPassword.kt` (`SavedKind`, `PasswordStore`/`VaultStore`, `CrashAnswer`,
   `CrashSetUp`). Tests: `CrashAnswerTest` (fakes for the Keystore and both prompts, a real P-256 signature),
   `CrashLoginUiTest` (7 more cases). No stored data changed: the vault aliases and the crash key alias are the same.
+- **Log back in without asking** (branch `gateway-crash-login-bypass`, stacked on the one above; needs sudo helper
+  0.1.6; record [2026-12-26_1744](../docs/experiments/2026-12-26_1744_crash-login-bypass.md)): a fourth duration row
+  on the computer page, the same pattern as the others (Off, 1 h, 4 h, **No limit in red** with a one-line warning,
+  pencil for Custom 5 min to 7 days). Turning it on or giving it more time asks for the password (saved one after a
+  fingerprint); less time or Off are at once, with Undo. While it is on, the phone keeps one more copy of the password
+  (`VaultAliases.crash`, alias `<locked>_c`, no fingerprint, unlocked phone only) and the watcher sends it when a chat
+  asks to log the laptop back in, with a notification ("Logging X back in"). The crash notification and screen say
+  who asked. The copy is dropped when the timer is off (the watcher checks every 30 s) and on Forget. Hidden for
+  older helpers. Tests: `WithoutAskingTest` (8), `CrashNoAskUiTest` (7, the red checked by pixel).
 
 **0.7.3 (2026-12-26, v0.7.3)**: record
 [2026-12-26_1149](../docs/experiments/2026-12-26_1149_update-notes-markdown.md), screenshots

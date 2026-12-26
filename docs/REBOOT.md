@@ -286,5 +286,15 @@ phone.
    /etc/gdm3/custom.conf` shows it back off; the app History shows `[log back in after a crash (relogin)]`.
 6. Then mark the relogin row in the table above as Tested with the date (done for Main laptop, 26 Dec).
 
+**"Log back in without asking" (broker 0.1.6, app 0.7.4; not tested on a real laptop yet).** After steps 1 and 2:
+1. In the app, the laptop's page → "Log back in without asking" → 1 h (password or fingerprint). The row turns amber.
+2. Crash the session as in step 3 above and **don't tap anything on the phone**. After about 40 s the phone shows the
+   usual "Main laptop is at the login screen": the crash watch asks you, it does not log in by itself.
+3. From a chat that uses the gateway: "log Main laptop back in after the crash" (tool `log_back_in_after_crash`).
+   Expected: the phone shows "Logging Main laptop back in" with no prompt (or, if the broker still held the password,
+   nothing at all), the laptop logs in within about 15 s, History shows `[log back in after a crash (relogin) for
+   <chat>]`, and the chat gets "logged back in after the crash".
+4. Turn the row Off. `mcp-gateway-sudo crash-login keys` shows "log back in without asking: off".
+
 Reboot mode and the watchdog path (`echo c > /proc/sysrq-trigger` after the watchdog is on) are separate steps for
 later, each with his yes.
