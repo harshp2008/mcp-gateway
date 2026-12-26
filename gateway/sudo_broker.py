@@ -18,6 +18,7 @@ Pieces (stdlib only):
   status         asks the running broker for its state (no secrets).
   features [NAME on|off]   this laptop's remote features (remote_restart, crash_login, camera_peek).
   crash-login keys | forget-key PHONE | mode relogin|reboot   the phones' crash log-in keys and the mode.
+  crash-login without-asking off   turns off "log back in without asking" (0.1.6; on only from the phone).
 
 Security rules (docs/SUDO.md has the full list):
   - The password is never written to disk, a log, a command line, an environment variable or
@@ -66,9 +67,10 @@ import sys, threading, time, unicodedata, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "0.1.5"          # 0.1.1: bypass time limit; 0.1.2: no-limit, several phones; 0.1.3: expired stays expired
+VERSION = "0.1.6"          # 0.1.1: bypass time limit; 0.1.2: no-limit, several phones; 0.1.3: expired stays expired
                            # 0.1.4: the block on helpers, features on/off, safe log-in after a crash
                            # 0.1.5: lengths in minutes, "until a time", server-side checks, undo/redo
+                           # 0.1.6: "log back in without asking" (crash log-in asked for by an agent)
 HOME = os.path.expanduser("~")
 STATE = os.environ.get("MCPGW_HOME", os.path.join(HOME, ".mcp-gateway"))
 SOCK = os.path.join(STATE, "sudo.sock")
@@ -105,7 +107,14 @@ CRASH_ASK_GAP = 0          # extra wait between asks, after one expired
 CRASH_SETTLE = 30          # seconds at the login screen before asking
 CRASH_POLL = 10
 CRASH_MAX_AGE = 6 * 3600   # a crash older than this is not asked about
+# "Log back in without asking" (0.1.6, docs/plans/safe-login.md 3.8): a timer like bypass, only for the crash log-in,
+# and only used when an AI agent asks through the gateway. Its length setting is crash_bypass_minutes (5 min..7 days, or
+# "none" = no limit); the running period is crash_bypass_on/_since/_until (persisted; the password never is).
+CRASH_BYPASS_DEFAULT_MIN = 60
+CRASH_AGENT_WAIT = 90      # seconds an agent's ask waits for the phone to fill the password (no fingerprint)
+CRASH_BYPASS_TIMEOUT_CMD = "[log back in without asking turned off: time limit]"
 if _TESTING:
+    CRASH_AGENT_WAIT = float(os.environ.get("MCPGW_SUDO_TEST_CRASH_AGENT_WAIT", CRASH_AGENT_WAIT))
     CRASH_SETTLE = float(os.environ.get("MCPGW_SUDO_TEST_CRASH_SETTLE", CRASH_SETTLE))
     CRASH_TTL = float(os.environ.get("MCPGW_SUDO_TEST_CRASH_TTL", CRASH_TTL))
     CRASH_POLL = float(os.environ.get("MCPGW_SUDO_TEST_CRASH_POLL", CRASH_POLL))
@@ -497,6 +506,13 @@ class Broker:
         self._at_login_since = None
         self._crash_asks = {}
         self._used_nonces = set()
+        self._crash_denied = set()   # incidents he said "Not now" to: an agent's ask then needs his tap again
+        # "Log back in without asking" (0.1.6): the running period, persisted like bypass (the password never is)
+        self.crash_bypass_on = bool(self.conf.get("crash_bypass_on", False))
+        self.crash_bypass_since = self._num(self.conf.get("crash_bypass_since"))
+        self.crash_bypass_until = self._num(self.conf.get("crash_bypass_until"))
+        with self.lock:
+            self._crash_bypass_check()      # the broker was down past the end: off now, logged
         self._camera_lock = threading.Lock()
         self._backend_cache = {}
         import getpass
@@ -624,7 +640,10 @@ class Broker:
         with self.lock:
             while True:
                 self._bypass_check()
+                self._crash_bypass_check()
                 left = (self.bypass_until - now()) if (self.bypass and self.bypass_until) else 60.0
+                if self.crash_bypass_on and self.crash_bypass_until:
+                    left = min(left, self.crash_bypass_until - now())
                 self.lock.wait(timeout=max(0.2, min(60.0, left)))
 
     # ---- per-chat grants (callers hold self.lock) ----------------------------
@@ -927,6 +946,7 @@ class Broker:
 
     def pending_view(self, phone=None):
         with self.lock:
+            self._crash_bypass_check()
             c = self.cached() and self.phone_may_use_cache(phone)
             hours = 0 if self.bypass else self.grant_hours()
             minutes = 0 if self.bypass else self.grant_minutes()
@@ -943,7 +963,9 @@ class Broker:
                 if r["action"] == "crash-login":
                     f = self.features()
                     v.update(needs_password=True, nonce=r["nonce"], crash=r["crash"], laptop=device_name(),
-                             camera=f["camera_peek"], mode=self.crash_mode())
+                             camera=f["camera_peek"], mode=self.crash_mode(), asked_by=r.get("asked_by"),
+                             fill_nonce=r.get("fill_nonce") if self.crash_bypass_on else None,
+                             bypass_until=self.crash_bypass_until if self.crash_bypass_on else None)
                 out.append(v)
             return out
 
@@ -991,7 +1013,7 @@ class Broker:
                     "reboot_once_installed": os.path.exists(REBOOT_HELPER),
                     "features": self.features(),
                     "crash_login": {"available": CL is not None, "mode": self.crash_mode(),
-                                    "key": bool(self._crash_key(phone))},
+                                    "key": bool(self._crash_key(phone)), "bypass": self.crash_bypass_view()},
                     "chat_grants": {"hours": self.grant_hours(), "minutes": self.grant_minutes(),
                                     "active": len(self._live_grants())}}
 
@@ -1012,6 +1034,11 @@ class Broker:
             if not on and name == "crash_login":
                 for rid in [r for r, q in self.pending.items() if q["action"] == "crash-login"]:
                     self.pending.pop(rid, None)
+                if self.crash_bypass_on:         # off means off: nothing is left that could log in without asking
+                    self.crash_bypass_on = False
+                    self._persist_crash_bypass()
+                    log_event({"time": now(), "cmd": "[log back in without asking turned off: the crash log-in is "
+                               "off]", "how": how, "exit_code": None})
                 self.lock.notify_all()
         log_event({"time": now(), "cmd": f"[{FEATURES[name][1]} turned {'on' if on else 'off'}]", "how": how,
                    "exit_code": None})
@@ -1136,8 +1163,8 @@ class Broker:
         if CL.owner_logged_in(sessions, user):
             self._at_login_since = None
             inc = self._incident()
-            if inc and not self._ledger.handled(inc["id"]):
-                self._ledger.mark(inc["id"])          # he is back: never ask about this one again
+            if inc and not self._ledger.closed(inc["id"]):
+                self._ledger.close(inc["id"])         # he is back: never ask, never log in for this one again
             self._prev_unclean = False
             with self.lock:
                 gone = [rid for rid, r in self.pending.items() if r["action"] == "crash-login"]
@@ -1164,17 +1191,24 @@ class Broker:
                 return None
             if asks and t - last < CRASH_TTL + CRASH_ASK_GAP:
                 return None
-            rid = uuid.uuid4().hex[:16]
-            req = {"id": rid, "cmd": "", "cwd": HOME, "action": "crash-login", "timeout": 120,
-                   "caller": "broker (crash watch)", "requested_at": t, "expires_at": t + CRASH_TTL,
-                   "answer": None, "chat": None, "chat_label": None, "nonce": secrets.token_hex(32),
-                   "crash": {"kind": inc["kind"], "at": inc["at"], "text": inc["text"]}, "incident": inc["id"]}
-            self.pending[rid] = req
+            rid = self._new_crash_request(inc, t)["id"]
             self._crash_asks[inc["id"]] = (asks + 1, t)
-            self.lock.notify_all()
         log_event({"time": t, "cmd": f"[log back in after a crash: asking the phone] {inc['text']}",
                    "how": "crash-watch", "exit_code": None})
         return rid
+
+    def _new_crash_request(self, inc, t, asked_by=None):
+        """A crash log-in request for a detected incident (callers hold the lock). Only the crash watch and an agent's
+        ask for an incident the watch detects make one; neither ever logs in by itself."""
+        rid = uuid.uuid4().hex[:16]
+        req = {"id": rid, "cmd": "", "cwd": HOME, "action": "crash-login", "timeout": 120,
+               "caller": "broker (crash watch)", "requested_at": t, "expires_at": t + CRASH_TTL,
+               "answer": None, "chat": None, "chat_label": None, "nonce": secrets.token_hex(32),
+               "crash": {"kind": inc["kind"], "at": inc["at"], "text": inc["text"]}, "incident": inc["id"],
+               "asked_by": asked_by, "fill_nonce": None, "result": None}
+        self.pending[rid] = req
+        self.lock.notify_all()
+        return req
 
     def crash_watch(self):
         while True:
@@ -1217,9 +1251,11 @@ class Broker:
     def crash_view(self, phone):
         f = self.features()
         k = self._crash_key(phone)
+        with self.lock:
+            bp = self.crash_bypass_view()
         return {"on": f["crash_login"], "camera": f["camera_peek"], "mode": self.crash_mode(),
                 "key_id": k["key_id"] if k else None, "laptop": device_name(),
-                "backend": self.backend_status()}
+                "backend": self.backend_status(), "bypass": bp}
 
     def crash_answer(self, phone, rid, decision, password, sig_b64, kid):
         """The phone's signed answer to a crash log-in request (docs/plans/safe-login.md 3.5)."""
@@ -1258,6 +1294,8 @@ class Broker:
                 self._used_nonces.add(req["nonce"])
                 self.pending.pop(rid, None)
                 self._ledger.mark(req["incident"])
+                self._crash_denied.add(req["incident"])
+                req["result"] = {"error": "denied"}
                 self.lock.notify_all()
                 log_event({"time": now(), "cmd": "[log back in after a crash]", "how": "denied", "exit_code": None})
                 return {"ok": True}
@@ -1277,28 +1315,42 @@ class Broker:
             self.pending.pop(rid, None)
             self._ledger.mark(req["incident"])
             self.lock.notify_all()
+            self.remember(password)
+        return self._crash_relogin(req, bytearray(password.encode()), "phone-signed")
+
+    def _crash_relogin(self, req, pw, how):
+        """Run the log-in helper for a crash request that was just taken out of `pending` (its nonce burned), with pw
+        (a bytearray, wiped here). Checks once more that nobody is logged in; closes the incident when the helper
+        works; hands the result to an agent waiting on this request."""
+        try:
             sessions = self._sessions()
             if sessions and CL.owner_logged_in(sessions, self._owner):
                 log_event({"time": now(), "cmd": "[log back in after a crash]", "how": "already-logged-in",
                            "exit_code": None})
-                return {"ok": False, "error": "already_logged_in"}
-            self.remember(password)
-            mode = self.crash_mode()
-            helper = RELOGIN_HELPER if mode == "relogin" else REBOOT_HELPER
-        if not os.path.exists(helper):
-            return {"ok": False, "error": "helper_not_installed"}
-        pw = bytearray(password.encode())
-        try:
-            rc, out, err = self._sudo(["--", helper], pw, timeout=180, pass_on=True)
+                out = {"ok": False, "error": "already_logged_in"}
+            else:
+                mode = self.crash_mode()
+                helper = RELOGIN_HELPER if mode == "relogin" else REBOOT_HELPER
+                if not os.path.exists(helper):
+                    out = {"ok": False, "error": "helper_not_installed"}
+                else:
+                    rc, _, err = self._sudo(["--", helper], pw, timeout=180, pass_on=True)
+                    who = f" for {req['asked_by']}" if req.get("asked_by") and how != "phone-signed" else ""
+                    log_event({"time": now(), "cmd": f"[log back in after a crash ({mode}){who}]", "how": how,
+                               "exit_code": rc, "chat": req.get("asked_by") if how != "phone-signed" else None})
+                    if rc == 0:
+                        self._ledger.close(req["incident"])
+                        if mode == "relogin":
+                            threading.Thread(target=self.autologin_watch, kwargs={"force": True}, daemon=True).start()
+                    out = {"ok": rc == 0, "exit_code": rc, "mode": mode,
+                           "message": err[-1000:].decode(errors="replace").strip()}
         finally:
             for i in range(len(pw)):
                 pw[i] = 0
-        log_event({"time": now(), "cmd": f"[log back in after a crash ({mode})]", "how": "phone-signed",
-                   "exit_code": rc})
-        if rc == 0 and mode == "relogin":
-            threading.Thread(target=self.autologin_watch, kwargs={"force": True}, daemon=True).start()
-        return {"ok": rc == 0, "exit_code": rc, "mode": mode,
-                "message": err[-1000:].decode(errors="replace").strip()}
+        with self.lock:
+            req["result"] = dict(out, how=how)
+            self.lock.notify_all()
+        return out
 
     def crash_camera(self, rid):
         """One JPEG from the webcam, only for a pending crash request and only with camera peek on. Nothing is
@@ -1329,6 +1381,308 @@ class Broker:
         if r.returncode != 0 or not r.stdout.startswith(b"\xff\xd8"):
             return None, "camera_failed"
         return r.stdout, None
+
+    # ---- "Log back in without asking" (0.1.6, docs/plans/safe-login.md 3.8) --------------------------------------
+    # Harsh, 26 Dec 13:49 IST: a timer like the others, the last choice (No limit) marked dangerous. While it runs, a
+    # crash log-in that an AI agent asks for through the gateway goes through without his tap. It never logs in just
+    # because something crashed: with no agent asking, the phone still waits for his Log back in. Callers of the
+    # _crash_bypass_* helpers hold self.lock.
+    def crash_bypass_minutes(self):
+        """The length setting in whole minutes, or None for no limit."""
+        v = self.conf.get("crash_bypass_minutes")
+        if v == NO_LIMIT:
+            return None
+        if is_int(v):
+            return max(MIN_BYPASS_MIN, min(v, MAX_BYPASS_MIN))
+        return CRASH_BYPASS_DEFAULT_MIN
+
+    def _crash_bypass_seconds(self, minutes):
+        if minutes is None:
+            return None
+        t = os.environ.get("MCPGW_SUDO_TEST_CRASH_BYPASS_SECONDS") if _TESTING else None
+        return float(t) if t else 60.0 * minutes
+
+    def _persist_crash_bypass(self):
+        if not self.crash_bypass_on:
+            self.crash_bypass_since = self.crash_bypass_until = None
+        conf = load_conf()
+        conf["crash_bypass_on"] = bool(self.crash_bypass_on)
+        conf["crash_bypass_since"], conf["crash_bypass_until"] = self.crash_bypass_since, self.crash_bypass_until
+        save_conf(conf); self.conf = conf
+
+    def _crash_bypass_check(self):
+        """Turn it off once its time is up, or when the laptop's own CLI turned it off in the state file
+        (`mcp-gateway-sudo crash-login without-asking off`). Returns True when it just turned off."""
+        if not self.crash_bypass_on:
+            return False
+        local_off = not load_conf().get("crash_bypass_on", False)
+        if not local_off and (self.crash_bypass_until is None or now() < self.crash_bypass_until):
+            return False
+        self.crash_bypass_on = False
+        self._persist_crash_bypass()
+        for r in self.pending.values():
+            if r["action"] == "crash-login":
+                r["fill_nonce"] = None            # an ask still waiting for the phone's fill is not filled any more
+        if not local_off:
+            log_event({"time": now(), "cmd": CRASH_BYPASS_TIMEOUT_CMD, "how": "timer", "exit_code": None})
+        self.lock.notify_all()
+        return True
+
+    def crash_bypass_view(self):
+        """The timer as /v1/info and /v1/crash-login give it. Caller holds the lock."""
+        self._crash_bypass_check()
+        m = self.crash_bypass_minutes()
+        on = self.crash_bypass_on
+        return {"on": on, "since": self.crash_bypass_since if on else None,
+                "until": self.crash_bypass_until if on else None,
+                "minutes": NO_LIMIT if m is None else m,
+                "limits": [MIN_BYPASS_MIN, MAX_BYPASS_MIN]}
+
+    def _crash_bypass_state(self):
+        return {"on": self.crash_bypass_on, "since": self.crash_bypass_since, "until": self.crash_bypass_until,
+                "minutes": self.conf.get("crash_bypass_minutes")}
+
+    def _crash_bypass_put(self, st):
+        self.crash_bypass_on, self.crash_bypass_since, self.crash_bypass_until = st["on"], st["since"], st["until"]
+        conf = load_conf()
+        if st["minutes"] is None:
+            conf.pop("crash_bypass_minutes", None)
+        else:
+            conf["crash_bypass_minutes"] = st["minutes"]
+        save_conf(conf); self.conf = conf
+        self._persist_crash_bypass()
+        self.lock.notify_all()
+
+    def _crash_bypass_text(self, st):
+        if not st["on"]:
+            return "off"
+        return "with no limit" if st["until"] is None else f"until {clock_text(st['until'])}"
+
+    def _step_crash_bypass(self, before, after, text):
+        """One step of the user's own change to the timer (rule 15). Undo puts the state from before back; a period
+        whose end has passed meanwhile is not put back (that time is gone) and says so. Redo mirrors it."""
+        def put(st, what):
+            if st["on"] and st["until"] is not None and now() >= st["until"]:
+                return False, "undo_past", (f"It would have ended at {clock_text(st['until'])}: can't be "
+                                            f"{'undone' if what == 'undo' else 'redone'}.")
+            if st["on"] and not self.features()["crash_login"]:
+                return False, "feature_off", "Log back in after a crash is turned off on this laptop."
+            self._crash_bypass_put(st)
+            log_event({"time": now(), "cmd": f"[log back in without asking: {self._crash_bypass_text(st)}]",
+                       "how": "phone", "exit_code": None})
+            return True, None, ("Asks you again before an agent logs in." if not st["on"] else
+                                "An agent can log in without asking " + self._crash_bypass_text(st) + ".")
+
+        return {"by": "you", "text": text, "undo": lambda: put(before, "undo"), "redo": lambda: put(after, "redo")}
+
+    def crash_bypass_action(self, action, minutes=None, password="", phone=None):
+        """POST /v1/crash-login/bypass. action "on" (minutes: 5..10080 or "none"; null = the length setting) or
+        "off". Turning it on, or giving the running period more time, needs the typed (or filled) password, checked
+        with sudo and counted in the lockout; a shorter time and off never do. The length setting is kept like
+        bypass_minutes. Every change returns an Undo token (one step: the user's own action)."""
+        if CL is None:
+            return {"ok": False, "error": "crash_login_unavailable"}
+        if action not in ("on", "off"):
+            return {"ok": False, "error": "bad_action"}
+        if action == "on":
+            if minutes is not None and minutes != NO_LIMIT and (not is_int(minutes) or
+                                                                not MIN_BYPASS_MIN <= minutes <= MAX_BYPASS_MIN):
+                return {"ok": False, "error": f"minutes must be {MIN_BYPASS_MIN}..{MAX_BYPASS_MIN} or \"{NO_LIMIT}\""}
+            if not self.features()["crash_login"]:
+                return {"ok": False, "error": "feature_off"}
+        with self.lock:
+            self._crash_bypass_check()
+            t = now()
+            before = self._crash_bypass_state()
+            if action == "off":
+                if not self.crash_bypass_on:
+                    return {"ok": True}           # already off: nothing done, nothing to undo
+                self.crash_bypass_on = False
+                for r in self.pending.values():
+                    if r["action"] == "crash-login":
+                        r["fill_nonce"] = None
+                self._persist_crash_bypass()
+                self.lock.notify_all()
+                after = self._crash_bypass_state()
+                log_event({"time": t, "cmd": "[log back in without asking turned off]", "how": "phone",
+                           "exit_code": None})
+                return {"ok": True, "undo": self._new_undo(phone, "crash_bypass", [self._step_crash_bypass(
+                    before, after, "Turned off log back in without asking")])}
+            m = self.crash_bypass_minutes() if minutes is None else (None if minutes == NO_LIMIT else minutes)
+            secs = self._crash_bypass_seconds(m)
+            end = None if secs is None else t + secs
+            # less time for the running period: applied at once, no password, counted from when it was turned on
+            shorter = (self.crash_bypass_on and end is not None and self.crash_bypass_since is not None and
+                       (self.crash_bypass_until is None or self.crash_bypass_since + secs < self.crash_bypass_until))
+        if shorter:
+            with self.lock:
+                if not self.crash_bypass_on:
+                    return {"ok": False, "error": "changed"}
+                self.crash_bypass_until = max(now(), self.crash_bypass_since + secs)
+                if minutes is not None:
+                    conf = load_conf(); conf["crash_bypass_minutes"] = minutes; save_conf(conf); self.conf = conf
+                self._persist_crash_bypass()
+                self.lock.notify_all()
+                after = self._crash_bypass_state()
+                log_event({"time": now(), "cmd": f"[log back in without asking: until "
+                           f"{clock_text(self.crash_bypass_until)}]", "how": "phone", "exit_code": None})
+                return {"ok": True, "until": self.crash_bypass_until, "undo": self._new_undo(
+                    phone, "crash_bypass", [self._step_crash_bypass(before, after, "Shortened log back in without "
+                                                                                   "asking")])}
+        if not password:
+            return {"ok": False, "error": "password_needed"}
+        left = lockout_left()
+        if left:
+            return {"ok": False, "error": "locked", "retry_after": left}
+        ok, _ = self.check_password(password)           # outside the lock
+        note_password_result(ok)
+        if not ok:
+            return {"ok": False, "error": "wrong_password"}
+        with self.lock:
+            t = now()
+            before = self._crash_bypass_state()
+            secs = self._crash_bypass_seconds(m)
+            self.crash_bypass_on, self.crash_bypass_since = True, t
+            self.crash_bypass_until = None if secs is None else t + secs
+            if minutes is not None:
+                conf = load_conf(); conf["crash_bypass_minutes"] = minutes; save_conf(conf); self.conf = conf
+            self._persist_crash_bypass()
+            self.lock.notify_all()
+            after = self._crash_bypass_state()
+            text = self._crash_bypass_text(after)
+            log_event({"time": t, "cmd": f"[log back in without asking turned on {text}]", "how": "phone",
+                       "exit_code": None})
+            return {"ok": True, "until": self.crash_bypass_until, "undo": self._new_undo(
+                phone, "crash_bypass", [self._step_crash_bypass(before, after, "Turned on log back in without "
+                                                                               "asking")])}
+
+    def crash_agent_ask(self, caller, chat=None, chat_label=None, wait=None):
+        """An AI agent asks, through the gateway's sudo backend (the local socket), to log the laptop back in after a
+        crash. Nothing happens unless the laptop is at the login screen after a crash the broker detected itself.
+        Timer off (or he said Not now to this crash, or the ask did not come through the gateway with a chat tag):
+        the phone is asked (a request appears, as from the crash watch) and the agent is told it needs his tap.
+        Timer on: the broker's held password logs in at once; without one, the request is marked for the phone to
+        fill from its saved copy with no fingerprint, and the ask waits up to CRASH_AGENT_WAIT s for that."""
+        if CL is None or self._ledger is None:
+            return {"error": "crash_login_unavailable"}
+        if not self.features()["crash_login"]:
+            return {"error": "log back in after a crash is turned off on this laptop "
+                             "(at the laptop: mcp-gateway-sudo features crash_login on)"}
+        sessions = self._sessions()
+        if sessions is None:
+            return {"error": "cannot tell who is logged in (loginctl failed): nothing done"}
+        if CL.owner_logged_in(sessions, self._owner):
+            return {"error": "already_logged_in: someone is logged in to the desktop, nothing done"}
+        inc = self._incident()
+        if not inc or self._ledger.closed(inc["id"]):
+            return {"error": "no_crash: the laptop did not detect a crash it is waiting on, so it does not log in "
+                             "(a plain log-out never counts)"}
+        who = (chat_label or "an AI agent") if chat else None
+        held = None
+        with self.lock:
+            self._crash_bypass_check()
+            auto = bool(self.crash_bypass_on and chat and inc["id"] not in self._crash_denied)
+            t = now()
+            req = next((r for r in self.pending.values() if r["action"] == "crash-login" and t < r["expires_at"]),
+                       None)
+            if auto and self.cached():
+                held = bytearray(self._pw)
+                if req is None:
+                    req = self._new_crash_request(inc, t, asked_by=who)
+                req["asked_by"] = who
+                self._used_nonces.add(req["nonce"])
+                self.pending.pop(req["id"], None)
+                self._ledger.mark(inc["id"])
+                self.lock.notify_all()
+            else:
+                label = who or "a program on this laptop (not through the gateway)"
+                if req is None:
+                    req = self._new_crash_request(inc, t, asked_by=label)
+                else:
+                    req["asked_by"] = label
+                if auto:
+                    req["fill_nonce"] = secrets.token_hex(32)     # fresh for each ask: an old fill never fits
+                self.lock.notify_all()
+        if held is not None:
+            r = self._crash_relogin(req, held, "agent-bypass")
+            return dict(r, approved_by="log back in without asking (the password the laptop held)")
+        if not auto:
+            log_event({"time": now(), "cmd": "[log back in after a crash: asked for, waiting for your tap]",
+                       "how": "agent", "exit_code": None, "chat": chat_label if chat else None})
+            return {"error": "needs_tap: the owner's phone is asked; it logs in only after they tap Log back in "
+                             "(Log back in without asking is off" + (", or they said Not now to this crash"
+                                                                       if inc["id"] in self._crash_denied else "")
+                             + "). Ask the owner to tap it.", "request": req["id"], "expires_at": req["expires_at"]}
+        log_event({"time": now(), "cmd": "[log back in after a crash: asked for, the phone fills the password]",
+                   "how": "agent", "exit_code": None, "chat": chat_label})
+        end = now() + (CRASH_AGENT_WAIT if wait is None else wait)
+        with self.lock:
+            while req.get("result") is None and now() < end:
+                self.lock.wait(timeout=min(1.0, max(0.05, end - now())))
+            res = req.get("result")
+        if res is None:
+            return {"error": "phone_did_not_answer: the laptop has no password in memory and the owner's phone did "
+                             "not fill it in time (it must be online and unlocked). The request stays on the phone.",
+                    "request": req["id"], "expires_at": req["expires_at"]}
+        if res.get("error") and not res.get("exit_code"):
+            return {"error": res["error"]}
+        return dict(res, approved_by="log back in without asking (the phone filled the saved password)"
+                    if res.get("how") == "phone-fill" else "the owner (fingerprint on the phone)")
+
+    def crash_fill(self, phone, rid, fill_nonce, password):
+        """POST /v1/crash-login/fill: the phone's saved password for a crash request an agent asked for while the
+        timer runs, sent with no fingerprint. Needs: a paired phone's token (checked before this), this phone set up
+        for the crash log-in (a key), the timer on, the request's current fill nonce (single use, new for each ask),
+        and the right password (sudo, lockout). Without an agent's ask there is no fill nonce, so it never fills."""
+        if CL is None:
+            return {"ok": False, "error": "crash_login_unavailable"}
+        if not self.features()["crash_login"]:
+            return {"ok": False, "error": "feature_off"}
+        left = lockout_left()
+        if left:
+            return {"ok": False, "error": "locked", "retry_after": left}
+
+        def look():
+            self._crash_bypass_check()
+            if not self.crash_bypass_on:
+                return None, "timer_off"
+            req = self.pending.get(rid)
+            if req is None or req["action"] != "crash-login":
+                return None, "not_found"
+            if now() >= req["expires_at"]:
+                return None, "expired"
+            if req["nonce"] in self._used_nonces:
+                return None, "already_answered"
+            fn = req.get("fill_nonce")
+            if not fn:
+                return None, "not_asked"
+            if not isinstance(fill_nonce, str) or not hmac.compare_digest(fill_nonce.encode(), fn.encode()):
+                return None, "bad_fill"
+            if not self._crash_key(phone):
+                return None, "no_key"
+            return req, None
+        with self.lock:
+            req, err = look()
+            if err == "bad_fill":
+                note_password_result(False)        # a guessed or replayed fill counts like a wrong password
+                log_event({"time": now(), "cmd": "[log back in after a crash]", "how": "bad-fill", "exit_code": None})
+            if err:
+                return {"ok": False, "error": err}
+        if not password:
+            return {"ok": False, "error": "password_needed"}
+        ok, _ = self.check_password(password)         # outside the lock (about 1 s)
+        note_password_result(ok)
+        if not ok:
+            return {"ok": False, "error": "wrong_password"}
+        with self.lock:
+            req, err = look()
+            if err:
+                return {"ok": False, "error": "already_answered" if err in ("not_found", "bad_fill") else err}
+            self._used_nonces.add(req["nonce"])
+            self.pending.pop(rid, None)
+            self._ledger.mark(req["incident"])
+            self.lock.notify_all()
+        return self._crash_relogin(req, bytearray(password.encode()), "phone-fill")
 
     def _persist_bypass(self, on):
         if not on:
@@ -1899,6 +2253,10 @@ class LocalHandler(socketserver.StreamRequestHandler):
                 return self._send({"error": "remote restart is turned off on this laptop "
                                             "(on the laptop: mcp-gateway-sudo features remote_restart on)"})
             cmd = ""
+        elif action == "crash-login":
+            # 0.1.6: an AI agent asks (gateway tool log_back_in_after_crash); only the chat tag the gateway sets counts
+            chat, label = clean_chat(msg.get("chat"), msg.get("chat_label"))
+            return self._send(BROKER.crash_agent_ask(_caller(pid), chat=chat, chat_label=label))
         elif action != "run" or not isinstance(cmd, str) or not cmd.strip():
             return self._send({"error": "bad_request"})
         cwd = msg.get("cwd") if isinstance(msg.get("cwd"), str) and os.path.isdir(msg["cwd"]) else HOME
@@ -2067,6 +2425,19 @@ class PhoneHandler(BaseHTTPRequestHandler):
             pw = pw if (isinstance(pw, str) and body.get("decision") == "approve") else ""
             r = BROKER.crash_answer(self.phone, str(body.get("id", "")), body.get("decision"), pw,
                                     str(body.get("signature") or ""), str(body.get("key_id") or ""))
+            pw = None
+            body.pop("password", None)
+            return self._reply(200, r)
+        if p == "/v1/crash-login/bypass":
+            pw = str(body.get("password") or "") if body.get("action") == "on" else ""
+            r = BROKER.crash_bypass_action(body.get("action"), body.get("minutes"), pw, phone=self.phone)
+            pw = None
+            body.pop("password", None)
+            return self._reply(200, r)
+        if p == "/v1/crash-login/fill":
+            pw = body.get("password") or ""
+            pw = pw if isinstance(pw, str) else ""
+            r = BROKER.crash_fill(self.phone, str(body.get("id", "")), body.get("fill_nonce"), pw)
             pw = None
             body.pop("password", None)
             return self._reply(200, r)
@@ -2316,7 +2687,7 @@ def cmd_features(args):
 
 
 def cmd_crash_login(args):
-    """crash-login keys | forget-key PHONE | mode relogin|reboot"""
+    """crash-login keys | forget-key PHONE | mode relogin|reboot | without-asking off"""
     conf = load_conf()
     keys = conf.get("crash_keys") or {}
     if args[:1] == ["keys"] or not args:
@@ -2326,6 +2697,18 @@ def cmd_crash_login(args):
         if not keys:
             print("no phone has a crash log-in key yet (the Gateway app adds one when you turn the feature on)")
         print(f"mode: {conf.get('crash_login_mode', 'relogin')}")
+        until = conf.get("crash_bypass_until")
+        print("log back in without asking: " + (("on, no limit" if until is None else f"on until {clock_text(until)}")
+                                                if conf.get("crash_bypass_on") else "off"))
+        return
+    if args == ["without-asking", "off"]:
+        # only off here: turning it on needs the phone and the password (POST /v1/crash-login/bypass)
+        was = bool(conf.get("crash_bypass_on"))
+        conf["crash_bypass_on"], conf["crash_bypass_until"], conf["crash_bypass_since"] = False, None, None
+        save_conf(conf)
+        if was:
+            log_event({"time": now(), "cmd": "[log back in without asking turned off]", "how": "cli", "exit_code": None})
+        print("log back in without asking: off")
         return
     if args[0] == "forget-key" and len(args) == 2:
         conf["crash_keys"] = {h: k for h, k in keys.items() if k.get("phone") != args[1]}
@@ -2339,7 +2722,8 @@ def cmd_crash_login(args):
         save_conf(conf)
         print(f"mode: {args[1]}")
         return
-    print("usage: mcp-gateway-sudo crash-login [keys | forget-key PHONE | mode relogin|reboot]", file=sys.stderr)
+    print("usage: mcp-gateway-sudo crash-login [keys | forget-key PHONE | mode relogin|reboot | without-asking off]",
+          file=sys.stderr)
     sys.exit(2)
 
 
