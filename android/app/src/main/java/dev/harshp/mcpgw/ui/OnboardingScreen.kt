@@ -89,6 +89,7 @@ import dev.harshp.mcpgw.core.PairList
 import dev.harshp.mcpgw.core.PairResult
 import dev.harshp.mcpgw.core.Pairing
 import dev.harshp.mcpgw.core.PasswordVault
+import dev.harshp.mcpgw.features.sudo.VaultStore
 import dev.harshp.mcpgw.core.SetupLogic
 import dev.harshp.mcpgw.features.sudo.Infos
 import dev.harshp.mcpgw.features.sudo.WatchService
@@ -474,11 +475,14 @@ fun ComputerFinder() {
     }
 
     target?.let { c ->
+        // 0.7.4: pairing again a computer whose password this phone has saved: fill it after a fingerprint
+        val known = DeviceStore.all(ctx).firstOrNull { Discovery.hostOf(it) == c.host }?.name
         PasswordDialog(
             title = "Pair ${Discovery.friendly(c.name)}",
             message = "Type this computer's sudo password. The computer checks it itself.",
             busy = busy, error = error,
-            onSubmit = { _, pw, rem -> pair(c.host, pw, rem) },
+            fill = known?.let { VaultStore(act, it) }, fillTitle = "Fill the saved password for ${Discovery.friendly(c.name)}",
+            onSubmit = { _, pw, rem, fromSaved -> pair(c.host, pw, rem && !fromSaved) },
             onDismiss = { target = null },
         )
     }
@@ -486,7 +490,7 @@ fun ComputerFinder() {
         title = "Pair a computer",
         message = "Its Tailscale name (MagicDNS) or 100.x IP, and its sudo password.",
         askHost = true, busy = busy, error = error,
-        onSubmit = { host, pw, rem -> pair(host, pw, rem) },
+        onSubmit = { host, pw, rem, _ -> pair(host, pw, rem) },
         onDismiss = { manual = false },
     )
 }

@@ -60,6 +60,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
 import androidx.activity.compose.LocalActivity
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -70,6 +75,9 @@ import androidx.compose.ui.window.SecureFlagPolicy
 import dev.harshp.mcpgw.core.EmbeddedTailnet
 import dev.harshp.mcpgw.core.PasswordVault
 import dev.harshp.mcpgw.core.SetupLogic
+import dev.harshp.mcpgw.features.sudo.PasswordStore
+import dev.harshp.mcpgw.features.sudo.SavedKind
+import dev.harshp.mcpgw.features.sudo.SavedPassword
 
 @Composable
 fun StatusDot(color: Color, size: Int = 10) {
@@ -370,7 +378,11 @@ fun PasswordDialog(
     busy: Boolean = false,
     error: String? = null,
     confirmLabel: String = "Pair",
-    onSubmit: (host: String, password: String, remember: Boolean) -> Unit,
+    /** 0.7.4: the password saved on this phone for this computer: "Fill with fingerprint" fills the field. */
+    fill: PasswordStore? = null,
+    fillTitle: String = "Fill the saved password",
+    /** [fromSaved]: the field holds the saved password, unchanged (no need to save it again). */
+    onSubmit: (host: String, password: String, remember: Boolean, fromSaved: Boolean) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val ctx = LocalContext.current
@@ -378,6 +390,10 @@ fun PasswordDialog(
     var pw by remember { mutableStateOf("") }
     val canRemember = remember { PasswordVault.canRemember(ctx) }
     var rememberIt by remember { mutableStateOf(canRemember) }
+    val saved = remember { fill?.kind() ?: SavedKind.NONE }
+    var filled by remember { mutableStateOf<String?>(null) }
+    var fillError by remember { mutableStateOf<String?>(null) }
+    val fromSaved = filled != null && filled == pw
     AlertDialog(
         onDismissRequest = { if (!busy) { pw = ""; onDismiss() } },
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
@@ -397,18 +413,29 @@ fun PasswordDialog(
                     label = { Text("sudo password") },
                     visualTransformation = PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false, imeAction = ImeAction.Done),
-                    isError = error != null,
-                    supportingText = error?.let { { Text(it) } },
+                    isError = error != null || fillError != null,
+                    supportingText = (error ?: fillError ?: if (fromSaved) SavedPassword.FILLED else null)?.let { { Text(it) } },
                     enabled = !busy,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().testTag("dialog-password"),
                 )
-                RememberRow(rememberIt, canRemember) { rememberIt = it }
+                if (saved != SavedKind.NONE && !fromSaved) FilledTonalButton(
+                    enabled = !busy, shapes = ButtonDefaults.shapes(), modifier = Modifier.testTag("btn:fill"),
+                    onClick = {
+                        fillError = null
+                        fill?.unlock(fillTitle, onPassword = { pw = it; filled = it },
+                            onFail = { why -> if (why != SavedPassword.CANCELLED) fillError = why })
+                    },
+                ) {
+                    Icon(Icons.Filled.Lock, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp))
+                    Text(if (saved == SavedKind.FINGERPRINT) "Fill with fingerprint" else "Fill the saved password")
+                }
+                if (!fromSaved) RememberRow(rememberIt, canRemember) { rememberIt = it }
             }
         },
         confirmButton = {
             Button(enabled = !busy && pw.isNotEmpty() && (!askHost || host.isNotBlank()), shapes = ButtonDefaults.shapes(), onClick = {
-                val p = pw; pw = ""
-                onSubmit(host, p, rememberIt && canRemember)
+                val p = pw; val wasSaved = fromSaved; pw = ""; filled = null
+                onSubmit(host, p, rememberIt && canRemember, wasSaved)
             }) { Text(if (busy) "Checking..." else confirmLabel) }
         },
         dismissButton = {

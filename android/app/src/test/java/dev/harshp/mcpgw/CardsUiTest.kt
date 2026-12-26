@@ -13,6 +13,7 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.text.TextLayoutResult
 import dev.harshp.mcpgw.features.sudo.ComputerContent
 import dev.harshp.mcpgw.features.sudo.ComputerState
@@ -159,6 +160,23 @@ class CardsUiTest {
         compose.onNodeWithText("Saved, encrypted").assertExists()
         assertAtMostThreeLinesExceptHelp()
         shot("phone-computer-dark")
+    }
+
+    /** 0.7.4: a 0.3.0 save while bypass is on is fixed with a fingerprint ("Fix"), not by typing it again. */
+    @Test fun fixTheBypassCopyWithAFingerprint() {
+        var fixed = 0
+        show(dark = false) {
+            ComputerContent(
+                ComputerState("Main laptop", true, info = notAsking, grants = Grants(emptyList(), 12),
+                    passwordSaved = true, needsBypassCopy = true),
+                now = 1000.0, clock = { "01:01" }, fixBypassCopy = { fixed++ },
+            )
+        }
+        compose.onNodeWithText("Saved. Tap Fix once (your fingerprint), so a broker restart is fixed without asking you.")
+            .performScrollTo().assertExists()
+        compose.onNodeWithTag("btn:fix").performScrollTo().performClick()
+        assertEquals(1, fixed)
+        shot("phone-computer-fix-light")
     }
 
     @Test fun computerScreenLight() {

@@ -62,8 +62,10 @@ import androidx.compose.ui.unit.dp
 import dev.harshp.mcpgw.core.DeviceStore
 import dev.harshp.mcpgw.core.Discovery
 import dev.harshp.mcpgw.core.Notifications
+import dev.harshp.mcpgw.core.PasswordVault
 import dev.harshp.mcpgw.ui.GatewayTheme
 import dev.harshp.mcpgw.ui.Mono
+import dev.harshp.mcpgw.ui.RememberRow
 import dev.harshp.mcpgw.ui.SectionCard
 import dev.harshp.mcpgw.ui.nowSec
 import dev.harshp.mcpgw.ui.readingWidth
@@ -82,12 +84,27 @@ data class CrashScreenState(
     val hasKey: Boolean,
     val busy: Boolean = false,
     val gone: Boolean = false,
+    /** An error, in the error colour. */
     val status: String? = null,
+    /** Progress or success ("Setting up this phone..."), never in the error colour. */
+    val note: String? = null,
+    /** 0.7.4: the password saved on this phone for this laptop, if any. */
+    val saved: SavedKind = SavedKind.NONE,
+    /** He chose "Type the password instead" (or the saved one was refused). */
+    val typing: Boolean = false,
+    /** "Remember for this computer" (shown only while typing with nothing saved). */
+    val remember: Boolean = false,
+    val canRemember: Boolean = false,
 )
+
+/** Whether the screen shows the password field (else the saved password is used). */
+val CrashScreenState.showsField: Boolean get() = saved == SavedKind.NONE || typing
 
 /**
  * "Log back in after a crash" (broker 0.1.4, docs/REBOOT.md). Opened from the notification or the Home card.
- * - The password is typed every time: a saved or bypass password is never used for this.
+ * - 0.7.4 (Harsh, 26 Dec 13:41 IST): a password saved on this phone is filled in after a fingerprint ([CrashAnswer]);
+ *   with nothing saved it is typed, and "Remember for this computer" saves it for next time. The laptop's held
+ *   password, bypass and chat grants still never answer this: the password has to come with the signed answer.
  * - The answer (yes or no) is signed by this phone's Keystore key after a fingerprint ([CrashKey]).
  * - The camera picture lives in memory only while this screen is open; FLAG_SECURE keeps it out of screenshots
  *   and the recents list.
@@ -142,7 +159,13 @@ class CrashLoginActivity : ComponentActivity() {
         var busy by remember { mutableStateOf(false) }
         var gone by remember { mutableStateOf(false) }
         var status by remember { mutableStateOf<String?>(null) }
+        var note by remember { mutableStateOf<String?>(null) }
         var hasKey by remember { mutableStateOf(CrashKey.has(device)) }
+        val store = remember { VaultStore(this, device) }
+        var saved by remember { mutableStateOf(store.kind()) }
+        var typing by remember { mutableStateOf(false) }
+        val canRemember = remember { PasswordVault.canRemember(this) }
+        var rememberIt by remember { mutableStateOf(canRemember) }
         var picture by remember { mutableStateOf<ImageBitmap?>(null) }
         var peeking by remember { mutableStateOf(false) }
         var cameraNote by remember { mutableStateOf<String?>(null) }
@@ -178,61 +201,108 @@ class CrashLoginActivity : ComponentActivity() {
             finish()
         }
 
+        val showsField = saved == SavedKind.NONE || typing
+
+        /** A typed password that worked: save it if "Remember" is on (one more prompt), then [then]. */
+        fun keepTyped(pw: String, then: () -> Unit) {
+            if (pw.isEmpty() || saved != SavedKind.NONE || !(rememberIt && canRemember)) return then()
+            note = "Confirm to save the password on this phone..."
+            PasswordVault.setWantsRemember(this, device, true)
+            PasswordVault.save(this, device, pw) { ok, why ->
+                if (!ok && why != null && why != "Cancelled") Toast.makeText(this, "Not saved: $why", Toast.LENGTH_LONG).show()
+                saved = store.kind()
+                then()
+            }
+        }
+
+        /** A step ended without anything sent (prompt cancelled, key or vault error): say why, if there is a why. */
+        fun notSent(o: CrashAnswer.Outcome) {
+            note = null
+            hasKey = CrashKey.has(device)
+            saved = store.kind()
+            if (saved == SavedKind.NONE) typing = false
+            status = o.message
+        }
+
         fun answer(approve: Boolean) {
             if (busy || gone) return
-            val pw = typed.value
-            if (approve && pw.isEmpty()) { status = "Type the password first."; return }
+            val typedNow = if (showsField) typed.value else ""
+            if (approve && showsField && typedNow.isEmpty()) { status = "Type the password first."; return }
             val keyId = CrashKey.keyId(device) ?: run { hasKey = false; status = CrashLogin.errorText("no_key"); return }
-            status = null
+            status = null; note = null
             busy = true
-            val decision = if (approve) "approve" else "deny"
-            CrashKey.sign(this, device, CrashLogin.signedText(laptopName, id, nonce, decision, expiresAt),
-                if (approve) "Log $laptop back in" else "Say no to $laptop",
-                onSigned = { sig ->
-                    typed.value = "" // cleared from the screen before the network call
-                    status = if (approve) "Logging $laptop back in..." else null
+            val flow = CrashAnswer(store,
+                sign = { text, title, ok, fail -> CrashKey.sign(this, device, text, title, ok, fail) },
+                send = { yes, pw, sig, done ->
                     background {
-                        val r = try { api(device)?.crashAnswer(id, approve, if (approve) pw else null, sig, keyId) ?: AnswerResult(false, "This computer is no longer paired") }
+                        val r = try { api(device)?.crashAnswer(id, yes, pw, sig, keyId) ?: AnswerResult(false, "This computer is no longer paired") }
                         catch (e: Exception) { AnswerResult(false, e.message ?: "network error") }
-                        main.post {
-                            busy = false
-                            when {
-                                r.ok -> finishWith(if (approve) "$laptop is logging back in" else "Left at the login screen")
-                                else -> {
-                                    if (r.error in listOf("expired", "not_found", "already_answered", "already_logged_in")) gone = true
-                                    if (r.error == "bad_signature" || r.error == "no_key") hasKey = false
-                                    status = CrashLogin.errorText(r.error)
-                                }
-                            }
-                        }
+                        main.post { done(r) }
                     }
-                },
-                onFail = { why -> busy = false; hasKey = CrashKey.has(device); if (why != "Cancelled") status = why })
+                })
+            val text = CrashLogin.signedText(laptopName, id, nonce, if (approve) "approve" else "deny", expiresAt)
+            val sending = {
+                typed.value = "" // cleared from the screen before the network call
+                note = if (approve) "Logging $laptop back in..." else null
+            }
+            val done = { o: CrashAnswer.Outcome ->
+                busy = false
+                val r = o.result
+                when {
+                    !o.sent || r == null -> notSent(o)
+                    r.ok -> keepTyped(if (o.fromSaved) "" else typedNow) {
+                        finishWith(if (approve) "$laptop is logging back in" else "Left at the login screen")
+                    }
+                    else -> {
+                        note = null
+                        if (r.error in listOf("expired", "not_found", "already_answered", "already_logged_in")) gone = true
+                        if (r.error == "bad_signature" || r.error == "no_key") hasKey = false
+                        if (o.message != null) { saved = store.kind(); typing = saved != SavedKind.NONE }
+                        status = o.message ?: CrashLogin.errorText(r.error)
+                    }
+                }
+            }
+            if (approve) flow.approve(typedNow, laptop, text, sending, done) else flow.deny(laptop, text, sending, done)
         }
 
         fun setUp() {
             if (busy) return
-            val pw = typed.value
-            if (pw.isEmpty()) { status = "Type the password first: setting up needs it once."; return }
+            val typedNow = if (showsField) typed.value else ""
+            if (showsField && typedNow.isEmpty()) { status = "Type the password first: setting up needs it once."; return }
             CrashKey.biometricsReady(this)?.let { status = it; return }
-            busy = true; status = "Setting up this phone..."
-            background {
-                val r = try {
-                    val pub = CrashKey.create(device)
-                    api(device)?.crashRegister(pub, pw) ?: AnswerResult(false, "This computer is no longer paired")
-                } catch (e: Exception) { AnswerResult(false, e.message ?: "Keystore error") }
-                main.post {
-                    busy = false
-                    if (r.ok) { hasKey = true; status = "This phone is set up. Now log back in." }
-                    else { CrashKey.forget(device); hasKey = false; status = CrashLogin.errorText(r.error) }
+            busy = true; status = null; note = null
+            CrashSetUp(store, register = { pw, done ->
+                background {
+                    val r = try {
+                        val pub = CrashKey.create(device)
+                        api(device)?.crashRegister(pub, pw) ?: AnswerResult(false, "This computer is no longer paired")
+                    } catch (e: Exception) { AnswerResult(false, e.message ?: "Keystore error") }
+                    if (!r.ok) CrashKey.forget(device)
+                    main.post { done(r) }
+                }
+            }).run(typedNow, laptop, onSending = { typed.value = ""; note = "Setting up this phone..." }) { o ->
+                busy = false
+                val r = o.result
+                when {
+                    !o.sent || r == null -> notSent(o)
+                    r.ok -> keepTyped(if (o.fromSaved) "" else typedNow) {
+                        hasKey = true; note = "This phone is set up. Now log back in."
+                    }
+                    else -> {
+                        note = null; hasKey = false
+                        if (o.message != null) { saved = store.kind(); typing = saved != SavedKind.NONE }
+                        status = o.message ?: CrashLogin.errorText(r.error)
+                    }
                 }
             }
         }
 
         CrashLoginContent(
-            CrashScreenState(laptop, crash, mode, requestedAt, expiresAt, now, camera, hasKey, busy, gone, status),
+            CrashScreenState(laptop, crash, mode, requestedAt, expiresAt, now, camera, hasKey, busy, gone, status,
+                note = note, saved = saved, typing = typing, remember = rememberIt, canRemember = canRemember),
             password = typed.value, onPassword = { typed.value = it },
             onApprove = { answer(true) }, onDeny = { answer(false) }, onSetUp = { setUp() },
+            onTypeInstead = { typing = true; status = null }, onRemember = { rememberIt = it },
             picture = picture, peeking = peeking, cameraNote = cameraNote, onPeek = { peeking = !peeking },
             onClose = { finish() },
         )
@@ -284,6 +354,8 @@ fun CrashLoginContent(
     cameraNote: String? = null,
     onPeek: () -> Unit = {},
     onClose: () -> Unit = {},
+    onTypeInstead: () -> Unit = {},
+    onRemember: (Boolean) -> Unit = {},
 ) {
     val left = if (s.expiresAt > 0) s.expiresAt - s.now else Double.MAX_VALUE
     val expired = s.expiresAt > 0 && left <= 0
@@ -334,24 +406,39 @@ fun CrashLoginContent(
                 }
             }
         }
-        OutlinedTextField(
-            value = password, onValueChange = onPassword, singleLine = true,
-            label = { Text("Password for ${s.laptop}") },
-            supportingText = { Text("Typed every time for this; a saved password is never used.") },
-            visualTransformation = PasswordVisualTransformation(),
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
-            enabled = enabled,
-            modifier = Modifier.fillMaxWidth().testTag("password"),
-        )
-        if (s.hasKey) {
-            Text(CrashLogin.whatYesDoes(s.mode, s.laptop), style = MaterialTheme.typography.bodyLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (s.showsField) {
+            OutlinedTextField(
+                value = password, onValueChange = onPassword, singleLine = true,
+                label = { Text("Password for ${s.laptop}") },
+                supportingText = { Text(CrashLogin.fieldHint(s.saved, s.hasKey)) },
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
+                enabled = enabled,
+                modifier = Modifier.fillMaxWidth().testTag("password"),
+            )
+            if (s.saved == SavedKind.NONE) RememberRow(s.remember, s.canRemember, onRemember)
         } else {
-            Text("This phone is not set up for ${s.laptop} yet. Setting up makes a key that only your fingerprint " +
-                "can use and gives the laptop its public half (needs the password once).",
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                modifier = Modifier.fillMaxWidth().testTag("saved-password")) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(SavedPassword.line(s.saved, s.laptop), style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer)
+                    TextButton(onClick = onTypeInstead, enabled = enabled, shapes = ButtonDefaults.shapes(),
+                        modifier = Modifier.testTag("type-instead")) { Text("Type the password instead") }
+                }
+            }
+        }
+        if (s.hasKey) {
+            Text(CrashLogin.whatYesDoes(s.mode, s.laptop) + " " + CrashLogin.promptsForYes(s.saved, s.showsField),
+                style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        } else {
+            Text(CrashLogin.setUpText(s.laptop, s.saved, s.showsField),
                 style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        s.status?.let { Text(it, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.error) }
+        s.note?.let { Text(it, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.testTag("note")) }
+        s.status?.let { Text(it, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.error,
+            modifier = Modifier.testTag("status")) }
         if (s.hasKey) {
             Button(
                 onClick = onApprove, enabled = enabled, shapes = ButtonDefaults.shapes(),

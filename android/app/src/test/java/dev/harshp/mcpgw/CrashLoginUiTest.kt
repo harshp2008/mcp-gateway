@@ -11,6 +11,7 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -18,6 +19,10 @@ import androidx.compose.ui.text.TextLayoutResult
 import dev.harshp.mcpgw.features.sudo.CrashInfo
 import dev.harshp.mcpgw.features.sudo.CrashLoginContent
 import dev.harshp.mcpgw.features.sudo.CrashScreenState
+import dev.harshp.mcpgw.features.sudo.CrashSetUpDialog
+import dev.harshp.mcpgw.features.sudo.CrashLogin
+import dev.harshp.mcpgw.features.sudo.SavedKind
+import dev.harshp.mcpgw.features.sudo.SavedPassword
 import dev.harshp.mcpgw.ui.GatewayTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -43,7 +48,8 @@ class CrashLoginUiTest {
         GatewayTheme(dark) {
             Surface(color = MaterialTheme.colorScheme.surface) {
                 CrashLoginContent(s, password, onPassword = {}, onApprove = { clicks.add("yes") }, onDeny = { clicks.add("no") },
-                    onSetUp = { clicks.add("setup") }, onClose = { clicks.add("close") })
+                    onSetUp = { clicks.add("setup") }, onClose = { clicks.add("close") },
+                    onTypeInstead = { clicks.add("type") }, onRemember = { clicks.add("remember:$it") })
             }
         }
     }
@@ -103,5 +109,95 @@ class CrashLoginUiTest {
         compose.onNodeWithText("Log back in").performScrollTo().assertIsNotEnabled()
         compose.onNodeWithText("Close").performScrollTo().performClick()
         assertEquals(listOf("close"), clicks)
+    }
+
+    // ---- 0.7.4: the saved password is filled in after a fingerprint (Harsh, 26 Dec)
+    @Test fun savedPasswordAfterAFingerprint() {
+        show(state(hasKey = true).copy(saved = SavedKind.FINGERPRINT))
+        compose.onNodeWithTag("password").assertDoesNotExist()            // nothing to type
+        compose.onNodeWithText(SavedPassword.line(SavedKind.FINGERPRINT, "Main laptop")).performScrollTo().assertExists()
+        compose.onNodeWithText("Two fingerprint prompts", substring = true).assertExists()
+        compose.onNodeWithText("Log back in").performScrollTo().performClick()
+        compose.onNodeWithTag("saved-password").performScrollTo()
+        assertNoSmallText()
+        shot("crash-answer-saved")
+        compose.onNodeWithText("Type the password instead").performScrollTo().performClick()
+        assertEquals(listOf("yes", "type"), clicks)
+    }
+
+    @Test fun typingInsteadShowsTheField() {
+        show(state(hasKey = true).copy(saved = SavedKind.FINGERPRINT, typing = true))
+        compose.onNodeWithTag("password").performScrollTo().assertExists()
+        compose.onNodeWithText(CrashLogin.fieldHint(SavedKind.FINGERPRINT, true)).assertExists()
+        compose.onNodeWithText("Remember for this computer").assertDoesNotExist()   // it is saved already
+    }
+
+    @Test fun nothingSavedTypesAndOffersRemember() {
+        show(state(hasKey = true).copy(canRemember = true, remember = true))
+        compose.onNodeWithTag("password").performScrollTo().assertExists()
+        compose.onNodeWithText("Typed every time", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("Remember for this computer").performScrollTo().assertExists()
+        compose.onNodeWithText("Your fingerprint then signs the answer.", substring = true).assertExists()
+        compose.onNodeWithTag("password").performScrollTo()
+        assertNoSmallText()
+        shot("crash-answer-typed")
+    }
+
+    @Test fun setUpWithTheSavedPassword() {
+        show(state(hasKey = false).copy(saved = SavedKind.FINGERPRINT))
+        compose.onNodeWithTag("password").assertDoesNotExist()
+        compose.onNodeWithText(CrashLogin.setUpText("Main laptop", SavedKind.FINGERPRINT, false)).performScrollTo().assertExists()
+        compose.onNodeWithText("Set up this phone").performScrollTo().assertIsEnabled().performClick()
+        assertEquals(listOf("setup"), clicks)
+        shot("crash-setup-saved")
+    }
+
+    @Test fun noteIsNotAnError() {
+        show(state(hasKey = true).copy(note = "This phone is set up. Now log back in."))
+        compose.onNodeWithTag("note").performScrollTo().assertExists()
+        compose.onNodeWithTag("status").assertDoesNotExist()
+    }
+
+    /** The computer page's "Set up this phone" dialog (the 16:49 report: it said fingerprint but asked to type). */
+    private fun showDialog(saved: SavedKind, showsField: Boolean, password: String = "") = compose.setContent {
+        GatewayTheme {
+            Surface(color = MaterialTheme.colorScheme.surface) {
+                CrashSetUpDialog(laptop = "Main laptop", saved = saved, showsField = showsField, password = password,
+                    busy = false, error = null, remember = true, canRemember = true,
+                    onPassword = {}, onRemember = {}, onTypeInstead = { clicks.add("type") },
+                    onConfirm = { clicks.add("confirm") }, onCancel = { clicks.add("cancel") })
+            }
+        }
+    }
+
+    @Test fun setUpDialogWithASavedPassword() {
+        showDialog(SavedKind.FINGERPRINT, showsField = false)
+        compose.onNodeWithTag("setup-password").assertDoesNotExist()
+        compose.onNodeWithTag("setup-saved").assertExists()
+        compose.onNodeWithText("Set up with fingerprint").assertIsEnabled().performClick()
+        compose.onNodeWithText("Type the password instead").performClick()
+        assertEquals(listOf("confirm", "type"), clicks)
+        assertNoSmallText()
+        shotDialog("crash-setup-dialog-saved")
+    }
+
+    // The typed variant (a text field in a dialog window) never goes idle under Robolectric, with or without a manual
+    // clock (0.7.3's dialog had the same field and works on the tablet): it is checked on the emulator instead.
+
+    /** A dialog lives in its own window: draw the screen, then that window over it, centred. */
+    private fun shotDialog(name: String) {
+        val dir = File("build/outputs/shots").apply { mkdirs() }
+        compose.waitForIdle()
+        val screen = compose.activity.window.decorView
+        val dialog = org.robolectric.shadows.ShadowDialog.getLatestDialog().window!!.decorView
+        val bitmap = Bitmap.createBitmap(screen.width, screen.height, Bitmap.Config.ARGB_8888)
+        compose.runOnUiThread {
+            val c = Canvas(bitmap)
+            screen.draw(c)
+            c.drawColor(0x66000000)                                     // the scrim
+            c.translate((screen.width - dialog.width) / 2f, (screen.height - dialog.height) / 2f)
+            dialog.draw(c)
+        }
+        File(dir, "$name.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
     }
 }

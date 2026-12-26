@@ -285,7 +285,7 @@ class ApprovalActivity : ComponentActivity() {
                     style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 hasSaved -> Text(
-                    "Your saved password is unlocked with fingerprint or screen lock and sent to $device.",
+                    SavedPassword.approveLine(VaultStore(this@ApprovalActivity, device).kind(), Discovery.friendly(device)),
                     style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 else -> {

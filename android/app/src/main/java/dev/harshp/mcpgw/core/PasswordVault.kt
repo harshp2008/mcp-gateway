@@ -210,14 +210,17 @@ object PasswordVault {
     }
 
     /** Ask for the fingerprint / screen lock, then hand the saved password to [onPassword]. */
-    fun unlock(act: Activity, device: String, onPassword: (String) -> Unit, onFail: (String) -> Unit) {
+    fun unlock(
+        act: Activity, device: String, onPassword: (String) -> Unit, onFail: (String) -> Unit,
+        title: String = "Approve sudo on $device",
+    ) {
         val stored = prefs(act).getString("pw:$device", null) ?: return onFail("No saved password")
         val parts = stored.split('.')
         if (parts.size != 2) { forgetLocked(act, device); return onFail("Saved password was unreadable; type it again") }
         val iv = Base64.decode(parts[0], Base64.NO_WRAP)
         val ct = Base64.decode(parts[1], Base64.NO_WRAP)
         withCipher(act, device, encrypt = false, iv = iv,
-            title = "Approve sudo on $device",
+            title = title,
             onReady = { c ->
                 val plain = try { c.doFinal(ct) } catch (e: Exception) { null }
                 if (plain == null) {

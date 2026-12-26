@@ -7,9 +7,11 @@ One MCP endpoint that fronts all your MCP servers (terminal, Figma, WhatsApp, an
 - **Dangerous commands are blocked.** Terminal commands go through [dcg](https://github.com/Dicklesworthstone/destructive_command_guard) (blocks `rm -rf /`-class commands).
 - **One broken server never takes the rest down.** If Figma's server crashes, the terminal still works, and Claude can tell you what broke (`gateway_status`).
 - **Survives reboots and power cuts** without you doing anything.
-- **Back to your desktop after a crash, from your phone** (Linux + GDM, Experimental / not tested until its manual
-  test): when the desktop crashes to the login screen, the laptop asks your phone; a fingerprint-signed yes plus your
-  password logs it back in once, without a reboot ([docs/REBOOT.md](docs/REBOOT.md)). Off until you turn it on.
+- **Back to your desktop after a crash, from your phone** (Linux + GDM; Tested on Main laptop on 26 Dec, Experimental
+  elsewhere): when the desktop crashes to the login screen, the laptop asks your phone; a fingerprint-signed yes plus
+  your password logs it back in once, without a reboot ([docs/REBOOT.md](docs/REBOOT.md)). Off until you turn it on.
+  From the next app release (0.7.4) a password saved on the phone is filled in after a fingerprint, here and in every
+  other password prompt of the app ([docs/SUDO.md](docs/SUDO.md)).
 - Built on [hoophq/mcpproxy](https://github.com/hoophq/mcpproxy) (MIT) plus a patch set (`patches/mcpproxy.patch`, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)).
 
 ## Install
@@ -356,7 +358,8 @@ Stops and removes the services, turns off only this gateway's Funnel paths, remo
   `mcpgw-reboot-once` or the crash log-in helper by any spelling, bypass on or not; only their own phone-approved
   actions can. Root can still do anything else; the limits are in [docs/REBOOT.md](docs/REBOOT.md) "The block".
 - **Log back in after a crash** always asks the phone, even with bypass on or a trusted chat: a signature from the
-  phone's fingerprint-locked key, a single-use nonce, a 10-minute expiry and the typed password. Only the laptop's
+  phone's fingerprint-locked key, a single-use nonce, a 10-minute expiry and the laptop password (typed, or from app
+  0.7.4 the one saved on the phone, after a fingerprint; the broker's own held password never counts). Only the laptop's
   own broker can start such a request. Each laptop has local on/off switches (`mcp-gateway-sudo features`); turning
   one on from the phone needs the password, off never does.
 - Secrets live in `~/.mcp-gateway/gateway.env` (mode 600). Never commit it.
