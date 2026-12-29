@@ -84,6 +84,14 @@ code (item 01m's later run). Record: `docs/experiments/2026-12-25_1156_crash-log
 
 ## Backlog (not scheduled)
 
+- **Secret vault: agents fill passwords without ever seeing them** (Harsh, 29 Dec 2026).
+  - Store more than the sudo password: Google and other account passwords, in an existing open-source password
+    store if one fits (candidates to check: KeePassXC, Vaultwarden/Bitwarden, pass, the desktop Secret Service).
+  - An agent can only ask for a stored password to be typed into the field, approved like sudo today. The value
+    is never returned to it.
+  - Passwords that show up in screenshots or any other output are detected by a local model and filtered out.
+  - Design note (Claude's suggestion, not decided): also blank exact matches of stored secrets before the model
+    pass, since a model alone can miss one. Check first what Google allows for reading saved passwords.
 - **Opt-in sudo command review.** Stage 1: static rules. Stage 2, only for commands stage 1 flags: a read-only
   investigator that weighs evidence the asking AI cannot fake (the repository's files, Harsh's own messages, past
   approvals) above the AI's stated reason or transcript. Stage 3: remembered approvals per project or command
