@@ -6,17 +6,17 @@ asks. This page is about the step before that: **how a monitoring agent hears ab
 it can ask (Harsh, 26 Dec 2026 13:53 IST: monitoring agents "are able to have a notification or some kind of status
 update such that the crash happens, so that they can ask a command to restart the laptop or log back in").
 
-Since sudo broker 0.1.7 (gateway 0.7.6, not released yet). Experimental: tested in a sandbox and with a real Claude
-Code session against a sandbox laptop, not yet against a real crash (record
+Since sudo broker 0.1.7 (on branch `gateway-crash-events-for-agents`, not released yet). Experimental: tested in a
+sandbox and with real Claude Code sessions against a sandbox laptop, not yet against a real crash (record
 `docs/experiments/2026-12-30_1557_crash-events-for-agents.md`).
 
 ## The short version
 
 | You run | How it hears | Wakes | Idle cost | Status |
 |---|---|---|---|---|
-| **Claude Code, a watcher session** (any device of the tailnet) | `mcp-gateway crash-watch watch` as a **background task**; Claude Code wakes the session when it exits | about 1 s after the laptop's crash watch sees the crash | **none** (no turns while it waits) | **Recommended.** Tested with Claude Code 2.1.358 against the sandbox laptop |
-| Claude Code with **MCP events** (`CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1`, beta) | `mcp-gateway crash-watch serve` as a stdio MCP server; Claude subscribes to `crash.at_login_screen` | on the event | none while waiting | Built; see "MCP events" below for what was tried |
-| Claude Code with a **channel** (research preview) | `crash-watch serve --channel` | on the event | none while waiting | Built; needs `--dangerously-load-development-channels` |
+| **Claude Code, a watcher session** (any device of the tailnet) | `mcp-gateway crash-watch watch` as a **background task**; Claude Code wakes the session when it exits | about 0.3 s after the laptop's crash watch sees the crash | **none** (no turns while it waits) | **Recommended** (no beta needed). Tested with Claude Code 2.1.358 against the sandbox laptop |
+| Claude Code with **MCP events** (`CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1`, beta) | `mcp-gateway crash-watch serve` as a stdio MCP server; Claude subscribes to `crash.at_login_screen` (push) | about 0.3 s after the crash watch sees it | none while waiting (heartbeats wake nothing) | **Works** with Claude Code 2.1.358 (beta; interactive sessions only) |
+| Claude Code with a **channel** (research preview) | `crash-watch serve --channel` | about 0.3 s after | none while waiting | **Works** with `--dangerously-load-development-channels` and a project or user MCP config |
 | **Any MCP client** (claude.ai, Desktop, Gemini, Grok's remote MCP, Duet) | the tool `wait_for_crash` through the hub, called in a loop | when the call returns | one tool call per 4 min of waiting | Universal fallback; costs a turn per return |
 | **Claude Duet** | scheduled check-ins (every few hours) calling `wait_for_crash` with timeout 0 | at the next check-in | one check-in | Slow fallback; nothing faster is documented (below) |
 
@@ -113,7 +113,9 @@ Then once the crash has been fixed... the same task is automatically restarted. 
 2. Claude Code wakes the session when the background task exits (it notifies the session; no polling), so the
    session takes no turns while it waits.
 
-The prompt used in the test is in the record. Measured: see "Measurements" below.
+The prompt used in the test is in the record. Measured: see "Measurements" below. The session must be allowed to run
+the watch command without asking (`--allowedTools 'Bash(mcp-gateway crash-watch:*)'` or the user's auto mode), or
+it stops at a permission prompt when it wakes.
 
 What if the watcher dies:
 - **The `watch` process dies** (killed, out of memory): the background task ends with a non-zero exit, which also
@@ -123,6 +125,32 @@ What if the watcher dies:
   phone after 30 s) does not depend on any watcher, so the owner still gets the notification.
 - **The hub dies**: the watch retries until the hub is back. The laptop's crash watch and the phone's ask keep
   working without the hub (the phone talks to the laptop directly over the tailnet).
+
+## Measurements (30 Dec 2026, sandbox laptop, Claude Code 2.1.358, Sonnet 5.6)
+
+The laptop was the sandbox in `tests/live_crash_watch_agent.py` (the real broker code with fake loginctl, journal,
+sudo and log-in helper, behind a fake hub over HTTP); its crash watch looked every **1 s**. On a real laptop the
+watch looks every 10 s and waits 30 s at the login screen before it counts a crash (as for the phone's ask), so add
+**30 to 40 s** before the event. Load during the runs: 1.2 to 1.4, another run's Gradle busy (two Java processes).
+
+| Way | Crash -> event | Event -> the agent's log-in ask | Crash -> log-in | API calls per crash | Idle |
+|---|---|---|---|---|---|
+| Background task (`watch` + `login` + `wait-back`), crash 1 | 0.18 s | 5.2 s | 5.4 s | 5 | 0 calls in 5 min |
+| Background task, crash 2 (after the wait-back fix) | 0.34 s | 3.7 s | 4.1 s | 5 | 0 calls in 2 min |
+| Background task, timer off (refused, "tap your phone") | 0.17 s | (refused, no log-in) | - | 4 | 0 calls in 90 s after it |
+| MCP events (push) | 0.30 s | 3.6 s | 3.9 s | 3 | 0 calls in 2.5 min (5 heartbeats) |
+| Channel (legacy handshake) | 0.31 s | 3.1 s | 3.4 s | 3 | 0 calls |
+
+- Each wake-up reads the session's cached context (about 50 to 60 thousand tokens from the cache, a few hundred new)
+  and writes 150 to 700 output tokens. Arming the watcher once: 2 calls, about 31 thousand tokens written to the
+  cache.
+- **Watcher dies:** the killed `watch` process (exit 143) woke the session, which started it again within 4 s. When the
+  Claude Code session was closed, its background watch ended with it, and the next crash was only logged; a `watch`
+  started afterwards caught that crash at once from its saved cursor.
+- **Hub or laptop away:** with the sandbox laptop stopped for 60 s, the watch retried quietly and did not wake the
+  session. A changed token (each sandbox restart makes a new one) ends the watch with exit 2, which woke the session.
+- **Refused log-in:** with the timer off, `login` exited 4; the agent told the owner to tap the phone, re-armed, and
+  was not woken again by the same crash.
 
 ## MCP events (SEP-3415) and Claude Code channels
 
@@ -143,6 +171,16 @@ claude mcp add -s user crash-watch -- mcp-gateway crash-watch serve --config FIL
 CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1 claude          # then: "subscribe to crash.at_login_screen"
 claude --dangerously-load-development-channels server:crash-watch   # the channel variant (research preview)
 ```
+Found in the tests (Claude Code 2.1.358):
+- With the events beta on, Claude Code calls `events/list`, asks the user once to allow the subscription ("When an
+  event arrives, Claude can act with your current permissions"), then opens `events/stream` (push). The event wakes
+  the idle session as a task notification; heartbeats do not. The docs add that it stops answering events after 20
+  responses without a message from the user, so a watcher that sees many crashes needs a message now and then.
+- A **channel** only works when the server is in a project (`.mcp.json`) or user MCP config: with `--mcp-config` the
+  `server:` name was "not configured" and its messages were dropped. And it only works with the **old `initialize`
+  handshake**: a server that answers `server/discover` (2026-07-28) had its `notifications/claude/channel` messages
+  dropped silently. So `serve --channel` refuses `server/discover` (Claude Code then uses `initialize`), and in that
+  mode there is no events extension. Use `serve` (events) or `serve --channel`, not both in one server.
 Why a bridge and not the hub itself: Claude Code's events beta does not work with claude.ai connectors (which is how
 the gateway is usually connected), and the hub's MCP endpoint is the patched Go proxy, whose patch has no `events/*`
 method (it was not tried whether upstream mcpproxy forwards unknown methods). The bridge needs no change to the hub.
@@ -189,7 +227,8 @@ Marked **verified** when this run saw it itself, otherwise from the cited page.
    client that wakes an idle agent on them; not used. **Webhooks** need a public HTTPS receiver; not used. **Claude
    Code hooks** run on the session's own events (tool calls, stop, notifications), not on outside events, so they
    cannot wake an idle session; not used. **Background tasks**: Claude Code wakes the session when a background Bash
-   task exits (**verified** in this run).
+   task exits (**verified** in this run). **Verified** too: the events beta (push) and a channel (legacy handshake
+   only) with Claude Code 2.1.358.
 5. **Claude Duet.** Morning brief, check-ins "every few hours", routines; background work counts toward the weekly
    limit, not the 5-hour one; custom connectors are documented for Claude, Cowork and Desktop, and directory
    connectors "also work in Claude Duet, although some have limited features"
