@@ -1,6 +1,10 @@
-# Status (newest record: 2026-12-26_2339_release-0.7.4.md)
+# Status (newest record: 2026-12-30_1336_old-laptop-reboot-crash-login.md)
 
 ## Done
+- [x] **Old laptop (Ubuntu 26.04) tested** (2026-12-30): restart and log in once passed with 0.7.4 (13:50 IST);
+      crash log-in failed on 0.7.4 and passed at 14:06 IST with four fixes on branch
+      `fix/crash-watch-any-shell-unit` (record 2026-12-30_1336). Main laptop needs them in the next release, and the
+      old laptop's installed `mcpgw-login-backend` still needs the custom.conf mode fix (`install.sh`).
 - [x] **Release `v0.7.4` published** (2026-12-27 00:08 IST, PRs 35, 36 and 37): the saved password filled in after a
       fingerprint everywhere, "Log back in without asking" (off until turned on), sudo broker 0.1.6, tool
       `log_back_in_after_crash`. Assets and APK signature checked from a fresh download. Not installed on the tablet
