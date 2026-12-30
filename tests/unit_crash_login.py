@@ -325,6 +325,20 @@ class Watch(unittest.TestCase):
         set_world()                                        # logged out again, same crash in the journal
         self.assertIsNone(b.crash_tick())
 
+    def test_dying_session_right_after_crash_is_not_him_back(self):
+        # old laptop, 30 Dec 2026: for ~5 s after the crash loginctl still listed the dying session as active
+        fresh = time.time() - 2
+        me = {"Name": OWNER, "Type": "wayland", "Class": "user", "State": "active", "Seat": "seat0"}
+        crash = [jline("org.gnome.Shell@ubuntu.service: Main process exited, code=dumped, status=6/ABRT", at=fresh)]
+        set_world(sessions=GREETER + [me], journal=crash)
+        b = reset_broker()
+        self.assertIsNone(b.crash_tick())
+        inc = b._incident()
+        self.assertIsNotNone(inc)
+        self.assertFalse(b._ledger.closed(inc["id"]))      # not closed: the session is the dying one
+        set_world(journal=crash)                           # at the login screen now
+        self.assertIsNotNone(b.crash_tick())               # so it asks the phone
+
     def test_plain_logout_does_not_ask(self):
         set_world(journal=LOGOUT_LINES)
         b = reset_broker()
