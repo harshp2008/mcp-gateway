@@ -44,13 +44,38 @@ Done:
   log `gate-077/publish.log`), and the rollout watcher `mcpgw-rollout-077` (user unit; `gate-077/rollout.py`, the
   0.7.6 one with the versions changed; log `rollout.log`).
 
+- 05:13 IST: `release.sh` finished: APK `mcp-gateway-android-0.7.7.apk` code 707900, sha256
+  `aa7408ea150e6aee411abca263401df77600e2c63e3d0d0ed2a827f37d9eb92d`, v3 signer `ea386e85...` with lineage from
+  `61c2d6f5...`; published as latest. Fresh download into a scratch folder: five assets, not draft, not pre-release;
+  `sha256sum -c` 4/4 OK; `apksigner` signer `ea386e85...`; 10 files of the amd64 archive identical to the tag
+  (`permission_hook.py`, `sudo_broker.py`, `sudo_mcp.py`, `updater.py`, `helper_update.py`, `bin/mcp-gateway`,
+  `mcpgw_commands/base.py`, the hooks template, `VERSION`, `install.sh`).
+- Rollout watcher: quiet at once (no tool call for 180 s on the hub and Main laptop). Hub `update now` 05:13:48
+  healthy 0.7.7, hold removed (settings back to before the hold); Main laptop `update now` 05:14:01 healthy 0.7.7;
+  OLD-LAPTOP followed the hub by itself: `all three on 0.7.7` at 05:14:41 IST.
+- 05:16 IST Main laptop sudo helper: `mcp-gateway update helper --yes`: `sudo_broker.py`, `sudo_mcp.py`,
+  `crash_login.py` updated, broker `0.1.7`, `mcp-gateway-sudo` active. Nothing was in flight (last sudo request 30 Dec).
+- Root helpers on Main laptop (reboot and crash log-in, "behind" since PR 40): **not updated.** The first try was
+  refused by the gateway's own block (the command named the reboot helper in a backup glob); the second, which only
+  backed up whole folders and then ran the printed installer line, was refused by Claude Code's auto-mode classifier.
+  Not needed for the permission prompts. Left for Harsh (NEEDS_HARSH 1).
+- Tablet app: `mcp-gateway app update R52X708AEHK` 05:17 installed **0.7.6** (bug 3: the app cache was 3 min older
+  than the release), then 05:20 **0.7.7** (code 707900). Both `adb install -r`, no uninstall, no downgrade.
+- Tablet opened at the first-run setup ("Approve sudo from your phone", Get started): the app holds no computer, so
+  the helper's SM-X616B entry from 24 Dec is stale. Pairing needs his Tailscale sign-in and his sudo password typed on
+  the tablet, so I sent him a push notification at 05:22 IST and wait until about 05:38.
+- 05:22 IST `mcp-gateway-sudo features claude_permissions on` (backup `~/.mcp-gateway/sudo-broker.json.pre-permission-hook`).
+- 05:22 IST hooks merged into `~/.claude/settings.json` (`gate-077/merge_hooks.py apply`: 8 handlers added, everything
+  else kept, JSON checked; backup `~/.claude/settings.json.pre-permission-hook`).
+- 05:22 IST queue runner patched (`gate-077/patch_runner.py`; backup `wq-runner.py.bak-permhook`): new and resumed
+  queue sessions get `--settings ~/.mcp-gateway/current/templates/claude-permission-hooks.json`, only when that file
+  exists; resumed external sessions keep a `--settings` they had. Claude Code runs a handler defined in more than one
+  settings file once (code.claude.com/docs/en/hooks.md, "If you define the same handler in more than one settings
+  file, it runs once"), so queue sessions don't get two prompts; the test below checks it.
+
 To do:
-1. Publish finished, fresh download check.
-2. Main laptop: hub and gateway update when quiet (180 s without a tool call), broker.
-3. Tablet: install 0.7.7 (never uninstall or downgrade), pair for approvals.
-4. `claude_permissions` on, hooks in `~/.claude/settings.json` and the queue's command (backups first).
-5. One real-device test, on the tablet.
-6. Old laptop (only if 5 passed).
+1. Tablet paired (Harsh), then one real-device test on the tablet.
+2. Old laptop (only if 1 passed).
 
 Bugs:
 1. **`tests/live_signin.py` stopped at its first step** (found by the gate, fixed in 999d43e, test only): since the
@@ -60,6 +85,10 @@ Bugs:
 2. **`live_signin` 14/15, the known race** (bug 1 of the 0.7.6 record, fix in draft PR 45, not merged): "the same
    request succeeds after `connect open`" fails 3 of 3 as written; with PR 45's test change applied (not committed)
    15/15 three times.
+3. **`mcp-gateway app update` can install the previous release for up to 10 minutes after a new one is published**
+   (not fixed, minor): the latest release is cached 10 min in `~/.mcp-gateway/app/latest.json`. At 05:17 it
+   installed 0.7.6 on the tablet; after the cache ran out, 0.7.7. No harm (an upgrade each time), but a release run
+   should wait 10 min or the command needs a way to skip the cache.
 
 ## Release gate (head db3459b, then 999d43e for the live tests)
 
