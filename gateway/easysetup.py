@@ -86,6 +86,7 @@ KEYS = {
     "sudo_broker": ("laptop", "yes | no: install (or update) the sudo broker, sudo approved from the phone"),
     "reboot_action": ("reboot", "install (default when not installed) | status | remove"),
     "experimental_ok": ("reboot", "no (default) | yes: set up a backend that is Experimental / not tested here"),
+    "reboot_session": ("reboot", "the desktop session the one auto-login starts, when the login screen cannot tell (plasma, sway)"),
     "reboot_remove_now": ("reboot", "no (default) | yes: with --reboot-action remove, run it now with sudo"),
     "remote_restart": ("reboot", "yes | no: allow 'restart and log in once' (local on/off, sudo broker)"),
     "crash_login": ("reboot", "no | yes: ask the phone to log back in after a crash"),
@@ -974,15 +975,29 @@ def setup_laptop(ctx):
             ui.note("The sudo broker lets chats run sudo here only after you approve each command on your phone\n"
                     "(Gateway app). Read its limits first: docs/SUDO.md, \"What it does NOT protect against\".")
             broker_do = ui.confirm("sudo_broker", "Install the sudo broker?", False)
-    reboot_how = "skip"
-    if (st["broker"] or broker_do) and not st["reboot_once"] and os.path.exists("/etc/gdm3/custom.conf"):
-        reboot_how = ui.choose("reboot_once", "Install 'reboot and log in once'? (lets a chat reboot this computer "
-                                              "and come back logged in, after you approve on the phone; needs root once)", [
-            ("skip", "Not now", "later: mcp-gateway setup laptop"),
+    reboot_how, reboot_extra = "skip", []
+    rdir = source(ctx, "scripts/linux/reboot-once", "app/reboot-once") if (st["broker"] or broker_do) else None
+    reb = reboot_status(ctx, rdir, "reboot") if rdir and not st["reboot_once"] and os.path.exists(
+        os.path.join(rdir, "mcpgw-login-backend")) else {}
+    if reb.get("supported"):
+        # offered only where this computer's login screen has a backend; its support level is in the question
+        reboot_how = ui.choose("reboot_once", "Install 'restart and log in once'? (lets a chat restart this computer "
+                                              "and come back logged in, after you approve on the phone; needs root "
+                                              f"once; {reb.get('level_text')} here)", [
+            ("skip", "Not now", "later: mcp-gateway setup reboot"),
             ("sudo", "Yes, with sudo here", "sudo asks for your password"),
             ("phone", "Yes, approved on the phone", "through the sudo broker; needs a paired phone"),
             ("show", "Show me the command", "you run it yourself"),
         ], default="skip")
+        if reboot_how != "skip" and reb.get("level") != "tested":
+            ui.warn("Experimental / not tested on this kind of computer: it may fail. Nothing logs you in without "
+                    "your phone's yes.")
+            if ui.confirm("experimental_ok", "Install it anyway?", False):
+                reboot_extra.append("--experimental-ok")
+            else:
+                reboot_how = "skip"
+                ctx.later("'restart and log in once' not installed (Experimental / not tested here)",
+                          "mcp-gateway setup reboot")
     upd_on = True
     if st["installed"]:
         upd_on = ctx.unit_state("mcp-gateway-updater.service")[1] == "enabled" or not ctx.real
@@ -1098,7 +1113,7 @@ def setup_laptop(ctx):
             restart_gateway(ctx)
             ctx.did("tool server 'sudo' added (sudo_run, approved on the phone)")
     if reboot_how != "skip":
-        install_reboot_once(ctx, reboot_how)
+        install_reboot_once(ctx, reboot_how, reboot_extra)
 
     ui.step("Updates")
     set_updater(ctx, updater)
@@ -1161,7 +1176,8 @@ def install_broker(ctx):
                   "curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up")
 
 
-def install_reboot_once(ctx, how):
+def install_reboot_once(ctx, how, extra=()):
+    """Run (or show) `install.sh USER [extra...]`. extra: --experimental-ok after setup's own yes, --session NAME."""
     d = source(ctx, "scripts/linux/reboot-once", "app/reboot-once")
     keep = os.path.join(ctx.home, "app", "reboot-once")
     show_dir = keep if os.path.isdir(keep) else d
@@ -1169,10 +1185,11 @@ def install_reboot_once(ctx, how):
     if not d:
         ctx.later("the reboot-once files are not in this release copy", "mcp-gateway update now")
         return
-    cmd = ["bash", os.path.join(d, "install.sh"), user]
-    shown = f"sudo bash {shlex.quote(os.path.join(show_dir, 'install.sh'))} {shlex.quote(user)}"
-    if how == "show":
-        ctx.later("install 'reboot and log in once' (as root, once)", shown)
+    cmd = ["bash", os.path.join(d, "install.sh"), user] + list(extra)
+    shown = " ".join(["sudo bash", shlex.quote(os.path.join(show_dir, "install.sh")), shlex.quote(user)]
+                     + [shlex.quote(a) for a in extra])
+    if how == "show" or not ctx.real:
+        ctx.later("install 'restart and log in once' (as root, once)", shown)
         return
     if how == "sudo":
         r = ctx.run(["sudo"] + cmd, tty=True)
@@ -1180,16 +1197,23 @@ def install_reboot_once(ctx, how):
         ctx.ui.say("  Asking your phone to approve it (the request waits up to 2 minutes) ...")
         r = ctx.run([BROKER_WRAPPER, "run", "--"] + cmd, capture=True, timeout=180)
     if r.returncode == 0 and os.path.exists(REBOOT_HELPER):
-        ctx.did("'reboot and log in once' installed (a chat asks for it; you approve on the phone, unless bypass is on)")
+        ctx.did("'restart and log in once' installed (a chat asks for it; you approve on the phone, unless bypass is on)")
     else:
-        ctx.later("'reboot and log in once' was not installed", shown)
+        ctx.later("'restart and log in once' was not installed", shown)
 
 
 # ---------------------------------------------------------------------------------------------- reboot (and crash log-in)
 
-def reboot_status(ctx, d, mode):
-    """The login backend's view of this computer (support level and why), as a dict; no root needed."""
-    r = ctx.run([sys.executable, "-I", os.path.join(d, "mcpgw-login-backend"), "status", "--mode", mode],
+def reboot_status(ctx, d, mode, session=""):
+    """The login backend's view of this computer (support level and why), as a dict; no root needed.
+    MCPGW_TEST_LOGIN_ROOT / MCPGW_TEST_LOGIN_PLATFORM (tests only) read a temporary root instead of this computer."""
+    pre = []
+    if os.environ.get("MCPGW_TEST_LOGIN_ROOT"):
+        pre = ["--root", os.environ["MCPGW_TEST_LOGIN_ROOT"]]
+        if os.environ.get("MCPGW_TEST_LOGIN_PLATFORM"):
+            pre += ["--platform", os.environ["MCPGW_TEST_LOGIN_PLATFORM"]]
+    r = ctx.run([sys.executable, "-I", os.path.join(d, "mcpgw-login-backend")] + pre
+                + ["status" if not pre[2:] else "detect", "--mode", mode] + (["--session", session] if session else []),
                 capture=True, timeout=60)
     try:
         return json.loads(r.stdout or "{}")
@@ -1197,9 +1221,48 @@ def reboot_status(ctx, d, mode):
         return {}
 
 
+KEYRING_NAMES = {"gnome-keyring": "GNOME keyring", "kwallet": "KWallet", "none": "none found"}
+
+
+def keyring_text(st):
+    """One line on what happens to the keyring after the one auto-login (the keyring step)."""
+    kr, how = st.get("keyring") or "none", st.get("keyring_unlock") or "none"
+    if kr == "none":
+        return "no keyring module found: nothing to unlock"
+    name = KEYRING_NAMES.get(kr, kr)
+    if how == "at log-in":
+        if st.get("tpm2"):
+            return f"{name} unlocks at the auto-login (the password is sealed to this computer's TPM for that one log-in)"
+        return (f"{name}: no usable TPM here, so nothing is sealed; apps that need it wait and your phone sends the "
+                "password after the log-in")
+    if st.get("display_manager") == "greetd":
+        return (f"{name}: greetd's auto-login has no PAM password step, so apps that need it wait and your phone sends "
+                "the password after the log-in")
+    return (f"{name}: not unlocked at the auto-login yet; the installer adds that step to "
+            f"/etc/pam.d/{st.get('pam_service') or '?'} (needs gcc and libpam0g-dev)")
+
+
+def show_reboot_status(ui, reb, rel, installed):
+    ui.say("")
+    ui.say(f"  This computer: {reb.get('os') or '?'}, login screen {reb.get('display_manager') or '?'}")
+    if reb.get("supported"):
+        ui.say(f"  Restart and log in once:       {reb.get('level_text')}"
+               + (f" ({reb['tested_on']})" if reb.get("tested_on") else ""))
+        ui.say(f"  Log back in after a crash:     {rel.get('level_text')}"
+               + (f" ({rel['tested_on']})" if rel.get("tested_on") else ""))
+        ui.say(f"  Keyring:                       {keyring_text(reb)} [{reb.get('keyring_level_text') or '?'}]")
+        if reb.get("session"):
+            ui.say(f"  Session after the auto-login:  {reb['session']}")
+    else:
+        ui.say(f"  Not supported here: {reb.get('reason') or 'unknown'}")
+    ui.say(f"  Installed: {'yes' if installed else 'no'}" + (" (armed for one log-in now)" if reb.get("armed") else ""))
+
+
 def setup_reboot(ctx):
     """mcp-gateway setup reboot: offer 'restart and log in once' and 'log back in after a crash' only where this
-    computer supports them; say why not otherwise; show the support level and ask before anything Experimental."""
+    computer supports them; say why not otherwise; show the support level and ask before anything Experimental.
+    Steps: 1 support and level, 2 install (with the session when the login screen needs one), 3 the keyring step,
+    4 the features' local on/off. Re-run it any time: it shows the status and offers what is missing."""
     ui = ctx.ui
     d = source(ctx, "scripts/linux/reboot-once", "app/reboot-once")
     if not d or not os.path.exists(os.path.join(d, "mcpgw-login-backend")):
@@ -1207,16 +1270,7 @@ def setup_reboot(ctx):
         return []
     reb, rel = reboot_status(ctx, d, "reboot"), reboot_status(ctx, d, "relogin")
     installed = bool(reb.get("installed"))
-    ui.say("")
-    ui.say(f"  This computer: {reb.get('os') or '?'}, login screen {reb.get('display_manager') or '?'}, "
-           f"keyring {reb.get('keyring') or '?'}")
-    if reb.get("supported"):
-        ui.say(f"  Restart and log in once:       {reb.get('level_text')}"
-               + (f" ({reb['tested_on']})" if reb.get("tested_on") else ""))
-        ui.say(f"  Log back in after a crash:     {rel.get('level_text')}")
-    else:
-        ui.say(f"  Not supported here: {reb.get('reason') or 'unknown'}")
-    ui.say(f"  Installed: {'yes' if installed else 'no'}")
+    show_reboot_status(ui, reb, rel, installed)
     action = ui.choose("reboot_action", "What do you want to do?", [
         ("install", "Set it up", "install the helper and choose the features"),
         ("status", "Only show the status", "change nothing"),
@@ -1234,6 +1288,17 @@ def setup_reboot(ctx):
                 return []
         ctx.later("remove the reboot helper (as root, once)", cmd)
         return []
+    extra = []
+    if not reb.get("supported") and "--session" in (reb.get("reason") or "") and reb.get("backend"):
+        # the one thing this login screen could not tell by itself: which session to start
+        hint = "a command such as sway" if reb.get("backend") == "greetd" else "a session name such as plasma"
+        s = ui.text("reboot_session", f"Which desktop session should the one auto-login start? ({hint})",
+                    required=False)
+        if s:
+            reb, rel = reboot_status(ctx, d, "reboot", s), reboot_status(ctx, d, "relogin", s)
+            if reb.get("supported"):
+                extra += ["--session", s]
+                ui.ok(f"session: {s}")
     if not reb.get("supported"):
         ctx.later(f"not supported here: {reb.get('reason')}",
                   "docs/REBOOT.md, \"Why not every Linux system?\", says what differs and what is covered")
@@ -1244,15 +1309,27 @@ def setup_reboot(ctx):
         if not ui.confirm("experimental_ok", "Set it up anyway?", False):
             ctx.later("not set up (Experimental / not tested here)", "mcp-gateway setup reboot --experimental-ok yes")
             return []
+        extra.append("--experimental-ok")
     if not installed:
+        ui.note("Step 2: install the helper. It needs root once: the root helpers, the reset after the log-in, and\n"
+                "the keyring step below. Undo any time: mcp-gateway setup reboot, then Remove it.")
         how = ui.choose("reboot_once", "Install the helper? (needs root once)", [
             ("sudo", "Yes, with sudo here", "sudo asks for your password"),
             ("phone", "Yes, approved on the phone", "through the sudo broker; needs a paired phone"),
             ("show", "Show me the command", "you run it yourself"),
             ("skip", "Not now", "later: mcp-gateway setup reboot"),
-        ], default="show")
+        ], default="sudo" if ui.interactive and ctx.real else "show")
         if how != "skip":
-            install_reboot_once(ctx, how)
+            install_reboot_once(ctx, how, extra)
+            if ctx.real:
+                reb = reboot_status(ctx, d, "reboot")
+    # Step 3: the keyring. Said plainly, so a prompt after a restart is expected or not.
+    ui.say(f"  Keyring step: {keyring_text(reb)}")
+    if (installed and reb.get("keyring") not in (None, "none") and reb.get("keyring_unlock") == "phone"
+            and reb.get("pam_service")):
+        ctx.later("add the keyring step (the installer again; it keeps everything else)",
+                  " ".join(["sudo bash", shlex.quote(os.path.join(shown_dir, "install.sh")),
+                            shlex.quote(os.environ.get("USER") or "")] + [shlex.quote(a) for a in extra]))
     if not os.path.isfile(os.path.join(BROKER_LIB, "sudo_broker.py")) and ctx.real:
         ctx.later("the features are switched in the sudo broker, which is not installed here",
                   "mcp-gateway setup laptop --sudo-broker yes")
@@ -1281,7 +1358,8 @@ def setup_reboot(ctx):
         ctx.later(f"turn {name} {'on' if want else 'off'}", " ".join(cmd))
     return ["In the Gateway app: open this computer, then \"Log back in after a crash\" > Set up\n"
             "(adds your phone's fingerprint-locked key; asks for this computer's password once)",
-            "Test it once by hand when you can: docs/REBOOT.md, \"Manual test of the crash log-in\""]
+            "Test it once by hand when you can: docs/REBOOT.md, \"Manual test of the crash log-in\"",
+            "Re-run any time: mcp-gateway setup reboot (status, set up, remove)"]
 
 
 # ---------------------------------------------------------------------------------------------- app

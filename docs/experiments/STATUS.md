@@ -1,6 +1,11 @@
 # Status (newest record: 2026-12-30_1722_release-0.7.6.md)
 
 ## Done
+- [x] **Every login screen behind the one interface** (PR 40, branch `gateway-reboot-setup`, merged into main
+      30 Dec, not released): SDDM, LightDM, greetd and KWallet built and container-tested (Experimental / not
+      tested on hardware), Windows and macOS stubs in code, the installer and `setup reboot` for any login screen
+      (session, keyring step, explicit yes for Experimental), more block tests, sudo broker 0.1.7 (`/v1/features`
+      levels), the relogin row Tested in the code too (record 2026-12-30_1102).
 - [x] **0.7.6** (branch `feat/first-run-and-docs`): a fresh laptop gets Tailscale ready before it looks for the hub;
       `mcp-gateway update` shows the sudo and root helpers, new `update helper [--rollback]`; help for every command;
       README and guides rewritten (records 2026-12-30_1550 and 2026-12-30_1722). The new setup order has not run on a
@@ -109,8 +114,8 @@
       1 h, crash GNOME (docs/REBOOT.md manual test), ask from a chat with `log_back_in_after_crash`; check the phone's
       "Logging Main laptop back in" notification, then turn it off. Not tested on a real laptop or phone yet.
 - [ ] **Watchdog on Main laptop: needs Harsh's yes** (`sudo scripts/linux/watchdog/install.sh --apply`).
-- [ ] App switches for the remote features (gateway-reboot-app-toggle); the rest of item 01m (other login screens,
-      KWallet, Windows/macOS stubs in code).
+- [ ] App switches for the remote features (gateway-reboot-app-toggle; what it needs: docs/REBOOT.md "Turning features
+      on and off"). Release of branch `gateway-reboot-setup` (broker 0.1.7). A hardware test of SDDM, LightDM or greetd.
 - [ ] M3 audit of the app: password fields, overflow menu, screen transitions and predictive back, tablet layout, font
       (record 2026-12-25_0255, deviations 7 to 11).
 - [ ] Try `setup hub` on the real TV box over SSH and `setup app` with a real phone (record 2026-12-24_0150).

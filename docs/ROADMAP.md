@@ -76,14 +76,15 @@ passed 26 Dec 13:43 IST). Released in v0.7.4: the saved password filled in after
 gateway logs in after a crash without the tap; broker 0.1.6; PR 36, record 2026-12-26_1744).** Plan:
 [plans/safe-login.md](plans/safe-login.md); how it works, support table and the manual test: [REBOOT.md](REBOOT.md).
 Done: the block (plain `sudo_run` never reaches the reboot/log-in helpers), one login-backend interface with GDM built
-and SDDM/LightDM/greetd as Experimental stubs, support levels, `mcp-gateway setup reboot`, local feature switches and
+(and since the reboot-setup run, 30 Dec, SDDM, LightDM, greetd and KWallet built and container-tested, Experimental /
+not tested on hardware; Windows and macOS stubs in code), support levels, `mcp-gateway setup reboot`, local feature switches and
 the remote on/off API, crash detection (session crash and unclean boot), the signed phone answer, camera peek, the app
 screen, the watchdog plan (not applied). Left: a crash test on the old laptop (tested 2026-12-30, passed after four fixes now in 0.7.5);
 the 0.7.4 saved-password variant on a real laptop; Harsh's yes for the watchdog; the
-app's feature switches (gateway-reboot-app-toggle); SDDM/LightDM/greetd/KWallet backends; Windows and macOS stubs in
-code (item 01m's later run). Update (2026-12-30): the old laptop (Ubuntu 26.04) restart passed on 0.7.4 and its crash
-log-in passed at 14:06 IST with four fixes now in 0.7.5 (record `docs/experiments/2026-12-30_1336_old-laptop-reboot-crash-login.md`;
-its installed `mcpgw-login-backend` still needs the helper reinstall for the `custom.conf` mode fix). Record: `docs/experiments/2026-12-25_1156_crash-login.md`.
+app's feature switches (gateway-reboot-app-toggle); a hardware test of SDDM, LightDM or greetd. Update
+(2026-12-30): the old laptop (Ubuntu 26.04) restart passed on 0.7.4 and its crash log-in passed at 14:06 IST with
+four fixes now in 0.7.5 (record `docs/experiments/2026-12-30_1336_old-laptop-reboot-crash-login.md`). Records:
+`docs/experiments/2026-12-25_1156_crash-login.md`, `docs/experiments/2026-12-30_1102_reboot-setup.md`.
 
 ## Backlog (not scheduled)
 

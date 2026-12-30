@@ -67,10 +67,11 @@ import sys, threading, time, unicodedata, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "0.1.6"          # 0.1.1: bypass time limit; 0.1.2: no-limit, several phones; 0.1.3: expired stays expired
+VERSION = "0.1.7"          # 0.1.1: bypass time limit; 0.1.2: no-limit, several phones; 0.1.3: expired stays expired
                            # 0.1.4: the block on helpers, features on/off, safe log-in after a crash
                            # 0.1.5: lengths in minutes, "until a time", server-side checks, undo/redo
                            # 0.1.6: "log back in without asking" (crash log-in asked for by an agent)
+                           # 0.1.7: /v1/features: support level per feature, keyring and session (every login screen)
 HOME = os.path.expanduser("~")
 STATE = os.environ.get("MCPGW_HOME", os.path.join(HOME, ".mcp-gateway"))
 SOCK = os.path.join(STATE, "sudo.sock")
@@ -1085,7 +1086,9 @@ class Broker:
                                    capture_output=True, timeout=30)
                 d = json.loads(r.stdout or b"{}")
                 st = {k: d.get(k) for k in ("supported", "level", "level_text", "reason", "backend",
-                                            "display_manager", "keyring", "tested_on", "armed", "tpm2")}
+                                            "display_manager", "keyring", "tested_on", "armed", "tpm2", "built",
+                                            "keyring_unlock", "keyring_level", "keyring_level_text", "session",
+                                            "os", "platform")}
                 st["installed"] = bool(d.get("installed"))
             except (OSError, ValueError, subprocess.TimeoutExpired):
                 pass
@@ -2377,9 +2380,19 @@ class PhoneHandler(BaseHTTPRequestHandler):
         if u.path == "/v1/grants":
             return self._reply(200, {"grants": BROKER.grants_view(), "hours": BROKER.grant_hours()})
         if u.path == "/v1/features":
+            # Status only (the app's switches come later): each feature's on/off, the login backend's support
+            # level per mode (Tested / Experimental / not tested, and why not), and how a change is allowed:
+            # turning ON from the phone needs the laptop password, turning OFF never needs anything.
+            reboot, relogin = BROKER.backend_status("reboot"), BROKER.backend_status("relogin")
+            crash = reboot if BROKER.crash_mode() == "reboot" else relogin
             return self._reply(200, {"features": BROKER.features(),
                                      "names": {k: v[1] for k, v in FEATURES.items()},
-                                     "reboot": BROKER.backend_status("reboot"),
+                                     "support": {"remote_restart": {k: reboot.get(k) for k in
+                                                                    ("supported", "level", "level_text", "reason")},
+                                                 "crash_login": {k: crash.get(k) for k in
+                                                                 ("supported", "level", "level_text", "reason")}},
+                                     "change": {"on": "password", "off": "none"},
+                                     "reboot": reboot, "relogin": relogin,
                                      "crash_login": BROKER.crash_view(self.phone)})
         if u.path == "/v1/crash-login":
             return self._reply(200, BROKER.crash_view(self.phone))

@@ -201,7 +201,8 @@ What `update helper` does (never run automatically by the updater service):
 or removing `.updated-from-version`), restarts `mcp-gateway-sudo.service`, and runs `backend restart sudo` only if
 `sudo_mcp.py` changed.
 
-Current sudo broker version in `gateway/sudo_broker.py` is `0.1.6` (introduced in `0.7.4`). Release `0.7.5` also
+The last released sudo broker version is `0.1.6` (introduced in `0.7.4`); `main` has `0.1.7` (PR 40, not yet
+released). Release `0.7.5` also
 updated `crash_login.py` without changing the broker's internal version string. If you installed from a git clone
 without `current/`, `mcp-gateway-sudo self-update main && mcp-gateway backend restart sudo` still works (run
 `self-update` twice if coming from a broker older than `0.1.4`).

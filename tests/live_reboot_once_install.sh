@@ -58,7 +58,7 @@ cp /etc/gdm3/custom.conf /tmp/custom.before
 MCPGW_REBOOT_ONCE_DRY=1 /usr/local/sbin/mcpgw-reboot-once </dev/null >/tmp/dry.log 2>&1 && grep -q 'dry run: restored' /tmp/dry.log && cmp -s /etc/gdm3/custom.conf /tmp/custom.before && ok "helper dry run arms and restores custom.conf" || bad "dry run ($(cat /tmp/dry.log))"
 [ -x /usr/local/sbin/mcpgw-relogin-once ] && [ -x /usr/local/sbin/mcpgw-login-backend ] && [ "$(stat -c %U /usr/local/sbin/mcpgw-login-backend)" = root ] && \
   [ -f /usr/local/lib/mcpgw/reboot-once/install.sh ] && ok "relogin helper, login backend and the installed copy for uninstall" || bad "new helpers"
-/usr/local/sbin/mcpgw-login-backend detect --mode relogin > /tmp/detect.json && grep -q '"backend": "gdm"' /tmp/detect.json && grep -q '"level": "experimental"' /tmp/detect.json && ok "detect: GDM, relogin is Experimental / not tested" || bad "detect ($(cat /tmp/detect.json))"
+/usr/local/sbin/mcpgw-login-backend detect --mode relogin > /tmp/detect.json && grep -q '"backend": "gdm"' /tmp/detect.json && grep -q '"level": "tested"' /tmp/detect.json && ok "detect: GDM on Ubuntu 24.04, relogin is Tested (26 Dec)" || bad "detect ($(cat /tmp/detect.json))"
 # the block, with the real sudo of Ubuntu 24.04 (use_pty, setuid binary)
 /usr/local/sbin/mcpgw-reboot-once </dev/null >/tmp/b1.log 2>&1; [ $? = 77 ] && grep -q 'refused: not started by sudo' /tmp/b1.log && cmp -s /etc/gdm3/custom.conf /tmp/custom.before && ok "block: root shell running the helper is refused, file untouched" || bad "block root ($(cat /tmp/b1.log))"
 /usr/local/sbin/mcpgw-relogin-once </dev/null >/tmp/b2.log 2>&1; [ $? = 77 ] && ok "block: relogin helper refused outside the broker" || bad "block relogin ($(cat /tmp/b2.log))"
