@@ -14,7 +14,7 @@ is refused with "update needed" and updates itself at once; at the end every com
 
   python3 -I tests/live_versioning.py [--src PATCHED_UPSTREAM_SOURCE]
 """
-import atexit, hashlib, http.server, io, json, os, re, shutil, signal, subprocess, sys, tarfile, threading, time
+import atexit, hashlib, http.server, json, os, re, shutil, signal, subprocess, sys, tarfile, threading, time
 import urllib.error, urllib.request
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

@@ -7,7 +7,7 @@ once" when the hub refuses to trust. The local mode must stay exactly as before.
 
   python3 -I tests/unit_remote_approver.py
 """
-import atexit, http.server, importlib.machinery, importlib.util, json, os, shutil, subprocess, sys, tempfile
+import atexit, http.server, importlib.machinery, importlib.util, json, os, shutil, subprocess, tempfile
 import threading, unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
