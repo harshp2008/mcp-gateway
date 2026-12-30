@@ -1,8 +1,9 @@
 # Claude Code permission prompts on the phone
 
-**Status (2026-12-31): built on branch `gateway-permission-hook` (draft PR 48), tested with scratch Claude Code sessions
-against a scratch broker. Not switched on anywhere: not in his own Claude Code settings, not in the work queue.** The
-record of the build and the tests: [experiments/2026-12-31_0235_permission-hook.md](experiments/2026-12-31_0235_permission-hook.md).
+**Status (2026-12-31): released in 0.7.7 (PR 48), off until switched on per laptop.** Tested with scratch Claude Code
+sessions against a scratch broker. The record of the build and the tests:
+[experiments/2026-12-31_0235_permission-hook.md](experiments/2026-12-31_0235_permission-hook.md); the release, the
+switch-on and the first real-device test: [experiments/2026-12-31_0428_permission-hook-on.md](experiments/2026-12-31_0428_permission-hook-on.md).
 
 When Claude Code is about to ask "Do you want to proceed?", a hook sends the same question to the Gateway app on the
 phone, through the sudo broker that already carries sudo approvals. **Allow** or **Deny** on the phone answers it.
@@ -71,12 +72,10 @@ away or the switch went off) and `settled` ("Answered on the computer"). The his
 
 ## Switching it on and off
 
-Nothing below has been done. Duet asks Harsh first.
+**On** (per laptop, on 0.7.7 or later):
 
-**On** (per laptop, after this branch is merged and installed):
-
-1. The laptop runs a broker with this change (`mcp-gateway-sudo self-update main` after the merge, or the next
-   release) and the phone runs an app with the screen (the next app release).
+1. The laptop runs sudo helper 0.1.7 from 0.7.7 or later (`mcp-gateway update helper`; on a root-owned broker, run
+   its installer again, docs/ROOT-BROKER.md) and the phone runs app 0.7.7 or later (menu, **Check for updates**).
 2. At the laptop: `mcp-gateway-sudo features claude_permissions on` (off by default).
 3. Give Claude Code the hooks. Either for every session, in `~/.claude/settings.json`, or only where wanted, with
    `claude --settings ~/.mcp-gateway/current/templates/claude-permission-hooks.json` (for example in the work queue's

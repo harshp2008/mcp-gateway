@@ -12,8 +12,8 @@ Start with the [main README](../README.md) (what the gateway is, install, daily 
 | [MULTIDEVICE.md](MULTIDEVICE.md) | Roles, the hub website and using several computers. |
 | [SECURITY.md](SECURITY.md) | Who can do what, and revoking access. |
 | [SUDO.md](SUDO.md) | Approving `sudo` from the phone: the settings, the API, what it does not protect against. |
-| [PERMISSIONS.md](PERMISSIONS.md) | Claude Code permission prompts answered on the phone (built, off by default, not released). |
-| [ROOT-BROKER.md](ROOT-BROKER.md) | The optional root-owned sudo broker (on main, not released). |
+| [PERMISSIONS.md](PERMISSIONS.md) | Claude Code permission prompts answered on the phone (0.7.7, off until switched on). |
+| [ROOT-BROKER.md](ROOT-BROKER.md) | The optional root-owned sudo broker (0.7.7, opt-in). |
 | [REBOOT.md](REBOOT.md) | Restart and log in once, and logging back in after a crash. |
 | [UPDATES.md](UPDATES.md) | Versions and automatic updates (gateway and app). |
 | [RELEASING.md](RELEASING.md) | Cutting a release, rolling back, the signing key. |

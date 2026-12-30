@@ -1,22 +1,23 @@
-# Status (newest record: 2026-12-31_0235_permission-hook.md)
+# Status (newest record: 2026-12-31_0428_permission-hook-on.md)
 
 ## Done
-- [x] **Claude Code permission prompts on the phone, built** (branch `gateway-permission-hook`, draft PR 48, not merged,
-      not switched on anywhere): a PermissionRequest hook asks the phone through the sudo broker; Allow or Deny there
+- [x] **Release 0.7.7** (31 Dec, record 2026-12-31_0428_permission-hook-on, in progress): PR 48 merged with PRs 40,
+      47 and 42 already on `main`. Switch-on, tablet and real-device test: see that record.
+- [x] **Claude Code permission prompts on the phone, built** (PR 48, released in 0.7.7): a PermissionRequest hook asks the phone through the sudo broker; Allow or Deny there
       answers; anything else gives no decision (docs/PERMISSIONS.md, record 2026-12-31_0235). Tested with scratch
       Claude Code sessions and a scratch broker; not yet with his real phone.
 - [x] **Codebase cleanup, no behaviour change** (PR 42, branch `cleanup/2026-12`, rebased onto main after PR 40
-      and the sudo broker hardening, merged 30 Dec, not released): dead code removed, the CLI split into
+      and the sudo broker hardening, merged 30 Dec, released in 0.7.7): dead code removed, the CLI split into
       `gateway/mcpgw_commands/` (redone on 0.7.6's CLI; help texts in `helptext.py`), a purpose comment on every
       public definition, shared test helpers, documentation indexes, the stale `live_pairing.py` checks fixed
       (records 2026-12-30_1210 and 2026-12-30_1934).
 - [x] **Sudo broker hardening and an optional root-owned broker** (branch `fix/sudo-hardening-20261230`, merged
-      into main 30 Dec, not released): full paths, grants for later requests only, one counted lockout, stricter
+      into main 30 Dec, released in 0.7.7): full paths, grants for later requests only, one counted lockout, stricter
       crash checks; `scripts/linux/root-broker` (docs/ROOT-BROKER.md); `update helper` knows a root-owned install
       (records 2026-12-30_1415, 1430, 1456, 1934). The old laptop runs the root-owned broker from the earlier
       local branch; Main laptop and the hub are unchanged.
 - [x] **Every login screen behind the one interface** (PR 40, branch `gateway-reboot-setup`, merged into main
-      30 Dec, not released): SDDM, LightDM, greetd and KWallet built and container-tested (Experimental / not
+      30 Dec, released in 0.7.7): SDDM, LightDM, greetd and KWallet built and container-tested (Experimental / not
       tested on hardware), Windows and macOS stubs in code, the installer and `setup reboot` for any login screen
       (session, keyring step, explicit yes for Experimental), more block tests, sudo broker 0.1.7 (`/v1/features`
       levels), the relogin row Tested in the code too (record 2026-12-30_1102).
@@ -115,7 +116,7 @@
 - [ ] **OLD-LAPTOP: do not run `mcp-gateway update helper` or the installer line `update status` prints** there (bug
       below) until it runs a release with the fix; its sudo broker is the root-owned one (now on main, PR 47).
 - [ ] **Do not run `mcp-gateway-sudo self-update main`** on any computer before the next release: it pulls the broker
-      from main, which now has broker 0.1.7 and the hardening (merged 30 Dec, not released).
+      from main, which now has broker 0.1.7 and the hardening (merged 30 Dec, released in 0.7.7).
 - [ ] **Phone (SM-A556E): update to app 0.7.6.** Open Gateway, menu, **Check for updates** (from 0.7.2, if it sticks on
       "Android will ask you to confirm": Force stop in Android's app settings, open, retry). Then look at the duration
       rows and the Custom time sheet, and tap the first and last button of each setting's group (the touch check below).
@@ -156,7 +157,7 @@
 
 ## Bugs
 - On a root-owned sudo install (OLD-LAPTOP), 0.7.6 says the helpers are behind and prints commands that would put older
-  files back and start the disabled user broker (2026-12-30, record _1722 bug 5). Fixed on main (PR 47), not released.
+  files back and start the disabled user broker (2026-12-30, record _1722 bug 5). Fixed in 0.7.7 (PR 47).
 - Go test `TestIncompatibleDeviceIsNotUsedBeforeItsFirstProbe` fails now and then under `-race` (1 of 32 runs on
   30 Dec; test only): `Gateway.Close()` does not wait for its device watcher, so an earlier test's probe can still
   read the protocol numbers this test sets. Fix idea: let `Close` wait for the watcher. Records 2026-12-30_1210, _1934.
