@@ -31,6 +31,7 @@ object CrashLogin {
         return b
     }
 
+    /** The body that registers this phone's crash log-in key. */
     fun keyBody(publicKeyB64: String, password: String): JSONObject =
         JSONObject().put("public_key", publicKeyB64).put("password", password)
 
@@ -75,6 +76,7 @@ object CrashLogin {
         "This phone makes a key that only your fingerprint can use, and $laptop keeps its public half. " +
             "$laptop checks the password once and does not keep it."
 
+    /** The set-up button's text. */
     fun setUpButton(saved: SavedKind, showsField: Boolean): String =
         if (!showsField && saved == SavedKind.FINGERPRINT) "Set up with fingerprint" else "Set up"
 
@@ -91,6 +93,7 @@ object CrashLogin {
         return "$on $phone$cam Support: ${s.levelText}."
     }
 
+    /** The broker's error codes in words. */
     fun errorText(e: String?): String = when (e) {
         "feature_off" -> "Log back in after a crash is turned off on this laptop."
         "bad_signature" -> "The laptop did not accept this phone's signature. Set this phone up again on the computer's page."
@@ -104,12 +107,14 @@ object CrashLogin {
         else -> Approver.errorText(e)
     }
 
+    /** The crash behind a request, or null. */
     fun parseCrash(o: JSONObject?): CrashInfo? {
         if (o == null) return null
         val kind = o.optString("kind").takeIf { it.isNotEmpty() } ?: return null
         return CrashInfo(kind, o.optDouble("at").takeIf { !it.isNaN() }, o.optString("text"))
     }
 
+    /** Parse GET /v1/crash-login. */
     fun status(o: JSONObject): CrashStatus {
         val b = o.optJSONObject("backend") ?: JSONObject()
         return CrashStatus(
@@ -125,6 +130,7 @@ object CrashLogin {
     }
 }
 
+/** What happened on the computer and when. */
 data class CrashInfo(val kind: String, val at: Double?, val text: String)
 
 /** GET /v1/crash-login. */

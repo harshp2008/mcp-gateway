@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Only the strings Android itself shows; the screens keep their text beside the code. -->
 <resources>
     <string name="app_name">Gateway</string>
     <string name="approve_title">Approve sudo</string>

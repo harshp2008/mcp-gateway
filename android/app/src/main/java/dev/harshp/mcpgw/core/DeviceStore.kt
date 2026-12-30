@@ -7,6 +7,7 @@ import org.json.JSONObject
 
 /** A paired computer. [name] is unique and is the key everywhere in the app. */
 data class Device(val name: String, val baseUrl: String, val token: String) {
+    /** An HTTP client for this computer's broker. */
     fun client() = GatewayClient(baseUrl, token)
 }
 
@@ -23,6 +24,7 @@ object DeviceStore {
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
+    /** The paired computers. */
     @Synchronized
     fun all(ctx: Context): List<Device> {
         val arr = try {
@@ -36,11 +38,14 @@ object DeviceStore {
         }
     }
 
+    /** One by name. */
     fun get(ctx: Context, name: String): Device? = all(ctx).firstOrNull { it.name == name }
 
+    /** Add or replace one. */
     @Synchronized
     fun put(ctx: Context, d: Device) = save(ctx, all(ctx).filter { it.name != d.name } + d)
 
+    /** Unpair one. */
     @Synchronized
     fun remove(ctx: Context, name: String) {
         save(ctx, all(ctx).filter { it.name != name })
@@ -59,6 +64,7 @@ object DeviceStore {
     fun logMark(ctx: Context, name: String): Double =
         state(ctx).getString("logmark:$name", null)?.toDoubleOrNull() ?: -1.0
 
+    /** Remember how far its history has been seen. */
     fun setLogMark(ctx: Context, name: String, t: Double) =
         state(ctx).edit().putString("logmark:$name", t.toString()).apply()
 }
@@ -67,6 +73,7 @@ object DeviceStore {
 object Pairing {
     const val SCHEME = "mcpgw-sudo"
 
+    /** Read a mcpgw:// pairing string. */
     fun parse(raw: String): Device {
         val s = raw.trim()
         require(s.startsWith("$SCHEME://")) { "Pairing string must start with $SCHEME://" }

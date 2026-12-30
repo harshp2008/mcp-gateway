@@ -60,6 +60,7 @@ object Updater {
     private const val DAY_MS = 24 * 60 * 60 * 1000L
     private val main = Handler(Looper.getMainLooper())
 
+    /** Where an app update stands. */
     enum class Phase { IDLE, CHECKING, UP_TO_DATE, AVAILABLE, DOWNLOADING, VERIFYING, INSTALLING, ERROR }
 
     /** Screen state (Compose), written on the main thread. */
@@ -110,17 +111,21 @@ object Updater {
 
     // ------------------------------------------------------------------ settings
 
+    /** Is the daily check on? */
     fun autoCheck(ctx: Context): Boolean = prefs(ctx).getBoolean("auto", true)
 
+    /** Turn it on or off. */
     fun setAutoCheck(ctx: Context, on: Boolean) {
         prefs(ctx).edit().putBoolean("auto", on).apply()
         if (on) schedule(ctx, replace = true) else ctx.getSystemService(JobScheduler::class.java)?.cancel(JOB_ID)
     }
 
+    /** When releases were last checked. */
     fun lastCheck(ctx: Context): Long = prefs(ctx).getLong("last_check", 0)
 
     /** The version a "new version" notification was last posted for (one notification per version). */
     fun notifiedVersion(ctx: Context): String? = prefs(ctx).getString("notified", null)
+    /** Remember that this version was announced. */
     fun setNotifiedVersion(ctx: Context, v: String) = prefs(ctx).edit().putString("notified", v).apply()
 
     /** Daily background check (JobScheduler, any network, survives reboots). Keeps an existing schedule. */
@@ -142,7 +147,9 @@ object Updater {
     private fun ownInfo(ctx: Context): PackageInfo =
         ctx.packageManager.getPackageInfo(ctx.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
 
+    /** The installed version. */
     fun currentVersionName(ctx: Context): String = runCatching { ownInfo(ctx).versionName }.getOrNull() ?: "?"
+    /** Its version code. */
     fun currentVersionCode(ctx: Context): Long = runCatching { ownInfo(ctx).longVersionCode }.getOrDefault(0L)
 
     private fun certSha(sigs: Array<Signature>?): Set<String> =
@@ -305,6 +312,7 @@ object Updater {
         }.start()
     }
 
+    /** May this app install updates? */
     fun canInstall(ctx: Context): Boolean = ctx.packageManager.canRequestPackageInstalls()
 
     /** Settings > Install unknown apps, for this app only. */
@@ -313,6 +321,7 @@ object Updater {
 
     private fun dir(ctx: Context) = File(ctx.cacheDir, "updates").apply { mkdirs() }
 
+    /** Delete downloaded files. */
     fun cleanup(ctx: Context) { dir(ctx).listFiles()?.forEach { it.delete() } }
 
     /**

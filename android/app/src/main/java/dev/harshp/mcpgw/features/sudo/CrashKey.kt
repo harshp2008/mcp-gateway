@@ -30,12 +30,15 @@ object CrashKey {
     private const val TAG = "CrashKey"
     private const val STORE = "AndroidKeyStore"
 
+    /** The keystore name of a computer's signing key. */
     fun alias(device: String) = "mcpgw-crash:$device"
 
     private fun store(): KeyStore = KeyStore.getInstance(STORE).apply { load(null) }
 
+    /** Is there a key for this computer? */
     fun has(device: String): Boolean = try { store().containsAlias(alias(device)) } catch (e: Exception) { false }
 
+    /** Delete it. */
     fun forget(device: String) {
         try { store().deleteEntry(alias(device)) } catch (e: Exception) { Log.w(TAG, "forget: ${e.javaClass.simpleName}") }
     }

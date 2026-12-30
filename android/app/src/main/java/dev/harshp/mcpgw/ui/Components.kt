@@ -79,6 +79,7 @@ import dev.harshp.mcpgw.features.sudo.PasswordStore
 import dev.harshp.mcpgw.features.sudo.SavedKind
 import dev.harshp.mcpgw.features.sudo.SavedPassword
 
+/** A coloured status dot. */
 @Composable
 fun StatusDot(color: Color, size: Int = 10) {
     Box(Modifier.size(size.dp).background(color, CircleShape))
@@ -182,6 +183,7 @@ fun SectionTitle(text: String, modifier: Modifier = Modifier) {
 /** Where a row sits in a segmented list: the outer corners are 16 dp, the inner ones 4 dp (M3 Expressive lists). */
 enum class Segment { ONLY, FIRST, MIDDLE, LAST }
 
+/** The corners of a row in a grouped list. */
 fun segmentShape(s: Segment): androidx.compose.foundation.shape.RoundedCornerShape {
     val big = 16.dp; val small = 4.dp
     return when (s) {
@@ -222,6 +224,7 @@ fun SegmentedRow(
     }
 }
 
+/** The dot colour for the built-in Tailscale. */
 @Composable
 fun tailnetColor(): Color = when (EmbeddedTailnet.phase) {
     EmbeddedTailnet.Phase.CONNECTED -> StatusColors.online
@@ -253,6 +256,7 @@ fun TailnetChip() {
     if (open) TailnetDialog { open = false }
 }
 
+/** Open Tailscale's sign-in page. */
 fun startTailnetSignIn(act: Activity) {
     val gate = EmbeddedTailnet.signIn(
         // 0.5.2: a Custom Tab when the browser offers one, and the app comes back by itself when
@@ -292,6 +296,7 @@ fun TailnetSignInButton(act: Activity, compact: Boolean = false) {
     }
 }
 
+/** Android's internet panel. */
 fun openInternetSettings(act: Activity) {
     try {
         act.startActivity(Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY))
@@ -319,6 +324,7 @@ fun rememberOnline(): Boolean {
     return online
 }
 
+/** The built-in Tailscale's details and controls. */
 @Composable
 fun TailnetDialog(onClose: () -> Unit) {
     @Suppress("UNUSED_VARIABLE") val t = Live.tick
@@ -449,6 +455,7 @@ fun PasswordDialog(
     )
 }
 
+/** The "remember for this computer" switch. */
 @Composable
 fun RememberRow(checked: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {

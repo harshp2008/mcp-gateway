@@ -11,6 +11,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+/** Waiting for the Tailscale sign-in: node states, the time limits and the notification. */
 class SignInWatchTest {
 
     @Test fun nodeStates() {

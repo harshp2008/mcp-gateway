@@ -23,9 +23,13 @@ import dev.harshp.mcpgw.features.update.UpdateScreen
 
 /** Screens of the main window. A tiny back stack instead of a navigation library. */
 sealed interface Route {
+    /** The list of computers. */
     data object Home : Route
+    /** First-run set-up. */
     data object Onboarding : Route
+    /** Add a computer. */
     data class Add(val code: String? = null) : Route
+    /** One computer's page. */
     data class Computer(val name: String) : Route
     /** v0.3.1: History of every computer; [name] preselects one computer's filter chip. */
     data class History(val name: String? = null, val quiet: Boolean = false) : Route
@@ -33,12 +37,15 @@ sealed interface Route {
     data object Updates : Route
 }
 
+/** The stack of screens. */
 class Nav(private val stack: MutableList<Route>) {
     val top: Route get() = stack.last()
     val canPop: Boolean get() = stack.size > 1
+    /** Open a screen. */
     fun push(r: Route) { stack.add(r) }
     // removeAt, not removeLast(): List.removeLast is a Java 21 method missing before Android 15.
     fun pop() { if (stack.size > 1) stack.removeAt(stack.lastIndex) }
+    /** Replace the whole stack. */
     fun reset(r: Route) { stack.clear(); stack.add(r) }
 }
 

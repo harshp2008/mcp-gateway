@@ -99,9 +99,11 @@ fun notificationsAllowed(ctx: Context) = (Build.VERSION.SDK_INT < 33 ||
     ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) &&
     ctx.getSystemService(NotificationManager::class.java)?.areNotificationsEnabled() != false
 
+/** Is the app excused from battery optimisation? */
 fun batteryExempt(ctx: Context) =
     ctx.getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(ctx.packageName) == true
 
+/** The home screen: waiting requests and the paired computers. */
 @Composable
 fun HomeScreen(nav: Nav) {
     val ctx = LocalContext.current
@@ -131,7 +133,9 @@ fun HomeScreen(nav: Nav) {
         }, after = { Infos.refresh(ctx); Live.bump() })
     }
     val main = remember { android.os.Handler(android.os.Looper.getMainLooper()) }
+    /** Show a message, with Undo when there is one. */
     fun said(device: String, msg: String, u: UndoInfo?) { undoDevice = device; undo.start(msg, u) }
+    /** Turn a computer's bypass off from its card. */
     fun turnOff(name: String) {
         val d = DeviceStore.get(ctx, name) ?: return
         Thread {
@@ -372,12 +376,14 @@ private fun RequestCard(device: String, r: PendingRequest, said: (String, UndoIn
     LaunchedEffect(r.id) { while (true) { now = nowSec(); delay(1000) } }
     val left = (r.expiresAt - now).toInt()
     val saved = r.needsPassword && PasswordVault.has(act, device)
+    /** Handle the reply to an answer. */
     fun done(res: AnswerResult, approve: Boolean) {
         busy = false
         if (!res.ok) { said(Approver.errorText(res.error), null); return }
         val u = res.undo
         said(if (!approve) "Denied." else if (u != null) "Approved. ${res.chatGrant?.chat ?: "The chat"} is trusted." else "Approved.", u)
     }
+    /** Approve a request, asking for what it still needs. */
     fun approve(grant: Boolean?) {
         when {
             r.isReboot -> act.startActivity(ApprovalActivity.intent(act, device, r))

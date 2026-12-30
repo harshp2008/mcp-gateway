@@ -22,6 +22,7 @@ object UpdateLogic {
     private val APK_RE = Regex("""^mcp-gateway-android-([0-9][0-9A-Za-z.\-]*)\.apk$""")
     private val HEX64 = Regex("^[0-9a-fA-F]{64}$")
 
+    /** A GitHub release of the app. */
     data class Release(
         val tag: String,
         val title: String,
@@ -93,6 +94,7 @@ object UpdateLogic {
         return h == "api.github.com" || h == "github.com" || h.endsWith(".githubusercontent.com")
     }
 
+    /** HTTPS to the allowed hosts only. */
     fun urlAllowed(url: String): Boolean = try {
         val u = URL(url)
         u.protocol == "https" && u.userInfo == null && hostAllowed(u.host)
@@ -201,6 +203,7 @@ object UpdateLogic {
         }
     }
 
+    /** Bytes as hex. */
     fun hex(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it) }
 
     /**

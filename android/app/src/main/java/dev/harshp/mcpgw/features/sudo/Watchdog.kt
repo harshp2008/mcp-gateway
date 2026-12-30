@@ -19,6 +19,7 @@ import android.util.Log
 object Watchdog {
     private const val PERIOD_MS = 15 * 60_000L
 
+    /** Set the alarm that restarts the watch service if Android stopped it. */
     fun schedule(ctx: Context, soonMs: Long = PERIOD_MS) {
         val am = ctx.getSystemService(AlarmManager::class.java) ?: return
         val pi = PendingIntent.getBroadcast(
@@ -29,6 +30,7 @@ object Watchdog {
     }
 }
 
+/** The alarm's target. */
 class WatchdogReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         try {

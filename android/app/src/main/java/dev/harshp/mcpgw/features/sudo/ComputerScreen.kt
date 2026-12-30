@@ -86,8 +86,10 @@ private val mainHandler = Handler(Looper.getMainLooper())
 /** 0.7.2: the last custom value of each setting per computer, saved only after the broker accepted it. */
 object CustomStore {
     private fun prefs(ctx: Context) = ctx.getSharedPreferences("mcpgw.custom", Context.MODE_PRIVATE)
+    /** The custom lengths last used for this computer, per setting. */
     fun get(ctx: Context, device: String): Map<Lengths.Kind, Lengths.Custom?> =
         Lengths.Kind.entries.associateWith { Lengths.decode(prefs(ctx).getString(Lengths.prefKey(device, it), null)) }
+    /** Remember one. */
     fun put(ctx: Context, device: String, kind: Lengths.Kind, c: Lengths.Custom) {
         prefs(ctx).edit { putString(Lengths.prefKey(device, kind), Lengths.encode(c)) }
     }
@@ -168,6 +170,7 @@ fun ComputerScreen(nav: Nav, name: String) {
         }.start()
     }
 
+    /** Run a broker call off the main thread and show its message. */
     fun bg(work: (SudoApi) -> String?) = bgU { a -> work(a) to null }
 
     val custom = info?.customLengths == true
@@ -663,6 +666,7 @@ private fun BypassDialog(
     // The saved password the prefill unlocked (not saved state, cleared on close).
     var prefilled by remember { mutableStateOf<String?>(null) }
 
+    /** Close the dialog and wipe the typed password. */
     fun close(msg: String?, on: Boolean = false) { pw = ""; prefilled = null; onClose(msg, on) }
 
     LaunchedEffect(armTry) {
@@ -701,6 +705,7 @@ private fun BypassDialog(
         if (PasswordVault.hasLocked(act, name)) PasswordVault.unlock(act, name, onPassword = { pw = it; prefilled = it }, onFail = { })
     }
 
+    /** Send the password to turn bypass on. */
     fun confirm() {
         val p = pw
         if (p.isEmpty()) { error = "Type the password first."; return }

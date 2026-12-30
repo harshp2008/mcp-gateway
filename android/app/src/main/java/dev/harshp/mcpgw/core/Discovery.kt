@@ -13,8 +13,11 @@ import java.util.concurrent.TimeUnit
 /** A gateway computer seen on the tailnet (from some broker's /v1/hello?computers=1). [ip] is "" when unknown. */
 data class FoundComputer(val host: String, val name: String, val ip: String = "")
 
+/** The outcome of pairing with a computer. */
 sealed class PairResult {
+    /** Paired. */
     data class Ok(val device: String) : PairResult()
+    /** Not paired, and why. */
     data class Failed(val message: String, val wrongPassword: Boolean = false) : PairResult()
 }
 
@@ -25,6 +28,7 @@ sealed class PairResult {
 object Discovery {
     private const val PORT = 8768
 
+    /** Hosts that may know the other computers: ones typed before and the paired ones. */
     fun seeds(ctx: Context): MutableSet<String> {
         val p = ctx.getSharedPreferences("pairing", Context.MODE_PRIVATE)
         val set = (p.getStringSet("seeds", emptySet()) ?: emptySet()).toMutableSet()
@@ -33,6 +37,7 @@ object Discovery {
         return set
     }
 
+    /** Remember one. */
     fun addSeed(ctx: Context, host: String) {
         val h = cleanHost(host)
         if (h.isEmpty()) return
@@ -40,11 +45,14 @@ object Discovery {
         p.edit().putStringSet("seeds", seeds(ctx).apply { add(h) }).apply()
     }
 
+    /** Reduce pasted text to a host name. */
     fun cleanHost(s: String) = s.trim().removePrefix("http://").removePrefix("mcpgw-pair://")
         .substringBefore('/').substringBefore('?').let { if (it.startsWith("[")) it else it.substringBefore(':') }
 
+    /** A computer's name as shown. */
     fun friendly(n: String) = PairList.friendly(n)
 
+    /** A paired computer's host name. */
     fun hostOf(d: Device): String = Uri.parse(d.baseUrl).host ?: ""
 
     /**

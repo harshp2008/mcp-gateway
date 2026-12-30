@@ -96,6 +96,7 @@ internal val DarkScheme = darkColorScheme(
  * monospace (16), a folder or chat id bodyMedium monospace (14); buttons and chips labelLarge (14).
  */
 internal val GatewayType = Typography().let { t ->
+    /** Raise a text style to the 14 sp minimum. */
     fun TextStyle.floor() = copy(fontSize = 14.sp, lineHeight = 20.sp)
     t.copy(
         bodySmall = t.bodySmall.floor(), labelMedium = t.labelMedium.floor(), labelSmall = t.labelSmall.floor(),
@@ -145,6 +146,7 @@ object Live {
     var tick by mutableIntStateOf(0)
         private set
     private val main = Handler(Looper.getMainLooper())
+    /** Make screens that read plain stores draw again. */
     fun bump() { if (Looper.myLooper() == Looper.getMainLooper()) tick++ else main.post { tick++ } }
 }
 
@@ -162,8 +164,10 @@ object Live {
 @ReadOnlyComposable
 fun liveTick(): Int = Live.tick
 
+/** Now in epoch seconds. */
 fun nowSec(): Double = System.currentTimeMillis() / 1000.0
 
+/** A date and time for history rows. */
 fun fmtTime(epochSec: Double): String =
     SimpleDateFormat("d MMM HH:mm:ss", Locale.getDefault()).format(Date((epochSec * 1000).toLong()))
 

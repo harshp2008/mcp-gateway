@@ -70,6 +70,7 @@ class SignInWatch(private val timeoutMs: Long = SignInWatchLogic.TIMEOUT_MS) {
         approvalShown = false
     }
 
+    /** Stop waiting for the sign-in. */
     fun cancel() {
         since = -1L
         approvalShown = false
@@ -114,11 +115,14 @@ class SignInWatch(private val timeoutMs: Long = SignInWatchLogic.TIMEOUT_MS) {
  */
 class AdvanceFlag(private val ttlMs: Long = 120_000L) {
     private var at = -1L
+    /** Start a time-limited marker. */
     fun set(now: Long) { at = now }
+    /** Use it once if it is still fresh. */
     fun take(now: Long): Boolean {
         val ok = at >= 0 && now >= at && now - at <= ttlMs
         at = -1L
         return ok
     }
+    /** Is it still fresh? */
     fun peek(now: Long): Boolean = at >= 0 && now >= at && now - at <= ttlMs
 }

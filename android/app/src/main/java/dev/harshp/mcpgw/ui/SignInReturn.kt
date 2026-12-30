@@ -237,6 +237,7 @@ object SignInReturn {
         nm.notify(NOTIF_ID, n)
     }
 
+    /** The title and text of the sign-in notification. */
     fun notificationText(outcome: Outcome): Pair<String, String> = when (outcome) {
         Outcome.APPROVAL -> "Tailscale: waiting for approval" to "Tap to go back to Gateway."
         else -> "Signed in to Tailscale" to "Tap to go back to Gateway and pair your computers."

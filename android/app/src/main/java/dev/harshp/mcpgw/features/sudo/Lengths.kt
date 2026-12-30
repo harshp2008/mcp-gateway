@@ -91,6 +91,7 @@ object Lengths {
         return c.timeInMillis / 1000.0
     }
 
+    /** Why an "until" time is too close, or null. */
     fun checkUntil(now: Double, end: Double): String? =
         if (end - now < UNTIL_MIN_SECONDS) "Pick a time at least 6 minutes from now" else null
 
@@ -111,16 +112,19 @@ object Lengths {
 
     // ---------------------------------------------------------------- the remembered custom value
 
+    /** A length the owner picked: a duration or a time of day. */
     sealed interface Custom {
         data class For(val minutes: Int) : Custom
         data class Until(val minuteOfDay: Int) : Custom
     }
 
+    /** Store it as a short string. */
     fun encode(c: Custom): String = when (c) {
         is Custom.For -> "m:${c.minutes}"
         is Custom.Until -> "u:${c.minuteOfDay}"
     }
 
+    /** Read it back; null if it is not one. */
     fun decode(s: String?): Custom? {
         if (s == null || s.length < 3 || s[1] != ':') return null
         val n = s.substring(2).toIntOrNull() ?: return null

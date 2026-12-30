@@ -6,6 +6,7 @@ import dev.harshp.mcpgw.core.Notifications
 import dev.harshp.mcpgw.features.sudo.PendingStore
 import dev.harshp.mcpgw.ui.Live
 
+/** The application: data migrations and notification channels before anything else. */
 class App : Application() {
     override fun onCreate() {
         super.onCreate()

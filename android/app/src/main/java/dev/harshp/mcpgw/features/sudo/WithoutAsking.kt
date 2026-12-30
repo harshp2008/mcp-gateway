@@ -28,6 +28,7 @@ object WithoutAsking {
     const val NEEDS_CRASH_LOGIN = "Turn on Log back in after a crash at the laptop first:"
     const val CRASH_LOGIN_ON = "mcp-gateway-sudo features crash_login on"
 
+    /** The lengths offered for logging back in without asking. */
     sealed interface Choice {
         data object Off : Choice
         data class For(val minutes: Int) : Choice
@@ -37,12 +38,14 @@ object WithoutAsking {
     /** The connected group: always these four; any other length through the pencil. */
     val CHOICES: List<Choice> = listOf(Choice.Off, Choice.For(60), Choice.For(240), Choice.NoLimit)
 
+    /** The chip's text. */
     fun label(c: Choice): String = when (c) {
         Choice.Off -> "Off"
         is Choice.For -> Lengths.label(c.minutes)
         Choice.NoLimit -> "No limit"
     }
 
+    /** The chip's test tag. */
     fun tag(c: Choice): String = "crashnoask:" + label(c)
 
     /** The chip to show as chosen: the length of the period that is running, not a newer setting. */
@@ -53,6 +56,7 @@ object WithoutAsking {
         else -> b.minutes?.let { Choice.For(it) } ?: Choice.NoLimit
     }
 
+    /** What picking a chip has to do. */
     sealed interface Step {
         data object Nothing : Step
         data object TurnOff : Step
@@ -62,6 +66,7 @@ object WithoutAsking {
         data class Confirm(val choice: Choice) : Step
     }
 
+    /** That step, from the running period and the chip. */
     fun step(b: CrashBypass, c: Choice): Step = when (c) {
         Choice.Off -> if (b.on) Step.TurnOff else Step.Nothing
         Choice.NoLimit -> if (b.on && b.until == null) Step.Nothing else Step.Confirm(c)
@@ -74,6 +79,7 @@ object WithoutAsking {
         }
     }
 
+    /** The minutes of a timed choice. */
     fun minutesOf(c: Choice): Int? = (c as? Choice.For)?.minutes
 
     /** The state line at the top of the card while it is on. */
@@ -84,17 +90,21 @@ object WithoutAsking {
 
     // ---------------------------------------------------------------- the turn-on dialog
 
+    /** The confirmation dialog's title. */
     fun dialogTitle(c: Choice): String = if (c == Choice.NoLimit) "Log back in without asking, with no limit?"
         else "Log back in without asking for ${label(c)}?"
 
+    /** What turning it on means, said before the password is used. */
     fun dialogText(friendly: String, c: Choice): String =
         "If $friendly crashes to the login screen and a chat asks to log it back in, it logs in without your tap. " +
             "This phone sends your saved password for that with no fingerprint while this is on. " +
             "With no chat asking, $friendly still waits for you." +
             if (c == Choice.NoLimit) "" else " It turns itself off after ${label(c)}."
 
+    /** The dialog's confirm button. */
     fun confirmLabel(c: Choice): String = if (c == Choice.NoLimit) "Turn on with no limit" else "Turn on"
 
+    /** The message after turning it on. */
     fun turnedOn(c: Choice, until: Double?, clock: (Double) -> String): String =
         if (c == Choice.NoLimit || until == null) "Logs back in without asking, with no limit, until you turn it off."
         else "Logs back in without asking until ${clock(until)}."
@@ -112,10 +122,12 @@ object WithoutAsking {
     /** The notification while this phone fills the password for an agent's ask. */
     fun fillingTitle(laptop: String) = "Logging $laptop back in"
 
+    /** Shown while a chat's ask is being answered without a tap. */
     fun fillingText(r: PendingRequest, clock: (Double) -> String): String =
         "${r.askedBy ?: "A chat"} asked. Log back in without asking is on" +
             (r.bypassUntil?.let { " until ${clock(it)}" } ?: " with no limit") + "."
 
+    /** What happened after sending the saved password. */
     fun fillResult(laptop: String, r: AnswerResult): String = when {
         r.ok -> "$laptop is logging back in."
         r.error == "wrong_password" -> "$laptop did not take the saved password. Turn Log back in without asking on again."
@@ -123,6 +135,7 @@ object WithoutAsking {
         else -> "$laptop was not logged in: ${CrashLogin.errorText(r.error)}"
     }
 
+    /** The broker's error codes in words. */
     fun errorText(e: String?): String = when (e) {
         "feature_off" -> "Log back in after a crash is turned off on this laptop."
         "timer_off" -> "Log back in without asking is off."

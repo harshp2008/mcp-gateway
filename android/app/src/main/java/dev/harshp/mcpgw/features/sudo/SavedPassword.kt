@@ -23,6 +23,7 @@ enum class SavedKind {
 
 /** The saved password of one laptop, behind an interface so tests can fake the Keystore and its prompt. */
 interface PasswordStore {
+    /** How this computer's password is saved (fingerprint, without, or not at all). */
     fun kind(): SavedKind
     /** Hand the saved password to [onPassword]; [onFail] gets "Cancelled" when the prompt was dismissed. */
     fun unlock(title: String, onPassword: (String) -> Unit, onFail: (String) -> Unit)
@@ -60,6 +61,7 @@ class VaultStore(private val act: Activity, private val device: String) : Passwo
     }
 }
 
+/** The shared rules for using a saved password. */
 object SavedPassword {
     const val CANCELLED = "Cancelled"
 
@@ -117,6 +119,7 @@ class CrashAnswer(
     /** What happened, for the screen. [sent] false = nothing went to the laptop. */
     data class Outcome(val sent: Boolean, val result: AnswerResult?, val fromSaved: Boolean, val message: String?)
 
+    /** Sign and send a crash log-in approval, with the saved or a typed password. */
     fun approve(typed: String, laptop: String, text: String, onSending: () -> Unit, done: (Outcome) -> Unit) {
         SavedPassword.obtain(typed, store, "Fill the saved password for $laptop",
             onPassword = { pw, fromSaved ->
@@ -150,6 +153,7 @@ class CrashSetUp(
     private val store: PasswordStore,
     private val register: (password: String, done: (AnswerResult) -> Unit) -> Unit,
 ) {
+    /** Send the password for a crash log-in that needs no signature. */
     fun run(typed: String, laptop: String, onSending: () -> Unit, done: (CrashAnswer.Outcome) -> Unit) {
         SavedPassword.obtain(typed, store, "Fill the saved password for $laptop",
             onPassword = { pw, fromSaved ->

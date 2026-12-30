@@ -54,6 +54,7 @@ object UpdateNotices {
     private const val ID_AVAILABLE = 4109
     private const val ID_CONFIRM = 4110
 
+    /** Notify that a new version is out. */
     fun available(ctx: Context, version: String) {
         val nm = ctx.getSystemService(NotificationManager::class.java)
         Notifications.createUpdateChannel(nm)
@@ -98,6 +99,7 @@ object UpdateNotices {
             .build())
     }
 
+    /** Remove the update notifications. */
     fun clearConfirm(ctx: Context) {
         ctx.getSystemService(NotificationManager::class.java).cancel(ID_CONFIRM)
         ctx.getSystemService(NotificationManager::class.java).cancel(ID_AVAILABLE)

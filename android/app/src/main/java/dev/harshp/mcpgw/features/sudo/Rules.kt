@@ -20,8 +20,10 @@ object ApproveRule {
 
     private val LINE_BREAK = Regex("[\r\n\u000B\u000C\u0085\u2028\u2029]")
 
+    /** How many lines a command has. */
     fun lines(command: String): Int = command.split(LINE_BREAK).size
 
+    /** May this command be approved without opening it? Only if all of it can be seen. */
     fun oneTap(command: String, measuredOverflow: Boolean?): Boolean = when (measuredOverflow) {
         null -> command.length <= NOTIFICATION_MAX_CHARS && !LINE_BREAK.containsMatchIn(command)
         else -> !measuredOverflow && lines(command) <= CARD_MAX_LINES && command.length <= CARD_MAX_CHARS
@@ -42,13 +44,17 @@ object ApproveRule {
 object OfflineRule {
     const val RECENT_SECONDS = 3600.0
 
+    /** Is an offline computer's card still shown first (it was online a moment ago)? */
     fun atTop(now: Double, lastOnlineAt: Double?): Boolean =
         lastOnlineAt != null && lastOnlineAt > 0 && kotlin.math.abs(now - lastOnlineAt) < RECENT_SECONDS
 
+    /** The offline card's headline. */
     fun headline(friendly: String) = "$friendly can't reach you"
 
+    /** Its second line. */
     fun supporting(since: String?) = (since?.let { "Offline since $it. " } ?: "Offline. ") + "Its requests wait there."
 
+    /** The one grey line for a computer that has been offline for a while. */
     fun greyLine(since: String?) = since?.let { "Offline since $it" } ?: "Offline"
 }
 
@@ -72,7 +78,9 @@ data class UndoSteps(val info: UndoInfo, val undone: Int = 0, val redoing: Boole
     /** The step the action sends, and whether it is a redo. */
     fun next(): Pair<Int, Boolean>? = nextUndo?.let { it to false } ?: nextRedo?.let { it to true }
 
+    /** The state after one undo. */
     fun afterUndo() = copy(undone = undone + 1)
+    /** The state after one redo. */
     fun afterRedo() = copy(undone = undone - 1, redoing = true)
 
     companion object {
@@ -90,6 +98,7 @@ data class UndoSteps(val info: UndoInfo, val undone: Int = 0, val redoing: Boole
 object BypassSummary {
     const val LINE_MAX = 60
 
+    /** The title of the notification that counts commands run without asking. */
     fun title(friendly: String, ran: Int) = "$friendly: $ran ran without asking"
 
     /** "Not asking · no limit", "Not asking · ends 15:40", "Not asking · until 18:00". */
@@ -105,11 +114,13 @@ object BypassSummary {
     /** The last five commands, newest first, each cut to [LINE_MAX] characters on one line. */
     fun lines(recent: List<String>): List<String> = recent.takeLast(5).reversed().map { one(it) }
 
+    /** A command squeezed onto one line. */
     fun one(cmd: String): String {
         val flat = cmd.replace(Regex("\\s+"), " ").trim()
         return if (flat.length <= LINE_MAX) flat else flat.take(LINE_MAX - 1) + "…"
     }
 
+    /** The line for a bypass that has ended. */
     fun ended(clock: String, ran: Int) = "Bypass ended at $clock · $ran ran"
 
     /** The watch notification's line: "Watching 2 computers · Main laptop not asking (no limit)". */
@@ -128,8 +139,10 @@ object BypassSummary {
  * Android shows at most three actions.
  */
 object RequestActions {
+    /** The buttons a request's notification can have. */
     enum class Kind { DENY, ONLY_THIS, APPROVE, REVIEW }
 
+    /** Which of them this request gets. */
     fun plan(r: PendingRequest): List<Kind> = when {
         r.isCrash -> emptyList()
         r.isReboot || !ApproveRule.oneTap(r.cmd, measuredOverflow = null) -> listOf(Kind.REVIEW, Kind.DENY)
@@ -137,6 +150,7 @@ object RequestActions {
         else -> listOf(Kind.DENY, Kind.APPROVE)
     }
 
+    /** What each button says. */
     fun label(r: PendingRequest, k: Kind): String = when (k) {
         Kind.DENY -> "Deny"
         Kind.ONLY_THIS -> ApproveRule.ONLY_THIS
@@ -167,8 +181,10 @@ class RanTally {
         if (start != null && start != since) { since = start; entries.removeAll { it.how == "bypass" && it.time < start } }
     }
 
+    /** Start counting afresh. */
     fun clear() { entries.clear(); since = null }
 
+    /** How many commands ran without asking. */
     fun count(info: SudoInfo?): Int {
         val chats = entries.count { it.how == "chat" }
         val bypass = info?.bypassRan ?: entries.count { it.how == "bypass" }

@@ -83,6 +83,7 @@ data class UpdateUi(
             phase == Phase.INSTALLING || (phase == Phase.ERROR && release.version != version))
 }
 
+/** What the update screen's buttons do (replaced in tests). */
 class UpdateActions(
     val back: () -> Unit = {},
     val check: () -> Unit = {},
