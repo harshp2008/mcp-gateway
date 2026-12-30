@@ -35,6 +35,13 @@ B = load_backend()
 UBUNTU = 'PRETTY_NAME="Ubuntu 24.04.5 LTS"\nID=ubuntu\nVERSION_ID="24.04"\n'
 FEDORA = 'PRETTY_NAME="Fedora Linux 43"\nID=fedora\nVERSION_ID=43\n'
 CUSTOM = "# GDM configuration storage\n\n[daemon]\n# AutomaticLoginEnable = true\n\n[security]\n\n[xdmcp]\n"
+GREETD_TOML = ('[terminal]\nvt = 1\n\n[default_session]\ncommand = "tuigreet --cmd sway"\nuser = "_greetd"\n')
+SDDM_FILES = {"/usr/share/wayland-sessions/plasma.desktop": "[Desktop Entry]\n",
+              "/usr/share/xsessions/plasmax11.desktop": "[Desktop Entry]\n",
+              "/etc/pam.d/sddm-autologin": "auth required pam_permit.so\n-session optional pam_kwallet5.so auto_start\n"}
+LIGHTDM_FILES = {"/usr/share/xsessions/xfce.desktop": "[Desktop Entry]\n",
+                 "/etc/pam.d/lightdm-autologin": "auth required pam_permit.so\n"}
+GREETD_FILES = {"/etc/greetd/config.toml": GREETD_TOML}
 
 
 def write(path, text, mode=0o644):
@@ -48,7 +55,7 @@ class Root:
     """A temporary root with an os-release, a login screen and fake commands that log their arguments."""
 
     def __init__(self, dm="gdm3", osr=UBUNTU, conf="/etc/gdm3/custom.conf", sessions="greeter", tpm=True,
-                 systemctl_rc=0):
+                 systemctl_rc=0, files=None):
         self.dir = tempfile.mkdtemp(prefix="mcpgw-lb-")
         self.calls = os.path.join(self.dir, "calls.log")
         write(self.p("/etc/os-release"), osr)
@@ -76,6 +83,8 @@ class Root:
         creds = (f'#!/bin/sh\n{log}if [ "$1" = has-tpm2 ]; then exit {0 if tpm else 1}; fi\n'
                  'if [ "$1" = encrypt ]; then out=""; for a; do out="$a"; done; cat > "$out"; exit 0; fi\nexit 1\n')
         write(os.path.join(fb, "systemd-creds"), creds, 0o755)
+        for path, text in (files or {}).items():         # last: a test's own files win
+            write(self.p(path), text)
 
     def p(self, path):
         return os.path.join(self.dir, path.lstrip("/"))
@@ -133,11 +142,86 @@ class Detect(unittest.TestCase):
         self.assertFalse(d["supported"])
         self.assertIn("custom.conf", d["reason"])
 
-    def test_other_login_screens_are_stubs(self):
-        for dm in ("sddm", "lightdm", "greetd"):
-            d = self.detect(dm=dm, conf=None)
-            self.assertEqual((d["backend"], d["built"], d["supported"], d["level"]), (dm, False, False, "experimental"))
-            self.assertIn("not built", d["reason"])
+    def test_other_login_screens_are_built_and_experimental(self):
+        for dm, files in (("sddm", SDDM_FILES), ("lightdm", LIGHTDM_FILES), ("greetd", GREETD_FILES)):
+            d = self.detect(dm=dm, conf=None, files=files)
+            self.assertEqual((d["backend"], d["built"], d["supported"], d["level"]), (dm, True, True, "experimental"),
+                             (dm, d["reason"]))
+            self.assertEqual(d["level_text"], "Experimental / not tested")
+            self.assertIsNone(d["tested_on"])
+
+    def test_sddm_session_from_its_last_session_or_the_installed_one(self):
+        d = self.detect(dm="sddm", conf=None, files={"/usr/share/wayland-sessions/plasma.desktop": "x"})
+        self.assertEqual(d["session"], "plasma")
+        d = self.detect(dm="sddm", conf=None, files={"/usr/share/xsessions/a.desktop": "x",
+                                                     "/usr/share/xsessions/b.desktop": "x"})
+        self.assertFalse(d["supported"])                       # two sessions, none preferred: ask, don't guess
+        self.assertIn("--session", d["reason"])
+        d = self.detect(dm="sddm", conf=None, files={"/usr/share/xsessions/a.desktop": "x",
+                                                     "/usr/share/xsessions/b.desktop": "x",
+                                                     "/etc/mcpgw/autologin-session": "b.desktop\n"})
+        self.assertEqual((d["supported"], d["session"]), (True, "b"))
+
+    def test_sddm_main_conf_autologin_would_override(self):
+        files = dict(SDDM_FILES, **{"/etc/sddm.conf": "[Autologin]\nUser=\n"})
+        d = self.detect(dm="sddm", conf=None, files=files)
+        self.assertFalse(d["supported"])
+        self.assertIn("/etc/sddm.conf", d["reason"])
+
+    def test_lightdm_main_conf_autologin_would_override(self):
+        files = dict(LIGHTDM_FILES, **{"/etc/lightdm/lightdm.conf": "[Seat:*]\nautologin-user=bob\n"})
+        d = self.detect(dm="lightdm", conf=None, files=files)
+        self.assertFalse(d["supported"])
+        self.assertIn("lightdm.conf", d["reason"])
+
+    def test_lightdm_autologin_group(self):
+        pam = "auth required pam_succeed_if.so user ingroup autologin\n"
+        files = dict(LIGHTDM_FILES, **{"/etc/pam.d/lightdm-autologin": pam, "/etc/group": "autologin:x:990:\n"})
+        d = self.detect(dm="lightdm", conf=None, files=files)
+        self.assertFalse(d["supported"])
+        self.assertIn("gpasswd -a root autologin", d["reason"])
+        files["/etc/group"] = "autologin:x:990:bob,root\n"
+        self.assertTrue(self.detect(dm="lightdm", conf=None, files=files)["supported"])
+
+    def test_greetd_session_command_from_the_greeter(self):
+        d = self.detect(dm="greetd", conf=None, files=GREETD_FILES)
+        self.assertEqual(d["session"], "sway")
+        d = self.detect(dm="greetd", conf=None, files={"/etc/greetd/config.toml": GREETD_TOML.replace(
+            "tuigreet --cmd sway", "agreety")})
+        self.assertFalse(d["supported"])
+        self.assertIn("--session", d["reason"])
+        self.assertEqual(d["keyring_unlock"], "none")
+
+    def test_keyrings(self):
+        d = self.detect()
+        self.assertEqual((d["keyring"], d["keyring_unlock"], d["keyring_level"]),
+                         ("gnome-keyring", "phone", "tested"))                    # our PAM line not installed
+        d = self.detect(files={"/etc/pam.d/gdm-autologin": "auth optional pam_mcpgw_autologin.so\n"
+                                                           "auth optional pam_gnome_keyring.so\n"})
+        self.assertEqual(d["keyring_unlock"], "at log-in")
+        d = self.detect(dm="sddm", conf=None, files=dict(SDDM_FILES, **{
+            "/etc/pam.d/sddm": "-session optional pam_kwallet5.so auto_start\n"}))
+        self.assertEqual((d["keyring"], d["keyring_level"]), ("kwallet", "experimental"))
+        d = self.detect(dm="greetd", conf=None, files=dict(GREETD_FILES, **{
+            "/etc/pam.d/greetd": "auth optional pam_gnome_keyring.so\n"}))
+        self.assertEqual((d["keyring"], d["keyring_unlock"]), ("gnome-keyring", "phone"))   # no auth step there
+
+    def test_windows_and_macos_are_designs_only(self):
+        for plat, backend, word in (("win32", "windows-autoadminlogon", "AutoAdminLogon"),
+                                    ("darwin", "macos-kcpassword", "FileVault")):
+            r = Root(dm=None, conf=None)
+            try:
+                rc, out, err = r.run("--platform", plat, "detect")
+                d = json.loads(out)
+                self.assertEqual((d["backend"], d["built"], d["supported"], d["level"]),
+                                 (backend, False, False, "experimental"))
+                self.assertIn(word, d["reason"])
+                self.assertIn("design only", d["reason"])
+                rc, out, err = r.run("--platform", plat, "enable-once", "--mode", "reboot")
+                self.assertEqual(rc, 2)
+                self.assertIn("design only", err)
+            finally:
+                r.close()
 
     def test_no_login_screen(self):
         d = self.detect(dm=None, conf=None)
@@ -255,15 +339,30 @@ class Gdm(unittest.TestCase):
         finally:
             r.close()
 
-    def test_stub_backends_refuse(self):
-        for dm in ("sddm", "lightdm", "greetd"):
-            r = Root(dm=dm, conf=None)
-            try:
-                rc, out, err = r.run("enable-once", "--mode", "relogin", stdin=b"")
-                self.assertEqual(rc, 2, dm)
-                self.assertIn("not built yet", err)
-            finally:
-                r.close()
+    def test_unsupported_login_screen_refuses(self):
+        r = Root(dm="xdm", conf=None)
+        try:
+            rc, out, err = r.run("enable-once", "--mode", "relogin", stdin=b"")
+            self.assertEqual(rc, 2)
+            self.assertIn("not supported here", err)
+        finally:
+            r.close()
+
+    def test_reset_leaves_the_owners_later_edits(self):
+        # mcpgw-reboot-once keeps custom.conf.orig after use; a reset when nothing is armed must not undo edits
+        r = Root()
+        try:
+            r.run("enable-once", "--mode", "relogin", stdin=b"")
+            r.run("reset")
+            write(r.p("/etc/gdm3/custom.conf"), CUSTOM + "# his own edit\n")
+            r.run("reset")
+            self.assertIn("his own edit", r.read("/etc/gdm3/custom.conf"))
+            # stuck armed without the flag (flag lost): reset still turns it off
+            write(r.p("/etc/gdm3/custom.conf"), B.gdm_arm_text(CUSTOM, "root"))
+            r.run("reset")
+            self.assertNotIn("AutomaticLoginEnable=True", r.read("/etc/gdm3/custom.conf"))
+        finally:
+            r.close()
 
     def test_status_shows_level(self):
         r = Root()
@@ -271,6 +370,127 @@ class Gdm(unittest.TestCase):
             rc, out, err = r.run("status", "--mode", "reboot")
             d = json.loads(out)
             self.assertEqual((d["level_text"], d["armed"], d["tpm2"]), ("Tested", False, True))
+        finally:
+            r.close()
+
+
+class OtherScreens(unittest.TestCase):
+    """SDDM, LightDM and greetd: arm for one log-in, restart the right unit, reset puts everything back."""
+
+    CASES = (("sddm", SDDM_FILES, "/etc/sddm.conf.d/zz-mcpgw-autologin.conf",
+              ["[Autologin]", "User=root", "Session=plasma", "Relogin=false"], "sddm"),
+             ("lightdm", LIGHTDM_FILES, "/etc/lightdm/lightdm.conf.d/zz-mcpgw-autologin.conf",
+              ["[Seat:*]", "autologin-user=root", "autologin-user-timeout=0", "autologin-session=xfce"], "lightdm"),
+             ("greetd", GREETD_FILES, "/etc/greetd/config.toml",
+              ["[initial_session]", 'command = "sway"', 'user = "root"'], "greetd"))
+
+    def test_relogin_arms_and_restarts_only_the_login_screen(self):
+        for dm, files, conf, lines, unit in self.CASES:
+            r = Root(dm=dm, conf=None, files=files)
+            try:
+                before = r.read(conf) if os.path.exists(r.p(conf)) else None
+                rc, out, err = r.run("enable-once", "--mode", "relogin", stdin=b"pw\n")
+                self.assertEqual(rc, 0, (dm, err))
+                text = r.read(conf)
+                for ln in lines:
+                    self.assertIn(ln, text.splitlines(), (dm, text))
+                self.assertTrue(os.path.exists(r.p("/var/lib/mcpgw/autologin-once")))
+                self.assertEqual(r.read("/var/lib/mcpgw/autologin-once.cred"), "pw")
+                calls = r.called()
+                self.assertIn(f"systemctl restart {unit}", calls, dm)
+                self.assertIn("systemctl start --no-block mcpgw-autologin-reset.service", calls)
+                self.assertNotIn("reboot", calls)
+                rc, out, err = r.run("reset")
+                self.assertEqual(rc, 0, err)
+                after = r.read(conf) if os.path.exists(r.p(conf)) else None
+                self.assertEqual(after, before, dm)                 # file gone again, or back to the original
+                self.assertFalse(os.path.exists(r.p("/var/lib/mcpgw/autologin-once")))
+                self.assertFalse(os.path.exists(r.p("/var/lib/mcpgw/autologin-once.cred")))
+            finally:
+                r.close()
+
+    def test_reboot_mode_reboots(self):
+        for dm, files, conf, lines, unit in self.CASES:
+            r = Root(dm=dm, conf=None, files=files)
+            try:
+                rc, out, err = r.run("enable-once", "--mode", "reboot", stdin=b"")
+                self.assertEqual(rc, 0, (dm, err))
+                self.assertIn("systemctl reboot", r.called())
+                self.assertIn(lines[1], r.read(conf))
+            finally:
+                r.close()
+
+    def test_relogin_refused_when_someone_is_logged_in(self):
+        for dm, files, conf, lines, unit in self.CASES:
+            r = Root(dm=dm, conf=None, files=files, sessions="user")
+            try:
+                before = r.read(conf) if os.path.exists(r.p(conf)) else None
+                rc, out, err = r.run("enable-once", "--mode", "relogin", stdin=b"")
+                self.assertEqual(rc, 3, dm)
+                self.assertEqual(r.read(conf) if os.path.exists(r.p(conf)) else None, before)
+                self.assertNotIn("restart", r.called())
+            finally:
+                r.close()
+
+    def test_failed_restart_puts_the_files_back(self):
+        for dm, files, conf, lines, unit in self.CASES:
+            r = Root(dm=dm, conf=None, files=files, systemctl_rc=1)
+            try:
+                before = r.read(conf) if os.path.exists(r.p(conf)) else None
+                rc, out, err = r.run("enable-once", "--mode", "relogin", stdin=b"pw\n")
+                self.assertEqual(rc, 1, dm)
+                self.assertEqual(r.read(conf) if os.path.exists(r.p(conf)) else None, before, dm)
+                self.assertFalse(os.path.exists(r.p("/var/lib/mcpgw/autologin-once.cred")))
+            finally:
+                r.close()
+
+    def test_greetd_relogin_removes_the_runfile(self):
+        # greetd runs initial_session only when its runfile is missing; after a crash it is still there
+        files = dict(GREETD_FILES, **{"/run/greetd.run": ""})
+        r = Root(dm="greetd", conf=None, files=files)
+        try:
+            r.run("enable-once", "--mode", "relogin", stdin=b"")
+            self.assertFalse(os.path.exists(r.p("/run/greetd.run")))
+        finally:
+            r.close()
+
+    def test_greetd_replaces_an_existing_initial_session_and_restores_it(self):
+        toml = GREETD_TOML + '\n[initial_session]\ncommand = "other"\nuser = "bob"\n'
+        r = Root(dm="greetd", conf=None, files={"/etc/greetd/config.toml": toml})
+        try:
+            r.run("enable-once", "--mode", "relogin", stdin=b"")
+            text = r.read("/etc/greetd/config.toml")
+            self.assertEqual(text.count("[initial_session]"), 1)
+            self.assertNotIn('user = "bob"', text)
+            self.assertIn("[default_session]", text)
+            r.run("reset")
+            self.assertEqual(r.read("/etc/greetd/config.toml"), toml)
+        finally:
+            r.close()
+
+    def test_reset_after_the_login_screen_changed(self):
+        # armed under SDDM, then the computer moved to GDM: reset still removes SDDM's one-time file
+        r = Root(dm="sddm", conf="/etc/gdm3/custom.conf", files=SDDM_FILES)
+        try:
+            r.run("enable-once", "--mode", "relogin", stdin=b"")
+            os.unlink(r.p("/etc/systemd/system/display-manager.service"))
+            os.symlink("/usr/lib/systemd/system/gdm3.service", r.p("/etc/systemd/system/display-manager.service"))
+            r.run("reset")
+            self.assertFalse(os.path.exists(r.p("/etc/sddm.conf.d/zz-mcpgw-autologin.conf")))
+            self.assertEqual(r.read("/etc/gdm3/custom.conf"), CUSTOM)
+        finally:
+            r.close()
+
+    def test_dry_run_needs_root(self):
+        r = Root(dm="sddm", conf=None, files=SDDM_FILES)
+        try:
+            env = dict(os.environ, MCPGW_REBOOT_ONCE_DRY="1")
+            p = subprocess.run([sys.executable, "-I", BACKEND, "--root", r.dir, "enable-once", "--mode", "reboot"],
+                               input=b"", capture_output=True, env=env, timeout=60)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn(b"dry run: restored", p.stdout)
+            self.assertNotIn("reboot", r.called())
+            self.assertFalse(os.path.exists(r.p("/etc/sddm.conf.d/zz-mcpgw-autologin.conf")))
         finally:
             r.close()
 

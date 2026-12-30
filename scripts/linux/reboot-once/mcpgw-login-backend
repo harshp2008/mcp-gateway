@@ -16,15 +16,25 @@ purpose (stdlib only, imports nothing from the user's home), because root runs i
   mcpgw-login-backend guard               internal: exit 0 only when the calling helper was started by the sudo broker's
                                           dedicated action, never through plain sudo_run (docs/REBOOT.md "The block")
 
-Backends (docs/REBOOT.md has the support table):
-  gdm      GNOME's login screen. Built. "tested" only on Ubuntu 24.04 + GNOME 46 (Main laptop: reboot mode
-           2026-12-24, relogin mode 2026-12-26). Everything else is "experimental" until it has run on real hardware.
-  sddm, lightdm, greetd   detected, NOT built: "experimental / not tested"; enable-once refuses.
-  Keyrings: gnome-keyring (built: pam_mcpgw_autologin + TPM seal), kwallet (stub, not built).
-  Windows (AutoAdminLogon + LSA secret) and macOS (kcpassword; FileVault blocks it) are a design only (docs/REBOOT.md).
+Backends (docs/REBOOT.md has the support table). Each is one entry in BACKENDS: check (why not here), arm, disarm,
+and its auto-login PAM service; enable-once, reset and status are the same code for all of them.
+  gdm      GNOME's login screen: [daemon] AutomaticLogin in custom.conf (/etc/gdm3 or /etc/gdm). "tested" only on
+           Ubuntu 24.04 + GNOME 46 (Main laptop: reboot mode 2026-12-24, relogin mode 2026-12-26).
+  sddm     KDE's login screen: a one-time /etc/sddm.conf.d/zz-mcpgw-autologin.conf ([Autologin] User, Session).
+  lightdm  a one-time /etc/lightdm/lightdm.conf.d/zz-mcpgw-autologin.conf ([Seat:*] autologin-user).
+  greetd   a one-time [initial_session] in /etc/greetd/config.toml (and its runfile removed for a relogin).
+  sddm, lightdm and greetd are built and pass the container tests, but are "experimental / not tested" until they
+  have run on real hardware (Harsh, 25 Dec 05:55 IST).
+  Keyrings: gnome-keyring and kwallet get the TPM-sealed password from pam_mcpgw_autologin in the auth-login PAM
+  file ("at log-in"); otherwise apps wait and the phone re-sends it ("phone"). greetd's initial_session has no PAM
+  auth step, so there it is always "phone". Only gnome-keyring + GDM on Ubuntu 24.04 is "tested".
+  Windows (AutoAdminLogon + LSA secret) and macOS (kcpassword; FileVault blocks it): PLATFORM_STUBS, a design only;
+  detect says so and enable-once refuses.
 
 Testing: `--root DIR` (refused when running as root) reads and writes every file under DIR and takes systemctl,
-loginctl and systemd-creds from DIR/fakebin, so tests/unit_login_backend.py runs it with no root and no real system.
+loginctl and systemd-creds from DIR/fakebin, so tests/unit_login_backend.py runs it with no root and no real system;
+`--root DIR --platform win32|darwin` detects as on another system. MCPGW_REBOOT_ONCE_DRY=1 (root, or with --root)
+does everything but the restart and puts the files back (the installer's container tests).
 """
 import json
 import os
@@ -242,44 +252,201 @@ def has_tpm2(env):
     return rc == 0
 
 
-def keyring_backend(env, dm):
-    if env.exists("/etc/pam.d/gdm-autologin") and "pam_gnome_keyring" in env.read("/etc/pam.d/gdm-autologin"):
-        return "gnome-keyring", True
-    if "pam_kwallet" in env.read("/etc/pam.d/sddm-autologin") + env.read("/etc/pam.d/sddm"):
-        return "kwallet", False
-    return "none", False
+def ini_sections(text):
+    """{section: {key: value}} of an INI-like file (later keys win), comments skipped. Enough for the login screens'
+    files; never used to write them."""
+    out, cur = {}, None
+    for ln in text.splitlines():
+        s = ln.strip()
+        if not s or s[0] in "#;":
+            continue
+        if s.startswith("[") and s.endswith("]"):
+            cur = s[1:-1].strip()
+            out.setdefault(cur, {})
+            continue
+        if cur is not None and "=" in s:
+            k, v = s.split("=", 1)
+            out[cur][k.strip()] = v.strip()
+    return out
 
 
-def detect(env, mode="relogin"):
+def configured_session(env):
+    """The session to start, set by the installer (`install.sh USER --session NAME`), or ''."""
+    return (env.read(SESSIONFILE).strip().splitlines() or [""])[0].strip()
+
+
+def _session_files(env):
+    out = []
+    for d in ("/usr/share/wayland-sessions", "/usr/share/xsessions"):
+        try:
+            out += sorted(f for f in os.listdir(env.p(d)) if f.endswith(".desktop"))
+        except OSError:
+            pass
+    return out
+
+
+def desktop_session(env, prefer=("plasma", "plasmawayland", "gnome", "ubuntu", "xfce", "mate", "cinnamon", "lxqt")):
+    """A desktop session name (file name without .desktop) for SDDM and LightDM: the configured one, else the first
+    preferred one installed, else the only one installed. '' when there is no clear choice."""
+    s = configured_session(env)
+    if s:
+        return s[:-8] if s.endswith(".desktop") else s
+    names = [f[:-8] for f in _session_files(env)]
+    for p in prefer:
+        if p in names:
+            return p
+    return names[0] if len(set(names)) == 1 else ""
+
+
+# Keyrings: which keyring the login screen unlocks from the login password, and whether this design can hand it the
+# password at the one auto-login (pam_mcpgw_autologin in the auth stack, before the keyring's own module).
+KEYRING_RE = {"gnome-keyring": re.compile(r"^-?auth\s.*pam_gnome_keyring\.so", re.M),
+              "kwallet": re.compile(r"^-?(auth|session)\s.*pam_kwallet5?\.so", re.M)}
+KEYRING_TESTED_ON = {
+    ("gnome-keyring", "gdm", "ubuntu", "24.04"): "Main laptop (harsh), Ubuntu 24.04.5, GNOME 46, 2026-12-24",
+}
+
+
+def keyring_info(env, backend):
+    """(keyring name, how it unlocks after the one auto-login, level). How: 'at log-in' when our PAM line is in the
+    login screen's auto-login PAM file, 'phone' (apps wait, the phone re-sends the password) otherwise, 'none' when
+    there is no keyring module."""
+    pam = (BACKENDS.get(backend) or {}).get("pam")
+    texts = [env.read("/etc/pam.d/" + n) for n in ((pam,) if pam else ()) + ((backend,) if backend else ())]
+    for name in ("kwallet", "gnome-keyring"):
+        if any(KEYRING_RE[name].search(t) for t in texts):
+            how = "at log-in" if pam and "pam_mcpgw_autologin.so" in env.read("/etc/pam.d/" + pam) else "phone"
+            return name, how
+    return "none", "none"
+
+
+def user_in_group(env, user, group):
+    for ln in env.read("/etc/group").splitlines():
+        f = ln.split(":")
+        if len(f) >= 4 and f[0] == group:
+            return user in f[3].split(",")
+    return False
+
+
+def autologin_user(env):
+    return (env.read(USERFILE).strip().splitlines() or [""])[0]
+
+
+# ---- per login screen: where auto-login lives, and why it may not work here -------------------------------------
+def gdm_check(env, d):
+    conf = gdm_conf(env)
+    if not conf:
+        return "GDM found but no custom.conf (/etc/gdm3/custom.conf or /etc/gdm/custom.conf)"
+    d["conf"] = conf
+    return ""
+
+
+def sddm_check(env, d):
+    d["conf"] = SDDM_DROPIN
+    main = ini_sections(env.read("/etc/sddm.conf")).get("Autologin", {})
+    if "User" in main or "Session" in main:
+        # /etc/sddm.conf is read after /etc/sddm.conf.d, so its [Autologin] would override the one-time drop-in
+        return "/etc/sddm.conf has its own [Autologin] section, which would override the one-time file; move it " \
+               "to /etc/sddm.conf.d/ or remove it"
+    s = desktop_session(env)
+    if not s:
+        return "no desktop session found for SDDM's auto-login; set one: install.sh USER --session plasma"
+    d["session"] = s
+    return ""
+
+
+def lightdm_check(env, d):
+    d["conf"] = LIGHTDM_DROPIN
+    secs = ini_sections(env.read("/etc/lightdm/lightdm.conf"))
+    for sec in ("Seat:*", "SeatDefaults"):
+        if "autologin-user" in secs.get(sec, {}):
+            return f"/etc/lightdm/lightdm.conf sets autologin-user in [{sec}], which would override the one-time " \
+                   "file; move it to /etc/lightdm/lightdm.conf.d/ or remove it"
+    pam = env.read("/etc/pam.d/lightdm-autologin")
+    user = autologin_user(env)
+    if re.search(r"pam_succeed_if\.so.*ingroup\s+autologin", pam) and user and not user_in_group(env, user, "autologin"):
+        return f"LightDM here only auto-logs in members of the group 'autologin'; {user} is not one " \
+               f"(sudo groupadd -f autologin && sudo gpasswd -a {user} autologin)"
+    d["session"] = desktop_session(env)          # optional: LightDM falls back to its user-session
+    return ""
+
+
+def greetd_session_command(env):
+    """The command greetd's one-time initial_session runs: the configured one, else the greeter's --cmd (tuigreet,
+    gtkgreet and others take the session command that way)."""
+    s = configured_session(env)
+    if s:
+        return s
+    m = re.search(r"--cmd(?:=|\s+)(\"[^\"]+\"|'[^']+'|\S+)", greetd_default_command(env))
+    return m.group(1).strip("\"'") if m else ""
+
+
+def greetd_default_command(env):
+    sec = None
+    for ln in env.read(GREETD_CONF).splitlines():
+        s = ln.strip()
+        if s.startswith("["):
+            sec = s.strip("[] ")
+        elif sec == "default_session" and s.startswith("command"):
+            return s.split("=", 1)[1].strip().strip("\"'") if "=" in s else ""
+    return ""
+
+
+def greetd_check(env, d):
+    if not env.exists(GREETD_CONF):
+        return f"greetd found but no {GREETD_CONF}"
+    d["conf"] = GREETD_CONF
+    cmd = greetd_session_command(env)
+    if not cmd:
+        return "no session command for greetd's initial_session; set one: install.sh USER --session sway"
+    if '"' in cmd or "\n" in cmd:
+        return "the session command has a double quote or a line break; give a plain one with --session"
+    d["session"] = cmd
+    return ""
+
+
+def detect(env, mode="relogin", platform=None):
     osr = os_release(env)
     osid, ver = osr.get("ID", ""), osr.get("VERSION_ID", "")
-    dm, unit = display_manager(env)
-    kr, kr_built = keyring_backend(env, dm)
-    d = {"os": osr.get("PRETTY_NAME", osid), "os_id": osid, "os_version": ver, "display_manager": dm,
-         "dm_unit": unit, "keyring": kr, "keyring_built": kr_built, "mode": mode, "backend": None,
-         "built": False, "supported": False, "level": EXPERIMENTAL, "reason": "", "tested_on": None}
-    if sys.platform != "linux":
-        d["reason"] = "only Linux has a backend (Windows and macOS are a design only, docs/REBOOT.md)"
+    platform = platform or sys.platform
+    d = {"os": osr.get("PRETTY_NAME", osid), "os_id": osid, "os_version": ver, "display_manager": None,
+         "dm_unit": None, "keyring": "none", "keyring_unlock": "none", "keyring_level": EXPERIMENTAL, "mode": mode,
+         "backend": None, "built": False, "supported": False, "level": EXPERIMENTAL, "reason": "",
+         "tested_on": None, "platform": platform}
+    if platform != "linux":
+        stub = PLATFORM_STUBS.get(platform)
+        d.update(os=stub["os"] if stub else platform, backend=stub["backend"] if stub else None,
+                 reason=(stub["reason"] if stub else f"no backend for {platform}"))
+        d["level_text"] = LEVEL_TEXT[d["level"]]
         return d
+    dm, unit = display_manager(env)
+    d.update(display_manager=dm, dm_unit=unit)
     if env.exists("/run/ostree-booted"):
         d["note"] = "immutable system (ostree): not tested"
-    if dm == "gdm":
-        conf = gdm_conf(env)
-        d.update(backend="gdm", built=True)
-        if not conf:
-            d["reason"] = "GDM found but no custom.conf (/etc/gdm3/custom.conf or /etc/gdm/custom.conf)"
-            return d
-        d.update(supported=True, conf=conf, reason="GNOME's login screen (GDM): built")
-    elif dm in ("sddm", "lightdm", "greetd"):
-        d.update(backend=dm, reason=f"{dm} is detected but its backend is not built yet (experimental stub)")
-        return d
-    else:
+    if dm not in BACKENDS:
         d["reason"] = f"no supported login screen found ({dm})"
+        d["level_text"] = LEVEL_TEXT[d["level"]]
         return d
-    key = (d["backend"], mode, osid, ver)
-    if key in TESTED_ON:
+    b = BACKENDS[dm]
+    d.update(backend=dm, built=True, pam_service=b.get("pam"))
+    kr, how = keyring_info(env, dm)
+    d.update(keyring=kr, keyring_unlock=how)
+    if dm == "greetd" and kr != "none":
+        # greetd's initial_session skips PAM's auth step, so no module can hand the keyring its password there
+        d["keyring_unlock"] = "phone"
+    kkey = (kr, dm, osid, ver)
+    if kkey in KEYRING_TESTED_ON:
+        d.update(keyring_level=TESTED, keyring_tested_on=KEYRING_TESTED_ON[kkey])
+    why = b["check"](env, d)
+    if why:
+        d["reason"] = why
+    else:
+        d.update(supported=True, reason=b["what"])
+    key = (dm, mode, osid, ver)
+    if d["supported"] and key in TESTED_ON:
         d.update(level=TESTED, tested_on=TESTED_ON[key])
     d["level_text"] = LEVEL_TEXT[d["level"]]
+    d["keyring_level_text"] = LEVEL_TEXT[d["keyring_level"]]
     return d
 
 
@@ -290,11 +457,11 @@ def status(env, mode="relogin"):
     d["relogin_installed"] = env.exists("/usr/local/sbin/mcpgw-relogin-once")
     d["armed"] = env.exists(STATE + "/autologin-once")
     d["user"] = (env.read(USERFILE).strip().splitlines() or [None])[0]
-    d["tpm2"] = has_tpm2(env)
+    d["tpm2"] = has_tpm2(env) if d["platform"] == "linux" else False
     return d
 
 
-# ---- GDM backend ----------------------------------------------------------------------------------------------
+# ---- arming and disarming, per login screen ----------------------------------------------------------------------
 def gdm_arm_text(text, user):
     """custom.conf text with auto-login on for `user`. Same result as the Python inside mcpgw-reboot-once (a test
     compares the two)."""
@@ -317,6 +484,120 @@ def gdm_arm_text(text, user):
             out.append("[daemon]")
         out += ["AutomaticLoginEnable=True", f"AutomaticLogin={user}"]
     return "\n".join(out) + "\n"
+
+
+def greetd_arm_text(text, user, command):
+    """config.toml with an [initial_session] for `user` running `command`, replacing any there was."""
+    out, skip = [], False
+    for ln in text.splitlines():
+        s = ln.strip()
+        if s.startswith("["):
+            skip = s.strip("[] ") == "initial_session"
+            if skip:
+                continue
+        if not skip:
+            out.append(ln)
+    while out and not out[-1].strip():
+        out.pop()
+    out += ["", MARK_TEXT, "[initial_session]", f'command = "{command}"', f'user = "{user}"']
+    return "\n".join(out) + "\n"
+
+
+def sddm_dropin(user, session):
+    return f"{MARK_TEXT}\n[Autologin]\nUser={user}\nSession={session}\nRelogin=false\n"
+
+
+def lightdm_dropin(user, session):
+    return (f"{MARK_TEXT}\n[Seat:*]\nautologin-user={user}\nautologin-user-timeout=0\n"
+            + (f"autologin-session={session}\n" if session else ""))
+
+
+def _backup(env, conf, name):
+    """Keep the owner's real file the first time; never overwrite the saved original with an armed copy."""
+    orig = os.path.join(env.p(STATE), name)
+    if not os.path.exists(env.p(STATE + "/autologin-once")):
+        with open(env.p(conf)) as f, open(orig + ".tmp", "w") as g:
+            g.write(f.read())
+        shutil.copymode(env.p(conf), orig + ".tmp")     # keep the original's mode (sudo's umask 077 made it 0600)
+        os.replace(orig + ".tmp", orig)
+
+
+def _restore(env, conf, name, keep=False):
+    orig = os.path.join(env.p(STATE), name)
+    if conf and os.path.exists(orig):
+        with open(orig) as f:
+            _write(env.p(conf), f.read())
+        if not keep:
+            os.remove(orig)
+
+
+def _remove(env, path):
+    try:
+        os.remove(env.p(path))
+    except OSError:
+        pass
+
+
+def gdm_arm(env, d, user, mode):
+    _backup(env, d["conf"], "custom.conf.orig")
+    _write(env.p(d["conf"]), gdm_arm_text(env.read(d["conf"]), user))
+
+
+def gdm_disarm(env, d):
+    """Put custom.conf back from the copy taken when it was armed, but only while it is armed (the flag, or
+    auto-login on in the file and not in the copy): mcpgw-reboot-once keeps that copy after use, and a later reset
+    must not undo the owner's own edits since."""
+    conf = d.get("conf") or gdm_conf(env)
+    orig = env.p(STATE + "/custom.conf.orig")
+    if not conf or not os.path.exists(orig):
+        return
+    on = re.compile(r"^\s*AutomaticLoginEnable\s*=\s*true", re.I | re.M)
+    armed = env.exists(STATE + "/autologin-once") or bool(on.search(env.read(conf))
+                                                          and not on.search(env.read(STATE + "/custom.conf.orig")))
+    if armed:
+        _restore(env, conf, "custom.conf.orig", keep=True)    # GDM's copy stays, as mcpgw-reboot-once keeps it
+
+
+def sddm_arm(env, d, user, mode):
+    os.makedirs(os.path.dirname(env.p(SDDM_DROPIN)), exist_ok=True)
+    _write(env.p(SDDM_DROPIN), sddm_dropin(user, d["session"]))
+
+
+def sddm_disarm(env, d):
+    _remove(env, SDDM_DROPIN)
+
+
+def lightdm_arm(env, d, user, mode):
+    os.makedirs(os.path.dirname(env.p(LIGHTDM_DROPIN)), exist_ok=True)
+    _write(env.p(LIGHTDM_DROPIN), lightdm_dropin(user, d.get("session")))
+
+
+def lightdm_disarm(env, d):
+    _remove(env, LIGHTDM_DROPIN)
+
+
+def greetd_runfile(env):
+    sec, run = None, "/run/greetd.run"
+    for ln in env.read(GREETD_CONF).splitlines():
+        s = ln.strip()
+        if s.startswith("["):
+            sec = s.strip("[] ")
+        elif sec == "general" and s.startswith("runfile") and "=" in s:
+            run = s.split("=", 1)[1].strip().strip("\"'")
+    return run
+
+
+def greetd_arm(env, d, user, mode):
+    _backup(env, GREETD_CONF, "greetd-config.toml.orig")
+    _write(env.p(GREETD_CONF), greetd_arm_text(env.read(GREETD_CONF), user, d["session"]))
+    if mode == "relogin":
+        # greetd runs initial_session only when its runfile is missing (first start since boot); a restart after a
+        # crash needs it gone, or greetd shows the greeter again
+        _remove(env, greetd_runfile(env))
+
+
+def greetd_disarm(env, d):
+    _restore(env, GREETD_CONF, "greetd-config.toml.orig")
 
 
 def _write(path, text, mode=0o644):
@@ -391,10 +672,14 @@ def seal(env, cred):
     return False
 
 
-def gdm_enable_once(env, d, mode):
-    conf = env.p(d["conf"])
+def enable_once(env, d, mode, dry=False):
+    """The same steps for every login screen: check the user and (relogin) that nobody is logged in, seal the password,
+    arm the login screen's auto-login for one log-in, then restart the login screen (relogin) or the computer (reboot).
+    Any failure puts the files back. `dry` (root only, MCPGW_REBOOT_ONCE_DRY=1) does everything but the restart,
+    prints the armed lines, and puts the files back."""
+    b = BACKENDS[d["backend"]]
     state = env.p(STATE)
-    user = (env.read(USERFILE).strip().splitlines() or [""])[0]
+    user = autologin_user(env)
     import pwd
     try:
         pwd.getpwnam(user)
@@ -402,25 +687,26 @@ def gdm_enable_once(env, d, mode):
         if not env.root:
             print("mcpgw: bad user in /etc/mcpgw/autologin-user", file=sys.stderr)
             return 1
-    if mode == "relogin":
+    if mode == "relogin" and not dry:
         who = someone_logged_in(env)
         if who:
             print(f"mcpgw: {who} is logged in; nothing done (relogin is only for the login screen)", file=sys.stderr)
             return 3
     os.makedirs(state, exist_ok=True)
     sealed = seal(env, os.path.join(state, "autologin-once.cred"))
-    flag = os.path.join(state, "autologin-once")
-    orig = os.path.join(state, "custom.conf.orig")
-    if not os.path.exists(flag):
-        with open(conf) as f, open(orig + ".tmp", "w") as g:
-            g.write(f.read())
-        shutil.copymode(conf, orig + ".tmp")       # keep the original's mode (sudo's umask 077 made it 0600)
-        os.replace(orig + ".tmp", orig)
-    with open(conf) as f:
-        text = f.read()
-    _write(conf, gdm_arm_text(text, user))
-    open(flag, "w").close()
-    log(env, f"auto-login armed for one log-in ({user}, {mode}, password sealed: {sealed})")
+    try:
+        b["arm"](env, d, user, mode)
+    except OSError as e:
+        reset(env, d)
+        print(f"mcpgw: could not turn auto-login on: {e}", file=sys.stderr)
+        return 1
+    open(os.path.join(state, "autologin-once"), "w").close()
+    log(env, f"auto-login armed for one log-in ({user}, {d['backend']}, {mode}, password sealed: {sealed})")
+    if dry:
+        print(env.read(d["conf"]).rstrip())
+        reset(env, d)
+        print("dry run: restored")
+        return 0
     if mode == "reboot":
         rc, _, err = env.run("systemctl", "reboot")
     else:
@@ -429,40 +715,63 @@ def gdm_enable_once(env, d, mode):
         if rc == 0:
             env.run("systemctl", "start", "--no-block", "mcpgw-autologin-reset.service")
     if rc != 0:
-        gdm_reset(env, d)
+        reset(env, d)
         print("mcpgw: could not restart: " + err.strip()[:300], file=sys.stderr)
         return 1
     print(f"armed for one log-in; {'rebooting' if mode == 'reboot' else 'login screen restarting'}")
     return 0
 
 
-def gdm_reset(env, d):
-    state = env.p(STATE)
-    orig = os.path.join(state, "custom.conf.orig")
-    if d.get("conf") and os.path.exists(orig):
-        with open(orig) as f:
-            _write(env.p(d["conf"]), f.read())
+def reset(env, d):
+    """Put the login screen's files back and drop the one-time flag and credential. Safe at any time, also when the
+    login screen changed since it was armed: every backend's leftovers are checked."""
+    for name, b in BACKENDS.items():
+        b["disarm"](env, d if name == d.get("backend") else {})
     for f in ("autologin-once", "autologin-once.cred"):
-        try:
-            os.remove(os.path.join(state, f))
-        except OSError:
-            pass
+        _remove(env, STATE + "/" + f)
     log(env, "auto-login turned back off (reset)")
     return 0
 
 
+# ---- other systems: a design only, not built (docs/REBOOT.md "Windows and macOS") ---------------------------------
 def not_built(name):
     def f(env, d, *a):
-        print(f"mcpgw: the {name} backend is not built yet (Experimental / not tested stub)", file=sys.stderr)
+        print(f"mcpgw: the {name} backend is a design only, not built", file=sys.stderr)
         return 2
     return f
 
 
+PLATFORM_STUBS = {
+    "win32": {"os": "Windows", "backend": "windows-autoadminlogon",
+              "reason": "Windows is a design only, not built: AutoAdminLogon=1 + DefaultUserName in HKLM\\SOFTWARE\\"
+                        "Microsoft\\Windows NT\\CurrentVersion\\Winlogon, the password as the LSA secret "
+                        "DefaultPassword (never in the registry), AutoLogonCount=1 so Windows clears it after one "
+                        "log-in (docs/REBOOT.md)",
+              "enable_once": not_built("Windows"), "reset": not_built("Windows")},
+    "darwin": {"os": "macOS", "backend": "macos-kcpassword",
+               "reason": "macOS is a design only, not built: /etc/kcpassword + autoLoginUser in "
+                         "/Library/Preferences/com.apple.loginwindow; FileVault refuses auto-login, so it could only "
+                         "work with FileVault off (docs/REBOOT.md)",
+               "enable_once": not_built("macOS"), "reset": not_built("macOS")},
+}
+
+MARK_TEXT = "# mcp-gateway one-time auto-login: removed again once the log-in started (mcpgw-login-backend reset)"
+SESSIONFILE = "/etc/mcpgw/autologin-session"
+SDDM_DROPIN = "/etc/sddm.conf.d/zz-mcpgw-autologin.conf"
+LIGHTDM_DROPIN = "/etc/lightdm/lightdm.conf.d/zz-mcpgw-autologin.conf"
+GREETD_CONF = "/etc/greetd/config.toml"
+
+# One entry per login screen: the same five steps (detect via check, enable-once via arm, reset via disarm, status,
+# uninstall by install.sh) with the login screen's own files. `pam` is its auto-login PAM service (keyring unlock).
 BACKENDS = {
-    "gdm": {"enable_once": gdm_enable_once, "reset": gdm_reset},
-    "sddm": {"enable_once": not_built("sddm"), "reset": not_built("sddm")},
-    "lightdm": {"enable_once": not_built("lightdm"), "reset": not_built("lightdm")},
-    "greetd": {"enable_once": not_built("greetd"), "reset": not_built("greetd")},
+    "gdm": {"check": gdm_check, "arm": gdm_arm, "disarm": gdm_disarm, "pam": "gdm-autologin",
+            "what": "GNOME's login screen (GDM): built"},
+    "sddm": {"check": sddm_check, "arm": sddm_arm, "disarm": sddm_disarm, "pam": "sddm-autologin",
+             "what": "KDE's login screen (SDDM): built, a one-time file in /etc/sddm.conf.d"},
+    "lightdm": {"check": lightdm_check, "arm": lightdm_arm, "disarm": lightdm_disarm, "pam": "lightdm-autologin",
+                "what": "LightDM: built, a one-time file in /etc/lightdm/lightdm.conf.d"},
+    "greetd": {"check": greetd_check, "arm": greetd_arm, "disarm": greetd_disarm, "pam": None,
+               "what": "greetd: built, a one-time [initial_session] in /etc/greetd/config.toml"},
 }
 
 
@@ -474,18 +783,22 @@ def main(argv):
             print("--root is for tests and is refused as root", file=sys.stderr)
             return 2
         root, args = args[1], args[2:]
+    platform = None
+    if root and args[:1] == ["--platform"]:          # tests only: detect as if on another system
+        platform, args = args[1], args[2:]
     env = Env(root)
     cmd = args[0] if args else ""
     mode = "relogin"
     if "--mode" in args:
-        mode = args[args.index("--mode") + 1]
+        mode = args[args.index("--mode") + 1] if args.index("--mode") + 1 < len(args) else ""
         if mode not in ("relogin", "reboot"):
             print("--mode relogin|reboot", file=sys.stderr)
             return 2
     if cmd == "guard":
         return cmd_guard(env, args)
     if cmd in ("detect", "status"):
-        print(json.dumps((detect if cmd == "detect" else status)(env, mode), indent=1, sort_keys=True))
+        d = detect(env, mode, platform) if cmd == "detect" else status(env, mode)
+        print(json.dumps(d, indent=1, sort_keys=True))
         return 0
     if cmd in ("enable-once", "reset", "uninstall"):
         if os.getuid() != 0 and not root:
@@ -495,24 +808,28 @@ def main(argv):
             if root:
                 return 0
             os.execv("/bin/bash", ["/bin/bash", INSTALLED_REMOVER, "--remove"])
-        d = detect(env, mode)
+        d = detect(env, mode, platform)
+        if cmd == "reset":
+            return reset(env, d)         # every login screen's leftovers, also an unsupported or changed one
         if not d["backend"]:
             print("mcpgw: not supported here: " + d["reason"], file=sys.stderr)
             return 2
-        if cmd == "enable-once":
-            if not root:
-                # Root runs only from the dedicated wrappers, which ran the guard already; check again here, on
-                # this process's own chain, so `sudo mcpgw-login-backend enable-once` inside sudo_run is refused too.
-                ok, why = guard_chain(os.getpid(), owner_uid(env))
-                if not ok:
-                    print(f"mcpgw: refused: {why}", file=sys.stderr)
-                    log(env, f"refused enable-once: {why}")
-                    return 77
-            if not d["supported"]:
-                print("mcpgw: not supported here: " + d["reason"], file=sys.stderr)
-                return 2
-            return BACKENDS[d["backend"]]["enable_once"](env, d, mode)
-        return BACKENDS[d["backend"]]["reset"](env, d)
+        if d["platform"] != "linux":
+            return PLATFORM_STUBS[d["platform"]]["enable_once"](env, d)
+        # Dry run (root only): everything but the restart, then put back. For the installer's container tests.
+        dry = os.environ.get("MCPGW_REBOOT_ONCE_DRY") == "1" and (os.getuid() == 0 or root)
+        if not root and not dry:
+            # Root runs only from the dedicated wrappers, which ran the guard already; check again here, on
+            # this process's own chain, so `sudo mcpgw-login-backend enable-once` inside sudo_run is refused too.
+            ok, why = guard_chain(os.getpid(), owner_uid(env))
+            if not ok:
+                print(f"mcpgw: refused: {why}", file=sys.stderr)
+                log(env, f"refused enable-once: {why}")
+                return 77
+        if not d["supported"]:
+            print("mcpgw: not supported here: " + d["reason"], file=sys.stderr)
+            return 2
+        return enable_once(env, d, mode, dry=dry)
     print(__doc__)
     return 2
 
