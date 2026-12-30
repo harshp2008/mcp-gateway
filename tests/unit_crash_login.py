@@ -1124,6 +1124,30 @@ class Features(unittest.TestCase):
         self.assertEqual(r["features"], {"remote_restart": True, "crash_login": False, "camera_peek": False})
         self.assertIn("level_text", r["reboot"])
 
+    def test_support_levels_for_the_app(self):
+        # the app shows each feature's support level from the login backend (status only)
+        fake = os.path.join(TMP, "fake-login-backend")
+        with open(fake, "w") as f:
+            f.write("import json, sys\nm = sys.argv[sys.argv.index('--mode') + 1]\n"
+                    "print(json.dumps({'supported': True, 'level': 'tested' if m == 'reboot' else 'experimental',"
+                    " 'level_text': 'Tested' if m == 'reboot' else 'Experimental / not tested', 'reason': 'x',"
+                    " 'backend': 'sddm', 'keyring': 'kwallet', 'keyring_unlock': 'at log-in',"
+                    " 'keyring_level': 'experimental', 'session': 'plasma', 'installed': True}))\n")
+        old = sb.LOGIN_BACKEND
+        sb.LOGIN_BACKEND = fake
+        self.b._backend_cache.clear()
+        try:
+            r = API.call("GET", "/v1/features", token=self.tok)
+        finally:
+            sb.LOGIN_BACKEND = old
+            self.b._backend_cache.clear()
+        self.assertEqual(r["support"]["remote_restart"]["level_text"], "Tested")
+        self.assertEqual(r["support"]["crash_login"]["level"], "experimental")          # relogin is the default
+        self.assertEqual(r["change"], {"on": "password", "off": "none"})
+        self.assertEqual((r["reboot"]["keyring"], r["reboot"]["keyring_unlock"], r["reboot"]["session"]),
+                         ("kwallet", "at log-in", "plasma"))
+        self.assertTrue(r["relogin"]["installed"])
+
     def test_on_needs_password_off_does_not(self):
         p = "/v1/features"
         self.assertEqual(API.call("POST", p, {"name": "crash_login", "on": True}, self.tok)["error"], "password_needed")
