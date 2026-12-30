@@ -22,13 +22,42 @@ Done:
 - Read the prior report (`state/gateway-permission-hook.report.md`), docs/PERMISSIONS.md, docs/RELEASING.md, the
   0.7.6 release record and its gate and rollout scripts (`~/.cache/mcpgw-wt/gate-076/`).
 
+- VERSION 0.7.7 and docs/release-notes/0.7.7.md (db3459b); version lines in LIMITATIONS, RELEASING, UPDATES.
+- Gate on db3459b (`~/.cache/mcpgw-wt/gate-077/gate.sh`, log `gate.log` beside it), 04:30 to 04:48 IST: see
+  "Release gate" below. Bug 1 found and fixed (999d43e).
+- Hub held (`update.auto=false`, `settings.json.pre-077` kept) at 04:55 IST. Backups:
+  `~/mcp-gateway-backups/pre-0.7.7.tar.gz` (Main laptop: `~/.mcp-gateway` without versions/logs/go, the sudo helper,
+  the user units, `~/.claude/settings.json`), `/root/mcpgw-backup-pre-0.7.7.tar.gz` (hub).
+- Pushed to PR 48's branch.
+- 04:34 IST, new from Duet (from Harsh): install 0.7.7 on his **tablet** (SM-X616B, adb `R52X708AEHK`), pair it for
+  approvals, and run the real-device test there, not on the phone. Leave the phone and its setup as they are.
+
 To do:
-1. Gate, VERSION 0.7.7, release notes, mark PR 48 ready, merge, tag, `scripts/release.sh --publish-apk`, fresh
-   download check.
-2. Main laptop: hub and gateway update when quiet (180 s without a tool call), broker, phone app.
-3. `claude_permissions` on, hooks in `~/.claude/settings.json` and the queue's command (backups first).
-4. One real-phone test.
-5. Old laptop (only if 4 passed).
+1. Mark PR 48 ready, merge, tag, `scripts/release.sh --publish-apk`, fresh download check.
+2. Main laptop: hub and gateway update when quiet (180 s without a tool call), broker.
+3. Tablet: install 0.7.7 (never uninstall or downgrade), pair for approvals.
+4. `claude_permissions` on, hooks in `~/.claude/settings.json` and the queue's command (backups first).
+5. One real-device test, on the tablet.
+6. Old laptop (only if 5 passed).
 
 Bugs:
-- (none yet)
+1. **`tests/live_signin.py` stopped at its first step** (found by the gate, fixed in 999d43e, test only): since the
+   CLI split (PR 42) the CLI loads `mcpgw_commands` from beside itself or from `MCPGW_HOME`, and the test copied only
+   `bin/mcp-gateway`. `live_cimd.py` already copied the modules. Real installs are not affected: the installed CLI is a
+   link into the release tree, which has `gateway/mcpgw_commands` (`live_versioning` 54/54 covers updates).
+2. **`live_signin` 14/15, the known race** (bug 1 of the 0.7.6 record, fix in draft PR 45, not merged): "the same
+   request succeeds after `connect open`" fails 3 of 3 as written; with PR 45's test change applied (not committed)
+   15/15 three times.
+
+## Release gate (head db3459b, then 999d43e for the live tests)
+
+| Suite | Result |
+|---|---|
+| Go `go test -race -count=1 ./...`, 5 runs, then 1 verbose | all pass; 642 top-level pass (900 with subtests), 0 fail, 1 skip, 17 packages |
+| `tests/unit_*.py` (22 files) | all exit 0, including `unit_permission_hook` 28/28, `unit_crash_login` 81/81, `unit_login_backend` 62 (1 skipped), `unit_setup_reboot` 11/11 (from a path without a space; bug 4 of the hook record) |
+| `tests/unit_sudo_broker.sh`, `tests/unit_reboot_once_login.sh` | pass |
+| `scripts/gen_cli_docs.py --check`, armv7 cross-build | pass |
+| `tests/live_versioning.py` | 54/54 (223 s) |
+| `tests/live_signin.py` | first stopped (bug 1); after the fix 14/15 x3, with PR 45 applied 15/15 x3 |
+| `tests/live_cimd.py` (real HOME, read only, as in 0.7.6) | 40/40 |
+| Android `testDebugUnitTest` | not rerun: `android/` is identical to 267b19e, which ran 301/301 at 03:50 IST (hook record). The release build compiles it again |
