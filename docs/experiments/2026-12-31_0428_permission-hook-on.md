@@ -32,8 +32,20 @@ Done:
 - 04:34 IST, new from Duet (from Harsh): install 0.7.7 on his **tablet** (SM-X616B, adb `R52X708AEHK`), pair it for
   approvals, and run the real-device test there, not on the phone. Leave the phone and its setup as they are.
 
+- Docs brought to the 0.7.7 state before the merge (e69e29c): PERMISSIONS, README, docs index, ROADMAP, ROOT-BROKER,
+  SUDO, STATUS, records index.
+- PR 48: CI `test` passed (8 min), marked ready, renamed "0.7.7: Claude Code permission prompts on the phone (off by
+  default)", merged with a merge commit at 05:07 IST: `56cd604`. Tag `v0.7.7` = `56cd604` pushed; the release
+  workflow started.
+- The tablet was plugged in at about 05:00 IST: adb `R52X708AEHK`, app 0.7.3 (code 703900). It is already paired with
+  Main laptop's sudo helper (SM-X616B, since 24 Dec, from its app's Tailscale address 100.65.153.68), whose Tailscale
+  node was offline (app not running).
+- 05:09 IST: `scripts/release.sh --publish-apk v0.7.7` started (in a 5 GB memory scope, Gradle download timeouts,
+  log `gate-077/publish.log`), and the rollout watcher `mcpgw-rollout-077` (user unit; `gate-077/rollout.py`, the
+  0.7.6 one with the versions changed; log `rollout.log`).
+
 To do:
-1. Mark PR 48 ready, merge, tag, `scripts/release.sh --publish-apk`, fresh download check.
+1. Publish finished, fresh download check.
 2. Main laptop: hub and gateway update when quiet (180 s without a tool call), broker.
 3. Tablet: install 0.7.7 (never uninstall or downgrade), pair for approvals.
 4. `claude_permissions` on, hooks in `~/.claude/settings.json` and the queue's command (backups first).
