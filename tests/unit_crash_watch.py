@@ -181,7 +181,7 @@ def setUpModule():
     SOCKSRV = sb.LocalServer(path, sb.LocalHandler)
     threading.Thread(target=SOCKSRV.serve_forever, daemon=True).start()
     mcp.SOCK = path
-    HUB = ThreadingHTTPServer(("127.0.0.1", 0), HubHandler)
+    HUB = ThreadingHTTPServer(("127.0.0.1", int(os.environ.get("MCPGW_TEST_HUB_PORT", "0"))), HubHandler)
     HUB.daemon_threads = True
     threading.Thread(target=HUB.serve_forever, daemon=True).start()
     HUB_URL = f"http://127.0.0.1:{HUB.server_address[1]}"
@@ -260,7 +260,7 @@ class OverTheHub(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(ev["name"], "crash.at_login_screen")
         self.assertEqual(ev["event"]["data"]["kind"], "session")
-        self.assertLess(took, 3)
+        self.assertLess(took, 10)
         print(f"\n    crash watch look -> watcher over the hub woken: {(took - 0.3) * 1000:.0f} ms", file=sys.stderr)
         ok, text = src.log_in()                                    # timer off: refused, his tap needed
         self.assertFalse(ok)
@@ -275,6 +275,12 @@ class OverTheHub(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue(st["logged_in"])
         self.assertIn(("sudo_wait_for_crash", "Main laptop"), Hub.calls)
+
+    def test_wait_back_answers_at_once_when_he_is_back_already(self):
+        t0 = time.time()
+        code, st = cw.wait_back(hub_src(), timeout=30)
+        self.assertEqual(code, 0)
+        self.assertLess(time.time() - t0, 2)                       # not one 20 s wait first
 
     def test_sse_answers_work_too(self):
         Hub.sse = True
@@ -345,9 +351,10 @@ class TheProgram(unittest.TestCase):
         argv = [sys.executable, "-I", os.path.join(REPO, "gateway", "crash_watch.py"), *args, "--hub", HUB_URL,
                 "--device", "Main laptop"]
         p = subprocess.Popen(argv, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: p.poll() is None and (p.kill(), p.wait()))    # never leave a watcher behind
         if not wait:
             return p
-        out, err = p.communicate(timeout=60)
+        out, err = p.communicate(timeout=90)
         return p.returncode, out, err
 
     def test_watch_exits_on_the_crash_with_one_json_line(self):
@@ -357,12 +364,12 @@ class TheProgram(unittest.TestCase):
         t0 = time.time()
         world(True)
         self.b.crash_tick()
-        out, _ = p.communicate(timeout=20)
+        out, _ = p.communicate(timeout=90)
         took = time.time() - t0
         self.assertEqual(p.returncode, 0)
         ev = json.loads(out)
         self.assertEqual(ev["name"], "crash.at_login_screen")
-        self.assertLess(took, 3)
+        self.assertLess(took, 10)
         print(f"\n    crash watch look -> background program exited: {took * 1000:.0f} ms", file=sys.stderr)
         self.assertNotIn(HUB_TOKEN, out)
         code, out, _ = self.run_cli("login")

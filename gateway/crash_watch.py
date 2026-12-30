@@ -290,7 +290,8 @@ def wait_back(src, timeout=300.0, clock=time.time, sleep=time.sleep):
     cursor, last = None, None
     while clock() < end:
         try:
-            r = src.wait(cursor, min(20, max(1, int(end - clock()))), all_events=True)
+            # the first look returns at once: the owner may be back already (bug 6 of record 2026-12-30_1557)
+            r = src.wait(cursor, min(20, max(1, int(end - clock()))) if cursor else 0, all_events=True)
         except Unreachable:
             sleep(2)                                  # the login screen restarting can cut the link for a while
             continue
@@ -343,8 +344,16 @@ class Bridge:
         sys.stdout.write(line + "\n")
         sys.stdout.flush()
 
+    TRACE = os.environ.get("MCPGW_CRASH_WATCH_TRACE")      # a file for every message in and out (debugging)
+
+    def trace(self, way, obj):
+        if self.TRACE:
+            with open(self.TRACE, "a") as f:
+                f.write(f"{time.time():.3f} {way} {json.dumps(obj, separators=(',', ':'))[:2000]}\n")
+
     def send(self, obj):
         with self._out_lock:
+            self.trace("OUT", obj)
             self._write(json.dumps(obj, separators=(",", ":")))
 
     # the watch feeding the buffer
@@ -552,6 +561,7 @@ class Bridge:
             except ValueError:
                 continue
             if isinstance(m, dict):
+                self.trace("IN", m)
                 self.handle(m)
         self.stopped = True
 

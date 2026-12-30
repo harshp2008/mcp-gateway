@@ -10,6 +10,7 @@ gateway/sudo_mcp.py, and a fake hub on 127.0.0.1 that serves them over MCP strea
   crash     GNOME "crashes": the login screen and a crash line in the journal
   back      the owner is logged in again (what the fake log-in helper's success leads to)
   quit      stop
+MCPGW_TEST_HUB_PORT fixes the fake hub's port, so a restarted sandbox keeps its URL.
 Every event and every log-in run is appended to DIR/timeline.jsonl with its time, for the measurements. The
 --without-asking flag turns "Log back in without asking" on with a held password, so an agent's ask logs in; without
 it the ask is refused (needs the owner's tap). Nothing real is touched; the real broker and gateway are not used.
@@ -74,6 +75,8 @@ def main():
                     mark("quit")
                     U.tearDownModule()
                     return
+                if cmd == "crash":                 # a new crash each time (a new incident), 40 s old so that the
+                    U.CRASH[0]["__REALTIME_TIMESTAMP"] = str(int((time.time() - 40) * 1e6))   # 30 s grace is over
                 U.world(cmd == "crash")
                 mark(f"world: {cmd}")
         time.sleep(0.2)
