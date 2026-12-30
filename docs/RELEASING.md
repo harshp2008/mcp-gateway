@@ -70,7 +70,8 @@ Never mark it pre-release: computers follow `releases/latest`.
 
 Checklist: [ ] VERSION + release notes  [ ] gate (Go 5x, Python, broker, Android unit tests)  [ ] PR merged (merge
 commit)  [ ] tag pushed  [ ] workflow green (draft made)  [ ] `--publish-apk` finished  [ ] five assets, not draft
-[ ] after the hub updated: `mcp-gateway update helper` on each laptop (or `mcp-gateway-sudo self-update main && mcp-gateway backend restart sudo` from a clone; from a broker older than 0.1.4 run `self-update` twice so it fetches `crash_login.py`). Note: current `VERSION` is `0.7.6`, broker `VERSION` is `0.1.6`, and `0.7.5` changed `crash_login.py` without bumping the broker's version string.
+[ ] after the hub updated: `mcp-gateway update helper` on each laptop (or `mcp-gateway-sudo self-update main && mcp-gateway backend restart sudo` from a clone; from a broker older than 0.1.4 run `self-update` twice so it fetches `crash_login.py`). Note: current `VERSION` is `0.7.6`; on `main` (not yet released) the broker `VERSION` is `0.1.7` (PR 40), the
+last released one is `0.1.6`, and `0.7.5` changed `crash_login.py` without bumping the broker's version string.
 
 ## Signing key (phone app)
 
