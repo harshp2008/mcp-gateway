@@ -15,6 +15,12 @@ One MCP endpoint that fronts all your MCP servers (terminal, Figma, WhatsApp, an
   without asking**: a timer on the laptop page (Off, 1 h, 4 h, No limit in red, Custom). While it runs, a chat that
   asks through the gateway (`log_back_in_after_crash`) logs the laptop back in after a crash without your tap; with no
   chat asking it still waits for you, and it never logs in by itself because it crashed.
+- **Monitoring agents hear about a crash as it happens** (sudo helper 0.1.7, on branch
+  `gateway-crash-events-for-agents`, not released; Experimental, tested against a sandbox laptop only): the tool
+  `wait_for_crash` blocks until the laptop is at the login screen after a crash, and `mcp-gateway crash-watch` runs
+  that from another device (the other laptop), as a Claude Code background task that wakes the session only on a
+  crash, or as an MCP events / channel server. The agent then asks with `log_back_in_after_crash`, under the same
+  rules ([docs/AGENT-EVENTS.md](docs/AGENT-EVENTS.md)).
 - Built on [hoophq/mcpproxy](https://github.com/hoophq/mcpproxy) (MIT) plus a patch set (`patches/mcpproxy.patch`, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)).
 
 ## Install
@@ -289,6 +295,7 @@ Common cases:
 | `mcp-gateway backend list\|add NAME [--optional] [--cwd DIR] [--hint TEXT] -- cmd args\|remove NAME` | MCP servers behind the gateway |
 | `mcp-gateway backend restart NAME` | apply one server's changed settings; the others and open chats keep working |
 | `mcp-gateway client add\|token\|remove NAME` | static tokens (Claude Code, scripts) |
+| `mcp-gateway crash-watch watch\|login\|wait-back\|status\|serve --config FILE` | crash events for monitoring agents, from any device of the tailnet ([docs/AGENT-EVENTS.md](docs/AGENT-EVENTS.md)) |
 | `mcp-gateway trust list\|revoke SUBJECT\|add SUBJECT [DAYS]\|reset` | who skips the popup |
 | `mcp-gateway status\|restart\|logs\|render` | operations |
 | `mcp-gateway version` / `update [status]\|now [--force]\|pin VERSION\|unpin\|rollback\|log` | versions and automatic updates ([docs/UPDATES.md](docs/UPDATES.md)) |
@@ -394,7 +401,13 @@ Stops and removes the services, turns off only this gateway's Funnel paths, remo
 - `android/`: `./gradlew testDebugUnitTest` runs the app's logic tests and the Compose UI tests of the three sudo settings (Robolectric, no device); `./gradlew lintDebug` is Android lint.
 - `tests/unit_reboot_once_login.sh`: the login-keyring module through libpam, the waiter and the gate. `tests/live_reboot_once_install.sh`: the reboot-once installer and `--remove` in a throwaway container (needs docker), with the block against the container's real sudo and the crash relogin.
 - `tests/unit_login_backend.py`: the login backend per login screen in temporary roots (support levels, GDM relogin and reboot, reset, stubs) and the block on real process chains. `tests/unit_reboot_block.py`: the broker refusing every spelling of a helper in `sudo_run`.
-- `tests/unit_crash_login.py`: the crash log-in: P-256 signatures (also from openssl), detection on the real journal lines of 25 Dec, the boot ledger, the whole phone flow over the broker's HTTP API (keys, nonce, replay, expiry, lockout, features, camera), and "log back in without asking" (class `WithoutAsking`: off waits for a tap, an agent's ask logs in while on, unpaired caller, replay, wrong key and wrong password refused, the timer running out, a crash with no ask never logs in, undo). `tests/unit_setup_reboot.py`: `mcp-gateway setup reboot` without a terminal.
+- `tests/unit_crash_login.py`: the crash log-in: P-256 signatures (also from openssl), detection on the real journal lines of 25 Dec, the boot ledger, the whole phone flow over the broker's HTTP API (keys, nonce, replay, expiry, lockout, features, camera), and "log back in without asking" (class `WithoutAsking`: off waits for a tap, an agent's ask logs in while on, unpaired caller, replay, wrong key and wrong password refused, the timer running out, a crash with no ask never logs in, undo), and the crash events (class `Events`: the event log and its cursors, a
+  simulated crash delivered to a waiting watcher, an agent's ask refused while the timer is off and logging in while
+  on, no secrets in events). `tests/unit_setup_reboot.py`: `mcp-gateway setup reboot` without a terminal.
+- `tests/unit_crash_watch.py`: `mcp-gateway crash-watch` against a fake hub in front of the real broker (crash
+  wakes the watch, the log-in follows the rules, offline then the unclean boot, wrong token, killed and re-armed
+  watcher, SSE answers) and the MCP events / channel bridge. `tests/live_crash_watch_agent.py`: a sandbox laptop for
+  timing real agents (docs/AGENT-EVENTS.md "Measurements").
 - `tests/qr_selftest.py`: the built-in QR encoder (needs OpenCV).
 - `tests/oauth-test.py`: OAuth + consent against an already running *test* gateway (`MCPGW_TEST_URL`, `MCPGW_HOME`); it changes trust entries, so never point it at the live one.
 

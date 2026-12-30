@@ -157,6 +157,11 @@ Per laptop, kept in `~/.mcp-gateway/sudo-broker.json` under `"features"`:
 
 The phone API fields are in docs/SUDO.md "Phone API fields".
 
+**Monitoring agents** (broker 0.1.7): the crash, the log-in and the return to the desktop are also written as
+events (`crash.at_login_screen`, `crash.log_in_started`, `crash.recovered`), which the tool `wait_for_crash` and
+`mcp-gateway crash-watch` deliver to an agent that watches, also from another device; see
+[AGENT-EVENTS.md](AGENT-EVENTS.md). The log-in still follows the rules above.
+
 ### Saved password on the phone (app 0.7.4)
 
 **Changed on Harsh's ask.** Until 0.7.3 a crash log-in needed the password typed every time ("a held or cached password

@@ -7,7 +7,7 @@ one on the phone (Gateway app). Pieces:
 | Piece | What it does |
 | --- | --- |
 | `gateway/sudo_broker.py serve` | Unix socket `~/.mcp-gateway/sudo.sock` (mode 600, peer uid must be the owner) for callers; HTTP on this computer's Tailscale address, port 8768, for the phone only. Runs `sudo -S -k -- /bin/bash -c CMD` with the password on a pipe. |
-| `gateway/sudo_mcp.py` | Stdio MCP backend with `sudo_run(command, cwd, timeout)`, `reboot_and_log_in_once` and (broker 0.1.6) `log_back_in_after_crash`. Talks to the socket only; it can approve nothing. |
+| `gateway/sudo_mcp.py` | Stdio MCP backend with `sudo_run(command, cwd, timeout)`, `reboot_and_log_in_once`, (broker 0.1.6) `log_back_in_after_crash` and (0.1.7) `wait_for_crash`. Talks to the socket only; it can approve nothing. |
 | `mcp-gateway-sudo run -- CMD` | The plain CLI client (same socket). |
 | Gateway app | Lists pending requests, approves or denies them, pairs, bypass mode, settings, history. |
 
@@ -22,6 +22,10 @@ on/off switches for its remote features, and the broker can ask the phone to log
 one exception, which he turns on himself: **"Log back in without asking"**, a timer on the laptop page; while it
 runs, an AI agent's ask through the gateway logs the laptop back in after a detected crash without his tap
 ([REBOOT.md](REBOOT.md) "Log back in without asking").
+Since broker 0.1.7 the crash watch also writes **crash events** (`~/.mcp-gateway/crash-events.json`, no secrets) and
+the socket answers `{"op": "events", "cursor", "wait", "crash_only"}` by blocking until one comes; the tool
+`wait_for_crash` uses it, so a monitoring agent hears about a crash and can then ask
+([AGENT-EVENTS.md](AGENT-EVENTS.md)). It changes nothing about who may log the laptop in.
 
 ## The saved password and your fingerprint (app 0.7.4)
 

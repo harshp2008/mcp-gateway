@@ -1,6 +1,11 @@
-# Status (newest record: 2026-12-30_1340_google-signin.md)
+# Status (newest record: 2026-12-30_1557_crash-events-for-agents.md)
 
 ## Done
+- [x] **Crash events for monitoring agents** (branch `gateway-crash-events-for-agents`, draft PR, not released; sudo
+      broker 0.1.7): tool `wait_for_crash`, `mcp-gateway crash-watch` (run from another device; background task,
+      MCP events or channel), docs/AGENT-EVENTS.md with the research. Tested only against a sandbox laptop: real
+      Claude Code sessions logged it back in 3.4 to 5.4 s after the (sandbox) crash and cost nothing while waiting
+      (record 2026-12-30_1557).
 - [x] **0.7.5** (branch `fix/google-signin`): the first Gemini sign-in no longer ends on the closed page, and a
       repeated or unanswered token renewal no longer signs the app out (record 2026-12-30_1340). Not tried with a
       real Gemini sign-in yet.
@@ -88,6 +93,10 @@
       hub + laptop timed in two containers on the old laptop (record 2026-12-24_0150).
 
 ## To do
+- [ ] **Crash events (branch `gateway-crash-events-for-agents`):** review and merge the draft PR, release broker
+      0.1.7, then on the device that watches: `mcp-gateway client add crash-watch`, `mcp-gateway trust add
+      client:crash-watch`, a config file, and one real crash test (docs/AGENT-EVENTS.md). Duet's ways (PR comment,
+      URL watch, check-ins) are untested: no Duet session could be reached from the run.
 - [ ] **Sudo broker 0.1.6 on each laptop**, in a plain terminal: `mcp-gateway-sudo self-update main && mcp-gateway
       backend restart sudo` (from a broker older than 0.1.4, run the self-update twice).
 - [ ] **Phone (SM-A556E): update to app 0.7.4.** Open Gateway, menu, **Check for updates** (from 0.7.2, if it sticks on
