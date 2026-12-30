@@ -131,5 +131,5 @@ rows to the threat model in [plans/safe-login.md](plans/safe-login.md) 6.2:
   phone wins, more than six, the hook killed, the switch turned off, bypass with a held password, a password sent with
   Allow, an older app, hidden characters, every field, MCP input, too long, a sudo command dressed up, junk input,
   odd broker answers, settle per call and per session, and the refusal of the gateway's own tool.
-- Android: `ClaudePermissionTest` (JSON, rules, the screen, the Home card; renders in `build/outputs/shots/claude-*`).
+- Android: `ClaudePermissionTest`, 7 tests (JSON, rules, the screen, the Home card). Renders: [screenshots/claude-permissions/](screenshots/claude-permissions/).
 - Scratch Claude Code sessions: the table in the record.
