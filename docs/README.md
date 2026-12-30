@@ -5,7 +5,14 @@ Start with the [main README](../README.md) (what the gateway is, install, daily 
 | Document | What it answers |
 |---|---|
 | [SETUP.md](SETUP.md) | Setting up a hub, a laptop or the phone app with one command. |
+| [TROUBLESHOOTING.md](TROUBLESHOOTING.md) | What to do when something does not work. |
+| [CLI.md](CLI.md) | Every `mcp-gateway` command (generated from the CLI's help: `scripts/gen_cli_docs.py`). |
+| [TOOLS.md](TOOLS.md) | The MCP tools the gateway itself offers to chats. |
+| [PHONE_APP.md](PHONE_APP.md) | Installing the phone app and checking it. |
+| [MULTIDEVICE.md](MULTIDEVICE.md) | Roles, the hub website and using several computers. |
+| [SECURITY.md](SECURITY.md) | Who can do what, and revoking access. |
 | [SUDO.md](SUDO.md) | Approving `sudo` from the phone: the settings, the API, what it does not protect against. |
+| [ROOT-BROKER.md](ROOT-BROKER.md) | The optional root-owned sudo broker (on main, not released). |
 | [REBOOT.md](REBOOT.md) | Restart and log in once, and logging back in after a crash. |
 | [UPDATES.md](UPDATES.md) | Versions and automatic updates (gateway and app). |
 | [RELEASING.md](RELEASING.md) | Cutting a release, rolling back, the signing key. |

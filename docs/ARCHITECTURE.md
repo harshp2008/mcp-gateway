@@ -4,7 +4,7 @@
 
 | Path | What is in it |
 |---|---|
-| `bin/mcp-gateway` | The CLI's entry point: loads `gateway/mcpgw_commands/`, runs `setup`, `app` and the command table. |
+| `bin/mcp-gateway` | The CLI's entry point: loads `gateway/mcpgw_commands/`, runs `setup`, `app`, help and the command table. |
 | `gateway/mcpgw_commands/` | The CLI's commands, one module per area (table below). Installed to `~/.mcp-gateway/mcpgw_commands/`. |
 | `gateway/*.py` | Services and helpers installed beside the CLI: `approver`, `updater` + `platform_adapter`, `devwatch` + `devwatch_proxy`, `app_install` + `apksig`, `easysetup` + `tui`, `sudo_broker` + `sudo_mcp` + `crash_login`, `appversion`, `patch_open_terminal`. |
 | `patches/mcpproxy.patch` | The Go gateway, as a patch on upstream `hoophq/mcpproxy`. |
@@ -19,7 +19,8 @@ The CLI modules:
 
 | Module | Commands and helpers |
 |---|---|
-| `base` | paths, `settings.json`, tokens, small helpers |
+| `base` | paths, `settings.json`, tokens, small helpers, the error and usage messages |
+| `helptext` | every command's help text (`mcp-gateway help ...`, `--help`, `docs/CLI.md`) |
 | `render` | settings to `config.yaml` + `gateway.env` |
 | `services` | systemd and Windows Scheduled Tasks, restart and health |
 | `backends`, `access` | `backend`; `name`, `url`, `client`, `trust`, `ext` |
@@ -211,4 +212,9 @@ None of these touch the live gateway, its files, or Tailscale:
 - `tests/live_login_screens.sh`: SDDM, LightDM and greetd with Ubuntu 24.04 real packages, PAM files and sudo in a throwaway container (needs Docker).
 - `tests/unit_login_backend.py`, `tests/unit_reboot_block.py`, `tests/unit_crash_login.py`, `tests/unit_setup_reboot.py`: login backends (GDM, SDDM, LightDM, greetd, KWallet; Windows and macOS stubs), helper block, crash log-in flow and "without asking", `mcp-gateway setup reboot`.
 - `tests/qr_selftest.py`: built-in QR encoder (needs OpenCV).
-- `tests/oauth-test.py`: OAuth + consent against an already running *test* gateway (`MCPGW_TEST_URL`, `MCPGW_HOME`); never point it at the live one.
+- `tests/helpers.py`: the PASS/FAIL line and the sandbox removal the test scripts share.
+- `tests/unit_apksig.py`, `tests/unit_app_install.py`, `tests/unit_appversion.py`: who signed an APK and the signer pin; `mcp-gateway app` against a fake adb and release server; the one version number of gateway and app.
+- `tests/unit_connect_window.py`: the connect window's CLI side.
+- `tests/live_migration.py`: upgrade from an older release with several computers. `tests/live_gortex_real.py`: the gortex preset with the real gortex (needs its daemon). `tests/live_signin.py`: the sign-in popup and token renewal end to end.
+- `tests/fresh_setup/`: a fresh hub and a laptop that joins it, in two containers ([its README](../tests/fresh_setup/README.md)).
+- `tests/live_oauth.py`: OAuth + consent against an already running *test* gateway (`MCPGW_TEST_URL`, `MCPGW_HOME`); never point it at the live one.
