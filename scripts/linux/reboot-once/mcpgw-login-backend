@@ -274,9 +274,12 @@ def ini_sections(text):
     return out
 
 
+SESSION_OVERRIDE = ""      # `detect|status --session NAME`: what setup asks before the installer writes the file
+
+
 def configured_session(env):
     """The session to start, set by the installer (`install.sh USER --session NAME`), or ''."""
-    return (env.read(SESSIONFILE).strip().splitlines() or [""])[0].strip()
+    return SESSION_OVERRIDE or (env.read(SESSIONFILE).strip().splitlines() or [""])[0].strip()
 
 
 def _session_files(env):
@@ -804,6 +807,9 @@ def main(argv):
     if cmd == "guard":
         return cmd_guard(env, args)
     if cmd in ("detect", "status"):
+        if "--session" in args and args.index("--session") + 1 < len(args):
+            global SESSION_OVERRIDE
+            SESSION_OVERRIDE = args[args.index("--session") + 1]
         d = detect(env, mode, platform) if cmd == "detect" else status(env, mode)
         print(json.dumps(d, indent=1, sort_keys=True))
         return 0
