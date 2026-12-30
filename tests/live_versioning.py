@@ -19,6 +19,7 @@ import urllib.error, urllib.request
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "tests"))
+from helpers import checker, remove_sandbox  # noqa: E402
 from mcpclient import Client  # noqa: E402
 
 ROOT = os.environ.get("MCPGW_TEST_ROOT") or subprocess.check_output(["mktemp", "-d", "/tmp/w11c-sandbox.XXXXXX"], text=True).strip()
@@ -36,16 +37,14 @@ def cleanup():
             os.killpg(p.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
-    if not os.environ.get("MCPGW_TEST_ROOT") and subprocess.run(["findmnt", ROOT], capture_output=True).returncode != 0:
-        shutil.rmtree(ROOT, ignore_errors=True)
+    if not os.environ.get("MCPGW_TEST_ROOT"):
+        remove_sandbox(ROOT)
 
 
 atexit.register(cleanup)
 
 
-def check(name, ok, detail=""):
-    results.append(bool(ok))
-    print(f"{'PASS' if ok else 'FAIL'} [{time.time() - T0:5.0f}s] {name}" + ("" if ok else f"   [{str(detail)[-700:]}]"), flush=True)
+check = checker(results, -700, since=T0)
 
 
 def wait_for(cond, timeout=60, step=0.5):

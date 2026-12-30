@@ -12,6 +12,7 @@ import atexit, json, os, shutil, signal, subprocess, sys, threading, time, urlli
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "tests"))
+from helpers import checker, remove_sandbox  # noqa: E402
 from mcpclient import Client  # noqa: E402
 
 BIN = sys.argv[1] if len(sys.argv) > 1 else os.path.join(REPO, ".work", "mcpproxyd")
@@ -31,17 +32,14 @@ def cleanup():
             p.wait()
     for u in units:
         subprocess.run(["systemctl", "--user", "stop", u], capture_output=True)
-    if subprocess.run(["findmnt", S], capture_output=True).returncode != 0:   # never rm a mount point
-        shutil.rmtree(S, ignore_errors=True)
+    remove_sandbox(S)
 
 
 atexit.register(cleanup)
 results = []
 
 
-def check(name, ok, detail=""):
-    results.append(bool(ok))
-    print(("PASS " if ok else "FAIL ") + name + ("" if ok else f"   [{detail}]"), flush=True)
+check = checker(results)
 
 
 ENV = dict(os.environ, MCPGW_HOME=S, MCPGW_PORT=str(PORT), MCPGW_NO_NOTIFY="1")

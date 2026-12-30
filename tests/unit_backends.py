@@ -6,17 +6,18 @@ Never touches the live gateway.
 
   python3 -I tests/unit_backends.py
 """
-import atexit, http.server, json, os, pty, re, select, shutil, subprocess, sys, threading, time, unittest
+import atexit, http.server, json, os, pty, re, select, subprocess, sys, threading, time, unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from helpers import remove_sandbox  # noqa: E402
 CLI = os.path.join(REPO, "bin", "mcp-gateway")
 V012 = "458996c"                     # the commit 0.1.2 was released from
 SANDBOX = subprocess.check_output(["mktemp", "-d", "/tmp/w11c-sandbox.XXXXXX"], text=True).strip()
 
 
 def cleanup():
-    if subprocess.run(["findmnt", SANDBOX], capture_output=True).returncode != 0:   # never rm a mount point
-        shutil.rmtree(SANDBOX, ignore_errors=True)
+    remove_sandbox(SANDBOX)
 
 
 atexit.register(cleanup)

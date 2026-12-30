@@ -9,6 +9,7 @@ import atexit, json, os, shutil, subprocess, sys, time, urllib.request
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "tests"))
+from helpers import checker, remove_sandbox  # noqa: E402
 from mcpclient import Client  # noqa: E402
 
 BIN, FOLDER = sys.argv[1], sys.argv[2]
@@ -22,15 +23,13 @@ def cleanup():
     for p in procs:
         if p.poll() is None:
             p.kill(); p.wait()
-    shutil.rmtree(S, ignore_errors=True)
+    remove_sandbox(S)
 
 
 atexit.register(cleanup)
 
 
-def check(name, ok, detail=""):
-    results.append(bool(ok))
-    print(("PASS " if ok else "FAIL ") + name + ("" if ok else f"   [{str(detail)[:600]}]"), flush=True)
+check = checker(results, 600)
 
 
 gortex = shutil.which("gortex") or os.path.expanduser("~/.local/bin/gortex")

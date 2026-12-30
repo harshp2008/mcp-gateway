@@ -11,6 +11,8 @@ import http.server, re, warnings
 warnings.simplefilter("ignore", ResourceWarning)
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from helpers import remove_sandbox  # noqa: E402
 sys.path.append(os.path.join(REPO, "gateway"))
 ROOT = os.environ.get("MCPGW_TEST_ROOT") or tempfile.mkdtemp(prefix="w11c-sandbox.", dir="/tmp")
 os.makedirs(ROOT, exist_ok=True)
@@ -19,8 +21,8 @@ _n = [0]
 
 @atexit.register
 def _cleanup():
-    if not os.environ.get("MCPGW_TEST_ROOT") and subprocess.run(["findmnt", ROOT], capture_output=True).returncode != 0:
-        shutil.rmtree(ROOT, ignore_errors=True)
+    if not os.environ.get("MCPGW_TEST_ROOT"):
+        remove_sandbox(ROOT)
 
 
 def fresh(**env):

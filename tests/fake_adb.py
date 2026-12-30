@@ -80,7 +80,7 @@ def main(argv):
             elif part.startswith("pm list packages"):
                 if d.get("app"):
                     out.append(f"package:dev.harshp.mcpgw versionCode:{d['app']['code']}")
-                    out.append(f"package:dev.harshp.mcpgw.other versionCode:1")
+                    out.append("package:dev.harshp.mcpgw.other versionCode:1")
             elif part.startswith("dumpsys package"):
                 if d.get("app"):
                     out.append(f"    versionName={d['app']['name']}")
