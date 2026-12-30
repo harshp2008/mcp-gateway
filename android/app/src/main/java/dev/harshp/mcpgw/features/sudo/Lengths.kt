@@ -134,11 +134,6 @@ object Lengths {
     /** Preferences key: one remembered value per setting per computer. */
     fun prefKey(device: String, kind: Kind) = "custom.$device.${kind.key}"
 
-    fun customLabel(c: Custom, is24h: Boolean): String = when (c) {
-        is Custom.For -> label(c.minutes)
-        is Custom.Until -> "Until " + clockOf(c.minuteOfDay, is24h)
-    }
-
     /** What the broker said, word for word, after the computer's name; a network failure says nothing changed. */
     fun brokerError(friendly: String, error: String?): String =
         if (error == null || error.startsWith("network")) "Couldn't reach $friendly. Nothing changed."

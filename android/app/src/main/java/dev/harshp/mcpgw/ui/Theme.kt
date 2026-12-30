@@ -185,13 +185,6 @@ fun fmtDuration(sec: Int): String = when {
     else -> "${sec / 3600} h" + (if (sec % 3600 >= 60) " ${(sec % 3600) / 60} min" else "")
 }
 
-/** "Remember my password for", as it reads after "Password remembered": "for 15 min", "until restart". */
-fun windowLabel(minutes: Int): String = when (minutes) {
-    0 -> "until restart"
-    in 1..59 -> "for $minutes min"
-    else -> if (minutes % 60 == 0) "for ${minutes / 60} h" else "for $minutes min"
-}
-
 /**
  * v0.4.1: a clock time in the phone's own zone and 12/24-hour setting ("14:05", "2:05 PM");
  * "tomorrow 09:30" or "24 Dec 09:30" when it is not today. Used for "Bypass on, 1 h left, until ...".

@@ -102,9 +102,6 @@ class WithoutAskingTest {
     @Test fun fillResults() {
         assertEquals("Main laptop is logging back in.", WithoutAsking.fillResult("Main laptop", AnswerResult(true, null)))
         assertTrue(WithoutAsking.fillResult("Main laptop", AnswerResult(false, "wrong_password")).contains("did not take"))
-        for (e in listOf("already_answered", "not_found", "expired", "already_logged_in", "timer_off", "not_asked"))
-            assertTrue(e, WithoutAsking.fillDone(AnswerResult(false, e)))
-        assertFalse(WithoutAsking.fillDone(AnswerResult(false, "network error")))
     }
 
     private fun JSONObject.toMap(): Map<String, Any?> = keys().asSequence().associateWith { get(it) }

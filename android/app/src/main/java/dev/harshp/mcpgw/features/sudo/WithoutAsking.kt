@@ -123,10 +123,6 @@ object WithoutAsking {
         else -> "$laptop was not logged in: ${CrashLogin.errorText(r.error)}"
     }
 
-    /** Broker answers of a fill that mean "nothing more to do for this ask". */
-    fun fillDone(r: AnswerResult): Boolean =
-        r.ok || r.error in setOf("already_answered", "not_found", "expired", "already_logged_in", "timer_off", "not_asked")
-
     fun errorText(e: String?): String = when (e) {
         "feature_off" -> "Log back in after a crash is turned off on this laptop."
         "timer_off" -> "Log back in without asking is off."

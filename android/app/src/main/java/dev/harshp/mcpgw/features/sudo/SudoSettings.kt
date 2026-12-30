@@ -40,9 +40,6 @@ object SudoSettings {
     /** Minutes; 0 = until restart. The broker accepts 0..1440. */
     val REMEMBER_CHOICES = listOf(15, 60, 720, 0)
 
-    /** 0.7.2: the four quick choices only; another length is the extra chip ([extraMinutes]). */
-    fun rememberChoices(@Suppress("UNUSED_PARAMETER") current: Int? = null): List<Int> = REMEMBER_CHOICES
-
     fun rememberLabel(minutes: Int): String =
         if (minutes <= 0) "Until restart" else Lengths.label(minutes)
 
