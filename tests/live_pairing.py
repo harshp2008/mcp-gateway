@@ -173,6 +173,10 @@ check("expired code refused with 'expired'", r.returncode != 0 and "expired" in 
 
 # ---- node killed while paired
 node.stop()
+for _ in range(45):   # only missed heartbeats make a computer offline (device_down_after): 10 to 19 s
+    if "OFFLINE" in c.call("gateway_status")[1].get("text", ""):
+        break
+    time.sleep(1)
 code, r = c.call(RUN, {"command": "echo hi"})
 check("node off -> plain 'Device ... is offline' result", r.get("isError") and "Device OLD-LAPTOP is offline" in r.get("text", ""), r)
 code, tools = c.tools()
