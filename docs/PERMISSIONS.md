@@ -1,6 +1,6 @@
 # Claude Code permission prompts on the phone
 
-**Status (2026-12-31): built on branch `gateway-permission-hook` (draft PR), tested with scratch Claude Code sessions
+**Status (2026-12-31): built on branch `gateway-permission-hook` (draft PR 48), tested with scratch Claude Code sessions
 against a scratch broker. Not switched on anywhere: not in his own Claude Code settings, not in the work queue.** The
 record of the build and the tests: [experiments/2026-12-31_0235_permission-hook.md](experiments/2026-12-31_0235_permission-hook.md).
 

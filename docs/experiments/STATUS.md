@@ -1,7 +1,7 @@
 # Status (newest record: 2026-12-31_0235_permission-hook.md)
 
 ## Done
-- [x] **Claude Code permission prompts on the phone, built** (branch `gateway-permission-hook`, draft PR, not merged,
+- [x] **Claude Code permission prompts on the phone, built** (branch `gateway-permission-hook`, draft PR 48, not merged,
       not switched on anywhere): a PermissionRequest hook asks the phone through the sudo broker; Allow or Deny there
       answers; anything else gives no decision (docs/PERMISSIONS.md, record 2026-12-31_0235). Tested with scratch
       Claude Code sessions and a scratch broker; not yet with his real phone.

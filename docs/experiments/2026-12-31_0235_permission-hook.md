@@ -1,6 +1,6 @@
 # Claude Code permission prompts on the phone (31 Dec)
 
-- Date: 2026-12-31, start 02:35 IST (end: below)
+- Date: 2026-12-31, start 02:35 IST, end 04:09 IST
 - Asked for by: Harsh, 31 Dec 01:51 IST: "Yes, build it." (why Claude Code's permission prompts don't reach the
   gateway; queue runs use `--permission-mode auto`, and a prompt nobody answers stalls them). Work-queue item
   `gateway-permission-hook`, attempt 1.
@@ -26,7 +26,7 @@ Done:
 - Docs: docs/PERMISSIONS.md, threat model rows, SECURITY/SUDO/REBOOT/ARCHITECTURE/README/indexes/STATUS/ROADMAP,
   `templates/claude-permission-hooks.json` (52b35c6).
 
-- Full test runs (below), draft PR, report, tracker, cleanup.
+- Full test runs (below), draft PR 48, report, tracker line, cleanup (scratch broker and tmux stopped, sandbox and worktree removed).
 
 To do (later runs):
 - After a release: try it with his real phone; then switch it on only where he says (NEEDS_HARSH).
