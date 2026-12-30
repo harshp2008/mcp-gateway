@@ -18,6 +18,8 @@ in the name and keep it, so links to them stay valid.
 
 | Date | Record |
 |---|---|
+| 2026-12-31 | [Release 0.7.7 and switch the Claude Code permission hook on (31 Dec 2026)](2026-12-31_0428_permission-hook-on.md) |
+| 2026-12-31 | [Claude Code permission prompts on the phone (31 Dec 2026)](2026-12-31_0235_permission-hook.md) |
 | 2026-12-30 | [Merges in Harsh's order: PR 40, the sudo broker hardening, then PR 42 (30 Dec 2026)](2026-12-30_1934_merge-40-redteam-42.md) |
 | 2026-12-30 | [Release 0.7.6 and device updates (30 Dec 2026)](2026-12-30_1722_release-0.7.6.md) |
 | 2026-12-30 | [First-time setup, helper update, CLI help and docs (30 Dec 2026)](2026-12-30_1550_first-run-and-docs.md) |

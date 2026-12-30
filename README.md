@@ -97,7 +97,7 @@ See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) (symptom -> check -> fix,
 - Terminal commands pass through `dcg`. WhatsApp sends are not filtered.
 - Hub-to-laptop traffic, approvals, and the hub website use Tailscale (`:8766`), never Funnel.
 - Device scoping is a seatbelt against picking the wrong computer, not a security boundary.
-- Sudo broker code and secrets belong to your Linux user, so anything running as you can rewrite them (an optional root-owned broker, on main and not released yet, is in [docs/ROOT-BROKER.md](docs/ROOT-BROKER.md)). Full notes: [docs/SECURITY.md](docs/SECURITY.md) and [docs/SUDO.md](docs/SUDO.md).
+- Sudo broker code and secrets belong to your Linux user, so anything running as you can rewrite them (an optional root-owned broker, released in 0.7.7, is in [docs/ROOT-BROKER.md](docs/ROOT-BROKER.md)). Full notes: [docs/SECURITY.md](docs/SECURITY.md) and [docs/SUDO.md](docs/SUDO.md).
 
 ## Supported systems
 
@@ -120,7 +120,8 @@ See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) (symptom -> check -> fix,
 - Phone app install and verify: [docs/PHONE_APP.md](docs/PHONE_APP.md) (screens: [android/README.md](android/README.md))
 - Roles, hub website and multi-device: [docs/MULTIDEVICE.md](docs/MULTIDEVICE.md)
 - Security and revoking access: [docs/SECURITY.md](docs/SECURITY.md)
-- Sudo from the phone: [docs/SUDO.md](docs/SUDO.md); the optional root-owned broker (on main, not released): [docs/ROOT-BROKER.md](docs/ROOT-BROKER.md)
+- Claude Code permission prompts on the phone (0.7.7, off until you switch it on): [docs/PERMISSIONS.md](docs/PERMISSIONS.md)
+- Sudo from the phone: [docs/SUDO.md](docs/SUDO.md); the optional root-owned broker (0.7.7, opt-in): [docs/ROOT-BROKER.md](docs/ROOT-BROKER.md)
 - Reboot once and crash log-in: [docs/REBOOT.md](docs/REBOOT.md)
 - Optional gortex backend: [docs/GORTEX.md](docs/GORTEX.md)
 - Architecture, patch and repository layout: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)

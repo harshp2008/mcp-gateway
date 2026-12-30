@@ -176,6 +176,10 @@ object SudoSettings {
         "chat" -> "Chat allowed"
         "timer" -> "Time limit"     // v0.4.1: bypass turned itself off (or got its limit after an update)
         "blocked" -> "Blocked"
+        // Claude Code permission prompts (docs/PERMISSIONS.md)
+        "allowed" -> "You allowed"
+        "withdrawn" -> "Withdrawn"
+        "settled" -> "Answered on the computer"
         else -> e.how
     }
 

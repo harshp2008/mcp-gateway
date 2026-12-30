@@ -25,6 +25,12 @@
 - **Log back in after a crash** asks the phone even with bypass or a trusted chat (fingerprint-locked P-256 signature, single-use nonce, 10-minute expiry, password typed or filled from the phone's saved password after a fingerprint since app 0.7.4).
 - **Exception: "Log back in without asking"** (broker 0.1.6, app 0.7.4, off by default). While its timer runs, any trusted chat or paired device that asks through the gateway (`log_back_in_after_crash`) can log the laptop back in after a detected crash without your tap; **No limit** keeps that open until you turn it off. Run `mcp-gateway-sudo crash-login without-asking off` on the laptop to turn it off at once.
 
+## Optional: Claude Code permission prompts on the phone (off by default)
+
+- A Claude Code hook on the laptop sends "Do you want to proceed?" to the phone through the sudo broker; Allow or Deny there answers it ([PERMISSIONS.md](PERMISSIONS.md)). Built on branch `gateway-permission-hook`, not switched on anywhere.
+- It never allows on its own: a timeout, the broker down, the switch off or any error gives no decision, and Claude Code's own prompt stays. Bypass and chat grants never answer it.
+- Only programs running as you on that laptop can send one (owner-only socket); a chat through the hub cannot. Turn it off at once with `mcp-gateway-sudo features claude_permissions off`.
+
 ## Limits by design
 
 - A standalone laptop that is off, asleep or offline cannot answer anything.

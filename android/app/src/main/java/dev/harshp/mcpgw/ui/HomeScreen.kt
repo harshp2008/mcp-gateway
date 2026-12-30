@@ -74,6 +74,8 @@ import dev.harshp.mcpgw.core.EmbeddedTailnet
 import dev.harshp.mcpgw.core.PasswordVault
 import dev.harshp.mcpgw.core.Updater
 import dev.harshp.mcpgw.features.sudo.ApprovalActivity
+import dev.harshp.mcpgw.features.sudo.ClaudePermissionActivity
+import dev.harshp.mcpgw.features.sudo.ClaudeText
 import dev.harshp.mcpgw.features.sudo.CrashLoginActivity
 import dev.harshp.mcpgw.features.sudo.Approver
 import dev.harshp.mcpgw.features.sudo.Infos
@@ -386,6 +388,7 @@ private fun RequestCard(device: String, r: PendingRequest, said: (String, UndoIn
     /** Approve a request, asking for what it still needs. */
     fun approve(grant: Boolean?) {
         when {
+            r.isClaude -> act.startActivity(ClaudePermissionActivity.intent(act, device, r))
             r.isReboot -> act.startActivity(ApprovalActivity.intent(act, device, r))
             !r.needsPassword -> { busy = true; Approver.send(act, device, r.id, true, null, grant) { done(it, true) } }
             saved -> { busy = true; Approver.approveWithSaved(act, device, r.id, onStatus = {}, grant = grant) { done(it, true) } }
@@ -395,9 +398,10 @@ private fun RequestCard(device: String, r: PendingRequest, said: (String, UndoIn
     RequestCardLayout(
         friendly = Discovery.friendly(device), r = r, left = left, busy = busy, saved = saved,
         savedKind = if (saved) VaultStore(act, device).kind() else SavedKind.NONE,
-        onOpen = { act.startActivity(if (r.isCrash) CrashLoginActivity.intent(act, device, r) else ApprovalActivity.intent(act, device, r)) },
+        onOpen = { act.startActivity(when { r.isCrash -> CrashLoginActivity.intent(act, device, r)
+            r.isClaude -> ClaudePermissionActivity.intent(act, device, r); else -> ApprovalActivity.intent(act, device, r) }) },
         crash = { act.startActivity(CrashLoginActivity.intent(act, device, r)) },
-        review = { act.startActivity(ApprovalActivity.intent(act, device, r)) },
+        review = { act.startActivity(if (r.isClaude) ClaudePermissionActivity.intent(act, device, r) else ApprovalActivity.intent(act, device, r)) },
         approve = { grant -> approve(grant) },
         deny = { busy = true; Approver.send(act, device, r.id, false, null) { done(it, false) } },
     )
@@ -430,6 +434,18 @@ fun RequestCardLayout(
                 Spacer(Modifier.height(12.dp))
                 Button(onClick = crash, shapes = ButtonDefaults.shapes(),
                     modifier = Modifier.fillMaxWidth().heightIn(min = ButtonDefaults.MediumContainerHeight)) { Text("Answer") }
+                return@Column
+            }
+            if (r.isClaude) {
+                // a Claude Code permission prompt: what it asks in short, then Review (the whole prompt) or Deny
+                Text(ClaudeText.LABEL, style = MaterialTheme.typography.labelLarge, color = c.onPrimaryContainer)
+                Spacer(Modifier.height(4.dp))
+                RequestCardBody(r.copy(cmd = r.permission?.summary ?: r.cmd), overflow = {})
+                Spacer(Modifier.height(8.dp))
+                Text("in ${r.cwd}", fontFamily = Mono, style = MaterialTheme.typography.bodyMedium, color = c.onPrimaryContainer)
+                r.permission?.let { Text(ClaudeText.session(it), style = MaterialTheme.typography.bodyMedium, color = c.onPrimaryContainer) }
+                Spacer(Modifier.height(12.dp))
+                RequestButtons(r, oneTap = false, busy = busy, saved = false, review = review, approve = approve, deny = deny)
                 return@Column
             }
             RequestCardBody(r, overflow = { overflow = it })

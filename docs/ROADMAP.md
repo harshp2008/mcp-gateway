@@ -50,7 +50,7 @@ cannot pose as the hub, a laptop or the phone.
 
 ## 4. Cleanup pass
 
-**Status (2026-12-30): done on branch `cleanup/2026-12` (not merged, not released); record
+**Status (2026-12-30): done (PR 42, merged 30 Dec, released in 0.7.7); record
 `docs/experiments/2026-12-30_1210_cleanup.md`.**
 
 Remove dead code (find it with gortex `find_usages`), give the repository a clear folder layout, and comment the code
@@ -90,6 +90,10 @@ four fixes now in 0.7.5 (record `docs/experiments/2026-12-30_1336_old-laptop-reb
 `docs/experiments/2026-12-25_1156_crash-login.md`, `docs/experiments/2026-12-30_1102_reboot-setup.md`.
 
 ## Backlog (not scheduled)
+
+- **Claude Code permission prompts on the phone** (Harsh, 31 Dec 01:51 IST): released in
+  0.7.7 (PR 48, docs/PERMISSIONS.md). Switching it on for his own and the queue's sessions: record
+  2026-12-31_0428_permission-hook-on. Later: "Yes, and always allow" from the phone.
 
 - **Secret vault: agents fill passwords without ever seeing them** (Harsh, 29 Dec 2026).
   - Store more than the sudo password: Google and other account passwords, in an existing open-source password

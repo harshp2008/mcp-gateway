@@ -261,7 +261,7 @@ class WatchService : Service() {
         /** A non-reboot request that needs the password while bypass is on: answer it with the bypass copy. */
         private fun autoAnswer(r: PendingRequest): Boolean {
             val name = device.name
-            if (r.isReboot || r.isCrash || !r.needsPassword) return false
+            if (r.isReboot || r.isCrash || r.isClaude || !r.needsPassword) return false
             if (!PasswordVault.hasBypass(ctx, name) || PasswordVault.isRejected(ctx, name)) return false
             val info = try { api.info() } catch (e: Exception) { return false }
             if (!info.bypassOn) return false
@@ -373,7 +373,8 @@ class WatchService : Service() {
             if (r.isCrash) return notifyCrash(r)
             val nid = Notifications.requestNotifId(device.name, r.id)
             val open = PendingIntent.getActivity(
-                ctx, nid, ApprovalActivity.intent(ctx, device.name, r),
+                ctx, nid, if (r.isClaude) ClaudePermissionActivity.intent(ctx, device.name, r)
+                else ApprovalActivity.intent(ctx, device.name, r),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             val deny = PendingIntent.getBroadcast(
@@ -383,17 +384,21 @@ class WatchService : Service() {
             val laptop = Discovery.friendly(device.name)
             val public = Notification.Builder(ctx, Notifications.CH_REQUESTS)
                 .setSmallIcon(R.drawable.ic_stat_gateway)
-                .setContentTitle("sudo request on $laptop")
+                .setContentTitle(if (r.isClaude) ClaudeText.title(laptop) else "sudo request on $laptop")
                 .build()
             val plan = RequestActions.plan(r)
             val whole = RequestActions.Kind.REVIEW !in plan || r.isReboot
+            val claude = r.permission
             val b = Notification.Builder(ctx, Notifications.CH_REQUESTS)
                 .setSmallIcon(R.drawable.ic_stat_gateway)
-                .setContentTitle(if (r.isReboot) "Reboot $laptop and log in once?" else "sudo on $laptop")
-                .setContentText(if (whole) r.cmd else BypassSummary.one(r.cmd))
+                .setContentTitle(when { r.isClaude -> ClaudeText.title(laptop); r.isReboot -> "Reboot $laptop and log in once?"
+                    else -> "sudo on $laptop" })
+                .setContentText(if (claude != null) claude.summary else if (whole) r.cmd else BypassSummary.one(r.cmd))
                 .setStyle(Notification.BigTextStyle().bigText(buildString {
-                    if (whole) append(r.cmd) else append(BypassSummary.one(r.cmd)).append("\nCut off here: tap Review to read all of it.")
+                    if (claude != null) append(claude.summary).append("\nTap Review to read all of it and answer.")
+                    else if (whole) append(r.cmd) else append(BypassSummary.one(r.cmd)).append("\nCut off here: tap Review to read all of it.")
                     append("\nin ").append(r.cwd)
+                    if (claude != null) append("\n").append(ClaudeText.session(claude))
                     if (r.chat != null) append("\nAsked by ").append(r.chat)
                 }))
                 .setContentIntent(open)

@@ -6,7 +6,7 @@
 |---|---|
 | `bin/mcp-gateway` | The CLI's entry point: loads `gateway/mcpgw_commands/`, runs `setup`, `app`, help and the command table. |
 | `gateway/mcpgw_commands/` | The CLI's commands, one module per area (table below). Installed to `~/.mcp-gateway/mcpgw_commands/`. |
-| `gateway/*.py` | Services and helpers installed beside the CLI: `approver`, `updater` + `platform_adapter`, `devwatch` + `devwatch_proxy`, `app_install` + `apksig`, `easysetup` + `tui`, `sudo_broker` + `sudo_mcp` + `crash_login`, `appversion`, `patch_open_terminal`. |
+| `gateway/*.py` | Services and helpers installed beside the CLI: `approver`, `updater` + `platform_adapter`, `devwatch` + `devwatch_proxy`, `app_install` + `apksig`, `easysetup` + `tui`, `sudo_broker` + `sudo_mcp` + `crash_login` + `permission_hook` (Claude Code prompts, docs/PERMISSIONS.md), `appversion`, `patch_open_terminal`. |
 | `patches/mcpproxy.patch` | The Go gateway, as a patch on upstream `hoophq/mcpproxy`. |
 | `templates/` | systemd user units. |
 | `scripts/` | `release.sh`, `build_tsbridge.sh`, `android-key.py`; `linux/reboot-once/` (root helpers), `linux/watchdog/`. |
@@ -206,6 +206,7 @@ None of these touch the live gateway, its files, or Tailscale:
 - `tests/unit_setup.py` and `tests/unit_bootstrap.py`: `mcp-gateway setup` (including fresh-laptop Tailscale checks), pty menu, hub discovery, one-line installer against a local fake GitHub.
 - `tests/unit_helper_update.py` and `tests/unit_cli_help.py`: `mcp-gateway update helper`, `update status` helpers section, CLI help/version/suggestions/trailing-flag handling.
 - `tests/unit_hardening.py`: the 30 Dec sudo broker hardening (full paths, grants for later requests only, reserved request starts, the counted lockout, the gateway-only chat tag, crash lines from systemd or gnome-shell) and the root-owned mode's import and file checks. `tests/root_broker/run.sh`: the root-owned broker with the real installer and `sudo` in a throwaway container (needs Docker).
+- `tests/unit_permission_hook.py`: Claude Code permission prompts through a real scratch broker (allow, deny, timeout, broker down, two at once, laptop answers, refusals).
 - `tests/unit_sudo_broker.sh` and `tests/unit_lengths_undo.py`: sudo broker against a fake `sudo`, bypass limits, per-chat grants, two phones, custom lengths, undo/redo, "log back in without asking".
 - `android/`: `./gradlew testDebugUnitTest` (unit and Robolectric Compose UI tests) and `./gradlew lintDebug`.
 - `tests/unit_reboot_once_login.sh` and `tests/live_reboot_once_install.sh`: login-keyring PAM module, waiter, gate, installer and `--remove` in a throwaway container (needs Docker).

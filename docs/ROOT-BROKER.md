@@ -1,4 +1,4 @@
-# The root-owned sudo broker (built 2026-12-30, not released; opt-in)
+# The root-owned sudo broker (built 2026-12-30, released in 0.7.7; opt-in)
 
 ## What it is
 

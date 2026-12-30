@@ -1123,7 +1123,8 @@ class Features(unittest.TestCase):
 
     def test_defaults(self):
         r = API.call("GET", "/v1/features", token=self.tok)
-        self.assertEqual(r["features"], {"remote_restart": True, "crash_login": False, "camera_peek": False})
+        self.assertEqual(r["features"], {"remote_restart": True, "crash_login": False, "camera_peek": False,
+                                         "claude_permissions": False})
         self.assertIn("level_text", r["reboot"])
 
     def test_support_levels_for_the_app(self):

@@ -10,6 +10,7 @@ one on the phone (Gateway app). Pieces:
 | `gateway/sudo_mcp.py` | Stdio MCP backend with `sudo_run(command, cwd, timeout)`, `reboot_and_log_in_once` and (broker 0.1.6) `log_back_in_after_crash`. Talks to the socket only; it can approve nothing. |
 | `mcp-gateway-sudo run -- CMD` | The plain CLI client (same socket). |
 | Gateway app | Lists pending requests, approves or denies them, pairs, bypass mode, settings, history. |
+| `gateway/permission_hook.py` | A Claude Code hook (31 Dec, off by default): sends a Claude Code permission prompt to the phone as a `claude-permission` request; Allow or Deny only, no password, never bypass. [PERMISSIONS.md](PERMISSIONS.md). |
 
 Security rules, short form (note: `gateway/sudo_broker.py`'s docstring still says default cache TTL 10 min, but the
 code default for `cache_minutes` is `15`): the password is never
@@ -112,7 +113,7 @@ Found in the 2026-12-23 security audit (`docs/experiments/2026-12-23_1833_securi
   trusted chat or device (your phone, your tablet, Duet, the hub, or a program running as you that sends a chat tag)
   can have the laptop log back in after a crash it detected, with no tap and no fingerprint. **No limit keeps that
   open until you turn it off.** docs/plans/safe-login.md 6.4.
-- **Hardening of 2026-12-30 (on main, not yet released).** The broker runs `sudo` and `tailscale` by full path; one approval
+- **Hardening of 2026-12-30 (released in 0.7.7).** The broker runs `sudo` and `tailscale` by full path; one approval
   covers only that request and later ones from the chat, never one already waiting; a command may not start like a
   reboot, keyring or crash log-in request; every password check is counted in one lockout, one at a time; a crash
   log-in ask keeps its chat tag only when it comes from the gateway's `sudo_mcp.py`; a crash counts only when
