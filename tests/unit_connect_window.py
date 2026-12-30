@@ -7,18 +7,19 @@ throwaway folder. Never touches the live gateway.
 
   python3 -I tests/unit_connect_window.py
 """
-import atexit, http.server, importlib.machinery, importlib.util, json, os, shutil, subprocess, sys, threading
+import atexit, http.server, importlib.machinery, importlib.util, json, os, subprocess, sys, threading
 import unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from helpers import remove_sandbox  # noqa: E402
 CLI = os.path.join(REPO, "bin", "mcp-gateway")
 SANDBOX = subprocess.check_output(["mktemp", "-d", "/tmp/w11c-sandbox.XXXXXX"], text=True).strip()
 
 
 @atexit.register
 def _cleanup():
-    if subprocess.run(["findmnt", SANDBOX], capture_output=True).returncode != 0:   # never rm a mount point
-        shutil.rmtree(SANDBOX, ignore_errors=True)
+    remove_sandbox(SANDBOX)
 
 
 def write(path, text, mode=None):

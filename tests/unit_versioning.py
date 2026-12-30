@@ -11,6 +11,8 @@ import http.server, re, warnings
 warnings.simplefilter("ignore", ResourceWarning)
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from helpers import remove_sandbox  # noqa: E402
 sys.path.append(os.path.join(REPO, "gateway"))
 ROOT = os.environ.get("MCPGW_TEST_ROOT") or tempfile.mkdtemp(prefix="w11c-sandbox.", dir="/tmp")
 os.makedirs(ROOT, exist_ok=True)
@@ -19,8 +21,8 @@ _n = [0]
 
 @atexit.register
 def _cleanup():
-    if not os.environ.get("MCPGW_TEST_ROOT") and subprocess.run(["findmnt", ROOT], capture_output=True).returncode != 0:
-        shutil.rmtree(ROOT, ignore_errors=True)
+    if not os.environ.get("MCPGW_TEST_ROOT"):
+        remove_sandbox(ROOT)
 
 
 def fresh(**env):
@@ -54,6 +56,8 @@ def make_tree(base, version, protocol=1, broken_updater=False):
     shutil.copy(os.path.join(REPO, "bin", "mcp-gateway"), os.path.join(t, "bin", "mcp-gateway"))
     for f in ("approver.py", "devwatch.py", "devwatch_proxy.py", "updater.py", "platform_adapter.py"):
         shutil.copy(os.path.join(REPO, "gateway", f), os.path.join(t, "gateway", f))
+    shutil.copytree(os.path.join(REPO, "gateway", "mcpgw_commands"), os.path.join(t, "gateway", "mcpgw_commands"),
+                    ignore=shutil.ignore_patterns("__pycache__"))
     if broken_updater:
         open(os.path.join(t, "gateway", "updater.py"), "a").write("\ndef broken(:\n")
     return t
@@ -71,6 +75,8 @@ def flat_install(home, version):
     shutil.copy(os.path.join(REPO, "bin", "mcp-gateway"), os.path.join(home, "bin", "mcp-gateway"))
     for f in ("approver.py", "devwatch.py", "devwatch_proxy.py", "updater.py", "platform_adapter.py"):
         shutil.copy(os.path.join(REPO, "gateway", f), os.path.join(home, f))
+    shutil.copytree(os.path.join(REPO, "gateway", "mcpgw_commands"), os.path.join(home, "mcpgw_commands"),
+                    ignore=shutil.ignore_patterns("__pycache__"), dirs_exist_ok=True)
     open(os.path.join(home, "VERSION"), "w").write(version + "\n")
     json.dump({"name": "t", "public_url": "", "role": "standalone", "backends": {}, "clients": []},
               open(os.path.join(home, "settings.json"), "w"))
@@ -244,6 +250,8 @@ class Switch(unittest.TestCase):
         self.assertIn("mcpproxyd 0.2.0", subprocess.run([os.path.join(home, "bin", "mcpproxyd"), "-version"],
                                                         capture_output=True, text=True).stdout)
         self.assertEqual(u.tree_version(os.path.realpath(u.PREV)), "0.1.0")    # the old version is kept
+        self.assertTrue(os.path.isfile(os.path.join(os.path.realpath(u.PREV), "gateway", "mcpgw_commands", "base.py")),
+                        "the snapshot of a flat install keeps the CLI's modules")
         self.assertEqual(os.readlink(os.path.join(home, "bin", "mcpproxyd")), "../current/bin/mcpproxyd")
         self.assertNotIn("pending", u.load_state())
         log = open(u.LOGF).read()
@@ -290,6 +298,11 @@ class Switch(unittest.TestCase):
         with self.assertRaises(u.InstallError) as cm:
             u.install(self.release(t))
         self.assertIn("does not compile", str(cm.exception))
+        t = make_tree(os.path.join(ROOT, f"t{_n[0]}c"), "0.2.0")
+        open(os.path.join(t, "gateway", "mcpgw_commands", "doctor.py"), "a").write("\ndef broken(:\n")
+        with self.assertRaises(u.InstallError) as cm:
+            u.install(self.release(t))
+        self.assertIn("mcpgw_commands/doctor.py in the archive does not compile", str(cm.exception))
         self.assertFalse(os.path.islink(os.path.join(self.home, "bin", "mcpproxyd")))
 
     def test_waits_for_running_calls(self):
@@ -526,7 +539,7 @@ class StatusVersions(unittest.TestCase):
             json.dump(state, open(os.path.join(home, "update-state.json"), "w"))
         cli = load_cli(home)
         info = {"version": "0.1.1", "protocol": 1, "devices": devices}
-        cli.http_get = lambda url, timeout=5, headers=None, data=None, method=None: (200, json.dumps(info).encode())
+        sys.modules["mcpgw_commands.versions"].http_get = lambda url, timeout=5, headers=None, data=None, method=None: (200, json.dumps(info).encode())
         return cli, cli.version_lines({"role": role})
 
     def test_offline_keeps_version_and_never_seen_is_unknown(self):

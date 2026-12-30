@@ -41,6 +41,7 @@ object EmbeddedTailnet {
     private const val TAG = "mcpgw"
     private const val PREFS = "tailnet"
 
+    /** The built-in Tailscale node's state, with its line of text. */
     enum class Phase(val line: String) {
         OFF("Off (uses the Tailscale app if it is on)"),
         UNAVAILABLE("Not available on this phone (needs arm64)"),
@@ -51,6 +52,7 @@ object EmbeddedTailnet {
         FAILED("Failed to start. Tap for options."),
     }
 
+    /** What the node reports. */
     data class Status(
         val state: String = "",
         val authUrl: String = "",
@@ -91,6 +93,7 @@ object EmbeddedTailnet {
     private var network: DefaultNetwork? = null
     private var generation = 0
 
+    /** Start it if the setting is on. */
     fun init(ctx: Context) {
         app = ctx.applicationContext
         if (enabled) start()
@@ -132,10 +135,13 @@ object EmbeddedTailnet {
         }
     }
 
+    /** Be told when the state changes. */
     fun addListener(l: () -> Unit) = listeners.add(l)
+    /** Stop being told. */
     fun removeListener(l: () -> Unit) = listeners.remove(l)
     private fun publish() = listeners.forEach { runCatching { it() } }
 
+    /** Bring the node up. */
     fun start() = executor.execute { if (enabled) run() }
 
     /** 0.5.2: read the node's state again now (SignInReturn's safety net while a sign-in is pending). */
@@ -387,6 +393,7 @@ internal class DefaultNetwork(private val app: Context) {
         return (found.firstOrNull { it.wifi } ?: found.firstOrNull())?.name.orEmpty()
     }
 
+    /** Tell the node when the phone's network changes (Android hides the interfaces from it). */
     fun watch(changed: (String) -> Unit) {
         val connectivity = app.getSystemService(ConnectivityManager::class.java)
         // A plain request means "internet, and not a VPN".

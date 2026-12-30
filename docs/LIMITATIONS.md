@@ -53,7 +53,7 @@ Future fix: per-sign-in device allowlists in `gateway/devices.go` (`effectiveCap
 
 **L2. Session-id stability is unverified.**
 Why: the scope is keyed by the MCP `Mcp-Session-Id`. Whether claude.ai / Gemini keep one id per chat, per turn, or share one across chats was not observable here.
-Workaround: the footer on every result; `mcp-gateway debug trace on` + `show` tells you what your apps do (docs/MORNING-CHECKLIST.md step 1). The sticky device per sign-in is only a suggestion in the refusal now (see L20).
+Workaround: the footer on every result; `mcp-gateway debug trace on` + `show` tells you what your apps do (docs/MULTIDEVICE-CHECKS.md step 1). The sticky device per sign-in is only a suggestion in the refusal now (see L20).
 Future fix: if an app shares ids across chats, key scopes by (session, something per chat) once one is found; if it rotates per turn, raise `sticky_hours`.
 
 **L3. Which apps let you set a header or add the same server twice is unverified.**
@@ -80,7 +80,7 @@ Future fix: none on the hub side.
 **L7. Windows is written but NOT tested on a real Windows machine.**
 Why: no Windows machine was available. Only OS-independent parts are tested (`tests/unit_windows.py`), and the gateway cross-compiles for Windows.
 Workaround: use Linux computers as devices; if you try Windows, run `mcp-gateway doctor` and read `logs\install-*.log`. Known gaps: starts at logon (not at boot); no activity hint; dcg for Windows may not exist (then no terminal tools, fail closed).
-Future fix: `install.ps1`, `WindowsTasks` and `WindowsPopup` in `bin/mcp-gateway` / `gateway/approver.py`, a Windows `Watch` in `gateway/devwatch.py`.
+Future fix: `install.ps1`, `WindowsTasks` in `gateway/mcpgw_commands/services.py`, `WindowsPopup` in `gateway/approver.py`, a Windows `Watch` in `gateway/devwatch.py`.
 
 **L8. The optional proxy is untested against the real sites, and the chat format may change.**
 Why: tested only against local fake HTTPS servers with a throwaway CA. claude.ai/Gemini traffic formats are undocumented (and may be compressed or use WebSockets / HTTP/2 framing the substring match does not see).

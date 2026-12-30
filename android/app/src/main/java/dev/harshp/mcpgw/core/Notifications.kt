@@ -4,6 +4,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
 
+/** Notification channels and ids. */
 object Notifications {
     const val CH_WATCH = "watch"
     const val CH_REQUESTS = "sudo_requests"
@@ -14,6 +15,7 @@ object Notifications {
     /** 0.5.2: "Signed in to Tailscale, tap to go back" when Android would not let the app come back by itself. */
     const val CH_SIGNIN = "tailscale_signin"
 
+    /** Create the channels the watch service uses. */
     fun createChannels(ctx: Context) {
         val nm = ctx.getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
@@ -40,6 +42,7 @@ object Notifications {
         createSignInChannel(nm)
     }
 
+    /** The channel for a finished Tailscale sign-in. */
     fun createSignInChannel(nm: NotificationManager) {
         nm.createNotificationChannel(
             NotificationChannel(CH_SIGNIN, "Tailscale sign-in", NotificationManager.IMPORTANCE_HIGH).apply {
@@ -49,6 +52,7 @@ object Notifications {
         )
     }
 
+    /** The channel for app updates. */
     fun createUpdateChannel(nm: NotificationManager) {
         nm.createNotificationChannel(
             NotificationChannel(CH_UPDATES, "App updates", NotificationManager.IMPORTANCE_LOW).apply {
@@ -60,5 +64,6 @@ object Notifications {
         )
     }
 
+    /** One notification id per request. */
     fun requestNotifId(device: String, id: String) = ("req:$device:$id").hashCode()
 }

@@ -6,10 +6,12 @@ task XML (quoting, restart-forever, no secrets).
 
   python3 -I tests/unit_windows.py
 """
-import atexit, importlib.machinery, importlib.util, os, re, shutil, subprocess, sys, tempfile, unittest
+import atexit, importlib.machinery, importlib.util, os, re, subprocess, sys, tempfile, unittest
 import xml.etree.ElementTree as ET
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from helpers import remove_sandbox  # noqa: E402
 PS1 = open(os.path.join(REPO, "install.ps1")).read()
 SH = open(os.path.join(REPO, "install.sh")).read()
 _dirs = []
@@ -24,8 +26,7 @@ def tmpdir():
 @atexit.register
 def _cleanup():
     for d in _dirs:
-        if subprocess.run(["findmnt", d], capture_output=True).returncode != 0:   # never rm a mount point
-            shutil.rmtree(d, ignore_errors=True)
+        remove_sandbox(d)
 
 
 def cli_module():

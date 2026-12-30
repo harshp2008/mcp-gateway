@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """OAuth flow regression test against a RUNNING gateway; it resolves approvals itself (approver stopped).
 It adds and revokes trust entries, so point it at a test instance, never the live one:
-  MCPGW_HOME=<test home> MCPGW_TEST_URL=http://127.0.0.1:<port> MCPPROXY_APPROVAL_TOKEN=... python3 tests/oauth-test.py
+  MCPGW_HOME=<test home> MCPGW_TEST_URL=http://127.0.0.1:<port> MCPPROXY_APPROVAL_TOKEN=... python3 tests/live_oauth.py
 (tests/live_cimd.py covers the same flows, CIMD included, and starts its own gateway.)"""
 import base64, hashlib, json, os, secrets, subprocess, sys, threading, time, urllib.parse, urllib.request, urllib.error
 B=os.environ["MCPGW_TEST_URL"].rstrip("/"); AT=os.environ["MCPPROXY_APPROVAL_TOKEN"]

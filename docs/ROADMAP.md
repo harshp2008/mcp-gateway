@@ -5,7 +5,7 @@ and an experiment record in `docs/experiments/`. The backlog at the end is not s
 
 ## 1. Install and update design (phone app and gateway)
 
-**Status (2026-12-30): built on branch `feat/app-install-update`, released in 0.5.0.** Done: one version
+**Status (2026-12-26): merged (PR 12), released in 0.5.0.** Done: one version
 (0.5.0) with a versionCode that only goes up and `app.json`; the new private key with v3 rotation; `mcp-gateway app`
 (list / identify / install / update / pair / forget); the plug-in watcher in the updater service with laptop popups;
 the in-app updater on app.json with the mobile-data question and the 2027 note; docs. The rotated APK (0.5.0+ key)
@@ -49,6 +49,9 @@ to hub (TLS), and LAN pairing. No plaintext on the LAN. Keys pinned so an evil-t
 cannot pose as the hub, a laptop or the phone.
 
 ## 4. Cleanup pass
+
+**Status (2026-12-30): done on branch `cleanup/2026-12` (not merged, not released); record
+`docs/experiments/2026-12-30_1210_cleanup.md`.**
 
 Remove dead code (find it with gortex `find_usages`), give the repository a clear folder layout, and comment the code
 so a person can read it, not only an AI. Run the full tests after every step, revert any step that breaks a test, and
@@ -104,6 +107,12 @@ four fixes now in 0.7.5 (record `docs/experiments/2026-12-30_1336_old-laptop-reb
 - **Camera check around an automatic log-in (OpenCV)**: use the existing camera peek with OpenCV to check whether
   anyone is around before or after a "without asking" log-in (item `gateway-crash-login-bypass`, later backlog).
 - **AirDrop-style LAN pairing** with a short code, plus a desktop GUI.
+- **App features planned, not built** (ideas that used to be kept as empty packages under `features/` in the app; each
+  would be its own screens on top of `core/GatewayClient`):
+  - Screen: view a paired computer's screen from the phone over Tailscale (a low-rate frame stream from the broker or a
+    sibling service; keep it light for the Android TV box).
+  - Files: browse and fetch files on a paired computer, or let a computer reach the phone's storage.
+  - Tools: call the gateway's MCP tools from the phone, typing the arguments.
 - **Screen share over Tailscale**, peer to peer.
 - **Control the phone from the laptop** (Harsh, 30 Dec 2026). The phone already controls the laptop; it should work
   the other way too. In his words: "if we can control our laptop, we should be able to control our phone and run

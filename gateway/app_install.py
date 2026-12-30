@@ -49,14 +49,17 @@ APK_RE = re.compile(r"^mcp-gateway-android-([0-9][0-9A-Za-z.+-]*)\.apk$")
 MAX_APK = 200 * 1024 * 1024
 
 
+# The gateway's home folder.
 def home():
     return os.environ.get("MCPGW_HOME") or os.path.expanduser("~/.mcp-gateway")
 
 
+# Where the app installer keeps its files.
 def app_dir(*p):
     return os.path.join(home(), "app", *p)
 
 
+# A timing value that tests can override through the environment.
 def tune(name, default):
     try:
         return float(os.environ.get(f"MCPGW_APP_{name}", default))
@@ -68,10 +71,12 @@ class AppError(Exception):
     """A plain sentence for the user; nothing was changed on the phone unless it says so."""
 
 
+# Now, as written into the state files.
 def utcnow():
     return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
 
 
+# Replace a file in one step.
 def write_atomic(path, data, mode=0o600):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = f"{path}.tmp-{os.getpid()}-{threading.get_ident()}"
@@ -81,6 +86,7 @@ def write_atomic(path, data, mode=0o600):
     os.replace(tmp, path)
 
 
+# A JSON file, or the default if it is missing, broken or of another type.
 def load_json(path, default):
     try:
         with open(path) as f:
@@ -90,6 +96,7 @@ def load_json(path, default):
         return default
 
 
+# This computer's settings.json.
 def settings():
     return load_json(os.path.join(home(), "settings.json"), {})
 
@@ -101,6 +108,7 @@ def app_settings():
             "offer": a.get("offer", True) is not False}
 
 
+# The name the phone shows for this computer.
 def computer_name():
     return settings().get("name") or socket.gethostname()
 
@@ -120,6 +128,7 @@ def find_adb():
     return None
 
 
+# The adb program, with time limits and plain error messages.
 class Adb:
     def __init__(self, path=None):
         self.path = path or find_adb()
@@ -127,6 +136,7 @@ class Adb:
             raise AppError("adb is not installed on this computer. Ubuntu/Debian: sudo apt install adb "
                            "(or Android SDK platform-tools); then run this again.")
 
+    # Run one adb command, on one phone if a serial is given.
     def run(self, *args, serial=None, timeout=30, check=False):
         cmd = [self.path] + (["-s", serial] if serial else []) + list(args)
         try:
@@ -142,6 +152,7 @@ class Adb:
         return self.run("shell", script, serial=serial, timeout=timeout)
 
 
+# Quote a value for the phone's shell.
 def q(s):
     return shlex.quote(str(s))
 
@@ -246,6 +257,7 @@ def pick(found, sel):
     return p
 
 
+# Why a connected phone cannot be used, and what to do about it.
 def state_message(p):
     st = p["state"]
     if st == "unauthorized":
@@ -256,6 +268,7 @@ def state_message(p):
     return f"{p['model']} is {st} on adb."
 
 
+# What to tell the owner when there is no usable phone.
 def no_phone_message(found):
     if found:
         return state_message(found[0])
@@ -266,6 +279,7 @@ def no_phone_message(found):
 
 # ---------------------------------------------------------------------------------------------------- the release
 
+# Where app releases are downloaded from.
 def source():
     s = settings()
     return os.environ.get("MCPGW_APP_SOURCE") or (s.get("update") or {}).get("source") or DEFAULT_SOURCE
@@ -279,6 +293,7 @@ def _allowed(url):
 
 
 class _Redirects(urllib.request.HTTPRedirectHandler):
+    # Refuse a redirect away from HTTPS.
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if not _allowed(newurl):
             raise AppError("refused a redirect to a non-HTTPS address")
@@ -297,6 +312,7 @@ def _ua():
     return f"mcp-gateway-app-installer/{v}"
 
 
+# Download over HTTPS with a size limit.
 def fetch(url, max_bytes=2 * 1024 * 1024, accept=None, timeout=30):
     if not _allowed(url):
         raise AppError(f"refused: not an HTTPS address: {url[:80]}")
@@ -316,6 +332,7 @@ def fetch(url, max_bytes=2 * 1024 * 1024, accept=None, timeout=30):
     return data
 
 
+# The SHA256SUMS file as {file name: hash}; a name listed with two hashes is refused.
 def parse_sums(text):
     out = {}
     for line in text.splitlines():
@@ -328,6 +345,7 @@ def parse_sums(text):
     return out
 
 
+# The SHA-256 of a file.
 def sha256_file(p):
     h = hashlib.sha256()
     with open(p, "rb") as f:
@@ -391,6 +409,7 @@ def latest_app(cache_s=None):
     raise AppError("no published release carries the phone app with app.json yet (0.5.0 is the first)")
 
 
+# A size in MB.
 def human(n):
     return f"{n / 1e6:.1f} MB"
 
@@ -556,6 +575,7 @@ INSTALL_FAILURES = [
 ]
 
 
+# Turn adb's install error into what it means for the owner.
 def install_failure(text, p, app):
     for key, msg in INSTALL_FAILURES:
         if key in text:
@@ -605,6 +625,7 @@ def remember(p, **extra):
         write_atomic(app_dir("phones.json"), json.dumps(st, indent=2, sort_keys=True))
 
 
+# The phones seen before and what is remembered about them.
 def known():
     return load_json(app_dir("phones.json"), {})
 
@@ -665,6 +686,7 @@ def forget_known_host(hw):
 
 # ---------------------------------------------------------------------------------------------------- pairing
 
+# The wireless-debugging services adb sees on the network.
 def mdns_services(adb):
     r = adb.run("mdns", "services", timeout=8)
     out = []
@@ -675,6 +697,7 @@ def mdns_services(adb):
     return out
 
 
+# Pair with a phone using its six-digit code, then connect to it.
 def pair_and_connect(adb, addr, code, out=print):
     r = adb.run("pair", addr, code, timeout=30)
     text = (r.stdout + r.stderr).strip()
@@ -697,6 +720,7 @@ def pair_and_connect(adb, addr, code, out=print):
     return None
 
 
+# Pair by letting the phone scan a QR code.
 def pair_qr(adb, print_qr, out=print):
     if adb.run("mdns", "check", timeout=8).returncode != 0:
         raise AppError("adb's mDNS discovery is not working here, so the QR code can't be used; pair with a code "
@@ -718,6 +742,7 @@ def pair_qr(adb, print_qr, out=print):
 
 # ---------------------------------------------------------------------------------------------------- the watcher
 
+# The file of pending "install the app?" questions.
 def offer_path():
     return app_dir("offers.json")
 
@@ -737,6 +762,7 @@ def post_offer(p, app=None):
         return oid
 
 
+# Remove one of those questions.
 def drop_offer(key):
     with _state_lock:
         offers = load_json(offer_path(), {})
@@ -797,6 +823,7 @@ class Watcher:
             p.kill()
             p.wait()
 
+    # Decide what to do for one plugged-in phone: nothing, update the app, or ask to install it.
     def handle(self, p):
         key = p["key"]
         with self.lock:
@@ -833,6 +860,7 @@ class Watcher:
             return
         self.install(p, app)
 
+    # Install or update the app on a phone in the background.
     def install(self, p, app):
         with self.slots:
             try:
@@ -844,11 +872,13 @@ class Watcher:
                 remember(p, fail_until=time.time() + self.cooldown, last_error=str(e))
                 self.log("app-watch-failed", phone=p["model"], error=str(e), retry_in=f"{self.cooldown:g}s")
 
+    # Ask the owner whether to install the app on a new phone.
     def offer(self, p, app):
         oid = post_offer(p, app)
         self.waits[p["key"]] = (oid, p)
         self.log("app-watch", phone=p["model"], offer="install", version=app["version"])
 
+    # Act on the answers to those questions.
     def answers(self):
         for key, (oid, p) in list(self.waits.items()):
             a = read_answer(oid)
@@ -875,6 +905,7 @@ class Watcher:
                 drop_offer(key)
                 self.waits.pop(key, None)
 
+    # Look at every connected phone once.
     def scan(self):
         try:
             found = [x for x in phones(self.adb) if x["state"] == "device"]
@@ -885,6 +916,7 @@ class Watcher:
             threading.Thread(target=self.handle, args=(p,), daemon=True).start()
         return {t["serial"] for p in found for t in p["transports"]}
 
+    # The service: scan for phones and watch for answers until stopped.
     def run(self):
         self.start_server()
         self.log("app-watch", state="start", adb=self.adb.path)
@@ -961,6 +993,7 @@ def _confirm(question, yes):
     return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
 
 
+# `app list`: the phones and the app version on each.
 def cmd_list(adb, a):
     found = phones(adb)
     app, err = None, None
@@ -1007,6 +1040,7 @@ def cmd_list(adb, a):
             print(f"waiting offer: install Gateway on {o.get('model')} (plugged in {o.get('at')}): mcp-gateway app install {o.get('hw') or o.get('serial')}")
 
 
+# `app install` and `app update`.
 def cmd_install(adb, a, update_only=False):
     yes = "--yes" in a or "-y" in a
     now = "--now" in a
@@ -1047,6 +1081,7 @@ def cmd_install(adb, a, update_only=False):
     return 1 if bad else 0
 
 
+# `app forget`: drop what is remembered about a phone.
 def cmd_forget(adb, a):
     args = [x for x in a if not x.startswith("-")]
     if not args:
@@ -1079,6 +1114,7 @@ def cmd_forget(adb, a):
           "options > Wireless debugging > Paired devices (or Revoke USB debugging authorizations).")
 
 
+# The `mcp-gateway app` commands.
 def cli(a, print_qr=None):
     sub = a[0] if a else "list"
     rest = a[1:]

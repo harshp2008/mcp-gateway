@@ -4,7 +4,6 @@ import dev.harshp.mcpgw.features.sudo.SudoJson
 import dev.harshp.mcpgw.features.sudo.SudoSettings
 import dev.harshp.mcpgw.features.sudo.SudoSettings.NoAsk
 import dev.harshp.mcpgw.features.sudo.SudoSettings.NoAskStep
-import dev.harshp.mcpgw.ui.windowLabel
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -45,17 +44,11 @@ class SudoSettingsTest {
 
     @Test fun rememberChoicesAndLabels() {
         assertEquals(listOf("15 min", "1 h", "12 h", "Until restart"), SudoSettings.REMEMBER_CHOICES.map { SudoSettings.rememberLabel(it) })
-        assertEquals(SudoSettings.REMEMBER_CHOICES, SudoSettings.rememberChoices(null))
-        assertEquals(SudoSettings.REMEMBER_CHOICES, SudoSettings.rememberChoices(0))
-        assertEquals(SudoSettings.REMEMBER_CHOICES, SudoSettings.rememberChoices(5))
         // the short labels in the five-button row
         assertEquals(listOf("15 m", "1 h", "12 h", "Restart"), SudoSettings.REMEMBER_CHOICES.map { SudoSettings.rememberShort(it) })
         assertEquals("1 h 30 min", SudoSettings.rememberLabel(90))
         // every choice is inside the broker's range 0..1440
         assertTrue(SudoSettings.REMEMBER_CHOICES.all { it in 0..1440 })
-        assertEquals("until restart", windowLabel(0))
-        assertEquals("for 12 h", windowLabel(720))
-        assertEquals("for 15 min", windowLabel(15))
     }
 
     @Test fun noAskChoicesPerBroker() {

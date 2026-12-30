@@ -39,15 +39,18 @@ import javax.crypto.spec.GCMParameterSpec
  * `VaultAliasesTest`).
  */
 object VaultAliases {
+    /** The keystore name of a computer's saved password (a hash, so names are not listed). */
     fun locked(device: String): String {
         val h = java.security.MessageDigest.getInstance("SHA-256").digest(device.toByteArray(Charsets.UTF_8))
         return "mcpgw_pw_" + h.take(12).joinToString("") { "%02x".format(it) }
     }
+    /** The name of the copy kept while bypass is on. */
     fun bypass(device: String): String = locked(device) + "_b"
     /** 0.7.4: the no-prompt copy kept while "Log back in without asking" is on. */
     fun crash(device: String): String = locked(device) + "_c"
 }
 
+/** Sudo passwords saved on the phone, encrypted with Android Keystore keys. */
 object PasswordVault {
     private const val TAG = "mcpgw"
     private const val PREFS = "vault"
@@ -67,6 +70,7 @@ object PasswordVault {
     /** The fingerprint / screen-lock copy (auth per use). */
     fun hasLocked(ctx: Context, device: String): Boolean = prefs(ctx).contains("pw:$device")
 
+    /** Delete everything saved for a computer. */
     fun forget(ctx: Context, device: String) {
         prefs(ctx).edit().remove("pw:$device").remove("remember:$device").apply()
         runCatching { keyStore().deleteEntry(alias(device)) }
@@ -82,6 +86,7 @@ object PasswordVault {
 
     /** Whether the user wants a fingerprint copy kept once bypass goes off ("Remember for this computer"). */
     fun wantsRemember(ctx: Context, device: String): Boolean = prefs(ctx).getBoolean("remember:$device", true)
+    /** Whether the "remember" box is ticked for a computer. */
     fun setWantsRemember(ctx: Context, device: String, v: Boolean) = prefs(ctx).edit().putBoolean("remember:$device", v).apply()
 
     // ------------------------------------------------------------------ v0.3.1 bypass copy
@@ -92,6 +97,7 @@ object PasswordVault {
     // phone can't be used to feed the password; the watcher retries when the phone is next unlocked.
     // Turning bypass off deletes this copy (the fingerprint copy is kept, or created, if "remember").
 
+    /** The result of trying to read a saved password. */
     sealed interface Read {
         data class Ok(val password: String) : Read
         data object None : Read
@@ -104,10 +110,13 @@ object PasswordVault {
 
     /** Set when the broker rejected the bypass copy: the watcher stops re-sending it (lockout!) until a new password is saved. */
     fun isRejected(ctx: Context, device: String): Boolean = prefs(ctx).getBoolean("rejected:$device", false)
+    /** Note that the computer refused the saved password. */
     fun setRejected(ctx: Context, device: String, v: Boolean) = prefs(ctx).edit().putBoolean("rejected:$device", v).apply()
 
+    /** Is there a bypass copy? */
     fun hasBypass(ctx: Context, device: String): Boolean = prefs(ctx).contains("bpw:$device")
 
+    /** Delete it. */
     fun forgetBypass(ctx: Context, device: String) {
         prefs(ctx).edit().remove("bpw:$device").apply()
         runCatching { keyStore().deleteEntry(bypassAlias(device)) }
@@ -176,8 +185,10 @@ object PasswordVault {
     // the request for it (docs/plans/safe-login.md 3.8). setUnlockedDeviceRequired(true): a locked phone cannot send
     // it. Saved when the timer is turned on in the app; dropped when the watcher sees the timer off.
 
+    /** Is there a crash log-in copy? */
     fun hasCrash(ctx: Context, device: String): Boolean = prefs(ctx).contains("cpw:$device")
 
+    /** Delete it. */
     fun forgetCrash(ctx: Context, device: String) {
         prefs(ctx).edit().remove("cpw:$device").apply()
         runCatching { keyStore().deleteEntry(VaultAliases.crash(device)) }

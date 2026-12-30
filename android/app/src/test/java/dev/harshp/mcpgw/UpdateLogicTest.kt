@@ -9,6 +9,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+/** The app's self-update rules: versions, allowed addresses, checksums and the signer check. */
 class UpdateLogicTest {
     private val sha = "a".repeat(64)
     private val sha2 = "b".repeat(64)

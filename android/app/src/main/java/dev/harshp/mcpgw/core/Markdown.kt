@@ -44,6 +44,7 @@ object Markdown {
         val link: String? = null,
     )
 
+    /** A block of release notes. */
     sealed interface Block {
         data class Heading(val level: Int, val runs: List<Run>) : Block
         data class Paragraph(val runs: List<Run>) : Block
@@ -60,6 +61,7 @@ object Markdown {
 
     private val parser: Parser by lazy { Parser.builder().extensions(listOf(TablesExtension.create())).build() }
 
+    /** Markdown into blocks. */
     fun parse(text: String): List<Block> = blocks(parser.parse(text), 0)
 
     /** The link to open for [destination], or null: only absolute http and https addresses with a host. */

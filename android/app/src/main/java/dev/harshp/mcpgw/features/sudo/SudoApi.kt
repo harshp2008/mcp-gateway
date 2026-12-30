@@ -3,6 +3,7 @@ package dev.harshp.mcpgw.features.sudo
 import dev.harshp.mcpgw.core.GatewayClient
 import org.json.JSONObject
 
+/** Everything GET /v1/info says about a computer, with defaults for older brokers. */
 data class SudoInfo(
     val device: String,
     val version: String,
@@ -109,9 +110,11 @@ object BypassLimit {
         }
     }
 
+    /** Is this history entry the time limit turning bypass off? */
     fun isTimeout(e: LogEntry): Boolean = e.how == "timer" && e.cmd == TIMEOUT_CMD
 }
 
+/** A command (or restart, or crash log-in) waiting for this phone's answer. */
 data class PendingRequest(
     val id: String,
     val cmd: String,
@@ -154,6 +157,7 @@ data class PendingRequest(
     companion object { const val REBOOT_CMD = "[reboot and log in once]" }
 }
 
+/** One line of the computer's history. */
 data class LogEntry(val time: Double, val cmd: String, val how: String, val exitCode: Int?, val chat: String? = null)
 
 /** v0.4: one live per-chat grant from GET /v1/grants. [paused]: put back by an Undo while trust is off (0.1.5). */
@@ -162,6 +166,7 @@ data class ChatGrant(val id: String, val chat: String, val created: Double, val 
 /** v0.4: GET /v1/grants. */
 data class Grants(val grants: List<ChatGrant>, val hours: Int)
 
+/** The broker's reply to an approve, deny or settings change. */
 data class AnswerResult(
     val ok: Boolean,
     val error: String?,
@@ -172,6 +177,7 @@ data class AnswerResult(
     val undo: UndoInfo? = null,
 )
 
+/** When an armed bypass may be confirmed, and when the arming lapses. */
 data class ArmResult(val confirmAfter: Double, val armExpires: Double)
 
 private fun JSONObject.dbl(key: String): Double? = if (!has(key) || isNull(key)) null else optDouble(key).takeIf { !it.isNaN() }
@@ -184,6 +190,7 @@ private fun JSONObject.strOrNull(key: String): String? = if (!has(key) || isNull
  * hide what is missing.
  */
 object SudoJson {
+    /** One chat grant from JSON, or null. */
     fun grant(o: JSONObject?): ChatGrant? {
         if (o == null) return null
         val id = o.strOrNull("id") ?: return null
@@ -196,6 +203,7 @@ object SudoJson {
         return (0 until a.length()).map { a.optString(it) }
     }
 
+    /** The undo offered with a settings change, or null. */
     fun undo(o: JSONObject?): UndoInfo? {
         if (o == null) return null
         val token = o.strOrNull("token") ?: return null
@@ -208,10 +216,12 @@ object SudoJson {
         return UndoInfo(token, o.dbl("expires") ?: 0.0, steps, o.strOrNull("cannot_undo"))
     }
 
+    /** The reply to an undo or redo. */
     fun undoReply(o: JSONObject) = UndoReply(
         o.optBoolean("ok", false), o.strOrNull("error"), o.strOrNull("text"), o.intOrNull("next_undo"), o.intOrNull("next_redo"),
     )
 
+    /** The reply to an answer or settings change. */
     fun result(o: JSONObject) = AnswerResult(
         o.optBoolean("ok", false),
         o.optString("error").takeIf { it.isNotEmpty() },
@@ -220,6 +230,7 @@ object SudoJson {
         undo(o.optJSONObject("undo")),
     )
 
+    /** Parse /v1/info, filling what older brokers do not send. */
     fun info(o: JSONObject): SudoInfo {
         val b = o.optJSONObject("bypass") ?: JSONObject()
         val k = o.optJSONObject("cache") ?: JSONObject()
@@ -271,9 +282,11 @@ object SudoJson {
         JSONObject().put("action", "on").put("minutes", minutes ?: BypassLimit.NO_LIMIT)
             .also { if (password != null) it.put("password", password) }
 
+    /** The body that fills a crash log-in with the saved password while the timer runs. */
     fun crashFillBody(id: String, fillNonce: String, password: String): JSONObject =
         JSONObject().put("id", id).put("fill_nonce", fillNonce).put("password", password)
 
+    /** The waiting requests. */
     fun pending(o: JSONObject): List<PendingRequest> {
         val arr = o.optJSONArray("requests") ?: return emptyList()
         return (0 until arr.length()).mapNotNull { i ->
@@ -302,6 +315,7 @@ object SudoJson {
         }
     }
 
+    /** The history entries. */
     fun log(o: JSONObject): List<LogEntry> {
         val arr = o.optJSONArray("entries") ?: return emptyList()
         return (0 until arr.length()).mapNotNull { i ->
@@ -345,6 +359,7 @@ object SudoJson {
 /** Typed calls for the sudo broker API (/v1/...). All calls block: run them off the main thread. */
 class SudoApi(private val c: GatewayClient) {
 
+    /** GET /v1/info. */
     fun info(): SudoInfo = SudoJson.info(c.get("/v1/info"))
 
     /** Long-poll: the broker holds the call up to [wait] s until a request shows up. */
@@ -358,6 +373,7 @@ class SudoApi(private val c: GatewayClient) {
     fun answer(id: String, approve: Boolean, password: String?, grant: Boolean? = null): AnswerResult =
         SudoJson.result(c.post("/v1/answer", SudoJson.answerBody(id, approve, password, grant)))
 
+    /** First step of turning bypass on. */
     fun arm(): ArmResult {
         val o = c.post("/v1/bypass", JSONObject().put("action", "arm"))
         val ca = (if (o.has("confirm_after") && !o.isNull("confirm_after")) o.optDouble("confirm_after") else Double.NaN)
@@ -371,6 +387,7 @@ class SudoApi(private val c: GatewayClient) {
     fun confirm(password: String, end: Double? = null): AnswerResult =
         SudoJson.result(c.post("/v1/bypass", SudoJson.confirmBody(password, end)))
 
+    /** Turn bypass off. */
     fun off(): Boolean = offResult().ok
 
     /** Turn bypass off; broker 0.1.5 answers with how to undo it. */
@@ -386,6 +403,7 @@ class SudoApi(private val c: GatewayClient) {
     /** After a broker restart with bypass on: hand the password back so bypass works again. */
     fun resupply(password: String): AnswerResult = SudoJson.result(c.post("/v1/resupply", JSONObject().put("password", password)))
 
+    /** Make the computer forget the remembered password. */
     fun forget(): Boolean = c.post("/v1/forget").optBoolean("ok", false)
 
     /** "Remember my password for", in minutes: 0..1440, 0 = until restart (`cache_minutes`). */
@@ -414,8 +432,10 @@ class SudoApi(private val c: GatewayClient) {
         if (e.http == 404 || e.http == 405) null else throw e
     }
 
+    /** End one chat's grant. */
     fun revokeGrant(id: String): AnswerResult = SudoJson.result(c.post("/v1/grants/revoke", JSONObject().put("id", id)))
 
+    /** End every chat grant. */
     fun revokeAllGrants(): AnswerResult = SudoJson.result(c.post("/v1/grants/revoke", JSONObject().put("all", true)))
 
     /** Broker 0.1.4: GET /v1/crash-login; null = an older broker (no such endpoint). */
@@ -429,6 +449,7 @@ class SudoApi(private val c: GatewayClient) {
     fun crashRegister(publicKeyB64: String, password: String): AnswerResult =
         SudoJson.result(c.post("/v1/crash-login/key", CrashLogin.keyBody(publicKeyB64, password)))
 
+    /** Answer a crash log-in request, signed with this phone's key. */
     fun crashAnswer(id: String, approve: Boolean, password: String?, signatureB64: String, keyId: String): AnswerResult =
         SudoJson.result(c.post("/v1/crash-login/answer", CrashLogin.answerBody(id, approve, password, signatureB64, keyId),
             readTimeoutMs = 200_000))
@@ -437,6 +458,7 @@ class SudoApi(private val c: GatewayClient) {
     fun crashBypassOn(minutes: Int?, password: String?): AnswerResult =
         SudoJson.result(c.post("/v1/crash-login/bypass", SudoJson.crashBypassOnBody(minutes, password)))
 
+    /** Turn "log back in without asking" off. */
     fun crashBypassOff(): AnswerResult = SudoJson.result(c.post("/v1/crash-login/bypass", JSONObject().put("action", "off")))
 
     /** Broker 0.1.6: the saved password for an agent's ask, with no fingerprint, while that timer runs. */
@@ -450,5 +472,6 @@ class SudoApi(private val c: GatewayClient) {
         return try { java.util.Base64.getDecoder().decode(o.optString("jpeg")) to null } catch (e: IllegalArgumentException) { null to "camera_failed" }
     }
 
+    /** GET /v1/log. */
     fun log(limit: Int = 50): List<LogEntry> = SudoJson.log(c.get("/v1/log?limit=$limit"))
 }

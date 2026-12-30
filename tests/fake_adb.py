@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A fake `adb` for tests/unit_app_install.py: phones described in a JSON file (MCPGW_FAKE_ADB_STATE); every call
 is appended to MCPGW_FAKE_ADB_STATE + ".log" (one JSON argv per line). Only what gateway/app_install.py uses."""
-import json, os, re, sys
+import json, os, sys
 
 STATE = os.environ["MCPGW_FAKE_ADB_STATE"]
 
@@ -80,7 +80,7 @@ def main(argv):
             elif part.startswith("pm list packages"):
                 if d.get("app"):
                     out.append(f"package:dev.harshp.mcpgw versionCode:{d['app']['code']}")
-                    out.append(f"package:dev.harshp.mcpgw.other versionCode:1")
+                    out.append("package:dev.harshp.mcpgw.other versionCode:1")
             elif part.startswith("dumpsys package"):
                 if d.get("app"):
                     out.append(f"    versionName={d['app']['name']}")

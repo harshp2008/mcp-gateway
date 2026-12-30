@@ -4243,10 +4243,10 @@ index 0000000..1bb3527
 +}
 diff --git a/cmd/mcpproxyd/admin.go b/cmd/mcpproxyd/admin.go
 new file mode 100644
-index 0000000..0fa45cc
+index 0000000..61fbd2c
 --- /dev/null
 +++ b/cmd/mcpproxyd/admin.go
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,210 @@
 +package main
 +
 +// Local patch (backend restart):
@@ -4431,6 +4431,7 @@ index 0000000..0fa45cc
 +	return ans, http.StatusOK, nil
 +}
 +
++// ServeHTTP answers a request from this computer to restart a backend.
 +func (rs *restarter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 +	reply := func(code int, v any) {
 +		w.Header().Set("Content-Type", "application/json")
@@ -5034,10 +5035,10 @@ index 0000000..634a4c4
 +}
 diff --git a/cmd/mcpproxyd/connectwindow.go b/cmd/mcpproxyd/connectwindow.go
 new file mode 100644
-index 0000000..5aeba99
+index 0000000..ee75ced
 --- /dev/null
 +++ b/cmd/mcpproxyd/connectwindow.go
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,165 @@
 +package main
 +
 +// Local patch (2026-12-23, security audit D5): how the owner opens and closes
@@ -5091,6 +5092,7 @@ index 0000000..5aeba99
 +	authserver.ConnectWindowStatus
 +}
 +
++// ServeHTTP lets the owner's CLI read, open and close the window in which new clients may connect.
 +func (a *connectWindowAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 +	w.Header().Set("Cache-Control", "no-store")
 +	if r.Header.Get("Tailscale-Funnel-Request") != "" {
@@ -9100,7 +9102,7 @@ index 0000000..a98371f
 +}
 diff --git a/cmd/mcpproxyd/qr.go b/cmd/mcpproxyd/qr.go
 new file mode 100644
-index 0000000..d70065d
+index 0000000..a6322b9
 --- /dev/null
 +++ b/cmd/mcpproxyd/qr.go
 @@ -0,0 +1,343 @@
@@ -9108,7 +9110,7 @@ index 0000000..d70065d
 +
 +// Local patch (2026-12-03): a compact QR encoder (byte mode, error correction
 +// M, versions 1-20) for the hub website's Add-a-device page. A Go port of the
-+// CLI's offline encoder (bin/mcp-gateway, qr_matrix; ISO/IEC 18004, same
++// CLI's offline encoder (gateway/mcpgw_commands/qr.py, qr_matrix; ISO/IEC 18004, same
 +// structure as Nayuki's reference implementation). Output is inline SVG, so
 +// the page needs no script and no image request.
 +
@@ -9518,10 +9520,10 @@ index 0000000..5631854
 +}
 diff --git a/cmd/mcpproxyd/remotetrust.go b/cmd/mcpproxyd/remotetrust.go
 new file mode 100644
-index 0000000..68acdf5
+index 0000000..64b1abc
 --- /dev/null
 +++ b/cmd/mcpproxyd/remotetrust.go
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,136 @@
 +package main
 +
 +// Local patch: "Approve & trust" from a REMOTE approver.
@@ -9601,6 +9603,7 @@ index 0000000..68acdf5
 +	return subject, nil
 +}
 +
++// ServeHTTP lets the hub list and change this device's trust file, with the device token.
 +func (t *remoteTrust) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 +	want := []byte("Bearer " + t.token)
 +	if t.token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), want) != 1 {
@@ -11551,7 +11554,7 @@ index 0000000..8ba524f
 +	}
 +}
 diff --git a/gateway/conn.go b/gateway/conn.go
-index 3287427..a8bf4ed 100644
+index 3287427..2d1578a 100644
 --- a/gateway/conn.go
 +++ b/gateway/conn.go
 @@ -3,7 +3,9 @@ package gateway
@@ -11658,7 +11661,7 @@ index 3287427..a8bf4ed 100644
  		}
  		ev := audit.Event{
  			Time: time.Now(), Type: audit.EventSessionEnd,
-@@ -136,30 +191,205 @@ func (c *conn) kill(reason string) {
+@@ -136,30 +191,206 @@ func (c *conn) kill(reason string) {
  	c.shutdown()
  }
  
@@ -11835,6 +11838,7 @@ index 3287427..a8bf4ed 100644
 +	cause  error
 +}
 +
++// Error is the short reason shown to the client; Unwrap gives the underlying cause to errors.Is and As.
 +func (e *startError) Error() string { return e.reason }
 +func (e *startError) Unwrap() error { return e.cause }
 +
@@ -11873,7 +11877,7 @@ index 3287427..a8bf4ed 100644
  	env, err := jsonrpc.Parse(raw)
  	if err != nil {
  		c.g.log.Warn("unparseable message from backend", "backend", bc.name, "err", err)
-@@ -178,7 +408,7 @@ func (c *conn) dispatchFromBackend(bc *backendConn, raw []byte) {
+@@ -178,7 +409,7 @@ func (c *conn) dispatchFromBackend(bc *backendConn, raw []byte) {
  		return
  	}
  	// Server-initiated request or notification → S2C pipeline → SSE.
@@ -11882,7 +11886,7 @@ index 3287427..a8bf4ed 100644
  	if !ok {
  		return // denied; error already sent back to backend if request
  	}
-@@ -256,7 +486,9 @@ func (c *conn) dropS2C(m s2cMsg) {
+@@ -256,7 +487,9 @@ func (c *conn) dropS2C(m s2cMsg) {
  					defer func() { <-m.bc.replies }()
  					ctx, cancel := context.WithTimeout(ctx, dropReplyTimeout)
  					defer cancel()
@@ -11893,7 +11897,7 @@ index 3287427..a8bf4ed 100644
  				}()
  			default:
  				c.g.log.Debug("drop reply skipped, limit reached", "sid", c.state.ID(), "backend", m.bc.name)
-@@ -274,7 +506,7 @@ func (c *conn) dropS2C(m s2cMsg) {
+@@ -274,7 +507,7 @@ func (c *conn) dropS2C(m s2cMsg) {
  
  // inspectS2C runs the pipeline on a server-initiated message. Returns the
  // (possibly mutated) serialized message and whether to forward it.
@@ -11902,7 +11906,7 @@ index 3287427..a8bf4ed 100644
  	ctx := c.callerContext()
  	m := &inspect.Msg{Dir: inspect.S2C, Backend: bc.name, Env: env}
  	dec := c.runPipeline(ctx, m)
-@@ -288,8 +520,8 @@ func (c *conn) inspectS2C(bc *backendConn, env *jsonrpc.Message) ([]byte, bool)
+@@ -288,8 +521,8 @@ func (c *conn) inspectS2C(bc *backendConn, env *jsonrpc.Message) ([]byte, bool)
  	case inspect.Deny:
  		// Answer the server's request with an error so it stops waiting.
  		if env.IsRequest() && dec.Reply != nil {
@@ -11913,7 +11917,7 @@ index 3287427..a8bf4ed 100644
  			}
  		}
  		return nil, false
-@@ -357,46 +589,69 @@ func coalesce(a, b string) string {
+@@ -357,46 +590,69 @@ func coalesce(a, b string) string {
  
  // routeTool resolves an aggregated tool name "backend_tool" to (backendConn,
  // bare tool name). A single-backend gateway routes everything to that backend
@@ -11996,7 +12000,7 @@ index 3287427..a8bf4ed 100644
  		return nil, err
  	}
  	select {
-@@ -404,8 +659,8 @@ func (c *conn) roundTrip(ctx context.Context, bc *backendConn, env *jsonrpc.Mess
+@@ -404,8 +660,8 @@ func (c *conn) roundTrip(ctx context.Context, bc *backendConn, env *jsonrpc.Mess
  		return jsonrpc.Parse(respRaw)
  	case <-ctx.Done():
  		return nil, ctx.Err()
@@ -12007,7 +12011,7 @@ index 3287427..a8bf4ed 100644
  	case <-c.done:
  		return nil, fmt.Errorf("session closed")
  	}
-@@ -418,23 +673,44 @@ func coalesceErr(err error) error {
+@@ -418,23 +674,44 @@ func coalesceErr(err error) error {
  	return err
  }
  
@@ -12062,7 +12066,7 @@ index 3287427..a8bf4ed 100644
  		}
  		var res mcp.InitializeResult
  		if err := json.Unmarshal(resp.Result, &res); err == nil {
-@@ -446,12 +722,50 @@ func (c *conn) fanoutInitialize(ctx context.Context, env *jsonrpc.Message) (*jso
+@@ -446,12 +723,50 @@ func (c *conn) fanoutInitialize(ctx context.Context, env *jsonrpc.Message) (*jso
  		if first == nil {
  			first = resp
  		}
@@ -12116,7 +12120,7 @@ index 3287427..a8bf4ed 100644
  			if b, err := json.Marshal(res); err == nil {
  				first.Result = b
  			}
-@@ -467,62 +781,213 @@ func (c *conn) fanoutInitialize(ctx context.Context, env *jsonrpc.Message) (*jso
+@@ -467,62 +782,213 @@ func (c *conn) fanoutInitialize(ctx context.Context, env *jsonrpc.Message) (*jso
  	return first, nil
  }
  
@@ -12356,7 +12360,7 @@ index 3287427..a8bf4ed 100644
  	b, err := json.Marshal(merged)
  	if err != nil {
  		return nil, err
-@@ -555,6 +1020,8 @@ func (c *conn) backendNames() []string {
+@@ -555,6 +1021,8 @@ func (c *conn) backendNames() []string {
  func mergeListFields(dst, src map[string]json.RawMessage) {
  	for k, v := range src {
  		switch k {
@@ -22957,10 +22961,10 @@ index 48fca38..0483bd5 100644
  	if err != nil {
 diff --git a/gateway/trace.go b/gateway/trace.go
 new file mode 100644
-index 0000000..2e3b9f5
+index 0000000..559b5f1
 --- /dev/null
 +++ b/gateway/trace.go
-@@ -0,0 +1,203 @@
+@@ -0,0 +1,204 @@
 +package gateway
 +
 +// Local patch: debug session trace (`mcp-gateway debug trace on|off|show`).
@@ -23142,6 +23146,7 @@ index 0000000..2e3b9f5
 +	status int
 +}
 +
++// WriteHeader, Write and Flush pass through to the real writer while noting the status for the trace.
 +func (s *statusRecorder) WriteHeader(code int) {
 +	if s.status == 0 {
 +		s.status = code

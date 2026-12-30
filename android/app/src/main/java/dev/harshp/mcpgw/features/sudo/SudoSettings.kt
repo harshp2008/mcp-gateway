@@ -40,9 +40,7 @@ object SudoSettings {
     /** Minutes; 0 = until restart. The broker accepts 0..1440. */
     val REMEMBER_CHOICES = listOf(15, 60, 720, 0)
 
-    /** 0.7.2: the four quick choices only; another length is the extra chip ([extraMinutes]). */
-    fun rememberChoices(@Suppress("UNUSED_PARAMETER") current: Int? = null): List<Int> = REMEMBER_CHOICES
-
+    /** The text for a "remember my password for" length. */
     fun rememberLabel(minutes: Int): String =
         if (minutes <= 0) "Until restart" else Lengths.label(minutes)
 
@@ -91,6 +89,7 @@ object SudoSettings {
         return listOf<NoAsk>(NoAsk.Off) + NOASK_HOURS.map { NoAsk.Hours(it) } + if (noLimit) listOf(NoAsk.NoLimit) else emptyList()
     }
 
+    /** A custom length as a "without asking" choice. */
     fun toNoAsk(c: Lengths.Custom): NoAsk = when (c) {
         is Lengths.Custom.For -> NoAsk.Hours(c.minutes / 60.0)
         is Lengths.Custom.Until -> NoAsk.Until(c.minuteOfDay)
@@ -104,6 +103,7 @@ object SudoSettings {
         else -> info.bypassHours?.let { NoAsk.Hours(it) }
     }
 
+    /** The text for a "without asking" choice. */
     fun noAskLabel(choice: NoAsk, is24h: Boolean = true): String = when (choice) {
         NoAsk.Off -> "Off"
         is NoAsk.Hours -> BypassLimit.label(choice.hours)
@@ -121,6 +121,7 @@ object SudoSettings {
         data class Confirm(val choice: NoAsk) : NoAskStep
     }
 
+    /** What picking that choice has to do now. */
     fun noAskStep(info: SudoInfo, choice: NoAsk): NoAskStep {
         val on = info.bypassOn
         return when (choice) {
@@ -149,6 +150,7 @@ object SudoSettings {
     /** 0.7.2: minutes; 0 = off. Off, 1 h, 12 h, 24 h; any other length through the pencil (broker 0.1.5). */
     val TRUST_CHOICES = listOf(0, 60, 720, 1440)
 
+    /** The text for a "trust this chat for" length. */
     fun trustLabel(minutes: Int): String = if (minutes <= 0) "Off" else Lengths.label(minutes)
 
     // ------------------------------------------------------------------ history

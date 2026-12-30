@@ -8,6 +8,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Test
 
+/** First-run set-up: the notification step on each Android version, the sign-in gate and Skip. */
 class SetupLogicTest {
 
     @Test fun notificationsAlreadyOn() {

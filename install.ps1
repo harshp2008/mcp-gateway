@@ -188,6 +188,9 @@ Step "Command guard (dcg $DcgVersion)" '' {
 }
 
 Step 'Installing the CLI and the approval popup' 're-run .\install.ps1' {
+  # The CLI's modules first, so bin\mcp-gateway never runs without them.
+  New-Item -ItemType Directory -Force (Join-Path $HomeDir 'mcpgw_commands') | Out-Null
+  Copy-Item -Force (Join-Path $Repo 'gateway\mcpgw_commands\*.py') (Join-Path $HomeDir 'mcpgw_commands')
   Copy-Item -Force (Join-Path $Repo 'bin\mcp-gateway') $Cli
   foreach ($f in @('approver.py', 'devwatch.py', 'devwatch_proxy.py')) {
     $p = Join-Path $Repo "gateway\$f"

@@ -517,9 +517,6 @@ app/src/main/java/dev/harshp/mcpgw/
   features/sudo/              SudoApi, WatchService, Watchdog(+Receiver), ApprovalActivity,
                               Approver, ComputerScreen, SudoSettingsSection, CustomTimeSheet,
                               HistoryScreen, SudoState (Infos), DenyReceiver, PendingStore
-  features/screen/            PLANNED: view a computer's screen remotely over Tailscale
-  features/tools/             PLANNED: call gateway functions from the phone
-  features/storage/           PLANNED: file/storage access
 ```
 
 A new feature gets its own package under `features/`, its own API class on top of

@@ -34,10 +34,12 @@ NOTE = "tool call seen to hub"
 
 
 # ---------------------------------------------------------------- files
+# Where the proxy keeps its certificate authority, profile and logs.
 def state_dir(home):
     return os.path.join(home, "devwatch")
 
 
+# All those files by name.
 def paths(home):
     d = state_dir(home)
     return {"dir": d, "ca_key": os.path.join(d, "ca.key"), "ca": os.path.join(d, "ca.pem"),
@@ -48,6 +50,7 @@ def paths(home):
             "pid": os.path.join(d, "proxy.pid")}
 
 
+# What setup recorded.
 def read_state(home):
     try:
         return json.load(open(paths(home)["state"]))
@@ -55,6 +58,7 @@ def read_state(home):
         return {}
 
 
+# Store it, readable by the owner only.
 def write_state(home, st):
     p = paths(home)["state"]
     tmp = p + ".tmp"
@@ -64,6 +68,7 @@ def write_state(home, st):
     os.replace(tmp, p)
 
 
+# Run openssl and fail with its message.
 def openssl(*args, input=None):
     r = subprocess.run(["openssl", *args], capture_output=True, text=True, input=input, timeout=60)
     if r.returncode != 0:
@@ -71,10 +76,12 @@ def openssl(*args, input=None):
     return r.stdout
 
 
+# A plain lower-case host name.
 def valid_host(h):
     return bool(re.fullmatch(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+", h or ""))
 
 
+# Is the host one of the listed ones or below one of them?
 def host_matches(host, hosts):
     host = (host or "").lower().rstrip(".")
     return any(host == h or host.endswith("." + h) for h in hosts)
@@ -113,6 +120,7 @@ def make_ca(home, hosts, days=CA_DAYS):
     write_state(home, st)
 
 
+# When the local certificate authority expires.
 def ca_expiry(home):
     try:
         out = openssl("x509", "-in", paths(home)["ca"], "-noout", "-enddate")
@@ -180,6 +188,7 @@ def pac_text(hosts, port):
             "}\n")
 
 
+# The Chrome or Chromium to start.
 def chrome_binary():
     for b in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
         if shutil.which(b):
@@ -231,6 +240,7 @@ def tool_patterns(settings, extra=()):
 
 
 # ---------------------------------------------------------------- the proxy
+# A local proxy that looks inside the listed AI chat sites only, to see the gateway being used there.
 class Proxy:
     def __init__(self, home, hosts, pattern, on_seen, device="", port=DEFAULT_PORT, upstream_ca=None, resolve=None, log=None):
         self.home, self.hosts, self.pattern, self.on_seen = home, list(hosts), pattern, on_seen
@@ -243,6 +253,7 @@ class Proxy:
         self._last_seen = 0.0
         self.server = None
 
+    # The TLS context that presents our certificate for a host.
     def srv_ctx(self, host):
         if host not in self._srv_ctx:
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -251,6 +262,7 @@ class Proxy:
             self._srv_ctx[host] = ctx
         return self._srv_ctx[host]
 
+    # Note that the gateway was mentioned (at most every 5 seconds; no page content is kept).
     def seen(self):
         now = time.time()
         if now - self._last_seen < 5:
@@ -296,6 +308,7 @@ class Proxy:
             except Exception:  # noqa: BLE001
                 pass
 
+    # Where to connect for a host (tests redirect it).
     def target(self, host, port):
         if host in self.resolve:
             return self.resolve[host]
@@ -348,6 +361,7 @@ class Proxy:
 
 
 # ---------------------------------------------------------------- CLI (called from `mcp-gateway devwatch ...`)
+# The pid of the running proxy, or None.
 def running_pid(home):
     try:
         pid = int(open(paths(home)["pid"]).read())
@@ -358,6 +372,7 @@ def running_pid(home):
         return None
 
 
+# The built-in AI chat sites plus the ones from settings.
 def hosts_for(settings):
     extra = [h.lower() for h in ((settings.get("devwatch") or {}).get("ai_hosts_extra") or []) if isinstance(h, str) and valid_host(h.lower())]
     return AI_HOSTS + [h for h in extra if h not in AI_HOSTS]
@@ -373,6 +388,7 @@ def test_hooks():
     return os.environ.get("MCPGW_DEVWATCH_TEST_CA"), res
 
 
+# The proxy's part of `mcp-gateway doctor`.
 def doctor(home, rec):
     p = paths(home)
     if not os.path.isdir(p["dir"]) or not os.path.exists(p["ca"]):
@@ -396,6 +412,7 @@ def doctor(home, rec):
         rec("warn", "the proxy's CA has expired", "mcp-gateway devwatch proxy setup   (renews it)")
 
 
+# The `mcp-gateway devwatch proxy` commands.
 def cli(a, home, settings, die, report, set_switch):
     sub = a[1] if a[0] == "proxy" and len(a) > 1 else a[0]
     p = paths(home)

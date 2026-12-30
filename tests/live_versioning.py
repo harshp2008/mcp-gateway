@@ -14,11 +14,12 @@ is refused with "update needed" and updates itself at once; at the end every com
 
   python3 -I tests/live_versioning.py [--src PATCHED_UPSTREAM_SOURCE]
 """
-import atexit, hashlib, http.server, io, json, os, re, shutil, signal, subprocess, sys, tarfile, threading, time
+import atexit, hashlib, http.server, json, os, re, shutil, signal, subprocess, sys, tarfile, threading, time
 import urllib.error, urllib.request
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "tests"))
+from helpers import checker, remove_sandbox  # noqa: E402
 from mcpclient import Client  # noqa: E402
 
 ROOT = os.environ.get("MCPGW_TEST_ROOT") or subprocess.check_output(["mktemp", "-d", "/tmp/w11c-sandbox.XXXXXX"], text=True).strip()
@@ -36,16 +37,14 @@ def cleanup():
             os.killpg(p.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
-    if not os.environ.get("MCPGW_TEST_ROOT") and subprocess.run(["findmnt", ROOT], capture_output=True).returncode != 0:
-        shutil.rmtree(ROOT, ignore_errors=True)
+    if not os.environ.get("MCPGW_TEST_ROOT"):
+        remove_sandbox(ROOT)
 
 
 atexit.register(cleanup)
 
 
-def check(name, ok, detail=""):
-    results.append(bool(ok))
-    print(f"{'PASS' if ok else 'FAIL'} [{time.time() - T0:5.0f}s] {name}" + ("" if ok else f"   [{str(detail)[-700:]}]"), flush=True)
+check = checker(results, -700, since=T0)
 
 
 def wait_for(cond, timeout=60, step=0.5):
@@ -202,6 +201,7 @@ class Computer:
                                    ("devwatch_proxy.py", "gateway/devwatch_proxy.py"), ("updater.py", "gateway/updater.py"),
                                    ("platform_adapter.py", "gateway/platform_adapter.py"), ("VERSION", "VERSION")):
             shutil.copy2(os.path.join(tree, tree_rel), os.path.join(self.home, home_rel))
+        shutil.copytree(os.path.join(tree, "gateway", "mcpgw_commands"), os.path.join(self.home, "mcpgw_commands"))
         be = {"command": [sys.executable, "-I", WHERE], "env": {"WHO": name}}
         json.dump({"name": name, "public_url": "", "role": role, "backends": {"probe": be}, "clients": [],
                    "multidevice": {"mode": "relaxed", "popup_delay_seconds": 0}},

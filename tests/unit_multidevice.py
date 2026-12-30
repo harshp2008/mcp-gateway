@@ -280,7 +280,8 @@ class CLI(unittest.TestCase):
             self.assertNotIn("\nweb:", open(os.path.join(sb.home, "config.yaml")).read())
 
     def test_hub_serves_the_website_on_the_tailnet_only(self):
-        src = open(CLI_PATH).read()   # read the constants: importing the CLI would touch its home folder
+        # read the constants: importing the CLI would touch its home folder
+        src = open(os.path.join(REPO, "gateway", "mcpgw_commands", "tailnet.py")).read()
         ns = {}
         for name in ("FUNNEL_PATHS", "TAILNET_PATHS", "HUB_TAILNET_PATHS"):
             line = [l for l in src.splitlines() if l.startswith(name + " = ")][0]

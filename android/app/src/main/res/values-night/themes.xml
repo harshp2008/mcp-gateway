@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- The window behind Compose in dark mode (the colours of the screens themselves are in ui/Theme.kt). -->
 <resources>
     <style name="AppTheme" parent="android:Theme.Material.NoActionBar">
         <item name="android:windowBackground">#0C1513</item>

@@ -56,6 +56,7 @@ object Migrations {
         }
     }
 
+    /** Apply the pending changes to saved data after an update. */
     fun run(ctx: Context) {
         val store = object : Store {
             override fun getInt(file: String, key: String, def: Int) =

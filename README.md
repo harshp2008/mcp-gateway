@@ -97,7 +97,7 @@ See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) (symptom -> check -> fix,
 - Terminal commands pass through `dcg`. WhatsApp sends are not filtered.
 - Hub-to-laptop traffic, approvals, and the hub website use Tailscale (`:8766`), never Funnel.
 - Device scoping is a seatbelt against picking the wrong computer, not a security boundary.
-- Sudo broker code and secrets belong to your Linux user, so anything running as you can rewrite them. Full notes: [docs/SECURITY.md](docs/SECURITY.md) and [docs/SUDO.md](docs/SUDO.md).
+- Sudo broker code and secrets belong to your Linux user, so anything running as you can rewrite them (an optional root-owned broker, on main and not released yet, is in [docs/ROOT-BROKER.md](docs/ROOT-BROKER.md)). Full notes: [docs/SECURITY.md](docs/SECURITY.md) and [docs/SUDO.md](docs/SUDO.md).
 
 ## Supported systems
 
@@ -123,8 +123,9 @@ See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) (symptom -> check -> fix,
 - Sudo from the phone: [docs/SUDO.md](docs/SUDO.md); the optional root-owned broker (on main, not released): [docs/ROOT-BROKER.md](docs/ROOT-BROKER.md)
 - Reboot once and crash log-in: [docs/REBOOT.md](docs/REBOOT.md)
 - Optional gortex backend: [docs/GORTEX.md](docs/GORTEX.md)
-- Architecture and patch: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- Architecture, patch and repository layout: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - Known limitations: [docs/LIMITATIONS.md](docs/LIMITATIONS.md)
-- Multi-device real-app checklist: [docs/MORNING-CHECKLIST.md](docs/MORNING-CHECKLIST.md)
+- Multi-device real-app checklist: [docs/MULTIDEVICE-CHECKS.md](docs/MULTIDEVICE-CHECKS.md)
 - Releases and signing key: [docs/RELEASING.md](docs/RELEASING.md)
 - Roadmap and backlog: [docs/ROADMAP.md](docs/ROADMAP.md)
+- Every document, indexed: [docs/README.md](docs/README.md)

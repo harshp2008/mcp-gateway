@@ -12,6 +12,7 @@ import time, urllib.error, urllib.parse, urllib.request
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "tests"))
+from helpers import checker, remove_sandbox  # noqa: E402
 from mcpclient import Client  # noqa: E402
 
 BIN = sys.argv[1] if len(sys.argv) > 1 else os.path.join(REPO, ".work", "mcpproxyd")
@@ -31,17 +32,14 @@ def cleanup():
             os.killpg(p.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
-    if subprocess.run(["findmnt", S], capture_output=True).returncode != 0:   # never rm a mount point
-        shutil.rmtree(S, ignore_errors=True)
+    remove_sandbox(S)
 
 
 atexit.register(cleanup)
 results = []
 
 
-def check(name, ok, detail=""):
-    results.append(bool(ok))
-    print(("PASS " if ok else "FAIL ") + name + ("" if ok else f"   [{str(detail)[:300]}]"), flush=True)
+check = checker(results, 300)
 
 
 # ------------------------------------------------------------------ CIMD host stand-in (HTTPS on loopback)
@@ -99,6 +97,7 @@ threading.Thread(target=srv.serve_forever, daemon=True).start()
 os.makedirs(f"{S}/bin")
 shutil.copy(BIN, f"{S}/bin/mcpproxyd")
 shutil.copy(os.path.join(REPO, "bin", "mcp-gateway"), f"{S}/bin/mcp-gateway")
+shutil.copytree(os.path.join(REPO, "gateway", "mcpgw_commands"), f"{S}/mcpgw_commands")
 LIVE = os.path.expanduser("~/.mcp-gateway")
 live = json.load(open(os.path.join(LIVE, "settings.json")))["backends"]          # read only: reuse its terminal backend
 json.dump({"name": "cimd-sandbox", "public_url": ISSUER, "clients": [],

@@ -7,10 +7,12 @@ once" when the hub refuses to trust. The local mode must stay exactly as before.
 
   python3 -I tests/unit_remote_approver.py
 """
-import atexit, http.server, importlib.machinery, importlib.util, json, os, shutil, subprocess, sys, tempfile
+import atexit, http.server, importlib.machinery, importlib.util, json, os, subprocess, sys, tempfile
 import threading, unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from helpers import remove_sandbox  # noqa: E402
 _dirs = []
 
 
@@ -23,8 +25,7 @@ def tmpdir():
 @atexit.register
 def _cleanup():
     for d in _dirs:
-        if subprocess.run(["findmnt", d], capture_output=True).returncode != 0:   # never rm a mount point
-            shutil.rmtree(d, ignore_errors=True)
+        remove_sandbox(d)
 
 
 class FakeHub(http.server.BaseHTTPRequestHandler):

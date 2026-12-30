@@ -32,6 +32,7 @@ G = (0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296,
 SPKI_PREFIX = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200")
 
 
+# Is the point on the P-256 curve?
 def on_curve(pt):
     x, y = pt
     return 0 <= x < P and 0 <= y < P and (y * y - (x * x * x + A * x + B)) % P == 0
@@ -64,6 +65,7 @@ def _mul(k, pt):
     return out
 
 
+# Read a phone's public key (DER) into a curve point.
 def parse_spki(der):
     if not isinstance(der, (bytes, bytearray)) or len(der) != len(SPKI_PREFIX) + 65 or \
             not der.startswith(SPKI_PREFIX) or der[len(SPKI_PREFIX)] != 4:
@@ -87,6 +89,7 @@ def _der_int(b, i):
     return int.from_bytes(v, "big"), i + 2 + n
 
 
+# Read a DER signature into (r, s).
 def parse_der_sig(sig):
     if not isinstance(sig, (bytes, bytearray)) or len(sig) < 8 or sig[0] != 0x30 or sig[1] != len(sig) - 2:
         raise ValueError("bad DER signature")
@@ -112,10 +115,12 @@ def verify(spki_der, message, der_sig):
     return pt is not None and pt[0] % N == r
 
 
+# A short name for a phone's key.
 def key_id(spki_der):
     return hashlib.sha256(spki_der).hexdigest()[:16]
 
 
+# The exact bytes a phone signs to answer one crash log-in request.
 def signed_text(laptop, rid, nonce, decision, expires_at):
     return "\n".join(["mcpgw-crash-login-v1", laptop, rid, nonce, decision, str(int(expires_at))]).encode()
 
@@ -202,6 +207,7 @@ def find_session_crash(entries, since=0.0, unit_ok=None):
     return best
 
 
+# The journal's JSON lines as dictionaries, skipping broken ones.
 def parse_journal_json(text):
     out = []
     for ln in text.splitlines():
@@ -244,6 +250,7 @@ class Ledger:
         self.d.setdefault("handled", [])
         self.d.setdefault("closed", [])        # 0.1.6: someone logged in after it (never logged in again for it)
 
+    # Store the record atomically.
     def save(self):
         tmp = self.path + ".tmp"
         with open(tmp, "w") as f:
@@ -267,22 +274,18 @@ class Ledger:
         self.save()
         return prev
 
+    # Note that this boot was shut down cleanly.
     def stop(self, boot_id):
         for b in self.d["boots"]:
             if b["id"] == boot_id:
                 b["clean_stop"] = True
         self.save()
 
-    def previous(self, boot_id):
-        boots = self.d["boots"]
-        for i, b in enumerate(boots):
-            if b["id"] == boot_id:
-                return boots[i - 1] if i else None
-        return boots[-1] if boots else None
-
+    # Was this crash already dealt with?
     def handled(self, incident):
         return incident in self.d["handled"]
 
+    # Remember that it was.
     def mark(self, incident):
         if incident not in self.d["handled"]:
             self.d["handled"] = (self.d["handled"] + [incident])[-50:]
@@ -296,5 +299,6 @@ class Ledger:
             self.d["closed"] = (self.d["closed"] + [incident])[-50:]
             self.save()
 
+    # Was this crash's request already closed?
     def closed(self, incident):
         return incident in self.d["closed"]

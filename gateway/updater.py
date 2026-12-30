@@ -27,7 +27,7 @@ A device follows the hub: it waits (at most 24 h) while the hub runs an older ve
   python3 -I updater.py check [--force] [--trigger NAME]
   python3 -I updater.py status [--json] | rollback | selftest
 """
-import datetime, hashlib, json, os, random, re, shutil, socket, subprocess, sys, tarfile, time
+import datetime, glob, hashlib, json, os, random, re, shutil, socket, subprocess, sys, tarfile, time
 import urllib.error, urllib.parse, urllib.request
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -75,6 +75,7 @@ DOWNLOAD_MAX = int(tune("DOWNLOAD_MAX", 300 * 1024 * 1024))
 SEMVER = re.compile(r"^v?(\d{1,9})\.(\d{1,9})\.(\d{1,9})(?:-([0-9A-Za-z.-]{1,40}))?(?:\+[0-9A-Za-z.-]{1,40})?$")
 
 
+# A download that failed; `network` says it is worth retrying once the network is back.
 class FetchError(Exception):
     def __init__(self, msg, network=False):
         super().__init__(msg)
@@ -87,6 +88,7 @@ class InstallError(Exception):
 
 # ---------------------------------------------------------------- versions
 
+# Split a version like v1.2.3-rc1 into its parts, or None if it is not one.
 def parse(v):
     m = SEMVER.match(str(v or "").strip())
     if not m:
@@ -94,6 +96,7 @@ def parse(v):
     return int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4)
 
 
+# A version without the leading v, or "" if it is not a version.
 def norm(v):
     p = parse(v)
     return str(v).strip().lstrip("v") if p else ""
@@ -157,10 +160,12 @@ def decide(own, target, pinned=False, hub_version="", is_node=False, bad=None, d
 
 # ---------------------------------------------------------------- small helpers
 
+# Now, as written into logs and state files.
 def utcnow():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+# Now, as used in folder names.
 def stamp():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
@@ -168,6 +173,7 @@ def stamp():
 _NEEDS_QUOTE = re.compile(r'[\s"=]')
 
 
+# One key=value line in the updater's log.
 def log(step, **kv):
     parts = [utcnow(), step]
     for k, v in kv.items():
@@ -187,6 +193,7 @@ def log(step, **kv):
     print("updater:", line, file=sys.stderr, flush=True)
 
 
+# Replace a file in one step, so a crash never leaves half of it.
 def write_atomic(path, data, mode=0o600):
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     tmp = f"{path}.tmp-{os.getpid()}"
@@ -198,6 +205,7 @@ def write_atomic(path, data, mode=0o600):
     os.replace(tmp, path)
 
 
+# What the updater remembers between runs (empty if unreadable).
 def load_state():
     try:
         st = json.load(open(STATE))
@@ -206,10 +214,12 @@ def load_state():
         return {}
 
 
+# Store that state.
 def save_state(st):
     write_atomic(STATE, json.dumps(st, indent=2, sort_keys=True) + "\n")
 
 
+# This computer's settings.json.
 def settings():
     try:
         s = json.load(open(os.path.join(HOME, "settings.json")))
@@ -218,20 +228,24 @@ def settings():
         return {}
 
 
+# What this computer is: hub, node, standalone, or several.
 def roles(s):
     return set(str(s.get("role") or "standalone").split("+"))
 
 
+# Where updates come from, the pinned version and whether to update automatically.
 def update_settings(s):
     u = s.get("update") if isinstance(s.get("update"), dict) else {}
     src = os.environ.get("MCPGW_UPDATE_SOURCE") or u.get("source") or DEFAULT_SOURCE
     return {"source": str(src).rstrip("/"), "pin": norm(u.get("pin")), "auto": u.get("auto", True) is not False}
 
 
+# Does this computer belong to a hub?
 def is_node(s):
     return "node" in roles(s) and bool((s.get("hub") or {}).get("url"))
 
 
+# The gateway's environment file as a dictionary.
 def read_env():
     out = {}
     try:
@@ -245,6 +259,7 @@ def read_env():
     return out
 
 
+# The installed version.
 def own_version():
     try:
         return norm(open(os.path.join(HOME, "VERSION")).read())
@@ -252,6 +267,7 @@ def own_version():
         return ""
 
 
+# The version of an unpacked release tree.
 def tree_version(tree):
     try:
         return norm(open(os.path.join(tree, "VERSION")).read())
@@ -271,6 +287,7 @@ def http(url, data=None, headers=None, timeout=5, method=None):
         return 0, str(e).encode()
 
 
+# What the running gateway on this computer says about itself, or None.
 def local_info(timeout=3):
     code, body = http(f"http://127.0.0.1:{PORT}/version", timeout=timeout)
     if code != 200:
@@ -282,6 +299,7 @@ def local_info(timeout=3):
         return None
 
 
+# The wire protocol this computer speaks (from the running gateway, else from its binary).
 def own_protocol():
     info = local_info()
     if info and isinstance(info.get("protocol"), int):
@@ -306,6 +324,7 @@ def _allowed(url):
 
 
 class _Redirects(urllib.request.HTTPRedirectHandler):
+    # Refuse a redirect away from HTTPS.
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if not _allowed(newurl):
             raise FetchError(f"refused a redirect to a non-HTTPS address ({urllib.parse.urlparse(newurl).scheme}://...)")
@@ -315,6 +334,7 @@ class _Redirects(urllib.request.HTTPRedirectHandler):
 _opener = urllib.request.build_opener(_Redirects)
 
 
+# Download over HTTPS with a size limit, to memory or to a file.
 def fetch(url, accept=None, dest=None, max_bytes=2 * 1024 * 1024, timeout=30):
     if not _allowed(url):
         raise FetchError(f"refused: not an HTTPS address: {url[:80]}")
@@ -348,6 +368,7 @@ def fetch(url, accept=None, dest=None, max_bytes=2 * 1024 * 1024, timeout=30):
         raise FetchError(f"cannot reach {host}: {reason}", network=True)
 
 
+# The latest release of the source, or one given version, with its files.
 def get_release(source, version=None):
     url = source + ("/releases/latest" if not version else f"/releases/tags/v{version}")
     try:
@@ -366,6 +387,7 @@ def get_release(source, version=None):
     return {"version": v, "assets": assets, "tag": data.get("tag_name")}
 
 
+# The SHA256SUMS file as {file name: hash}.
 def parse_sums(text):
     out = {}
     for line in text.splitlines():
@@ -375,6 +397,7 @@ def parse_sums(text):
     return out
 
 
+# The SHA-256 of a file.
 def sha256_file(p):
     h = hashlib.sha256()
     with open(p, "rb") as f:
@@ -416,14 +439,17 @@ def hub_handshake(s=None):
 
 # ---------------------------------------------------------------- install: stage, verify, switch, check, roll back
 
+# The platform adapter for this computer.
 def plat():
     return pa.get_platform()
 
 
+# Where a managed file's link points: into the `current` version folder.
 def rel_target(home_rel, tree_rel):
     return os.path.relpath(os.path.join(HOME, "current", tree_rel), os.path.dirname(os.path.join(HOME, home_rel)))
 
 
+# Is this install already made of links into version folders?
 def linked():
     if not os.path.islink(CUR):
         return False
@@ -446,6 +472,12 @@ def migrate():
             dst = os.path.join(snap, tree_rel)
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             shutil.copy2(src, dst)
+    # The CLI's modules are not linked (a release keeps them inside its own tree), but the snapshot needs its copy:
+    # a later install.sh replaces the ones in HOME.
+    modules = os.path.join(HOME, "mcpgw_commands")
+    if os.path.isdir(modules):
+        shutil.copytree(modules, os.path.join(snap, "gateway", "mcpgw_commands"),
+                        ignore=shutil.ignore_patterns("__pycache__"))
     p.link(os.path.relpath(snap, HOME), CUR)
     for home_rel, tree_rel in p.managed_files():
         if os.path.exists(os.path.join(snap, tree_rel)):
@@ -455,6 +487,7 @@ def migrate():
     return snap
 
 
+# Unpack a release archive, refusing paths that leave its folder.
 def extract(tgz, dest, top):
     with tarfile.open(tgz, "r:gz") as tf:
         members = tf.getmembers()
@@ -472,6 +505,7 @@ def extract(tgz, dest, top):
     return os.path.join(dest, top)
 
 
+# Check that an unpacked release is complete and really that version before switching to it.
 def validate(tree, v):
     if tree_version(tree) != v:
         raise InstallError(f"the archive says version {tree_version(tree) or '?'}, the release says {v}")
@@ -485,7 +519,9 @@ def validate(tree, v):
         raise InstallError(f"the new gateway does not run here: {e}")
     if not out.startswith(f"mcpproxyd {v} protocol "):
         raise InstallError(f"the new gateway reports {out[:80]!r}, expected version {v}")
-    for rel in ["bin/mcp-gateway"] + [r for _, r in plat().managed_files() if r.endswith(".py")]:
+    modules = glob.glob(os.path.join(glob.escape(tree), "gateway", "mcpgw_commands", "*.py"))   # none before the split
+    for rel in (["bin/mcp-gateway"] + [r for _, r in plat().managed_files() if r.endswith(".py")]
+                + [os.path.relpath(m, tree) for m in sorted(modules)]):
         try:
             compile(open(os.path.join(tree, rel)).read(), rel, "exec")
         except (SyntaxError, ValueError, OSError) as e:
@@ -498,6 +534,7 @@ def validate(tree, v):
     return int(m.group(1)) if m else 1
 
 
+# Wait until no tool call is running, up to a limit.
 def wait_idle():
     deadline, said = time.monotonic() + IDLE_MAX, False
     while True:
@@ -534,6 +571,7 @@ def healthy(v, timeout=None, legacy_ok=False):
     return False
 
 
+# Keep the config of the version being replaced next to it.
 def backup_state(d):
     bk = os.path.join(d, ".state")
     os.makedirs(bk, mode=0o700, exist_ok=True)
@@ -544,6 +582,7 @@ def backup_state(d):
             os.chmod(os.path.join(bk, f), 0o600)
 
 
+# Put that config back.
 def restore_state(d):
     for f in ("config.yaml", "gateway.env"):
         src = os.path.join(d, ".state", f)
@@ -603,6 +642,7 @@ def activate(tree, v):
     return True, ""
 
 
+# Go back to the previous version after a failed update.
 def rollback(old_dir, old_v, bad_v, why):
     p = plat()
     log("rollback", bad=bad_v, back_to=old_v or "?", reason=why)
@@ -627,6 +667,7 @@ def rollback(old_dir, old_v, bad_v, why):
     return ok
 
 
+# Delete old version folders, keeping the current and the previous one.
 def prune():
     keep = {os.path.realpath(CUR), os.path.realpath(PREV)}
     try:
@@ -691,6 +732,7 @@ def swap(new_dir, v):
     return "updated"
 
 
+# Download, check and switch to a release; roll back if it does not come up healthy.
 def install(rel):
     p = plat()
     v = rel["version"]
@@ -844,6 +886,7 @@ def resume_pending():
 
 # ---------------------------------------------------------------- the service
 
+# Spread a waiting time so computers do not all check at once.
 def jittered(base):
     return base + random.uniform(-JITTER, JITTER) if JITTER else base
 
@@ -862,6 +905,7 @@ def start_app_watch():
         return None
 
 
+# The updater service: check at start, on the network coming back, on the hub's word and periodically.
 def run():
     p = plat()
     p.os_arch()   # a stub platform stops here, with its plain sentence
@@ -956,6 +1000,7 @@ def run():
 
 # ---------------------------------------------------------------- command line
 
+# The update state, as `mcp-gateway update status` prints it.
 def status():
     st = load_state()
     info = local_info()

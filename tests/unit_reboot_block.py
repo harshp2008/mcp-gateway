@@ -7,7 +7,6 @@ tests/unit_login_backend.py.) No root, no real sudo.
 """
 import importlib.util
 import os
-import sys
 import tempfile
 import unittest
 

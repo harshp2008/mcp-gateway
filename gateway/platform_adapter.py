@@ -42,6 +42,7 @@ class NotImplementedOnThisSystem(RuntimeError):
     """This operating system has no working adapter yet."""
 
 
+# What differs between operating systems; every method says so plainly where it is not implemented.
 class Platform:
     name = "unknown"
     supported = False
@@ -51,16 +52,27 @@ class Platform:
             f"{self.name}: {what} is not implemented. Status of {self.name}: experimental, not run yet "
             "(no code of this project has run on it). Only Linux is supported.")
 
+    # The (system, processor) pair that release files are named by.
     def os_arch(self): self._no("detecting the release for this computer")
+    # The release file for this computer.
     def asset_name(self, version): self._no("choosing the release file")
+    # The installed files that an update switches, as (home path, release path).
     def managed_files(self): self._no("the install layout")
+    # Restart the gateway or updater service.
     def restart_service(self, which): self._no("restarting the service")
+    # Restart the approver services that answer for other computers.
     def restart_extra_approvers(self): self._no("restarting the remote-approver services")
+    # Is the service running?
     def service_active(self, which): self._no("reading the service state")
+    # Install the service definitions of a release.
     def refresh_service_files(self, tree): self._no("installing service definitions")
+    # Is there a network connection?
     def network_up(self): self._no("network detection")
+    # How many tool calls are running now.
     def busy(self, info): self._no("idle detection")
+    # Point a link at a new target in one step.
     def link(self, target, path): self._no("switching versions")
+    # Restart the updater from the newly installed files.
     def self_replace(self, argv): self._no("restarting the updater")
 
 
@@ -71,14 +83,17 @@ class LinuxPlatform(Platform):
     supported = True
     ARCH = {"x86_64": "amd64", "amd64": "amd64", "armv7l": "armv7", "armv6l": "armv7", "aarch64": "arm64", "arm64": "arm64"}
 
+    # Linux, with the usual release names for the processor.
     def os_arch(self):
         m = _platform.machine().lower()
         return "linux", self.ARCH.get(m, m)
 
+    # The .tar.gz for this processor.
     def asset_name(self, version):
         osn, arch = self.os_arch()
         return f"mcp-gateway-{version}-{osn}-{arch}.tar.gz"
 
+    # The files listed in _MANAGED.
     def managed_files(self):
         return list(_MANAGED)
 
@@ -96,6 +111,7 @@ class LinuxPlatform(Platform):
         env = dict(os.environ, XDG_RUNTIME_DIR=os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
         return subprocess.run(["systemctl", "--user", *a], env=env, capture_output=True, text=True, timeout=60)
 
+    # systemctl --user restart (or the test's restart command).
     def restart_service(self, which):
         if which == "gateway" and os.environ.get("MCPGW_RESTART_CMD"):
             r = subprocess.run(os.environ["MCPGW_RESTART_CMD"], shell=True, capture_output=True, text=True, timeout=60)
@@ -134,6 +150,7 @@ class LinuxPlatform(Platform):
                 out.append((unit, "failed", f"{type(e).__name__}: {e}"[:200]))
         return out
 
+    # systemctl --user is-active; None in a test home.
     def service_active(self, which):
         if not self._real_services():
             return None
@@ -191,12 +208,14 @@ class LinuxPlatform(Platform):
             pass
         return False
 
+    # The running-call count the gateway reports.
     def busy(self, info):
         try:
             return int((info or {}).get("busy") or 0)
         except (TypeError, ValueError):
             return 0
 
+    # Make the link under a temporary name and rename it over the old one.
     def link(self, target, path):
         tmp = f"{path}.lnk-{os.getpid()}"
         try:
@@ -206,6 +225,7 @@ class LinuxPlatform(Platform):
         os.symlink(target, tmp)
         os.replace(tmp, path)    # rename(2): atomic, and works on a running binary
 
+    # Replace this process with the new updater.py.
     def self_replace(self, argv):
         sys.stdout.flush(); sys.stderr.flush()
         os.execv(sys.executable, [sys.executable, "-I", os.path.join(HOME, "updater.py"), *argv])
@@ -226,6 +246,7 @@ class AndroidPlatform(Platform):
     name = "Android"
 
 
+# Are we on Android (which reports itself as Linux)?
 def is_android():
     return "ANDROID_ROOT" in os.environ or "ANDROID_DATA" in os.environ or hasattr(sys, "getandroidapilevel")
 
@@ -246,6 +267,7 @@ def get_platform(name=None):
             "android": AndroidPlatform}.get(name, Platform)()
 
 
+# The platform and its support status, for `status`.
 def describe():
     p = get_platform()
     return f"{p.name} ({'supported' if p.supported else 'experimental, not run yet'})"

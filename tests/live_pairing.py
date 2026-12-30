@@ -9,6 +9,7 @@ import atexit, hashlib, json, os, re, shutil, signal, subprocess, sys, time, url
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "tests"))
+from helpers import checker, remove_sandbox  # noqa: E402
 from mcpclient import Client  # noqa: E402
 
 BIN = sys.argv[1] if len(sys.argv) > 1 else os.path.join(REPO, ".work", "mcpproxyd")
@@ -23,17 +24,14 @@ def cleanup():
             os.killpg(p.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-    if subprocess.run(["findmnt", ROOT], capture_output=True).returncode != 0:   # never rm a mount point
-        shutil.rmtree(ROOT, ignore_errors=True)
+    remove_sandbox(ROOT)
 
 
 atexit.register(cleanup)
 results = []
 
 
-def check(name, ok, detail=""):
-    results.append(bool(ok))
-    print(("PASS " if ok else "FAIL ") + name + ("" if ok else f"   [{str(detail)[:400]}]"), flush=True)
+check = checker(results, 400)
 
 
 class Instance:
@@ -44,6 +42,7 @@ class Instance:
         os.makedirs(os.path.join(self.home, "bin"))
         shutil.copy(BIN, os.path.join(self.home, "bin", "mcpproxyd"))
         shutil.copy(os.path.join(REPO, "bin", "mcp-gateway"), os.path.join(self.home, "bin", "mcp-gateway"))
+        shutil.copytree(os.path.join(REPO, "gateway", "mcpgw_commands"), os.path.join(self.home, "mcpgw_commands"))
         if os.path.exists(os.path.join(LIVE, "bin", "dcg")):
             os.symlink(os.path.join(LIVE, "bin", "dcg"), os.path.join(self.home, "bin", "dcg"))
         json.dump({"name": name, "public_url": "", "role": role, "backends": backends, "clients": []},
@@ -173,6 +172,10 @@ check("expired code refused with 'expired'", r.returncode != 0 and "expired" in 
 
 # ---- node killed while paired
 node.stop()
+for _ in range(45):   # only missed heartbeats make a computer offline (device_down_after): 10 to 19 s
+    if "OFFLINE" in c.call("gateway_status")[1].get("text", ""):
+        break
+    time.sleep(1)
 code, r = c.call(RUN, {"command": "echo hi"})
 check("node off -> plain 'Device ... is offline' result", r.get("isError") and "Device OLD-LAPTOP is offline" in r.get("text", ""), r)
 code, tools = c.tools()

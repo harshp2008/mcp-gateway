@@ -114,10 +114,12 @@ fun CustomLengthContent(
     val end = Lengths.untilEnd(now, time.hour * 60 + time.minute)
     val untilError = Lengths.checkUntil(now, end)
     val valid = if (until) untilError == null else forError == null
+    /** Move one part of the time up or down. */
     fun step(part: Lengths.Part, up: Boolean) {
         val next = Lengths.parts(kind, Lengths.step(kind, Lengths.parse(days, hours, mins) ?: 0, part, up))
         days = next.first.toString(); hours = next.second.toString(); mins = next.third.toString()
     }
+    /** Would that change anything? */
     fun canStep(part: Lengths.Part, up: Boolean) = !busy && Lengths.step(kind, total ?: 0, part, up) != total
 
     Column(

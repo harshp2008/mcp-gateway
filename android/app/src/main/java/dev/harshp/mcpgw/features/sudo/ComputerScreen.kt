@@ -23,18 +23,14 @@ import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -59,7 +55,6 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -81,7 +76,6 @@ import dev.harshp.mcpgw.ui.Route
 import dev.harshp.mcpgw.ui.StatusColors
 import dev.harshp.mcpgw.ui.StatusDot
 import dev.harshp.mcpgw.ui.fmtClock
-import dev.harshp.mcpgw.ui.fmtDuration
 import dev.harshp.mcpgw.ui.nowSec
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -92,8 +86,10 @@ private val mainHandler = Handler(Looper.getMainLooper())
 /** 0.7.2: the last custom value of each setting per computer, saved only after the broker accepted it. */
 object CustomStore {
     private fun prefs(ctx: Context) = ctx.getSharedPreferences("mcpgw.custom", Context.MODE_PRIVATE)
+    /** The custom lengths last used for this computer, per setting. */
     fun get(ctx: Context, device: String): Map<Lengths.Kind, Lengths.Custom?> =
         Lengths.Kind.entries.associateWith { Lengths.decode(prefs(ctx).getString(Lengths.prefKey(device, it), null)) }
+    /** Remember one. */
     fun put(ctx: Context, device: String, kind: Lengths.Kind, c: Lengths.Custom) {
         prefs(ctx).edit { putString(Lengths.prefKey(device, kind), Lengths.encode(c)) }
     }
@@ -174,6 +170,7 @@ fun ComputerScreen(nav: Nav, name: String) {
         }.start()
     }
 
+    /** Run a broker call off the main thread and show its message. */
     fun bg(work: (SudoApi) -> String?) = bgU { a -> work(a) to null }
 
     val custom = info?.customLengths == true
@@ -669,6 +666,7 @@ private fun BypassDialog(
     // The saved password the prefill unlocked (not saved state, cleared on close).
     var prefilled by remember { mutableStateOf<String?>(null) }
 
+    /** Close the dialog and wipe the typed password. */
     fun close(msg: String?, on: Boolean = false) { pw = ""; prefilled = null; onClose(msg, on) }
 
     LaunchedEffect(armTry) {
@@ -707,6 +705,7 @@ private fun BypassDialog(
         if (PasswordVault.hasLocked(act, name)) PasswordVault.unlock(act, name, onPassword = { pw = it; prefilled = it }, onFail = { })
     }
 
+    /** Send the password to turn bypass on. */
     fun confirm() {
         val p = pw
         if (p.isEmpty()) { error = "Type the password first."; return }

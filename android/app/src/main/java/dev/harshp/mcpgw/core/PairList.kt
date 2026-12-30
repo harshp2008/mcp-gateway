@@ -66,6 +66,7 @@ data class HelloReply(val device: String, val computers: List<FoundComputer>) {
     }
 }
 
+/** The list of computers shown when adding one. */
 object PairList {
     /** "main-laptop" -> "Main laptop" (the broker's device names are short slugs). */
     fun friendly(n: String) = n.replace('-', ' ').replace('_', ' ').replaceFirstChar { it.uppercase() }
@@ -84,6 +85,7 @@ object PairList {
     /** The node's state as far as discovery cares (EmbeddedTailnet.Phase mapped, so tests need no Android). */
     enum class Node { OFF, CONNECTED, NEEDS_SIGN_IN, NEEDS_APPROVAL, STARTING, FAILED }
 
+    /** The computers found, and why none or some are missing. */
     data class Result(
         val computers: List<FoundComputer>,
         val why: Why,

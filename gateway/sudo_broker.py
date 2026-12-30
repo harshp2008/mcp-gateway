@@ -215,6 +215,7 @@ def _load_crash_login():
 CL = _load_crash_login()
 
 
+# This boot's id from the kernel: what was granted before a restart is told apart from what came after.
 def boot_id():
     if _TESTING and os.environ.get("MCPGW_SUDO_TEST_BOOT_ID"):
         return os.environ["MCPGW_SUDO_TEST_BOOT_ID"]
@@ -225,6 +226,7 @@ def boot_id():
         return "unknown"
 
 
+# When this computer started (epoch seconds).
 def boot_time():
     if _TESTING and os.environ.get("MCPGW_SUDO_TEST_BOOT_TIME"):
         return float(os.environ["MCPGW_SUDO_TEST_BOOT_TIME"])
@@ -257,6 +259,7 @@ if _TESTING and os.environ.get("MCPGW_SUDO_TEST_UNDO_TTL"):
 BYPASS_TIMEOUT_CMD = "[bypass turned off: time limit]"
 
 
+# A JSON number that is a real integer (true and false are not).
 def is_int(v):
     return isinstance(v, int) and not isinstance(v, bool)
 
@@ -281,6 +284,7 @@ def length_text(minutes):
     return " ".join(parts) or "0 min"
 
 
+# A time of day as people read it (HH:MM, local).
 def clock_text(t):
     return time.strftime("%H:%M", time.localtime(t))
 CHAT_TAG_RE = re.compile(r"[0-9a-f]{32}")      # what the gateway makes (gateway/chattag.go)
@@ -333,6 +337,7 @@ def blocked_helper(cmd):
 RESERVED_STARTS = ("[reboot and log in once]", "[unlock the login keyring", "[log back in after a crash")
 
 
+# The current time (epoch seconds).
 def now():
     return time.time()
 
@@ -351,6 +356,7 @@ def visible(s):
     return "".join(out)
 
 
+# The name the phone shows for this computer.
 def device_name():
     try:
         s = owner_json(os.path.join(GATEWAY_DIR, "settings.json"))
@@ -362,6 +368,7 @@ def device_name():
     return socket.gethostname()
 
 
+# The broker's settings and paired phones, with defaults filled in.
 def load_conf():
     try:
         with open(CONF) as f:
@@ -373,6 +380,7 @@ def load_conf():
     return c
 
 
+# Write the settings atomically, readable by the owner only.
 def save_conf(c):
     os.makedirs(STATE, exist_ok=True)
     tmp = CONF + ".tmp"
@@ -383,6 +391,7 @@ def save_conf(c):
     os.replace(tmp, CONF)
 
 
+# Append one entry to the audit log (never the password).
 def log_event(entry):
     os.makedirs(os.path.dirname(LOG), exist_ok=True)
     fd = os.open(LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
@@ -390,6 +399,7 @@ def log_event(entry):
         f.write(json.dumps(entry) + "\n")
 
 
+# The last entries of the audit log, for the phone's history.
 def read_log(limit):
     try:
         with open(LOG) as f:
@@ -414,6 +424,7 @@ def clean_chat(tag, label):
     return tag, (lab or "chat")
 
 
+# What is stored for a chat's tag, so the file never holds the tag itself.
 def tag_hash(tag):
     return hashlib.sha256(b"mcpgw-chat-grant\x00" + tag.encode()).hexdigest()
 
@@ -575,6 +586,7 @@ def _owner_on_seat():
     return False
 
 
+# After an automatic login, unlock the login keyring with the password just supplied.
 def unlock_keyring_if_locked(pw):
     try:
         with _keyring_lock:
@@ -598,6 +610,7 @@ def unlock_keyring_if_locked(pw):
             pw[i] = 0
 
 
+# The running broker: pending requests, the password held in memory, chat grants, bypass and the crash log-in.
 class Broker:
     def __init__(self):
         self.lock = threading.Condition()
@@ -658,11 +671,13 @@ class Broker:
         self._owner = OWNER.pw_name if AS_ROOT else getpass.getuser()
 
     # ---- password cache -------------------------------------------------
+    # Is the password still held (an expired one is wiped here)?
     def cached(self):
         if self._pw is not None and now() >= self._pw_expires:
             self.forget()
         return self._pw is not None
 
+    # Wipe the held password from memory.
     def forget(self):
         if self._pw is not None:
             for i in range(len(self._pw)):
@@ -671,6 +686,7 @@ class Broker:
         self._pw_expires = 0.0
         self._pw_phones = frozenset()
 
+    # Hold the password for the chosen time, tied to the phones paired now.
     def remember(self, pw):
         self.forget()
         self._pw = bytearray(pw.encode())
@@ -707,10 +723,12 @@ class Broker:
         m = self.bypass_minutes()
         return None if m is None else m / 60.0
 
+    # The bypass length as sent to phones ("no limit" has its own value).
     def bypass_minutes_wire(self):
         m = self.bypass_minutes()
         return NO_LIMIT if m is None else m
 
+    # The same in hours, for older apps.
     def bypass_hours_wire(self):
         h = self.bypass_hours()
         return NO_LIMIT if h is None else h
@@ -803,6 +821,7 @@ class Broker:
         m = self.grant_minutes()
         return 0 if m <= 0 else max(1, int(round(m / 60.0)))
 
+    # How long a chat allowed now stays allowed.
     def grant_seconds(self):
         m = self.grant_minutes()
         if m <= 0:
@@ -824,6 +843,7 @@ class Broker:
         fp, t = phones_fp(load_conf()), now()
         return [g for g in self.grants if self._expiry(g) > t and g.get("phones_fp") == fp]
 
+    # The unexpired grant of this chat, if it has one.
     def live_grant(self, tag):
         if not tag:
             return None
@@ -838,6 +858,7 @@ class Broker:
         self.grants = [g for g in self.grants if self._expiry(g) > t]
         conf = load_conf(); conf["chat_grants"] = self.grants; save_conf(conf); self.conf = conf
 
+    # Let this chat run further commands without asking, for the set time.
     def add_grant(self, tag, label):
         if not tag or self.grant_minutes() <= 0:
             return None
@@ -849,6 +870,7 @@ class Broker:
         self._persist_grants()
         return g
 
+    # End one chat's grant, or all of them.
     def revoke_grants(self, gid=None):
         before = len(self.grants)
         self.grants = [] if gid is None else [g for g in self.grants if g.get("id") != gid]
@@ -883,6 +905,7 @@ class Broker:
             return 124, out, err + b"\n[mcpgw-sudo] timed out\n"
         return p.returncode, out, err
 
+    # Is this the right sudo password?
     def check_password(self, pw):
         """(ok, sudo's message). The only place a password is tested, so the shared lockout cannot be walked around:
         checks run one at a time, each is counted before the next may start, and none runs while locked (Locked)."""
@@ -896,6 +919,7 @@ class Broker:
             note_password_result(rc == 0)
         return rc == 0, err.decode(errors="replace")
 
+    # Run an approved request and return its output.
     def execute(self, req, pw):
         if req["action"] == "keyring":
             # nothing to run as root: the approval already checked and stored the password, and remember()
@@ -974,6 +998,7 @@ class Broker:
             return "chat"
         return None
 
+    # Take a new request: run it at once if something already allows it, else wait for a phone to answer.
     def submit(self, cmd, cwd, timeout, action, caller, chat=None, chat_label=None):
         if action == "run":
             if cmd.lstrip().startswith(RESERVED_STARTS):
@@ -1050,6 +1075,7 @@ class Broker:
             return True
         return any(hmac.compare_digest(phone, h) for h in self._pw_phones)
 
+    # A phone approves or denies a pending request.
     def answer(self, rid, action, password, grant=True, phone=None):
         checked = None
         if action == "approve" and password:
@@ -1099,6 +1125,7 @@ class Broker:
             self.lock.notify_all()
             return out
 
+    # The waiting requests as this phone should see them.
     def pending_view(self, phone=None):
         with self.lock:
             self._crash_bypass_check()
@@ -1138,6 +1165,7 @@ class Broker:
             self._told[phone] = {r["id"] for r in view}
         return view
 
+    # Everything the phone's screen for this computer shows.
     def info(self, phone=None):
         with self.lock:
             self._bypass_check()
@@ -1178,6 +1206,7 @@ class Broker:
         f = load_conf().get("features") or {}
         return {k: bool(f.get(k, d)) for k, (d, _) in FEATURES.items()}
 
+    # Turn an optional feature on or off.
     def set_feature(self, name, on, how):
         if name not in FEATURES:
             return {"ok": False, "error": "unknown_feature"}
@@ -1224,6 +1253,7 @@ class Broker:
         return st
 
     # ---- safe log-in after a crash (docs/plans/safe-login.md) --------------------------------------------------
+    # How to get back in after a crash: log in again, or restart and log in once.
     def crash_mode(self):
         m = load_conf().get("crash_login_mode", "relogin")
         if m == "relogin" and not os.path.exists(RELOGIN_HELPER) and os.path.exists(REBOOT_HELPER):
@@ -1287,6 +1317,7 @@ class Broker:
             unclean = False             # the journal shows a normal shutdown (the broker was just not stopped)
         self._prev_unclean = unclean
 
+    # Note a clean stop, so the next start is not counted as a crash.
     def crash_stop(self):
         if self._ledger is not None:
             self._ledger.stop(self._boot_id)
@@ -1371,6 +1402,7 @@ class Broker:
         self.lock.notify_all()
         return req
 
+    # Background loop that looks for a crashed desktop.
     def crash_watch(self):
         while True:
             try:
@@ -1409,6 +1441,7 @@ class Broker:
                    "exit_code": None})
         return {"ok": True, "key_id": kid}
 
+    # The crash log-in state as this phone should see it.
     def crash_view(self, phone):
         f = self.features()
         k = self._crash_key(phone)
@@ -1872,6 +1905,7 @@ class Broker:
             return "bypass_end must be 5 min to 24 h from now"
         return None
 
+    # Turn bypass (run without asking) on, confirm it with the password, or turn it off.
     def bypass_action(self, action, password="", phone=None, end=None):
         # Harsh's rule (2026-12-23): bypass is never on without a working password. `confirm` must carry the
         # sudo password; it is checked with sudo and kept in memory for as long as bypass stays on.
@@ -2361,6 +2395,7 @@ def check_with_lockout(ip, password):
     return True, {"ok": True}
 
 
+# Pair a phone of the same tailnet owner that knows the sudo password.
 def pair_by_password(ip, password, phone):
     t = now()
     left = lockout_left()
@@ -2392,7 +2427,9 @@ def pair_by_password(ip, password, phone):
 
 
 # ---------------------------------------------------------------- local callers
+# Requests from programs on this computer, over the owner-only unix socket.
 class LocalHandler(socketserver.StreamRequestHandler):
+    # One request per connection; callers running as another user are ignored.
     def handle(self):
         cred = self.request.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
         pid, uid, _ = struct.unpack("3i", cred)
@@ -2458,6 +2495,7 @@ def _caller(pid):
     return f"pid {pid} ({cg})"
 
 
+# The threaded unix-socket server.
 class LocalServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
 
@@ -2475,10 +2513,7 @@ def token_hash(header):
     return h if ok else None
 
 
-def token_ok(header):
-    return token_hash(header) is not None
-
-
+# The HTTP API for paired phones, served on the tailnet address only.
 class PhoneHandler(BaseHTTPRequestHandler):
     server_version = "mcpgw-sudo/" + VERSION
 
@@ -2686,6 +2721,7 @@ class PhoneHandler(BaseHTTPRequestHandler):
         self._reply(404, {"ok": False, "error": "not_found"})
 
 
+# This computer's tailnet address, which the phone API binds to.
 def tailscale_ip():
     if os.environ.get("MCPGW_SUDO_BIND"):
         return os.environ["MCPGW_SUDO_BIND"]
@@ -2696,6 +2732,7 @@ def tailscale_ip():
     return ip
 
 
+# This computer's tailnet DNS name (the address if there is none).
 def tailscale_name():
     try:
         out = subprocess.run([TAILSCALE, "status", "--self", "--json"], capture_output=True,
@@ -2794,6 +2831,7 @@ def cmd_import_state(args):
     print(f"kept {len(new['phones'])}; 'never ask', chat trust and the features are off until turned on again")
 
 
+# `serve`: run the broker.
 def cmd_serve():
     global BROKER
     if OWNER and not AS_ROOT:
@@ -2855,6 +2893,7 @@ def _ask(msg, wait):
     return json.loads(buf or b"{}")
 
 
+# `run`: ask the broker to run a command as root and print the result.
 def cmd_run(args):
     action = "run"
     timeout = 600
@@ -2917,6 +2956,7 @@ def cmd_self_update(args):
         print("a running gateway loads the new sudo tool after: mcp-gateway backend restart sudo")
 
 
+# `pair`: make a token for a new phone.
 def cmd_pair(args):
     name = args[0] if args else "phone"
     tok = secrets.token_urlsafe(32)

@@ -396,6 +396,7 @@ fun ComputerFinder() {
     }
     val paired = DeviceStore.all(ctx).map { Discovery.hostOf(it) }.toSet()
 
+    /** Pair with a computer by its sudo password. */
     fun pair(host: String, pw: String, remember: Boolean) {
         busy = true; error = null
         Thread {

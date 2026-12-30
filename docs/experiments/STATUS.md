@@ -1,6 +1,11 @@
 # Status (newest record: 2026-12-30_1934_merge-40-redteam-42.md)
 
 ## Done
+- [x] **Codebase cleanup, no behaviour change** (PR 42, branch `cleanup/2026-12`, rebased onto main after PR 40
+      and the sudo broker hardening, merged 30 Dec, not released): dead code removed, the CLI split into
+      `gateway/mcpgw_commands/` (redone on 0.7.6's CLI; help texts in `helptext.py`), a purpose comment on every
+      public definition, shared test helpers, documentation indexes, the stale `live_pairing.py` checks fixed
+      (records 2026-12-30_1210 and 2026-12-30_1934).
 - [x] **Sudo broker hardening and an optional root-owned broker** (branch `fix/sudo-hardening-20261230`, merged
       into main 30 Dec, not released): full paths, grants for later requests only, one counted lockout, stricter
       crash checks; `scripts/linux/root-broker` (docs/ROOT-BROKER.md); `update helper` knows a root-owned install
@@ -104,7 +109,9 @@
 
 ## To do
 - [ ] **OLD-LAPTOP: do not run `mcp-gateway update helper` or the installer line `update status` prints** there (bug
-      below); its sudo broker is a root-owned one from unmerged work.
+      below) until it runs a release with the fix; its sudo broker is the root-owned one (now on main, PR 47).
+- [ ] **Do not run `mcp-gateway-sudo self-update main`** on any computer before the next release: it pulls the broker
+      from main, which now has broker 0.1.7 and the hardening (merged 30 Dec, not released).
 - [ ] **Phone (SM-A556E): update to app 0.7.6.** Open Gateway, menu, **Check for updates** (from 0.7.2, if it sticks on
       "Android will ask you to confirm": Force stop in Android's app settings, open, retry). Then look at the duration
       rows and the Custom time sheet, and tap the first and last button of each setting's group (the touch check below).
@@ -120,7 +127,8 @@
       "Logging Main laptop back in" notification, then turn it off. Not tested on a real laptop or phone yet.
 - [ ] **Watchdog on Main laptop: needs Harsh's yes** (`sudo scripts/linux/watchdog/install.sh --apply`).
 - [ ] App switches for the remote features (gateway-reboot-app-toggle; what it needs: docs/REBOOT.md "Turning features
-      on and off"). Release of branch `gateway-reboot-setup` (broker 0.1.7). A hardware test of SDDM, LightDM or greetd.
+      on and off"). A release of main (broker 0.1.7: PRs 40 and 47; the cleanup, PR 42). A hardware test of SDDM,
+      LightDM or greetd.
 - [ ] M3 audit of the app: password fields, overflow menu, screen transitions and predictive back, tablet layout, font
       (record 2026-12-25_0255, deviations 7 to 11).
 - [ ] Try `setup hub` on the real TV box over SSH and `setup app` with a real phone (record 2026-12-24_0150).
@@ -135,7 +143,8 @@
       or move it).
 - [ ] Still unrecorded from the 0.1.1 rollout: the extra approver unit restarting on Main laptop; a call longer than
       60 s from a real chat app; the armv7 binary on the box.
-- [ ] Delete the merged branches when wanted.
+- [ ] Delete the merged branches when wanted (also `gateway-reboot-setup`, `fix/sudo-hardening-20261230`,
+      `cleanup/2026-12`, merged 30 Dec).
 - [ ] Later: signature/attestation check on devices (L24); Windows/macOS/Android adapters and builds (experimental,
       not run yet); arm64 file; Go tests in the release workflow; newer action versions (Node 20 warning).
 - [ ] Still open from before: the phone checklist; time a new Claude Desktop chat on the old laptop; delete
@@ -143,7 +152,10 @@
 
 ## Bugs
 - On a root-owned sudo install (OLD-LAPTOP), 0.7.6 says the helpers are behind and prints commands that would put older
-  files back and start the disabled user broker (2026-12-30, record _1722 bug 5). Fix before merging that work.
+  files back and start the disabled user broker (2026-12-30, record _1722 bug 5). Fixed on main (PR 47), not released.
+- Go test `TestIncompatibleDeviceIsNotUsedBeforeItsFirstProbe` fails now and then under `-race` (1 of 32 runs on
+  30 Dec; test only): `Gateway.Close()` does not wait for its device watcher, so an earlier test's probe can still
+  read the protocol numbers this test sets. Fix idea: let `Close` wait for the watcher. Records 2026-12-30_1210, _1934.
 - `tests/live_signin.py` can score 14/15 on an idle machine (a race in the test; fix in PR 45, not merged).
 - `update helper` on a brand-new install: `current/` does not exist until the first update, so it should say "cannot
   check" until then (found by reading, 2026-12-30; not run).
@@ -160,8 +172,6 @@
 - A computer never reached since pairing has no tool list: a call to it is refused at once with the "offline" sentence,
   without the retry (noticed 2026-12-05, harmless).
 - `tests/unit_multidevice.py` fails one test when the shell has `MCP_LABEL` set (2026-12-20, test only).
-- `tests/live_pairing.py` 25/27: two "node off" checks still expect the pre-0.1.1 immediate offline (2026-12-20,
-  test only; same on unmodified v0.1.2).
 - L24-L32.
 - From before: merged `terminal_*` descriptions carry the main laptop's text; L20; `live_resilience.py` "call to dead
   backend" flake (did not happen in the 2026-12-05 run); plain `mcp-gateway desktop` still imports other local servers;

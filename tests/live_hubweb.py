@@ -17,6 +17,7 @@ import urllib.parse, urllib.request
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "tests"))
+from helpers import checker, remove_sandbox  # noqa: E402
 from mcpclient import Client  # noqa: E402
 
 args = [a for a in sys.argv[1:] if not a.startswith("--")]
@@ -37,17 +38,14 @@ def cleanup():
             os.killpg(p.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-    if subprocess.run(["findmnt", ROOT], capture_output=True).returncode != 0:   # never rm a mount point
-        shutil.rmtree(ROOT, ignore_errors=True)
+    remove_sandbox(ROOT)
 
 
 atexit.register(cleanup)
 results = []
 
 
-def check(name, ok, detail=""):
-    results.append(bool(ok))
-    print(("PASS " if ok else "FAIL ") + name + ("" if ok else f"   [{str(detail)[:700]}]"), flush=True)
+check = checker(results, 700)
 
 
 WHERE = os.path.join(ROOT, "where_server.py")
@@ -125,6 +123,7 @@ class Instance:
         os.makedirs(os.path.join(self.home, "bin"))
         shutil.copy(BIN, os.path.join(self.home, "bin", "mcpproxyd"))
         shutil.copy(os.path.join(REPO, "bin", "mcp-gateway"), os.path.join(self.home, "bin", "mcp-gateway"))
+        shutil.copytree(os.path.join(REPO, "gateway", "mcpgw_commands"), os.path.join(self.home, "mcpgw_commands"))
         for f in ("devwatch.py", "approver.py"):
             shutil.copy(os.path.join(REPO, "gateway", f), os.path.join(self.home, f))
         be = {}

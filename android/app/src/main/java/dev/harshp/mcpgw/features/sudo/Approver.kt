@@ -124,6 +124,7 @@ object Approver {
         }
     }
 
+    /** The broker's answer errors in words. */
     fun errorText(e: String?, triesLeft: Int? = null): String = when (e) {
         null -> "unknown error"
         "wrong_password" -> "Wrong password." + (triesLeft?.let { " $it tries left before a 10 min lock." } ?: " Type it again.")

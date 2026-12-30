@@ -31,11 +31,14 @@ class GatewayClient(
     private val connectTimeoutMs: Int = 8_000,
 ) {
 
+    /** A broker call that failed, with the HTTP status if there was one. */
     class GatewayException(message: String, val http: Int = 0) : IOException(message)
 
+    /** GET a JSON object. */
     fun get(path: String, readTimeoutMs: Int = 10_000): JSONObject =
         request("GET", path, null, readTimeoutMs)
 
+    /** POST a JSON object. */
     fun post(path: String, body: JSONObject = JSONObject(), readTimeoutMs: Int = 15_000): JSONObject =
         request("POST", path, body, readTimeoutMs)
 

@@ -55,7 +55,7 @@ The website is never on Funnel. It answers only requests from `tailscale serve` 
 
 `mcp-gateway connect devices` prints `https://<hub>/mcp/d/<computer>` for each computer and `https://<hub>/mcp/all` for all computers. A chat using a per-computer URL can only use that computer, with no popup. A static `X-Device: Laptop 1` header does the same where an app allows headers. Both can only narrow, never widen.
 
-Which apps accept this is **not verified yet**: `mcp-gateway debug trace on` shows what each app sends ([MORNING-CHECKLIST.md](MORNING-CHECKLIST.md)).
+Which apps accept this is **not verified yet**: `mcp-gateway debug trace on` shows what each app sends ([MULTIDEVICE-CHECKS.md](MULTIDEVICE-CHECKS.md)).
 
 ## `device_whoami` (Claude Desktop, Claude Code)
 

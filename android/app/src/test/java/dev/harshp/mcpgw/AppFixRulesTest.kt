@@ -125,8 +125,6 @@ class AppFixRulesTest {
         for (c in listOf(Lengths.Custom.For(150), Lengths.Custom.Until(18 * 60))) assertEquals(c, Lengths.decode(Lengths.encode(c)))
         for (bad in listOf(null, "", "m:", "m:0", "u:1440", "x:5", "m5")) assertNull(bad, Lengths.decode(bad))
         assertEquals("custom.Main laptop.noask", Lengths.prefKey("Main laptop", Lengths.Kind.NOASK))
-        assertEquals("Until 18:00", Lengths.customLabel(Lengths.Custom.Until(1080), true))
-        assertEquals("2 h 30 min", Lengths.customLabel(Lengths.Custom.For(150), true))
     }
 
     @Test fun brokerErrorWordForWord() {

@@ -5,26 +5,25 @@ The live units, the ~/.local/bin link and ~/.mcp-gateway must stay untouched.
 
   python3 -I tests/live_install.py
 """
-import atexit, hashlib, json, os, shutil, subprocess, sys
+import atexit, hashlib, json, os, subprocess, sys
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from helpers import checker, remove_sandbox  # noqa: E402
 LIVE = os.path.expanduser("~/.mcp-gateway")
 S = subprocess.check_output(["mktemp", "-d", "/tmp/w11c-sandbox.XXXXXX"], text=True).strip()
 HOME_DIR = os.path.join(S, "gw")
 
 
 def cleanup():
-    if subprocess.run(["findmnt", S], capture_output=True).returncode != 0:   # never rm a mount point
-        shutil.rmtree(S, ignore_errors=True)
+    remove_sandbox(S)
 
 
 atexit.register(cleanup)
 results = []
 
 
-def check(name, ok, detail=""):
-    results.append(bool(ok))
-    print(("PASS " if ok else "FAIL ") + name + ("" if ok else f"   [{str(detail)[-600:]}]"), flush=True)
+check = checker(results, -600)
 
 
 def sha(p):
