@@ -13,6 +13,7 @@ Where it gets the events (one of):
   --hub URL --device NAME   the hub's /mcp (tailnet), token from MCPGW_CRASH_WATCH_TOKEN or --token-file FILE; the
                             hub's static client (on the hub: mcp-gateway client add crash-watch, then trust it). The
                             watcher can live on any device of the tailnet: the hub, the other laptop.
+  --config FILE             a JSON file {"url", "token", "device"} (mode 600) instead of the three above
   --local                   this laptop's own broker socket (~/.mcp-gateway/sudo.sock): tests, or a watcher on the
                             laptop itself (which dies with a kernel crash, so prefer another device)
 
@@ -272,8 +273,12 @@ def watch(src, all_events=False, offline_after=0.0, cursor=None, out=print, cloc
         cursor = r.get("cursor") or cursor
         if evs and (all_events or r.get("crashed")):
             ev = next((e for e in reversed(evs) if e.get("name") == "crash.at_login_screen"), evs[-1])
-            return EXIT_EVENT, {"name": ev.get("name"), "laptop": src.name, "event": ev, "events": evs,
-                                "cursor": cursor, "state": r.get("state"),
+            st = {k: v for k, v in (r.get("state") or {}).items() if k not in ("open_crash", "cursor")}
+            slim = [{k: v for k, v in e.items() if k not in ("seq", "time", "cursor")} for e in evs]
+            return EXIT_EVENT, {"name": ev.get("name"), "laptop": src.name, "event": slim[evs.index(ev)],
+                                **({"other_events": [e for e in slim if e["eventId"] != ev.get("eventId")]}
+                                   if len(evs) > 1 else {}),
+                                "cursor": cursor, "state": st,
                                 "next": "crash: run `mcp-gateway crash-watch login` (or call "
                                         "log_back_in_after_crash), then `wait-back`, then `watch` again"
                                 if ev.get("name") == "crash.at_login_screen" else "run watch again"}
@@ -282,7 +287,7 @@ def watch(src, all_events=False, offline_after=0.0, cursor=None, out=print, cloc
 def wait_back(src, timeout=300.0, clock=time.time, sleep=time.sleep):
     """Until the owner is in a graphical session again (the broker's crash watch looks every 10 s)."""
     end = clock() + timeout
-    cursor = None
+    cursor, last = None, None
     while clock() < end:
         try:
             r = src.wait(cursor, min(20, max(1, int(end - clock()))), all_events=True)
@@ -290,9 +295,10 @@ def wait_back(src, timeout=300.0, clock=time.time, sleep=time.sleep):
             sleep(2)                                  # the login screen restarting can cut the link for a while
             continue
         cursor = r.get("cursor") or cursor
-        if (r.get("state") or {}).get("logged_in") is True:
-            return EXIT_EVENT, r.get("state")
-    return EXIT_TIMEOUT, None
+        last = {k: v for k, v in (r.get("state") or {}).items() if k != "cursor"}
+        if last.get("logged_in") is True:
+            return EXIT_EVENT, last
+    return EXIT_TIMEOUT, last
 
 
 # ---- the MCP events bridge (stdio): for Claude Code on the watcher's device -------------------------------------
@@ -570,6 +576,15 @@ def _opts(argv):
 def source_from(o):
     if o.get("local"):
         return LocalSource(o.get("socket"))
+    if o.get("config"):
+        try:
+            with open(os.path.expanduser(o["config"])) as f:
+                c = json.load(f)
+            o = dict({"hub": c.get("url"), "device": c.get("device")}, **o)
+            if c.get("token") and not o.get("token-file"):
+                os.environ["MCPGW_CRASH_WATCH_TOKEN"] = str(c["token"])
+        except (OSError, ValueError, AttributeError) as e:
+            raise SetupError(f"cannot read the config file: {e}")
     url = o.get("hub") or os.environ.get("MCPGW_CRASH_WATCH_HUB")
     if not url:
         raise SetupError("say where to watch: --hub URL --device NAME (or --local on the laptop itself)")
