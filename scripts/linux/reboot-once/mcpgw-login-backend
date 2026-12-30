@@ -17,8 +17,8 @@ purpose (stdlib only, imports nothing from the user's home), because root runs i
                                           dedicated action, never through plain sudo_run (docs/REBOOT.md "The block")
 
 Backends (docs/REBOOT.md has the support table):
-  gdm      GNOME's login screen. Built. "tested" only on Ubuntu 24.04 + GNOME 46 (Main laptop, reboot mode,
-           2026-12-24). The relogin mode is "experimental" until it has run on a real laptop.
+  gdm      GNOME's login screen. Built. "tested" only on Ubuntu 24.04 + GNOME 46 (Main laptop: reboot mode
+           2026-12-24, relogin mode 2026-12-26). Everything else is "experimental" until it has run on real hardware.
   sddm, lightdm, greetd   detected, NOT built: "experimental / not tested"; enable-once refuses.
   Keyrings: gnome-keyring (built: pam_mcpgw_autologin + TPM seal), kwallet (stub, not built).
   Windows (AutoAdminLogon + LSA secret) and macOS (kcpassword; FileVault blocks it) are a design only (docs/REBOOT.md).
@@ -40,6 +40,8 @@ LEVEL_TEXT = {TESTED: "Tested", EXPERIMENTAL: "Experimental / not tested"}
 # Where each combination was verified on real hardware. Only these are "tested" (Harsh, 25 Dec 05:55 IST).
 TESTED_ON = {
     ("gdm", "reboot", "ubuntu", "24.04"): "Main laptop (harsh), Ubuntu 24.04.5, GNOME 46, GDM 46, 2026-12-24",
+    ("gdm", "relogin", "ubuntu", "24.04"): "Main laptop (harsh), Ubuntu 24.04.5, GNOME 46, GDM 46, 2026-12-26 "
+                                           "(crash log-in manual test)",
 }
 WRAPPERS = ("/usr/local/sbin/mcpgw-reboot-once", "/usr/local/sbin/mcpgw-relogin-once")
 INSTALLED_REMOVER = "/usr/local/lib/mcpgw/reboot-once/install.sh"

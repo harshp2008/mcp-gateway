@@ -111,9 +111,17 @@ class Detect(unittest.TestCase):
         self.assertEqual((d["backend"], d["supported"], d["level"]), ("gdm", True, "tested"))
         self.assertIn("Main laptop", d["tested_on"])
 
-    def test_ubuntu_gdm_relogin_is_experimental(self):
+    def test_ubuntu_gdm_relogin_is_tested(self):
+        # the crash log-in manual test passed on Main laptop on 26 Dec (docs/REBOOT.md); until 30 Dec the code said
+        # Experimental while the docs said Tested
         d = self.detect(mode="relogin")
-        self.assertEqual((d["backend"], d["supported"], d["level"]), ("gdm", True, "experimental"))
+        self.assertEqual((d["backend"], d["supported"], d["level"]), ("gdm", True, "tested"))
+        self.assertIn("2026-12-26", d["tested_on"])
+
+    def test_other_ubuntu_versions_are_experimental(self):
+        # the old laptop's Ubuntu 26.04 has the helper but no test yet
+        d = self.detect(mode="relogin", osr='PRETTY_NAME="Ubuntu 26.04 LTS"\nID=ubuntu\nVERSION_ID="26.04"\n')
+        self.assertEqual((d["supported"], d["level"]), (True, "experimental"))
         self.assertEqual(d["level_text"], "Experimental / not tested")
 
     def test_fedora_gdm_is_experimental(self):
