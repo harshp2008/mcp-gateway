@@ -4,7 +4,8 @@
 - [x] **0.7.6** (branch `feat/first-run-and-docs`): a fresh laptop gets Tailscale ready before it looks for the hub;
       `mcp-gateway update` shows the sudo and root helpers, new `update helper [--rollback]`; help for every command;
       README and guides rewritten (records 2026-12-30_1550 and 2026-12-30_1722). The new setup order has not run on a
-      real fresh laptop with real Tailscale.
+      real fresh laptop with real Tailscale. Published 30 Dec 19:06 IST. The hub and Main laptop run it, Main laptop's
+      sudo helper and root helpers are up to date; OLD-LAPTOP followed by itself at 19:23.
 - [x] **0.7.5** (branch `fix/google-signin`): the first Gemini sign-in no longer ends on the closed page, and a
       repeated or unanswered token renewal no longer signs the app out (record 2026-12-30_1340). Not tried with a
       real Gemini sign-in yet.
@@ -92,22 +93,21 @@
       hub + laptop timed in two containers on the old laptop (record 2026-12-24_0150).
 
 ## To do
-- [ ] **Sudo broker 0.1.6 on each laptop**, in a plain terminal: `mcp-gateway-sudo self-update main && mcp-gateway
-      backend restart sudo` (from a broker older than 0.1.4, run the self-update twice).
-- [ ] **Phone (SM-A556E): update to app 0.7.4.** Open Gateway, menu, **Check for updates** (from 0.7.2, if it sticks on
+- [ ] **OLD-LAPTOP: do not run `mcp-gateway update helper` or the installer line `update status` prints** there (bug
+      below); its sudo broker is a root-owned one from unmerged work.
+- [ ] **Phone (SM-A556E): update to app 0.7.6.** Open Gateway, menu, **Check for updates** (from 0.7.2, if it sticks on
       "Android will ask you to confirm": Force stop in Android's app settings, open, retry). Then look at the duration
       rows and the Custom time sheet, and tap the first and last button of each setting's group (the touch check below).
-- [ ] **Tablet (SM-X616B): 0.7.4** (it was offline at the release); open it.
-- [ ] With the update to 0.7.4, on a device: the notes as Markdown, the pinned button, quit mid-download and retry.
+- [ ] **Tablet (SM-X616B): 0.7.6** (last recorded 0.7.3, offline); open it.
+- [ ] With an app update, on a device: the notes as Markdown, the pinned button, quit mid-download and retry.
 - [ ] **0.7.2 on a device, the rest**: the home screen was seen on the tablet (26 Dec). Still open: the other screens
       (`scripts/app-demo`, branch `docs/gateway-m3-audit`) and a touch check of the connected button groups' end
       buttons (Robolectric's legacy shadow drops those touches; native graphics does not).
-- [ ] **0.7.4 on the phone and Main laptop**: a crash log-in with the saved password (two fingerprint prompts) and
+- [ ] **On the phone and Main laptop**: a crash log-in with the saved password (two fingerprint prompts) and
       "Set up with fingerprint" on the computer page (docs/REBOOT.md manual test, step 4).
-- [ ] **"Log back in without asking" on a device** (after 0.7.4 and sudo helper 0.1.6 on Main laptop): turn it on for
+- [ ] **"Log back in without asking" on a device** (Main laptop has the sudo helper it needs): turn it on for
       1 h, crash GNOME (docs/REBOOT.md manual test), ask from a chat with `log_back_in_after_crash`; check the phone's
       "Logging Main laptop back in" notification, then turn it off. Not tested on a real laptop or phone yet.
-- [ ] Crash log-in test on the old laptop (Ubuntu 26.04; helper installed 26 Dec with `libpam0g-dev`, not tested).
 - [ ] **Watchdog on Main laptop: needs Harsh's yes** (`sudo scripts/linux/watchdog/install.sh --apply`).
 - [ ] App switches for the remote features (gateway-reboot-app-toggle); the rest of item 01m (other login screens,
       KWallet, Windows/macOS stubs in code).
@@ -132,6 +132,12 @@
       `/tmp/w11c-sandbox.eTsyKG` and `/tmp/w11c-sandbox.rI9txV` on the box; `claude auth login` on the old laptop.
 
 ## Bugs
+- On a root-owned sudo install (OLD-LAPTOP), 0.7.6 says the helpers are behind and prints commands that would put older
+  files back and start the disabled user broker (2026-12-30, record _1722 bug 5). Fix before merging that work.
+- `tests/live_signin.py` can score 14/15 on an idle machine (a race in the test; fix in PR 45, not merged).
+- `update helper` on a brand-new install: `current/` does not exist until the first update, so it should say "cannot
+  check" until then (found by reading, 2026-12-30; not run).
+- `tests/fresh_setup/run_yes.sh` and `run_tty.sh` exit 0 when the containers died (2026-12-30, test only).
 - App **0.7.2 and older**: quitting during an update, or leaving Android's install dialog, can leave both buttons of
   App updates off. Force stop Gateway, open it again, retry. Fixed in 0.7.3.
 - App: for the first seconds after a cold start Home lists each computer as "Offline" while its Tailscale is still
