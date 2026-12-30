@@ -1,6 +1,11 @@
 # Status (newest record: 2026-12-30_1934_merge-40-redteam-42.md)
 
 ## Done
+- [x] **Codebase cleanup, no behaviour change** (PR 42, branch `cleanup/2026-12`, rebased onto main after PR 40
+      and the sudo broker hardening, merged 30 Dec, not released): dead code removed, the CLI split into
+      `gateway/mcpgw_commands/` (redone on 0.7.6's CLI; help texts in `helptext.py`), a purpose comment on every
+      public definition, shared test helpers, documentation indexes, the stale `live_pairing.py` checks fixed
+      (records 2026-12-30_1210 and 2026-12-30_1934).
 - [x] **Sudo broker hardening and an optional root-owned broker** (branch `fix/sudo-hardening-20261230`, merged
       into main 30 Dec, not released): full paths, grants for later requests only, one counted lockout, stricter
       crash checks; `scripts/linux/root-broker` (docs/ROOT-BROKER.md); `update helper` knows a root-owned install
@@ -160,8 +165,6 @@
 - A computer never reached since pairing has no tool list: a call to it is refused at once with the "offline" sentence,
   without the retry (noticed 2026-12-05, harmless).
 - `tests/unit_multidevice.py` fails one test when the shell has `MCP_LABEL` set (2026-12-20, test only).
-- `tests/live_pairing.py` 25/27: two "node off" checks still expect the pre-0.1.1 immediate offline (2026-12-20,
-  test only; same on unmodified v0.1.2).
 - L24-L32.
 - From before: merged `terminal_*` descriptions carry the main laptop's text; L20; `live_resilience.py` "call to dead
   backend" flake (did not happen in the 2026-12-05 run); plain `mcp-gateway desktop` still imports other local servers;

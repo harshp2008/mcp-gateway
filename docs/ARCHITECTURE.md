@@ -1,5 +1,37 @@
 # Architecture
 
+## Repository layout
+
+| Path | What is in it |
+|---|---|
+| `bin/mcp-gateway` | The CLI's entry point: loads `gateway/mcpgw_commands/`, runs `setup`, `app` and the command table. |
+| `gateway/mcpgw_commands/` | The CLI's commands, one module per area (table below). Installed to `~/.mcp-gateway/mcpgw_commands/`. |
+| `gateway/*.py` | Services and helpers installed beside the CLI: `approver`, `updater` + `platform_adapter`, `devwatch` + `devwatch_proxy`, `app_install` + `apksig`, `easysetup` + `tui`, `sudo_broker` + `sudo_mcp` + `crash_login`, `appversion`, `patch_open_terminal`. |
+| `patches/mcpproxy.patch` | The Go gateway, as a patch on upstream `hoophq/mcpproxy`. |
+| `templates/` | systemd user units. |
+| `scripts/` | `release.sh`, `build_tsbridge.sh`, `android-key.py`; `linux/reboot-once/` (root helpers), `linux/watchdog/`. |
+| `android/` | The phone app ([its README](../android/README.md)). |
+| `extension/` | The browser extension. |
+| `tests/` | `unit_*` (offline), `live_*` (throwaway instances and containers), `fresh_setup/` (two containers, end to end). |
+| `install.sh`, `install.ps1` | The installers. |
+
+The CLI modules:
+
+| Module | Commands and helpers |
+|---|---|
+| `base` | paths, `settings.json`, tokens, small helpers |
+| `render` | settings to `config.yaml` + `gateway.env` |
+| `services` | systemd and Windows Scheduled Tasks, restart and health |
+| `backends`, `access` | `backend`; `name`, `url`, `client`, `trust`, `ext` |
+| `desktop` | `desktop`: Claude Desktop and Claude Code |
+| `tailnet`, `connect`, `pairing`, `devices` | `funnel`/tailnet; `connect`; `pair`, `join`, `role`; `devices` |
+| `lifecycle`, `versions`, `doctor` | `uninstall`, `status`; `update`, `version`; `doctor` |
+| `qr`, `trace`, `whoami`, `activity`, `remote_approver` | QR encoder; `debug trace`; `device_whoami`; `devwatch`; `approver` |
+
+`bin/mcp-gateway` re-exports every name of these modules, so `easysetup.py` and the tests use it as one module. The
+modules are not in the updater's list of managed files: an installed release keeps them inside its version folder and
+the CLI finds them through its own real path, so rolling back to a release without them still works.
+
 ## Pieces
 
 ```
@@ -14,7 +46,7 @@ Claude Desktop / Code ─────────────┼──► mcppro
 ```
 
 - `install.sh`: builds `mcpproxyd` from upstream at `UPSTREAM_COMMIT` + `patches/mcpproxy.patch` into `~/.mcp-gateway/bin`, version-stamped from `VERSION` (a release archive ships it prebuilt). Installs the updater (`gateway/updater.py`, `gateway/platform_adapter.py`, `templates/mcp-gateway-updater.service`), the CLI, the approver, and **three** systemd user units (`mcp-gateway`, `mcp-gateway-approver`, `mcp-gateway-updater` from `templates/`). Before changing anything it backs up all state, and it restores that backup if any step fails.
-- `bin/mcp-gateway` (Python, no dependencies): owns `settings.json`. `render` turns it into `config.yaml` + `gateway.env`. Every screen (`connect`, `funnel`, `pair`, `join`, `doctor`) lives here, as does the QR encoder.
+- `bin/mcp-gateway` + `gateway/mcpgw_commands/` (Python, no dependencies): owns `settings.json`. `render` turns it into `config.yaml` + `gateway.env`. Every screen (`connect`, `funnel`, `pair`, `join`, `doctor`) lives there, as does the QR encoder.
 - `gateway/approver.py`: the popups. "Approve & trust" writes the request's subject to `trusted.json`.
 - State in `~/.mcp-gateway`: `settings.json` (+`.bak`), `gateway.env` (+`.bak`, secrets, mode 600), `config.yaml` (generated), `trusted.json`, `oauth-clients.json`, `oauth-refresh.json` (hashes only), `oauth-signing-key.pem`, `backend-status.json`, `catalogs/`, `sessions/`, `pairing/`.
 
