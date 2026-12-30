@@ -23,10 +23,10 @@ index a309753..8f3d31f 100644
  		Age:        age,
  		AgeSeconds: age.Seconds(),
 diff --git a/auth/authserver/authorize.go b/auth/authserver/authorize.go
-index 4af08a9..c261398 100644
+index 4af08a9..1f8e003 100644
 --- a/auth/authserver/authorize.go
 +++ b/auth/authserver/authorize.go
-@@ -21,7 +21,32 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
+@@ -21,7 +21,36 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
  	clientID := q.Get("client_id")
  	redirectURI := q.Get("redirect_uri")
  
@@ -35,8 +35,12 @@ index 4af08a9..c261398 100644
 +	// consent slot taken, no client metadata fetched. Nothing is redirected
 +	// (the client and redirect URI are not checked yet). See connectwindow.go.
 +	if s.connect != nil && s.upstream == nil && !s.connect.IsOpen() {
-+		s.refuseClosed(w, clientID)
-+		return
++		if !s.fromOwner(r, redirectURI) {
++			s.refuseClosed(w, clientID, clientID+"\x00"+q.Get("state")+"\x00"+q.Get("code_challenge"))
++			return
++		}
++		s.log.Info("connect window closed, but the sign-in comes from the owner's tailnet device: asking",
++			"client_id", clean(clientID, 200))
 +	}
 +
  	c, ok := s.store.getClient(clientID)
@@ -59,7 +63,7 @@ index 4af08a9..c261398 100644
  	if !ok {
  		writeOAuthError(w, http.StatusBadRequest, "invalid_client", "unknown client_id")
  		return
-@@ -79,13 +104,35 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
+@@ -79,13 +108,35 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
  	}
  
  	if s.upstream == nil {
@@ -102,7 +106,7 @@ index 4af08a9..c261398 100644
  		s.issueCode(w, r, g)
  		return
  	}
-@@ -178,7 +225,9 @@ func (s *Server) issueCode(w http.ResponseWriter, r *http.Request, g *grant) {
+@@ -178,7 +229,9 @@ func (s *Server) issueCode(w http.ResponseWriter, r *http.Request, g *grant) {
  	g.CodeIssued = s.now()
  	s.store.putCode(g)
  
@@ -113,7 +117,7 @@ index 4af08a9..c261398 100644
  	if err != nil {
  		// Registration validated the URI, so client input cannot reach this
  		// branch; fail closed rather than redirect somewhere odd.
-@@ -264,3 +313,25 @@ func verifyPKCE(verifier, challenge string) bool {
+@@ -264,3 +317,25 @@ func verifyPKCE(verifier, challenge string) bool {
  	sum := sha256.Sum256([]byte(verifier))
  	return base64.RawURLEncoding.EncodeToString(sum[:]) == challenge
  }
@@ -946,10 +950,10 @@ index 0000000..9b2e02d
 +}
 diff --git a/auth/authserver/connectwindow.go b/auth/authserver/connectwindow.go
 new file mode 100644
-index 0000000..7b22eaa
+index 0000000..4b9493d
 --- /dev/null
 +++ b/auth/authserver/connectwindow.go
-@@ -0,0 +1,250 @@
+@@ -0,0 +1,344 @@
 +package authserver
 +
 +// Local patch (2026-12-23, security audit D5): the "connect window".
@@ -970,6 +974,14 @@ index 0000000..7b22eaa
 +// one, and raises no popup, so strangers can neither prompt the owner nor
 +// occupy the slot.
 +//
++// Two ways through while it is closed (2026-12-30), because the owner's first
++// sign-in from Gemini used to end on the closed page and looked cancelled:
++//   - the owner's own tailnet device (SetOwnRequest) signing in to a known AI
++//     app goes straight to the popup. A stranger arrives over Funnel, which
++//     Tailscale marks and gives no identity, so they stay gated;
++//   - otherwise the page waits: it reloads the same request for waitPageFor,
++//     so opening a window carries that sign-in on instead of failing it.
++//
 +// Not gated, on purpose (none of them raises a popup):
 +//   - /token: the code exchange that follows an approved popup, and refresh
 +//     tokens, so chats that are already connected keep working;
@@ -984,9 +996,12 @@ index 0000000..7b22eaa
 +// The window lives in memory only: a gateway restart closes it (fail closed).
 +
 +import (
++	"crypto/sha256"
 +	"fmt"
++	"html"
 +	"log/slog"
 +	"net/http"
++	"net/url"
 +	"strings"
 +	"sync"
 +	"time"
@@ -1003,6 +1018,10 @@ index 0000000..7b22eaa
 +	closedLogCap     = 20        // log lines per hour for all clients together
 +	closedLogClients = 256       // client ids remembered for the per-client rule
 +	closedPerMinute  = 30        // refusals answered with the page per minute; more get 429
++
++	waitPageFor  = 10 * time.Minute // how long one closed page keeps reloading
++	waitReload   = 5                // seconds between reloads
++	waitingFlows = 256              // sign-ins remembered as waiting
 +)
 +
 +// ConnectWindowStatus is what `mcp-gateway connect status` shows.
@@ -1036,6 +1055,8 @@ index 0000000..7b22eaa
 +	logMuted  bool                 // the "further attempts not logged" line was written
 +	rateStart time.Time            // start of the current one-minute refusal budget
 +	rateCount int
++
++	waiting map[[32]byte]time.Time // sign-in -> when its page was first shown
 +}
 +
 +// NewConnectWindow returns a closed window. log may be nil.
@@ -1043,13 +1064,54 @@ index 0000000..7b22eaa
 +	if log == nil {
 +		log = slog.Default()
 +	}
-+	return &ConnectWindow{now: time.Now, log: log.With("component", "connect-window"), logged: map[string]time.Time{}}
++	return &ConnectWindow{now: time.Now, log: log.With("component", "connect-window"),
++		logged: map[string]time.Time{}, waiting: map[[32]byte]time.Time{}}
 +}
 +
 +// SetConnectWindow installs the gate on /authorize (local patch). nil, the
 +// default, means no gate: every /authorize goes on to the consent hook. It
 +// has no effect with an upstream IdP (no popup there).
 +func (s *Server) SetConnectWindow(c *ConnectWindow) { s.connect = c }
++
++// SetOwnRequest (local patch) lets the owner's own tailnet devices sign in to
++// a known app without a window. own must be true only for requests whose
++// identity headers can be trusted. nil, the default, means nobody.
++func (s *Server) SetOwnRequest(own func(*http.Request) bool) { s.ownRequest = own }
++
++// SetConnectPage is the owner's page that opens a window, linked from the
++// closed page. It comes from the config, never from a request.
++func (s *Server) SetConnectPage(u string) { s.connectPage = u }
++
++// knownAppHosts are the callback hosts of the AI apps the owner connects. The
++// authorization code goes there, so a link planted in the owner's browser can
++// hand it to one of these apps only, never to the site that planted it.
++var knownAppHosts = map[string]bool{
++	"claude.ai":                            true,
++	"claude.com":                           true,
++	"chatgpt.com":                          true,
++	"oauth-redirect.googleusercontent.com": true,
++	"oauth-redirect-sandbox.googleusercontent.com": true,
++	"oauth-redirect-test.googleusercontent.com":    true,
++}
++
++func knownAppRedirect(raw string) bool {
++	u, err := url.Parse(raw)
++	if err != nil || u.User != nil {
++		return false
++	}
++	switch u.Scheme {
++	case "https":
++		return knownAppHosts[strings.ToLower(u.Host)]
++	case "http": // a command-line app on the owner's own computer
++		return isLoopbackHost(u.Hostname())
++	}
++	return false
++}
++
++// fromOwner reports a sign-in that may ask the owner with the window closed.
++func (s *Server) fromOwner(r *http.Request, redirectURI string) bool {
++	return s.ownRequest != nil && s.ownRequest(r) && knownAppRedirect(redirectURI)
++}
 +
 +// Open opens (or re-opens, replacing the end time) the window for d, which
 +// must be between one minute and MaxConnectWindow. by says who opened it, for
@@ -1107,13 +1169,12 @@ index 0000000..7b22eaa
 +
 +// noteRefused records one closed-window /authorize and writes at most the
 +// log lines the limits allow. It reports whether the caller is over the
-+// per-minute limit (answer 429 instead of the page).
-+func (c *ConnectWindow) noteRefused(clientID string) (tooMany bool) {
++// per-minute limit (answer 429 instead of the page), and whether this sign-in
++// (flow) should keep waiting. A waiting page's reloads count once.
++func (c *ConnectWindow) noteRefused(clientID, flow string) (tooMany, wait bool) {
 +	c.mu.Lock()
 +	defer c.mu.Unlock()
 +	now := c.now()
-+	c.refused++
-+	c.lastRefused = now
 +
 +	if now.Sub(c.rateStart) >= time.Minute {
 +		c.rateStart, c.rateCount = now, 0
@@ -1121,12 +1182,31 @@ index 0000000..7b22eaa
 +	c.rateCount++
 +	tooMany = c.rateCount > closedPerMinute
 +
++	id := sha256.Sum256([]byte(flow))
++	if first, ok := c.waiting[id]; ok {
++		wait = now.Sub(first) < waitPageFor // a reload: not a new attempt
++	} else {
++		c.refused++
++		c.lastRefused = now
++		if len(c.waiting) >= waitingFlows {
++			for k, t := range c.waiting {
++				if now.Sub(t) >= waitPageFor {
++					delete(c.waiting, k)
++				}
++			}
++		}
++		if len(c.waiting) < waitingFlows {
++			c.waiting[id] = now
++			wait = true
++		}
++	}
++
 +	if now.Sub(c.logHour) >= time.Hour {
 +		c.logHour, c.logLines, c.logMuted = now, 0, false
 +	}
 +	key := clean(clientID, 200)
 +	if t, ok := c.logged[key]; ok && now.Sub(t) < closedLogEvery {
-+		return tooMany
++		return tooMany, wait
 +	}
 +	if c.logLines >= closedLogCap {
 +		if !c.logMuted {
@@ -1134,7 +1214,7 @@ index 0000000..7b22eaa
 +			c.log.Warn("connect window closed: more sign-in attempts this hour are refused without a log line",
 +				"limit_per_hour", closedLogCap)
 +		}
-+		return tooMany
++		return tooMany, wait
 +	}
 +	if len(c.logged) >= closedLogClients {
 +		for k, t := range c.logged {
@@ -1149,7 +1229,7 @@ index 0000000..7b22eaa
 +	c.logLines++
 +	c.log.Warn("connect window closed: refused a new sign-in without a popup "+
 +		"(if this was you: mcp-gateway connect open, then try again)", "client_id", key)
-+	return tooMany
++	return tooMany, wait
 +}
 +
 +// clean makes caller-supplied text safe and short for a log line or status.
@@ -1166,28 +1246,46 @@ index 0000000..7b22eaa
 +	return s
 +}
 +
-+// closedPage is the whole answer to a closed-window /authorize. It is a
-+// constant: nothing from the request is echoed back.
-+const closedPage = `<!doctype html>
-+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-+<title>Connecting a new app is closed</title></head>
++// closedPage is the whole answer to a closed-window /authorize. Nothing from
++// the request is echoed back; the only variable part is the configured link.
++// wait makes the page reload its own request until a window opens.
++func closedPage(connectPage string, wait bool) string {
++	title, refresh := "Connecting a new app is closed", ""
++	then := "then connect the app again while the window is open (10 minutes unless you chose another length)."
++	if wait {
++		title = "Waiting for you to allow new apps"
++		refresh = fmt.Sprintf("\n<meta http-equiv=\"refresh\" content=\"%d\">", waitReload)
++		then = "and leave this page open: it carries on by itself and asks you to approve."
++	}
++	link := "press <b>Open a connect window</b> on the Connect page of your hub's website"
++	if connectPage != "" {
++		link = `<a href="` + html.EscapeString(connectPage) + `" target="_blank" rel="noopener noreferrer">open the Connect page</a>` +
++			" (from a device on your tailnet) and press <b>Open a connect window</b>"
++	}
++	return `<!doctype html>
++<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">` + refresh + `
++<title>` + title + `</title></head>
 +<body style="font-family: system-ui, sans-serif; max-width: 36rem; margin: 3rem auto; padding: 0 1rem; line-height: 1.5">
-+<h1>Connecting a new app is closed</h1>
-+<p>Open a connect window on your computer:</p>
++<h1>` + title + `</h1>
++<p>Open a connect window: ` + link + `, or run this on your computer:</p>
 +<pre style="background:#eee; padding: .6rem">mcp-gateway connect open</pre>
-+<p>(or press <b>Open a connect window</b> on the Connect page of your hub's website), then connect the app again
-+while the window is open (10 minutes unless you chose another length). Apps that are already connected keep working.</p>
++<p>` + strings.ToUpper(then[:1]) + then[1:] + ` Apps that are already connected keep working.</p>
 +<p>If you did not try to connect an app, you can close this page. Nothing was asked on your computers.</p>
 +</body></html>
 +`
++}
 +
 +// refuseClosed answers a closed-window /authorize: the page, or a bare 429.
-+func (s *Server) refuseClosed(w http.ResponseWriter, clientID string) {
++func (s *Server) refuseClosed(w http.ResponseWriter, clientID, flow string) {
 +	h := w.Header()
 +	h.Set("Cache-Control", "no-store")
 +	h.Set("X-Content-Type-Options", "nosniff")
-+	if s.connect.noteRefused(clientID) {
++	tooMany, wait := s.connect.noteRefused(clientID, flow)
++	if tooMany {
 +		h.Set("Retry-After", "60")
++		if wait {
++			h.Set("Refresh", "60")
++		}
 +		h.Set("Content-Type", "text/plain; charset=utf-8")
 +		w.WriteHeader(http.StatusTooManyRequests)
 +		_, _ = w.Write([]byte("Too many requests.\n"))
@@ -1198,14 +1296,14 @@ index 0000000..7b22eaa
 +	h.Set("X-Frame-Options", "DENY")
 +	h.Set("Referrer-Policy", "no-referrer")
 +	w.WriteHeader(http.StatusForbidden)
-+	_, _ = w.Write([]byte(closedPage))
++	_, _ = w.Write([]byte(closedPage(s.connectPage, wait)))
 +}
 diff --git a/auth/authserver/connectwindow_test.go b/auth/authserver/connectwindow_test.go
 new file mode 100644
-index 0000000..360530e
+index 0000000..c67c892
 --- /dev/null
 +++ b/auth/authserver/connectwindow_test.go
-@@ -0,0 +1,327 @@
+@@ -0,0 +1,328 @@
 +package authserver
 +
 +// Local patch tests (2026-12-23, audit D5): the connect window in front of
@@ -1293,7 +1391,8 @@ index 0000000..360530e
 +	if loc := resp.Header.Get("Location"); loc != "" {
 +		t.Fatalf("closed window redirected to %q; it must answer the page itself", loc)
 +	}
-+	if !strings.Contains(string(body), "Connecting a new app is closed") || !strings.Contains(string(body), "mcp-gateway connect open") {
++	if !strings.Contains(string(body), "Waiting for you to allow new apps") &&
++		!strings.Contains(string(body), "Connecting a new app is closed") || !strings.Contains(string(body), "mcp-gateway connect open") {
 +		t.Fatalf("closed window page does not say how to open one: %s", body)
 +	}
 +	if strings.Contains(string(body), clientID) && clientID != "" {
@@ -1564,7 +1663,7 @@ index 0000000..1823dfd
 +func (s *Server) SetConsent(f ConsentFunc) { s.consent = f }
 diff --git a/auth/authserver/consent_test.go b/auth/authserver/consent_test.go
 new file mode 100644
-index 0000000..abfb3b8
+index 0000000..d5f1aaf
 --- /dev/null
 +++ b/auth/authserver/consent_test.go
 @@ -0,0 +1,91 @@
@@ -1638,8 +1737,8 @@ index 0000000..abfb3b8
 +	if rg, ok := s2.store.takeRefresh("refresh-secret-value", s2.now()); !ok || rg.Subject != "oauth:c1" {
 +		t.Fatal("refresh token lost across restart")
 +	}
-+	if _, ok := s2.store.takeRefresh("refresh-secret-value", s2.now()); ok {
-+		t.Fatal("refresh token reusable (rotation broken)")
++	if _, ok := s2.store.takeRefresh("refresh-secret-value", s2.now().Add(2*time.Hour)); ok {
++		t.Fatal("expired refresh token accepted")
 +	}
 +}
 +
@@ -1707,11 +1806,315 @@ index df6a43a..9f3e5b3 100644
  		return nil, fmt.Errorf("write signing key %s: %w", path, err)
  	}
  	return key, nil
+diff --git a/auth/authserver/reuse_test.go b/auth/authserver/reuse_test.go
+new file mode 100644
+index 0000000..510e258
+--- /dev/null
++++ b/auth/authserver/reuse_test.go
+@@ -0,0 +1,298 @@
++package authserver
++
++// Local patch tests (2026-12-30): the reuse window for rotated refresh tokens,
++// and the two ways past a closed connect window.
++
++import (
++	"io"
++	"log/slog"
++	"net/http"
++	"net/url"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++// takeRefresh is the store exchange without a request check, for tests.
++func (s *store) takeRefresh(token string, now time.Time) (*refreshGrant, bool) {
++	rg, _, _, out := s.useRefresh(token, now, nil)
++	return &rg, out == refreshOK
++}
++
++type reuseHarness struct {
++	*gatedHarness
++	cid string
++}
++
++func newReuseHarness(t *testing.T) (*reuseHarness, string) {
++	t.Helper()
++	g := newGatedHarness(t)
++	g.srv.now = g.clock.now
++	g.srv.log = slog.New(slog.NewTextHandler(g.logs, nil))
++	cid := g.register(gatedRedirect)
++	if _, err := g.cw.Open(DefaultConnectWindow, "test"); err != nil {
++		t.Fatal(err)
++	}
++	tok := g.exchange(t, cid, g.mustCode(t, cid))
++	return &reuseHarness{g, cid}, tok.RefreshToken
++}
++
++func (h *reuseHarness) refresh(t *testing.T, form url.Values) (int, tokenResponse, string) {
++	t.Helper()
++	resp := h.postForm("/token", form)
++	if resp.StatusCode != http.StatusOK {
++		body, _ := io.ReadAll(resp.Body)
++		return resp.StatusCode, tokenResponse{}, string(body)
++	}
++	return resp.StatusCode, decode[tokenResponse](t, resp), ""
++}
++
++func (h *reuseHarness) use(t *testing.T, token string, want int) string {
++	t.Helper()
++	code, tok, body := h.refresh(t, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {token}, "client_id": {h.cid}})
++	if code != want {
++		t.Fatalf("refresh: status %d, want %d; %s", code, want, body)
++	}
++	return tok.RefreshToken
++}
++
++func TestReuseSameTokenTwiceInSeconds(t *testing.T) {
++	for _, keep := range []int{0, 1} { // the client may keep either answer
++		h, first := newReuseHarness(t)
++		a := h.use(t, first, 200)
++		h.clock.add(3 * time.Second)
++		b := h.use(t, first, 200)
++		if a == b {
++			t.Fatal("both exchanges gave the same token")
++		}
++		got := []string{a, b}
++		h.clock.add(12 * time.Hour)
++		next := h.use(t, got[keep], 200)
++		h.use(t, first, 400)       // the successor was used
++		h.use(t, got[1-keep], 400) // and the unused sibling is gone
++		h.use(t, next, 200)
++	}
++}
++
++func TestReuseAfterLostAnswer(t *testing.T) {
++	h, first := newReuseHarness(t)
++	h.use(t, first, 200) // the answer never arrives
++	h.clock.add(48 * time.Hour)
++	second := h.use(t, first, 200)
++	h.use(t, second, 200)
++	h.use(t, first, 400)
++}
++
++func TestReuseEndsAtTheLimit(t *testing.T) {
++	h, first := newReuseHarness(t)
++	h.use(t, first, 200)
++	h.clock.add(refreshReuseLimit)
++	h.use(t, first, 200)
++	h.clock.add(time.Second) // the limit counts from the first exchange
++	h.use(t, first, 400)
++}
++
++func TestReuseIsBounded(t *testing.T) {
++	h, first := newReuseHarness(t)
++	for range refreshMaxUses {
++		h.use(t, first, 200)
++	}
++	h.use(t, first, 400)
++}
++
++func TestBadRefreshRequestKeepsTheToken(t *testing.T) {
++	h, first := newReuseHarness(t)
++	second := h.use(t, first, 200)
++	for name, form := range map[string]url.Values{
++		"other client": {"grant_type": {"refresh_token"}, "refresh_token": {second}, "client_id": {"someone-else"}},
++		"other scope":  {"grant_type": {"refresh_token"}, "refresh_token": {second}, "scope": {"admin"}},
++	} {
++		if code, _, _ := h.refresh(t, form); code != 400 {
++			t.Fatalf("%s: status %d, want 400", name, code)
++		}
++	}
++	// A refused request is not "using the successor".
++	h.use(t, first, 200)
++	h.use(t, second, 200)
++}
++
++func TestRefreshOutcomesAreLoggedWithoutTokens(t *testing.T) {
++	h, first := newReuseHarness(t)
++	second := h.use(t, first, 200)
++	h.use(t, first, 200)
++	h.use(t, "not-a-token-at-all", 400)
++	logs := h.logs.String()
++	for _, want := range []string{"refresh token exchanged", "sent_before=false", "sent_before=true",
++		"refresh token refused", "unknown or already replaced"} {
++		if !strings.Contains(logs, want) {
++			t.Errorf("log misses %q:\n%s", want, logs)
++		}
++	}
++	for _, secret := range []string{first, second, "not-a-token-at-all", refreshKey(first), refreshKey(second)} {
++		if strings.Contains(logs, secret) {
++			t.Fatal("a refresh token or its hash was logged")
++		}
++	}
++	for range 3 * refusalLinesPerMinute {
++		h.use(t, "junk", 400)
++	}
++	if n := strings.Count(h.logs.String(), "refresh token refused"); n > refusalLinesPerMinute {
++		t.Fatalf("%d refusal lines in one minute, want at most %d", n, refusalLinesPerMinute)
++	}
++}
++
++func TestReuseStateSurvivesARestart(t *testing.T) {
++	base := time.Now()
++	path := t.TempDir() + "/refresh.json"
++	s := newStore()
++	s.loadRefresh(path, base)
++	s.putRefresh("old", &refreshGrant{ClientID: "c", Expires: base.Add(30 * 24 * time.Hour)})
++	_, key, _, _ := s.useRefresh("old", base, nil)
++	s.putRefresh("new", &refreshGrant{ClientID: "c", Expires: base.Add(30 * 24 * time.Hour), Prev: key})
++
++	r := newStore()
++	r.loadRefresh(path, base)
++	if _, _, reused, out := r.useRefresh("old", base.Add(time.Minute), nil); out != refreshOK || !reused {
++		t.Fatalf("old token after restart: %s, reused %v", out, reused)
++	}
++	if _, ok := r.takeRefresh("new", base.Add(time.Hour)); !ok {
++		t.Fatal("successor lost")
++	}
++	if _, ok := r.takeRefresh("old", base.Add(time.Hour)); ok {
++		t.Fatal("old token still works after its successor was used")
++	}
++}
++
++// ---- past a closed window ------------------------------------------------
++
++func (g *gatedHarness) getBody(t *testing.T, path string) (*http.Response, string) {
++	t.Helper()
++	resp := g.get(path)
++	b, _ := io.ReadAll(resp.Body)
++	return resp, string(b)
++}
++
++func TestOwnersDeviceSignsInWithTheWindowClosed(t *testing.T) {
++	g := newGatedHarness(t)
++	var owner atomic.Bool
++	g.srv.SetOwnRequest(func(*http.Request) bool { return owner.Load() })
++	cid := g.register(gatedRedirect)
++	g.mustRefuse(t, cid) // a stranger
++	owner.Store(true)
++	g.exchange(t, cid, g.mustCode(t, cid))
++	if g.popups.Load() != 1 {
++		t.Fatalf("popups = %d, want 1: the owner still has to approve", g.popups.Load())
++	}
++	// The window is not opened by it.
++	owner.Store(false)
++	g.mustRefuse(t, cid)
++
++	// An app the list does not know still needs the window, even for the owner.
++	owner.Store(true)
++	for _, redirect := range []string{"https://evil.example/cb", "https://claude.ai.evil.example/cb", "http://claude.ai/cb", ""} {
++		p := g.authorizeParams(g.register("https://evil.example/cb"))
++		p.Set("redirect_uri", redirect)
++		p.Set("state", redirect)
++		if resp, _ := g.getBody(t, "/authorize?"+p.Encode()); resp.StatusCode != 403 {
++			t.Errorf("redirect %q: status %d, want 403", redirect, resp.StatusCode)
++		}
++	}
++	if g.popups.Load() != 1 {
++		t.Fatal("an unknown app raised the popup with the window closed")
++	}
++}
++
++func TestKnownAppRedirect(t *testing.T) {
++	for raw, want := range map[string]bool{
++		"https://claude.ai/api/mcp/auth_callback":                     true,
++		"https://CLAUDE.COM/api/mcp/auth_callback":                    true,
++		"https://chatgpt.com/connector_platform_oauth_redirect":       true,
++		"https://oauth-redirect.googleusercontent.com/r/user_bound_x": true,
++		"https://oauth-redirect-test.googleusercontent.com/a/x":       true,
++		"http://127.0.0.1:7777/callback":                              true,
++		"http://localhost:1/callback":                                 true,
++		"https://evil.googleusercontent.com/r/x":                      false,
++		"https://claude.ai.evil.example/cb":                           false,
++		"https://claude.ai@evil.example/cb":                           false,
++		"https://user@claude.ai/cb":                                   false,
++		"https://claude.ai:8443/cb":                                   false,
++		"http://claude.ai/cb":                                         false,
++		"http://evil.example/cb":                                      false,
++		"com.example.app:/cb":                                         false,
++		"":                                                            false,
++		"://":                                                         false,
++	} {
++		if got := knownAppRedirect(raw); got != want {
++			t.Errorf("knownAppRedirect(%q) = %v, want %v", raw, got, want)
++		}
++	}
++}
++
++func TestClosedPageWaitsAndCarriesTheSignInOn(t *testing.T) {
++	g := newGatedHarness(t)
++	g.srv.SetConnectPage("https://hub.example.ts.net:8766/hub/connect")
++	cid := g.register(gatedRedirect)
++	path := "/authorize?" + g.authorizeParams(cid).Encode()
++	resp, body := g.getBody(t, path)
++	for _, want := range []string{`<meta http-equiv="refresh" content="5">`, "leave this page open",
++		`href="https://hub.example.ts.net:8766/hub/connect"`} {
++		if resp.StatusCode != 403 || !strings.Contains(body, want) {
++			t.Fatalf("status %d, page misses %q:\n%s", resp.StatusCode, want, body)
++		}
++	}
++	if strings.Contains(body, cid) || strings.Contains(body, "code_challenge") || strings.Contains(body, gatedRedirect) {
++		t.Fatalf("the page echoes the request:\n%s", body)
++	}
++	for range 10 { // reloads
++		g.clock.add(5 * time.Second)
++		g.getBody(t, path)
++	}
++	if n := g.cw.Status().Refused; n != 1 {
++		t.Fatalf("refused = %d, want 1: reloads are not new attempts", n)
++	}
++	// The window opens: the very same request reaches the popup.
++	if _, err := g.cw.Open(DefaultConnectWindow, "test"); err != nil {
++		t.Fatal(err)
++	}
++	g.exchange(t, cid, g.mustCode(t, cid))
++	if g.popups.Load() != 1 {
++		t.Fatalf("popups = %d, want 1", g.popups.Load())
++	}
++}
++
++func TestClosedPageStopsReloading(t *testing.T) {
++	g := newGatedHarness(t)
++	cid := g.register(gatedRedirect)
++	path := "/authorize?" + g.authorizeParams(cid).Encode()
++	g.getBody(t, path)
++	g.clock.add(waitPageFor)
++	_, body := g.getBody(t, path)
++	if strings.Contains(body, "http-equiv=\"refresh\"") || !strings.Contains(body, "Connecting a new app is closed") {
++		t.Fatalf("still reloading after %s:\n%s", waitPageFor, body)
++	}
++}
++
++func TestClosedPageWaitingListIsBounded(t *testing.T) {
++	g := newGatedHarness(t)
++	for i := range 2 * waitingFlows {
++		g.clock.add(time.Second)
++		g.cw.noteRefused("c", "flow-"+strings.Repeat("x", i))
++	}
++	if n := len(g.cw.waiting); n > waitingFlows {
++		t.Fatalf("waiting = %d, want at most %d", n, waitingFlows)
++	}
++}
++
++func TestTooManyReloadsStillWaits(t *testing.T) {
++	g := newGatedHarness(t)
++	cid := g.register(gatedRedirect)
++	path := "/authorize?" + g.authorizeParams(cid).Encode()
++	var last *http.Response
++	for range closedPerMinute + 1 {
++		last, _ = g.getBody(t, path)
++	}
++	if last.StatusCode != 429 || last.Header.Get("Refresh") != "60" {
++		t.Fatalf("status %d, Refresh %q", last.StatusCode, last.Header.Get("Refresh"))
++	}
++}
 diff --git a/auth/authserver/server.go b/auth/authserver/server.go
-index 4d868cc..b8854e6 100644
+index 4d868cc..be91cc7 100644
 --- a/auth/authserver/server.go
 +++ b/auth/authserver/server.go
-@@ -64,6 +64,19 @@ type Server struct {
+@@ -64,6 +64,25 @@ type Server struct {
  	store    *store
  	log      *slog.Logger
  
@@ -1722,6 +2125,12 @@ index 4d868cc..b8854e6 100644
 +	// hook: closed = a plain page and no popup. nil = no gate. See
 +	// connectwindow.go.
 +	connect *ConnectWindow
++	// ownRequest (local patch) reports a request from the owner's own
++	// tailnet device; connectPage is where they open a connect window.
++	ownRequest  func(*http.Request) bool
++	connectPage string
++	// refusalLog (local patch) caps "refresh token refused" lines.
++	refusalLog logLimiter
 +
 +	// cimd (local patch) resolves https client_ids; nil = CIMD off.
 +	cimd *cimdFetcher
@@ -1731,7 +2140,7 @@ index 4d868cc..b8854e6 100644
  	// now is the clock, swappable in tests.
  	now func() time.Time
  }
-@@ -109,6 +122,26 @@ func New(cfg config.AuthServer, upstream UpstreamFederator) (*Server, error) {
+@@ -109,6 +128,26 @@ func New(cfg config.AuthServer, upstream UpstreamFederator) (*Server, error) {
  		log:      slog.Default().With("component", "authserver"),
  		now:      time.Now,
  	}
@@ -1758,7 +2167,7 @@ index 4d868cc..b8854e6 100644
  	if cfg.SigningKeyFile == "" {
  		s.log.Warn("auth server signing key is ephemeral; set signing_key_file to survive restarts")
  	}
-@@ -144,6 +177,9 @@ type metadata struct {
+@@ -144,6 +183,9 @@ type metadata struct {
  	CodeChallengeMethodsSupported     []string `json:"code_challenge_methods_supported"`
  	TokenEndpointAuthMethodsSupported []string `json:"token_endpoint_auth_methods_supported"`
  	IDTokenSigningAlgValuesSupported  []string `json:"id_token_signing_alg_values_supported,omitempty"`
@@ -1768,7 +2177,7 @@ index 4d868cc..b8854e6 100644
  }
  
  func (s *Server) handleMetadata(w http.ResponseWriter, _ *http.Request) {
-@@ -162,6 +198,8 @@ func (s *Server) handleMetadata(w http.ResponseWriter, _ *http.Request) {
+@@ -162,6 +204,8 @@ func (s *Server) handleMetadata(w http.ResponseWriter, _ *http.Request) {
  		// "none": these clients are public and authenticate with PKCE.
  		TokenEndpointAuthMethodsSupported: []string{"none"},
  		IDTokenSigningAlgValuesSupported:  []string{"ES256"},
@@ -1777,7 +2186,7 @@ index 4d868cc..b8854e6 100644
  	})
  }
  
-@@ -210,6 +248,9 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
+@@ -210,6 +254,9 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
  		}
  	}
  
@@ -1787,7 +2196,7 @@ index 4d868cc..b8854e6 100644
  	id, err := randomToken(24)
  	if err != nil {
  		s.log.Error("generate client id", "error", err)
-@@ -224,7 +265,10 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
+@@ -224,7 +271,10 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
  		Name:         req.ClientName,
  		IssuedAt:     now,
  	}
@@ -1800,7 +2209,7 @@ index 4d868cc..b8854e6 100644
  
  	writeJSON(w, http.StatusCreated, registrationResponse{
 diff --git a/auth/authserver/server_test.go b/auth/authserver/server_test.go
-index 8881bcb..8939d73 100644
+index 8881bcb..41189b2 100644
 --- a/auth/authserver/server_test.go
 +++ b/auth/authserver/server_test.go
 @@ -52,6 +52,10 @@ func newHarness(t *testing.T, upstream UpstreamFederator) *testHarness {
@@ -1830,7 +2239,22 @@ index 8881bcb..8939d73 100644
  	if aud, _ := id.Claims["aud"].(string); aud != clientID {
  		t.Errorf("aud = %v, want the client_id %q", id.Claims["aud"], clientID)
  	}
-@@ -592,8 +594,8 @@ func TestRefreshTokenRotates(t *testing.T) {
+@@ -577,23 +579,13 @@ func TestRefreshTokenRotates(t *testing.T) {
+ 		t.Errorf("scope = %q, want the originally granted mcp", second.Scope)
+ 	}
+ 
+-	// The rotated-away token must be dead.
+-	replay := h.postForm("/token", url.Values{
+-		"grant_type":    {"refresh_token"},
+-		"refresh_token": {first.RefreshToken},
+-		"client_id":     {clientID},
+-	})
+-	if replay.StatusCode != http.StatusBadRequest {
+-		t.Errorf("replaying the old refresh token: status %d, want 400", replay.StatusCode)
+-	}
+-
+ 	// The new access token must still identify the same user.
+ 	id, err := h.srv.ValidateToken(context.Background(), second.AccessToken)
  	if err != nil {
  		t.Fatalf("ValidateToken after refresh: %v", err)
  	}
@@ -1841,7 +2265,25 @@ index 8881bcb..8939d73 100644
  	}
  
  	// The fresh one keeps working.
-@@ -711,8 +713,8 @@ func TestResolverReadsTheAuthorizationHeader(t *testing.T) {
+@@ -604,6 +596,17 @@ func TestRefreshTokenRotates(t *testing.T) {
+ 	}); r.StatusCode != http.StatusOK {
+ 		t.Errorf("refreshing with the rotated token: status %d, want 200", r.StatusCode)
+ 	}
++
++	// The rotated-away token is dead once its successor was used (local
++	// patch: a reuse window until then, see reuse_test.go).
++	replay := h.postForm("/token", url.Values{
++		"grant_type":    {"refresh_token"},
++		"refresh_token": {first.RefreshToken},
++		"client_id":     {clientID},
++	})
++	if replay.StatusCode != http.StatusBadRequest {
++		t.Errorf("replaying the old refresh token: status %d, want 400", replay.StatusCode)
++	}
+ }
+ 
+ func TestTokenRejectsUnknownGrantTypes(t *testing.T) {
+@@ -711,8 +714,8 @@ func TestResolverReadsTheAuthorizationHeader(t *testing.T) {
  	if err != nil {
  		t.Fatalf("Resolver: %v", err)
  	}
@@ -1852,7 +2294,7 @@ index 8881bcb..8939d73 100644
  	}
  
  	if _, err := h.srv.Resolver(httptest.NewRequest(http.MethodPost, "/mcp", nil)); err == nil {
-@@ -767,13 +769,26 @@ func TestSigningKeyIsPersistedAndReused(t *testing.T) {
+@@ -767,13 +770,26 @@ func TestSigningKeyIsPersistedAndReused(t *testing.T) {
  	}
  }
  
@@ -1884,7 +2326,7 @@ index 8881bcb..8939d73 100644
  }
  
 diff --git a/auth/authserver/store.go b/auth/authserver/store.go
-index 5810490..d823e06 100644
+index 5810490..ab521a8 100644
 --- a/auth/authserver/store.go
 +++ b/auth/authserver/store.go
 @@ -2,12 +2,19 @@ package authserver
@@ -1995,7 +2437,7 @@ index 5810490..d823e06 100644
  // grant is one in-flight authorization request. /authorize creates it,
  // /authorize itself completes it when no upstream is configured or /callback
  // does when federated, and /token consumes it once.
-@@ -65,12 +135,12 @@ type grant struct {
+@@ -65,12 +135,38 @@ type grant struct {
  // refreshGrant is what a refresh token stands for. Refresh tokens are opaque
  // random strings rather than JWTs, so revoking one deletes a map entry.
  type refreshGrant struct {
@@ -2011,10 +2453,36 @@ index 5810490..d823e06 100644
 +	Scope    string         `json:"scope,omitempty"`
 +	Claims   map[string]any `json:"claims,omitempty"`
 +	Expires  time.Time      `json:"expires"`
++
++	// Local patch, reuse window: Prev is the key of the token this one
++	// replaced, Rotated when this one was first exchanged, Uses how often.
++	Prev    string    `json:"prev,omitempty"`
++	Rotated time.Time `json:"rotated,omitempty"`
++	Uses    int       `json:"uses,omitempty"`
++}
++
++// Local patch, reuse window. A client can send one refresh token twice a few
++// seconds apart, or never receive the answer (seen with Gemini, the more so
++// over a tunnel). Strict one-time rotation has then already thrown away the
++// only token it holds, and the owner has to sign in again. So a rotated token
++// stays good until one of its successors is used, which proves the client got
++// it, and never longer than refreshReuseLimit after it was first exchanged.
++const (
++	refreshReuseLimit = 7 * 24 * time.Hour
++	// refreshMaxUses bounds how many token pairs one refresh token can mint.
++	refreshMaxUses = 5
++)
++
++// spent reports a rotated token that may not be exchanged again.
++func (rg *refreshGrant) spent(now time.Time) bool {
++	if rg.Rotated.IsZero() {
++		return false
++	}
++	return rg.Uses >= refreshMaxUses || now.Sub(rg.Rotated) > refreshReuseLimit
  }
  
  // store holds every mutable piece of authorization state in memory. That
-@@ -90,6 +160,104 @@ type store struct {
+@@ -90,6 +186,104 @@ type store struct {
  	codes    map[string]*grant
  	refresh  map[string]*refreshGrant
  	upstream map[string]*outbound.Token // subject -> upstream tokens
@@ -2119,7 +2587,7 @@ index 5810490..d823e06 100644
  }
  
  func newStore() *store {
-@@ -102,10 +270,15 @@ func newStore() *store {
+@@ -102,10 +296,15 @@ func newStore() *store {
  	}
  }
  
@@ -2136,7 +2604,7 @@ index 5810490..d823e06 100644
  }
  
  func (s *store) getClient(id string) (*client, bool) {
-@@ -167,7 +340,8 @@ func (s *store) takeCode(code string, now time.Time) (*grant, bool) {
+@@ -167,23 +366,60 @@ func (s *store) takeCode(code string, now time.Time) (*grant, bool) {
  func (s *store) putRefresh(token string, rg *refreshGrant) {
  	s.mu.Lock()
  	defer s.mu.Unlock()
@@ -2145,30 +2613,77 @@ index 5810490..d823e06 100644
 +	s.saveRefreshLocked()
  }
  
- // takeRefresh consumes a refresh token. Refresh tokens rotate: the caller
-@@ -175,11 +349,13 @@ func (s *store) putRefresh(token string, rg *refreshGrant) {
- func (s *store) takeRefresh(token string, now time.Time) (*refreshGrant, bool) {
+-// takeRefresh consumes a refresh token. Refresh tokens rotate: the caller
+-// issues a fresh one, so the presented token must not survive the exchange.
+-func (s *store) takeRefresh(token string, now time.Time) (*refreshGrant, bool) {
++// refreshOutcome says why useRefresh did or did not accept a token.
++type refreshOutcome string
++
++const (
++	refreshOK      refreshOutcome = "ok"
++	refreshUnknown refreshOutcome = "unknown or already replaced"
++	refreshExpired refreshOutcome = "expired"
++	refreshSpent   refreshOutcome = "replaced too long ago or too often"
++	refreshRefused refreshOutcome = "request does not match the grant"
++)
++
++// useRefresh exchanges a refresh token. accept checks the request against the
++// grant before anything changes, so a bad request cannot destroy a good token.
++// On success the caller issues a successor with Prev set to key; the token
++// that preceded this one, and this one's unused siblings, stop working. reused
++// says the same token had been exchanged before.
++func (s *store) useRefresh(token string, now time.Time, accept func(refreshGrant) bool) (rg refreshGrant, key string, reused bool, out refreshOutcome) {
  	s.mu.Lock()
  	defer s.mu.Unlock()
 -	rg, ok := s.refresh[token]
-+	key := refreshKey(token)
-+	rg, ok := s.refresh[key]
- 	if !ok {
- 		return nil, false
+-	if !ok {
+-		return nil, false
++	key = refreshKey(token)
++	g, ok := s.refresh[key]
++	switch {
++	case !ok:
++		return rg, key, false, refreshUnknown
++	case now.After(g.Expires):
++		delete(s.refresh, key)
++		s.saveRefreshLocked()
++		return *g, key, false, refreshExpired
++	case g.spent(now):
++		delete(s.refresh, key)
++		s.saveRefreshLocked()
++		return *g, key, true, refreshSpent
++	case accept != nil && !accept(*g):
++		return *g, key, false, refreshRefused
  	}
 -	delete(s.refresh, token)
-+	delete(s.refresh, key)
-+	s.saveRefreshLocked()
- 	if now.After(rg.Expires) {
- 		return nil, false
+-	if now.After(rg.Expires) {
+-		return nil, false
++	if g.Prev != "" {
++		for k, other := range s.refresh {
++			if k != key && (k == g.Prev || other.Prev == g.Prev) {
++				delete(s.refresh, k)
++			}
++		}
++		g.Prev = ""
  	}
-@@ -216,11 +392,16 @@ func (s *store) sweep(now time.Time) {
+-	return rg, true
++	reused = !g.Rotated.IsZero()
++	if !reused {
++		g.Rotated = now
++	}
++	g.Uses++
++	s.saveRefreshLocked()
++	return *g, key, reused, refreshOK
+ }
+ 
+ func (s *store) putUpstream(subject string, tok *outbound.Token) {
+@@ -216,11 +452,16 @@ func (s *store) sweep(now time.Time) {
  			delete(s.codes, code)
  		}
  	}
 +	dropped := false
  	for tok, rg := range s.refresh {
- 		if now.After(rg.Expires) {
+-		if now.After(rg.Expires) {
++		if now.After(rg.Expires) || rg.spent(now) {
  			delete(s.refresh, tok)
 +			dropped = true
  		}
@@ -2180,17 +2695,118 @@ index 5810490..d823e06 100644
  
  // randomToken returns n bytes of cryptographic randomness as base64url. It is
 diff --git a/auth/authserver/token.go b/auth/authserver/token.go
-index f5a16fc..eb0b620 100644
+index f5a16fc..e12fc06 100644
 --- a/auth/authserver/token.go
 +++ b/auth/authserver/token.go
-@@ -103,6 +103,7 @@ func (s *Server) refreshTokenGrant(w http.ResponseWriter, r *http.Request) {
+@@ -2,6 +2,7 @@ package authserver
+ 
+ import (
+ 	"net/http"
++	"sync"
+ 	"time"
+ 
+ 	"github.com/golang-jwt/jwt/v5"
+@@ -72,7 +73,8 @@ func (s *Server) authorizationCodeGrant(w http.ResponseWriter, r *http.Request)
  		return
  	}
  
-+	s.store.touchClient(rg.ClientID, s.now())
- 	s.issueTokens(w, rg.ClientID, rg.Subject, rg.Email, scope, rg.Claims)
+-	s.issueTokens(w, g.ClientID, g.Subject, g.Email, g.Scope, g.Claims)
++	s.log.Info("tokens issued for a new sign-in", "client_id", clean(g.ClientID, 200))
++	s.issueTokens(w, g.ClientID, g.Subject, g.Email, g.Scope, g.Claims, "")
  }
  
+ func (s *Server) refreshTokenGrant(w http.ResponseWriter, r *http.Request) {
+@@ -83,31 +85,64 @@ func (s *Server) refreshTokenGrant(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 
+-	// Rotation: takeRefresh consumes the presented token and issueTokens mints
+-	// a new one, so a stolen refresh token works at most once and the
+-	// legitimate client's next refresh fails in the open.
+-	rg, ok := s.store.takeRefresh(presented, s.now())
+-	if !ok {
+-		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh token is unknown, used or expired")
+-		return
+-	}
+-	if cid := f.Get("client_id"); cid != "" && cid != rg.ClientID {
+-		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh token was not issued to this client")
++	// Rotation with a reuse window (store.go): each exchange mints a new
++	// token, and the old one dies once a successor is used.
++	cid, want := f.Get("client_id"), f.Get("scope")
++	rg, key, reused, out := s.store.useRefresh(presented, s.now(), func(g refreshGrant) bool {
++		// A refresh request may narrow scope but never widen it (RFC 6749
++		// §6). This server takes the same scope or no scope parameter.
++		return (cid == "" || cid == g.ClientID) && (want == "" || want == g.Scope)
++	})
++	switch out {
++	case refreshOK:
++	case refreshRefused:
++		if cid != "" && cid != rg.ClientID {
++			s.refuseRefresh(w, cid, "issued to another client", "invalid_grant", "refresh token was not issued to this client")
++			return
++		}
++		s.refuseRefresh(w, rg.ClientID, "scope changed", "invalid_scope", "refresh cannot change the granted scope")
+ 		return
+-	}
+-	// A refresh request may narrow scope but never widen it (RFC 6749 §6).
+-	// This server takes the same scope or no scope parameter.
+-	scope := rg.Scope
+-	if want := f.Get("scope"); want != "" && want != rg.Scope {
+-		writeOAuthError(w, http.StatusBadRequest, "invalid_scope", "refresh cannot change the granted scope")
++	default:
++		s.refuseRefresh(w, cid, string(out), "invalid_grant", "refresh token is unknown, used or expired")
+ 		return
+ 	}
+ 
+-	s.issueTokens(w, rg.ClientID, rg.Subject, rg.Email, scope, rg.Claims)
++	s.log.Info("refresh token exchanged", "client_id", clean(rg.ClientID, 200), "sent_before", reused)
++	s.store.touchClient(rg.ClientID, s.now())
++	s.issueTokens(w, rg.ClientID, rg.Subject, rg.Email, rg.Scope, rg.Claims, key)
++}
++
++// refuseRefresh answers a failed refresh and says why in the log, which is how
++// a client that "keeps losing the connection" gets explained. /token is public,
++// so the lines are capped. No token or token hash is ever logged.
++func (s *Server) refuseRefresh(w http.ResponseWriter, clientID, why, code, desc string) {
++	if s.refusalLog.allow(s.now()) {
++		s.log.Warn("refresh token refused", "client_id", clean(clientID, 200), "why", why)
++	}
++	writeOAuthError(w, http.StatusBadRequest, code, desc)
++}
++
++// logLimiter allows perMinute lines a minute.
++type logLimiter struct {
++	mu    sync.Mutex
++	start time.Time
++	n     int
++}
++
++const refusalLinesPerMinute = 20
++
++func (l *logLimiter) allow(now time.Time) bool {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	if now.Sub(l.start) >= time.Minute {
++		l.start, l.n = now, 0
++	}
++	l.n++
++	return l.n <= refusalLinesPerMinute
+ }
+ 
+ // issueTokens mints the ES256 access token plus a fresh opaque refresh token.
+-func (s *Server) issueTokens(w http.ResponseWriter, clientID, subject, email, scope string, claims map[string]any) {
++func (s *Server) issueTokens(w http.ResponseWriter, clientID, subject, email, scope string, claims map[string]any, prev string) {
+ 	now := s.now()
+ 	access, err := s.signAccessToken(clientID, subject, email, scope, now)
+ 	if err != nil {
+@@ -128,6 +163,7 @@ func (s *Server) issueTokens(w http.ResponseWriter, clientID, subject, email, sc
+ 		Scope:    scope,
+ 		Claims:   claims,
+ 		Expires:  now.Add(refreshTokenTTL),
++		Prev:     prev,
+ 	})
+ 
+ 	writeJSON(w, http.StatusOK, tokenResponse{
 diff --git a/auth/inbound/inbound.go b/auth/inbound/inbound.go
 index aa5bee8..2400e13 100644
 --- a/auth/inbound/inbound.go
@@ -4418,10 +5034,10 @@ index 0000000..634a4c4
 +}
 diff --git a/cmd/mcpproxyd/connectwindow.go b/cmd/mcpproxyd/connectwindow.go
 new file mode 100644
-index 0000000..57401fe
+index 0000000..5aeba99
 --- /dev/null
 +++ b/cmd/mcpproxyd/connectwindow.go
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,164 @@
 +package main
 +
 +// Local patch (2026-12-23, security audit D5): how the owner opens and closes
@@ -4451,10 +5067,13 @@ index 0000000..57401fe
 +	"io"
 +	"log/slog"
 +	"net/http"
++	"net/url"
++	"slices"
 +	"strings"
 +	"time"
 +
 +	"github.com/hoophq/mcpproxy/auth/authserver"
++	"github.com/hoophq/mcpproxy/config"
 +)
 +
 +// connectWindowAPI serves /approvals/connect-window. cw nil: the window is
@@ -4541,6 +5160,30 @@ index 0000000..57401fe
 +		return "this computer (CLI)"
 +	}
 +	return "approvals API"
++}
++
++// ownerRequestFor lets the owner's own tailnet devices past a closed window
++// (auth/authserver/connectwindow.go). The identity headers are trustworthy
++// only behind tailscale serve, so it is nil unless the hub website is on and
++// the public sign-in is a ts.net address. The rule is the website's own: from
++// loopback, not Funnel, a tailnet login, and in allowed_logins when set. Such
++// a caller can already open a window on the website.
++func ownerRequestFor(web *config.Web, issuer string) func(*http.Request) bool {
++	u, err := url.Parse(issuer)
++	if web == nil || err != nil || u.Scheme != "https" || !strings.HasSuffix(strings.ToLower(u.Hostname()), ".ts.net") {
++		return nil
++	}
++	allowed := slices.Clone(web.AllowedLogins)
++	return func(r *http.Request) bool {
++		if !isLoopback(r.RemoteAddr) || r.Header.Get("Tailscale-Funnel-Request") != "" {
++			return false
++		}
++		login := strings.TrimSpace(r.Header.Get("Tailscale-User-Login"))
++		if login == "" || len(login) > 200 || strings.ContainsAny(login, "\r\n\t ") {
++			return false
++		}
++		return len(allowed) == 0 || slices.ContainsFunc(allowed, func(a string) bool { return strings.EqualFold(a, login) })
++	}
 +}
 +
 +// connectWindowFor builds the window for this config, or says why there is
@@ -7330,7 +7973,7 @@ index 0000000..5e828b8
 +	mux.HandleFunc("/favicon.ico", h)
 +}
 diff --git a/cmd/mcpproxyd/main.go b/cmd/mcpproxyd/main.go
-index 75f897e..a5ba126 100644
+index 75f897e..c31d05d 100644
 --- a/cmd/mcpproxyd/main.go
 +++ b/cmd/mcpproxyd/main.go
 @@ -9,6 +9,7 @@ package main
@@ -7459,7 +8102,7 @@ index 75f897e..a5ba126 100644
  		ts, err := outbound.Resolve(ctx, name, bcfg, tokenDeps)
  		if err != nil {
  			return fmt.Errorf("backend %s auth: %w", name, err)
-@@ -132,8 +177,27 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -132,8 +177,31 @@ func run(cfgPath string, log *slog.Logger) error {
  
  	// ---- approvals -------------------------------------------------------
  	heldStore := approval.New(cfg.Approvals.Timeout, sink)
@@ -7480,6 +8123,10 @@ index 75f897e..a5ba126 100644
 +	}
 +	connectWin, connectWhy := connectWindowFor(authSrv, hasUpstream, cwSetting, log)
 +	if connectWin != nil {
++		if own := ownerRequestFor(cfg.Web, authSrv.Issuer()); own != nil {
++			authSrv.SetOwnRequest(own)
++			authSrv.SetConnectPage(strings.TrimSuffix(cfg.Web.Origin, "/") + "/hub/connect")
++		}
 +		log.Info("connect window on: new apps can sign in only after `mcp-gateway connect open` (closed now)")
 +	} else if authSrv != nil {
 +		log.Warn("connect window off: every new sign-in raises the approval popup", "why", connectWhy)
@@ -7487,7 +8134,7 @@ index 75f897e..a5ba126 100644
  	hooks := inspect.Hooks{} // standalone: guardrails/redaction via future plugins
  	pipeline := checks.Assemble(cfg.Policy, hooks, sink, true)
  	if cfg.Optimizer != nil && cfg.Optimizer.TopK > 0 {
-@@ -141,26 +205,123 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -141,26 +209,123 @@ func run(cfgPath string, log *slog.Logger) error {
  	}
  
  	// ---- gateway ----------------------------------------------------------
@@ -7614,7 +8261,7 @@ index 75f897e..a5ba126 100644
  		w.WriteHeader(http.StatusOK)
  		_, _ = w.Write([]byte("ok"))
  	})
-@@ -173,6 +334,24 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -173,6 +338,24 @@ func run(cfgPath string, log *slog.Logger) error {
  		mux.Handle("/token", authSrv.Routes())
  		mux.Handle("/register", authSrv.Routes())
  		mux.Handle("/callback", authSrv.Routes())
@@ -7639,7 +8286,7 @@ index 75f897e..a5ba126 100644
  	} else if cfg.Inbound.Mode == "oidc" {
  		// Serve RFC 9728 protected-resource metadata pointing at the
  		// external issuer, so MCP clients can discover where to
-@@ -188,7 +367,7 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -188,7 +371,7 @@ func run(cfgPath string, log *slog.Logger) error {
  	}
  	errCh := make(chan error, 1)
  	go func() { errCh <- srv.ListenAndServe() }()
@@ -7648,7 +8295,7 @@ index 75f897e..a5ba126 100644
  
  	select {
  	case <-ctx.Done():
-@@ -205,15 +384,42 @@ func run(cfgPath string, log *slog.Logger) error {
+@@ -205,15 +388,42 @@ func run(cfgPath string, log *slog.Logger) error {
  	}
  }
  
@@ -7691,7 +8338,7 @@ index 75f897e..a5ba126 100644
  			return authSrv.ValidateToken(r.Context(), tok)
  		}, nil
  	}
-@@ -252,7 +458,22 @@ func buildOutboundDeps(cfg *config.Config, authSrv *authserver.Server, log *slog
+@@ -252,7 +462,22 @@ func buildOutboundDeps(cfg *config.Config, authSrv *authserver.Server, log *slog
  	}
  	store, err := outbound.NewFileStore(stateDir+"/tokens.enc", stateDir+"/tokens.key")
  	if err != nil {
@@ -7715,7 +8362,7 @@ index 75f897e..a5ba126 100644
  	}
  	deps := outbound.Deps{
  		Store:      store,
-@@ -300,3 +521,22 @@ func (s *logSink) Emit(_ context.Context, ev audit.Event) {
+@@ -300,3 +525,22 @@ func (s *logSink) Emit(_ context.Context, ev audit.Event) {
  	}
  	s.log.Info(string(ev.Type), attrs...)
  }
@@ -7750,6 +8397,67 @@ index 0000000..c9c0957
 +
 +// outboundNone: stdio backends need no outbound auth.
 +func outboundNone() outbound.Deps { return outbound.Deps{} }
+diff --git a/cmd/mcpproxyd/ownrequest_test.go b/cmd/mcpproxyd/ownrequest_test.go
+new file mode 100644
+index 0000000..07fe41e
+--- /dev/null
++++ b/cmd/mcpproxyd/ownrequest_test.go
+@@ -0,0 +1,55 @@
++package main
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	"github.com/hoophq/mcpproxy/config"
++)
++
++func TestOwnerRequestFor(t *testing.T) {
++	const issuer = "https://hub.example.ts.net"
++	web := &config.Web{Origin: issuer + ":8766"}
++	for name, f := range map[string]func(*http.Request) bool{
++		"no website":     ownerRequestFor(nil, issuer),
++		"own proxy":      ownerRequestFor(web, "https://mcp.example.com"),
++		"lookalike host": ownerRequestFor(web, "https://ts.net.example.com"),
++		"plain http":     ownerRequestFor(web, "http://hub.example.ts.net"),
++		"no issuer":      ownerRequestFor(web, ""),
++	} {
++		if f != nil {
++			t.Errorf("%s: identity headers must not be trusted", name)
++		}
++	}
++	req := func(remote string, h map[string]string) *http.Request {
++		r := httptest.NewRequest("GET", "/authorize", nil)
++		r.RemoteAddr = remote
++		for k, v := range h {
++			r.Header.Set(k, v)
++		}
++		return r
++	}
++	me := map[string]string{"Tailscale-User-Login": "me@example.com"}
++	open := ownerRequestFor(web, issuer)
++	only := ownerRequestFor(&config.Web{Origin: web.Origin, AllowedLogins: []string{"Me@example.com"}}, issuer)
++	for _, c := range []struct {
++		name string
++		f    func(*http.Request) bool
++		r    *http.Request
++		want bool
++	}{
++		{"tailnet user", open, req("127.0.0.1:5", me), true},
++		{"allowed login", only, req("[::1]:5", me), true},
++		{"other login", only, req("127.0.0.1:5", map[string]string{"Tailscale-User-Login": "x@example.com"}), false},
++		{"funnel", open, req("127.0.0.1:5", map[string]string{"Tailscale-Funnel-Request": "?1"}), false},
++		{"funnel with a login", open, req("127.0.0.1:5", map[string]string{"Tailscale-Funnel-Request": "?1", "Tailscale-User-Login": "me@example.com"}), false},
++		{"no identity", open, req("127.0.0.1:5", nil), false},
++		{"bad login", open, req("127.0.0.1:5", map[string]string{"Tailscale-User-Login": "a b"}), false},
++		{"not through serve", open, req("100.64.0.9:5", me), false},
++	} {
++		if got := c.f(c.r); got != c.want {
++			t.Errorf("%s: %v, want %v", c.name, got, c.want)
++		}
++	}
++}
 diff --git a/cmd/mcpproxyd/pairing.go b/cmd/mcpproxyd/pairing.go
 new file mode 100644
 index 0000000..12e0e1f

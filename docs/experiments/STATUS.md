@@ -1,6 +1,9 @@
-# Status (newest record: 2026-12-26_2339_release-0.7.4.md)
+# Status (newest record: 2026-12-30_1340_google-signin.md)
 
 ## Done
+- [x] Branch `fix/google-signin`, **not released**: the first Gemini sign-in no longer ends on the closed page, and a
+      repeated or unanswered token renewal no longer signs the app out (record 2026-12-30_1340). Not tried with a
+      real Gemini sign-in yet.
 - [x] **Release `v0.7.4` published** (2026-12-27 00:08 IST, PRs 35, 36 and 37): the saved password filled in after a
       fingerprint everywhere, "Log back in without asking" (off until turned on), sudo broker 0.1.6, tool
       `log_back_in_after_crash`. Assets and APK signature checked from a fresh download. Not installed on the tablet
