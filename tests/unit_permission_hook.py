@@ -269,6 +269,49 @@ class PermissionHook(unittest.TestCase):
         finally:
             B("features", "claude_permissions", "on")
 
+    # ---- answered on the laptop: the events after the prompt take it off the phone --------------------------------
+    def settle_event(self, name, session, **kw):
+        p = subprocess.Popen([sys.executable, "-I", HOOK], env=ENV, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True)
+        out, _ = p.communicate(json.dumps(dict(hook_event_name=name, session_id=session, **kw)), timeout=10)
+        self.assertEqual((p.returncode, out.strip()), (0, ""))
+
+    def test_post_tool_use_settles_only_that_call(self):
+        a = start_hook(event(inp={"command": "echo a"}))
+        b = start_hook(event(inp={"command": "echo b"}))
+        c = start_hook(event(inp={"command": "echo a"}, session_id="another-session"))
+        self.assertEqual(len(self.phone.wait_for(3)), 3)
+        self.settle_event("PostToolUse", "0f3c9a1e-test-session", tool_name="Bash", tool_input={"command": "echo a"},
+                          tool_response={})
+        rc, out, err = finish(a)
+        self.assertEqual((rc, out), (0, ""))
+        self.assertIn("settled", err)
+        left = sorted(r["permission"]["fields"][0]["text"] + "@" + r["permission"]["session_id"]
+                      for r in self.phone.wait_for(2))
+        self.assertEqual(left, ["echo a@another-session", "echo b@0f3c9a1e-test-session"])
+        self.settle_event("Stop", "0f3c9a1e-test-session")
+        self.assertEqual(finish(b)[1], "")
+        self.assertEqual(len(self.phone.wait_for(1)), 1)            # the other session's prompt stays
+        self.settle_event("SessionEnd", "another-session")
+        self.assertEqual(finish(c)[1], "")
+        self.assertEqual(self.phone.wait_for(timeout=0.5), [])
+        self.assertEqual(log_entries()[-1]["how"], "settled")
+
+    def test_interrupt_and_new_prompt_settle_the_session(self):
+        for name in ("Interrupt", "UserPromptSubmit", "PostToolUseFailure", "StopFailure"):
+            p = start_hook(event())
+            self.assertEqual(len(self.phone.wait_for()), 1)
+            extra = {"tool_name": "Bash", "tool_input": event()["tool_input"]} if name == "PostToolUseFailure" else {}
+            self.settle_event(name, "0f3c9a1e-test-session", **extra)
+            self.assertEqual(finish(p)[1], "", name)
+            self.assertEqual(self.phone.wait_for(timeout=0.3), [], name)
+
+    def test_settle_without_a_broker_is_quiet(self):
+        p = subprocess.Popen([sys.executable, "-I", HOOK], env=dict(ENV, MCPGW_HOME=os.path.join(TMP, "nobroker")),
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        out, err = p.communicate(json.dumps({"hook_event_name": "Stop", "session_id": "x"}), timeout=10)
+        self.assertEqual((p.returncode, out, err), (0, "", ""))
+
     # ---- never auto-allowed ----------------------------------------------------------------------------------------
     def test_bypass_and_a_held_password_do_not_allow(self):
         arm = self.phone.call("POST", "/v1/bypass", {"action": "arm"})

@@ -102,9 +102,37 @@ def decision_output(answer):
     return None
 
 
+# Events that mean a waiting prompt was settled without the phone. Claude Code does not stop this hook when the owner
+# answers its prompt on the laptop (seen 31 Dec with 2.1.358), so these events take the prompt off the phone.
+SETTLE_CALL = ("PostToolUse", "PostToolUseFailure")                 # that one call ran or failed: its prompt is over
+SETTLE_SESSION = ("Stop", "StopFailure", "Interrupt", "UserPromptSubmit", "SessionEnd")   # the turn is over
+
+
+def settle(event):
+    """Tell the broker that this session's prompt (or, at a turn's end, all of its prompts) no longer waits."""
+    name, session = event.get("hook_event_name"), event.get("session_id")
+    if not isinstance(session, str) or not session:
+        return
+    m = {"session_id": session}
+    if name in SETTLE_CALL:
+        m.update(tool=event.get("tool_name"), input=event.get("tool_input"))
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.settimeout(2)
+        s.connect(SOCK)
+        s.sendall((json.dumps({"action": "claude-permission-settled", "settled": m}) + "\n").encode())
+        s.recv(4096)
+    except OSError:
+        pass                                  # no broker: nothing waits on the phone
+    finally:
+        s.close()
+
+
 def main():
     try:
         event = json.loads(sys.stdin.read(STDIN_MAX) or "{}")
+        if isinstance(event, dict) and event.get("hook_event_name") in SETTLE_CALL + SETTLE_SESSION:
+            return settle(event)
         ask = build_ask(event) if isinstance(event, dict) else None
         if ask is None:
             return

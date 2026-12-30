@@ -403,6 +403,11 @@ def permission_fields(tool, inp):
     return out
 
 
+def permission_call_key(tool, inp):
+    """Names one tool call (its tool and exact input), to match a prompt with the PostToolUse that follows it."""
+    return hashlib.sha256(json.dumps([tool, inp], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
 def permission_summary(tool, inp):
     """One line for the notification and the history: the tool and its main argument."""
     for key in ("command", "file_path", "notebook_path", "url", "query"):
@@ -1157,7 +1162,8 @@ class Broker:
                 "mode": s("mode", 40), "asked_by": caller}
         req = {"id": uuid.uuid4().hex[:16], "cmd": f"[Claude Code] {summary}", "cwd": cwd or "", "action": PERMISSION_KIND,
                "timeout": wait, "caller": caller, "requested_at": now(), "expires_at": now() + wait, "answer": None,
-               "chat": None, "chat_label": None, "permission": perm}
+               "chat": None, "chat_label": None, "permission": perm,
+               "session_key": str(ask.get("session_id") or ""), "call_key": permission_call_key(tool, inp)}
         with self.lock:
             if sum(1 for r in self.pending.values() if r["action"] == PERMISSION_KIND) >= PERMISSION_MAX_PENDING:
                 return {"decision": None, "error": "busy: too many permission prompts are waiting"}
@@ -1166,7 +1172,8 @@ class Broker:
             how, next_switch_look = "expired", now() + 2
             while now() < req["expires_at"]:
                 if req["answer"] is not None:     # "off" when the switch was turned off meanwhile: no decision
-                    how = {"allow": "allowed", "deny": "denied"}.get(req["answer"], "withdrawn")
+                    how = {"allow": "allowed", "deny": "denied", "settled": "settled"}.get(
+                        req["answer"], "withdrawn")
                     break
                 self.lock.release()
                 try:
@@ -1191,6 +1198,25 @@ class Broker:
         if how == "denied":
             return {"decision": "deny", "id": req["id"]}
         return {"decision": None, "error": how, "id": req["id"]}
+
+    def permission_settled(self, session, tool=None, inp=None):
+        """Claude Code moved on (the owner answered the prompt on the laptop, the turn ended or the session closed):
+        take that session's waiting prompts off the phone. With tool and inp, only the prompt for that very call, so
+        another prompt of the same session (calls run in parallel) stays. Their hooks get no decision. A program that
+        sends this can only take prompts off the phone, never answer one."""
+        if not isinstance(session, str) or not session:
+            return {"ok": False, "error": "bad_request"}
+        key = permission_call_key(tool, inp) if isinstance(tool, str) and isinstance(inp, dict) else None
+        n = 0
+        with self.lock:
+            for r in self.pending.values():
+                if (r["action"] == PERMISSION_KIND and r["answer"] is None and r["session_key"] == session
+                        and (key is None or r["call_key"] == key)):
+                    r["answer"] = "settled"
+                    n += 1
+            if n:
+                self.lock.notify_all()
+        return {"ok": True, "withdrawn": n}
 
     def phone_may_use_cache(self, phone):
         """A cached-password approval only from a phone paired when the password was supplied.
@@ -2625,6 +2651,9 @@ class LocalHandler(socketserver.StreamRequestHandler):
             if _gateway_tool(pid):
                 return self._send({"decision": None, "error": "refused: not from the gateway's sudo tool"})
             return self._send(BROKER.permission_ask(msg.get("permission"), _caller(pid), alive=self._alive))
+        elif action == PERMISSION_KIND + "-settled":
+            m = msg.get("settled") if isinstance(msg.get("settled"), dict) else {}
+            return self._send(BROKER.permission_settled(m.get("session_id"), m.get("tool"), m.get("input")))
         elif action != "run" or not isinstance(cmd, str) or not cmd.strip():
             return self._send({"error": "bad_request"})
         cwd = msg.get("cwd") if isinstance(msg.get("cwd"), str) and os.path.isdir(msg["cwd"]) else HOME
