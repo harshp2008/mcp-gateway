@@ -465,7 +465,6 @@ def setup_hub(ctx):
     name = ui.text("name", "Name of this hub (shown in apps and on your laptops)",
                    default=st["name"] or cli.slug(socket.gethostname()), transform=cli.slug,
                    validate=lambda v: None if NAME_RE.fullmatch(v) else "use 1-30 lowercase letters, digits or dashes")
-    own_dns = ""
     pub = s.get("public_url") or ""
     cur_access = "funnel"
     if st["installed"]:
