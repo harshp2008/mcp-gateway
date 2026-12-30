@@ -145,6 +145,7 @@ object RequestActions {
     /** Which of them this request gets. */
     fun plan(r: PendingRequest): List<Kind> = when {
         r.isCrash -> emptyList()
+        r.isClaude -> listOf(Kind.REVIEW, Kind.DENY)       // Allow only on its screen, with everything it asks on it
         r.isReboot || !ApproveRule.oneTap(r.cmd, measuredOverflow = null) -> listOf(Kind.REVIEW, Kind.DENY)
         r.grants -> listOf(Kind.DENY, Kind.ONLY_THIS, Kind.APPROVE)
         else -> listOf(Kind.DENY, Kind.APPROVE)

@@ -3,4 +3,5 @@
 <resources>
     <string name="app_name">Gateway</string>
     <string name="approve_title">Approve sudo</string>
+    <string name="claude_permission_title">Claude Code asks</string>
 </resources>

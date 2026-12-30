@@ -59,6 +59,12 @@
         </activity>
 
         <activity
+            android:name=".features.sudo.ClaudePermissionActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:label="@string/claude_permission_title" />
+
+        <activity
             android:name=".features.sudo.ApprovalActivity"
             android:excludeFromRecents="true"
             android:exported="false"

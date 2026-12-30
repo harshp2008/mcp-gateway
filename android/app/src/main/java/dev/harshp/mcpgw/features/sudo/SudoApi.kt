@@ -141,7 +141,12 @@ data class PendingRequest(
     val crash: CrashInfo? = null,
     val camera: Boolean = false,
     val mode: String? = null,
+    /** Broker with claude_permissions: a Claude Code permission prompt (action "claude-permission"); null otherwise. */
+    val permission: ClaudePermission? = null,
 ) {
+    /** A Claude Code permission prompt: Allow or Deny only, on its own screen; no password, no trust, no bypass. */
+    val isClaude: Boolean get() = action == ClaudePermission.ACTION
+
     /** "Log back in after a crash": only a signed answer from the crash screen counts, never bypass or a tap. */
     val isCrash: Boolean get() = action == "crash-login"
 
@@ -149,12 +154,51 @@ data class PendingRequest(
     val isReboot: Boolean get() = action == "reboot-once" || cmd.startsWith(REBOOT_CMD)
 
     /** Approving would also allow this chat for [grantHours] (so "Approve once" makes sense). */
-    val grants: Boolean get() = !isReboot && !isCrash && (trustMinutes ?: 0) > 0
+    val grants: Boolean get() = !isReboot && !isCrash && !isClaude && (trustMinutes ?: 0) > 0
 
     /** The trust a yes makes, in minutes (0 = none). */
     val trustMinutes: Int? get() = grantMinutes ?: grantHours?.let { it * 60 }
 
     companion object { const val REBOOT_CMD = "[reboot and log in once]" }
+}
+
+/** One labelled part of a Claude Code permission prompt ("Command", "File", ...), shown in full. */
+data class PermissionField(val label: String, val text: String)
+
+/**
+ * What a Claude Code permission prompt asks (docs/PERMISSIONS.md): the tool, every field of its input, and which session
+ * asks. The broker has already made hidden or direction-changing characters visible.
+ */
+data class ClaudePermission(
+    val tool: String,
+    val fields: List<PermissionField>,
+    val summary: String,
+    val sessionId: String? = null,
+    val sessionName: String? = null,
+    val agent: String? = null,
+    val mode: String? = null,
+) {
+    /** For an Intent extra (the approval screen gets the request this way). */
+    fun toJson(): JSONObject = JSONObject().put("tool", tool).put("summary", summary)
+        .put("fields", org.json.JSONArray().also { a -> fields.forEach { a.put(JSONObject().put("label", it.label).put("text", it.text)) } })
+        .put("session_id", sessionId).put("session_name", sessionName).put("agent", agent).put("mode", mode)
+
+    companion object {
+        const val ACTION = "claude-permission"
+
+        /** The broker's "permission" object, or null when it is missing or has no tool. */
+        fun parse(o: JSONObject?): ClaudePermission? {
+            if (o == null) return null
+            val tool = o.strOrNull("tool") ?: return null
+            val arr = o.optJSONArray("fields")
+            val fields = (0 until (arr?.length() ?: 0)).mapNotNull { i ->
+                val f = arr!!.optJSONObject(i) ?: return@mapNotNull null
+                PermissionField(f.optString("label"), f.optString("text"))
+            }
+            return ClaudePermission(tool, fields, o.strOrNull("summary") ?: tool, o.strOrNull("session_id"),
+                o.strOrNull("session_name"), o.strOrNull("agent"), o.strOrNull("mode"))
+        }
+    }
 }
 
 /** One line of the computer's history. */
@@ -311,6 +355,7 @@ object SudoJson {
                 askedBy = r.strOrNull("asked_by"),
                 fillNonce = r.strOrNull("fill_nonce"),
                 bypassUntil = r.dbl("bypass_until"),
+                permission = ClaudePermission.parse(r.optJSONObject("permission")),
             )
         }
     }
@@ -364,7 +409,8 @@ class SudoApi(private val c: GatewayClient) {
 
     /** Long-poll: the broker holds the call up to [wait] s until a request shows up. */
     fun pending(wait: Int = 25): List<PendingRequest> =
-        SudoJson.pending(c.get("/v1/pending?wait=$wait", readTimeoutMs = (wait + 15) * 1000))
+        // kinds: this app shows Claude Code permission prompts; a broker hides them from apps that don't say so
+        SudoJson.pending(c.get("/v1/pending?wait=$wait&kinds=${ClaudePermission.ACTION}", readTimeoutMs = (wait + 15) * 1000))
 
     /**
      * [password] is sent only when non-null. The caller clears its own copy right after.
