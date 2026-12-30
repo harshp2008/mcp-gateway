@@ -106,7 +106,9 @@ See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) (symptom -> check -> fix,
 | Linux `x86_64` (`amd64`) | supported |
 | Linux 32-bit ARM (`armv7`, e.g. TV-box hub) | supported |
 | Linux `arm64` | no prebuilt release yet (build from source) |
-| Windows, macOS, Android (gateway) | experimental, not run yet |
+| Windows (gateway) | experimental, not run yet |
+| macOS (gateway) | experimental, not run yet |
+| Android (gateway) | experimental, not run yet |
 
 ## Docs
 
