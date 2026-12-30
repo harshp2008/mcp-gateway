@@ -120,7 +120,7 @@ See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) (symptom -> check -> fix,
 - Phone app install and verify: [docs/PHONE_APP.md](docs/PHONE_APP.md) (screens: [android/README.md](android/README.md))
 - Roles, hub website and multi-device: [docs/MULTIDEVICE.md](docs/MULTIDEVICE.md)
 - Security and revoking access: [docs/SECURITY.md](docs/SECURITY.md)
-- Sudo from the phone: [docs/SUDO.md](docs/SUDO.md)
+- Sudo from the phone: [docs/SUDO.md](docs/SUDO.md); the optional root-owned broker (on main, not released): [docs/ROOT-BROKER.md](docs/ROOT-BROKER.md)
 - Reboot once and crash log-in: [docs/REBOOT.md](docs/REBOOT.md)
 - Optional gortex backend: [docs/GORTEX.md](docs/GORTEX.md)
 - Architecture and patch: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)

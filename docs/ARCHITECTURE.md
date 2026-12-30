@@ -172,6 +172,7 @@ None of these touch the live gateway, its files, or Tailscale:
 - `tests/unit_versioning.py` and `tests/live_versioning.py`: update rule, HTTPS-only, `SHA256SUMS`, archive checks, switch/rollback, hub+2 devices against a local fake release server (ports 18820–18823).
 - `tests/unit_setup.py` and `tests/unit_bootstrap.py`: `mcp-gateway setup` (including fresh-laptop Tailscale checks), pty menu, hub discovery, one-line installer against a local fake GitHub.
 - `tests/unit_helper_update.py` and `tests/unit_cli_help.py`: `mcp-gateway update helper`, `update status` helpers section, CLI help/version/suggestions/trailing-flag handling.
+- `tests/unit_hardening.py`: the 30 Dec sudo broker hardening (full paths, grants for later requests only, reserved request starts, the counted lockout, the gateway-only chat tag, crash lines from systemd or gnome-shell) and the root-owned mode's import and file checks. `tests/root_broker/run.sh`: the root-owned broker with the real installer and `sudo` in a throwaway container (needs Docker).
 - `tests/unit_sudo_broker.sh` and `tests/unit_lengths_undo.py`: sudo broker against a fake `sudo`, bypass limits, per-chat grants, two phones, custom lengths, undo/redo, "log back in without asking".
 - `android/`: `./gradlew testDebugUnitTest` (unit and Robolectric Compose UI tests) and `./gradlew lintDebug`.
 - `tests/unit_reboot_once_login.sh` and `tests/live_reboot_once_install.sh`: login-keyring PAM module, waiter, gate, installer and `--remove` in a throwaway container (needs Docker).
