@@ -10,7 +10,7 @@ Per-chat approval: the gateway puts this chat's tag in the call's _meta ("mcpgw/
 "mcpgw/chat_label"); the chat cannot set or change it (gateway/chattag.go). It is passed to the broker as is.
 No tag (an older gateway, or a direct caller) = the request is sent exactly as before.
 """
-import json, os, socket, sys
+import json, os, socket, sys, time
 
 STATE = os.environ.get("MCPGW_HOME", os.path.expanduser("~/.mcp-gateway"))
 SOCK = os.path.join(STATE, "sudo.sock")
@@ -61,23 +61,49 @@ TOOLS = [
             "for about a minute while the login screen restarts."),
         "inputSchema": {"type": "object", "properties": {}},
     },
+    {
+        "name": "wait_for_crash",
+        "description": (
+            "For monitoring agents: wait until this computer is at the login screen after a crash it detected "
+            "(GNOME crashed, or it restarted without shutting down), then return at once with the crash. Use it to "
+            "watch the computer: call it, and when it returns a crash, call log_back_in_after_crash to ask for the "
+            "log-in (the owner's rules decide: their phone is asked unless they turned on 'Log back in without "
+            "asking'). It waits up to `timeout` seconds (default 240) and then returns 'no crash yet' with a cursor: "
+            "call it again with that cursor to keep watching. Without a cursor, a crash that is still open answers "
+            "at once; with the cursor only a new crash does, so do not loop on the same one. If the computer itself "
+            "is down (kernel crash, power), this call fails as offline: wait and call again; after it boots, the "
+            "unclean restart is reported as a crash. The answer ends with a JSON line (events, cursor, state). "
+            "It carries no secrets and never logs anything in."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "timeout": {"type": "integer", "description": "seconds to wait for a crash (0..280, default 240)"},
+                "cursor": {"type": "string", "description": "the cursor from the last answer, to hear only new events"},
+                "all_events": {"type": "boolean",
+                               "description": "return on any event (broker started, log-in started or failed, "
+                                              "owner back), not only a crash; default false"},
+            },
+        },
+    },
 ]
+WAIT_DEFAULT, WAIT_MAX = 240, 280     # under the hub's 6 min call floor and Claude Code's 5 min HTTP idle limit
 
 
 def ask(msg, wait):
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(wait)
-    try:
-        s.connect(SOCK)
-    except OSError:
-        return {"error": "the sudo broker is not running on this computer (systemctl --user status mcp-gateway-sudo)"}
-    s.sendall((json.dumps(msg) + "\n").encode())
-    buf = b""
-    while not buf.endswith(b"\n"):
-        chunk = s.recv(65536)
-        if not chunk:
-            break
-        buf += chunk
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:      # closed after each call (0.1.7)
+        s.settimeout(wait)
+        try:
+            s.connect(SOCK)
+        except OSError:
+            return {"error": "the sudo broker is not running on this computer "
+                             "(systemctl --user status mcp-gateway-sudo)"}
+        s.sendall((json.dumps(msg) + "\n").encode())
+        buf = b""
+        while not buf.endswith(b"\n"):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
     return json.loads(buf or b"{}")
 
 
@@ -111,6 +137,8 @@ def call(name, args, meta=None):
             return (f"logged back in after the crash ({r.get('mode', 'relogin')}; approved by "
                     f"{r.get('approved_by', '?')}). The desktop comes back in about a minute."), False
         return f"not logged in: the log-in helper failed (exit code {r.get('exit_code')}): {r.get('message', '')}", True
+    elif name == "wait_for_crash":
+        return wait_for_crash(args)
     else:
         return f"unknown tool {name}", True
     if "error" in r:
@@ -121,6 +149,51 @@ def call(name, args, meta=None):
     text = (f"exit code {r.get('exit_code')} (approved by {how})\n"
             f"--- stdout ---\n{r.get('stdout', '')}\n--- stderr ---\n{r.get('stderr', '')}")
     return text, r.get("exit_code") not in (0, None)
+
+
+def _clock(t):
+    try:
+        return time.strftime("%H:%M:%S", time.localtime(float(t)))
+    except (TypeError, ValueError):
+        return "?"
+
+
+def wait_for_crash(args):
+    """The universal fallback (docs/AGENT-EVENTS.md): one blocking call; any MCP client can use it."""
+    try:
+        wait = int(args.get("timeout") if args.get("timeout") is not None else WAIT_DEFAULT)
+    except (TypeError, ValueError):
+        return "not run: timeout must be a number of seconds", True
+    wait = min(max(wait, 0), WAIT_MAX)
+    cursor = args.get("cursor") if isinstance(args.get("cursor"), str) and args.get("cursor") else None
+    crash_only = not bool(args.get("all_events"))
+    r = ask({"op": "events", "cursor": cursor, "wait": wait, "crash_only": crash_only}, wait + 30)
+    if "error" in r:
+        return f"not run: {r['error']}", True
+    st = r.get("state") or {}
+    evs = r.get("events") or []
+    laptop = st.get("laptop") or "this computer"
+    crash = next((e for e in reversed(evs) if e.get("name") == "crash.at_login_screen"), None)
+    if crash:
+        d = crash.get("data") or {}
+        head = (f"CRASH: {laptop} is at the login screen: {d.get('text', 'it crashed')} (incident {d.get('incident')}"
+                f"{', already open when you asked' if r.get('already_open') else ''}). To get the desktop back, call "
+                "log_back_in_after_crash (it logs in at once only if the owner turned on 'Log back in without "
+                "asking'" + (", which is on" if (st.get("without_asking") or {}).get("on") else ", which is off: "
+                             "their phone is asked") + "). Then call wait_for_crash again with the cursor below "
+                "to keep watching.")
+    elif evs:
+        head = "events: " + "; ".join(f"{e.get('name')} at {_clock(e.get('time'))}" for e in evs) + \
+               ". Call wait_for_crash again with the cursor below to keep watching."
+    else:
+        where = {True: "logged in", False: "at the login screen", None: "not checked yet"}[st.get("logged_in")]
+        head = (f"no crash in the last {wait} s ({laptop}: {where}). Call wait_for_crash again with the cursor below "
+                "to keep watching.")
+    if r.get("truncated"):
+        head += " Some older events were dropped (the laptop's event log was reset or you were away long)."
+    out = {"crashed": bool(crash), "events": evs, "cursor": r.get("cursor"), "truncated": bool(r.get("truncated")),
+           "state": st}
+    return head + "\n" + json.dumps(out, separators=(",", ":")), False
 
 
 def harden_process():
@@ -149,7 +222,8 @@ def main():
             res = {"protocolVersion": p.get("protocolVersion", "2025-06-18"), "capabilities": {"tools": {}},
                    "serverInfo": {"name": "mcpgw-sudo", "version": "0.1.0"},
                    "instructions": "sudo is supported on this computer through the sudo_run tool (phone approval). "
-                                   "After a crash to the login screen, log_back_in_after_crash asks to log back in."}
+                                   "After a crash to the login screen, log_back_in_after_crash asks to log back in. "
+                                   "Monitoring agents: wait_for_crash blocks until a crash happens."}
         elif meth == "tools/list":
             res = {"tools": TOOLS}
         elif meth == "tools/call":

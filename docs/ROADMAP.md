@@ -82,6 +82,11 @@ the 0.7.4 saved-password variant on a real laptop; Harsh's yes for the watchdog;
 app's feature switches (gateway-reboot-app-toggle); SDDM/LightDM/greetd/KWallet backends; Windows and macOS stubs in
 code (item 01m's later run). Record: `docs/experiments/2026-12-25_1156_crash-login.md`.
 
+**Monitoring agents (2026-12-30, draft PR, not released):** crash events (broker 0.1.7), the tool `wait_for_crash` and
+`mcp-gateway crash-watch` let an agent on another device hear about a crash and ask for the log-in under the same
+rules ([AGENT-EVENTS.md](AGENT-EVENTS.md), record `docs/experiments/2026-12-30_1557_crash-events-for-agents.md`).
+Left: release, the hub token on the watching device, a real crash test, Duet's ways.
+
 ## Backlog (not scheduled)
 
 - **Secret vault: agents fill passwords without ever seeing them** (Harsh, 29 Dec 2026).

@@ -67,10 +67,11 @@ import sys, threading, time, unicodedata, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "0.1.6"          # 0.1.1: bypass time limit; 0.1.2: no-limit, several phones; 0.1.3: expired stays expired
+VERSION = "0.1.7"          # 0.1.1: bypass time limit; 0.1.2: no-limit, several phones; 0.1.3: expired stays expired
                            # 0.1.4: the block on helpers, features on/off, safe log-in after a crash
                            # 0.1.5: lengths in minutes, "until a time", server-side checks, undo/redo
                            # 0.1.6: "log back in without asking" (crash log-in asked for by an agent)
+                           # 0.1.7: crash events for monitoring agents (socket op "events", tool wait_for_crash)
 HOME = os.path.expanduser("~")
 STATE = os.environ.get("MCPGW_HOME", os.path.join(HOME, ".mcp-gateway"))
 SOCK = os.path.join(STATE, "sudo.sock")
@@ -94,6 +95,10 @@ if _TESTING and os.environ.get("MCPGW_SUDO_TEST_RELOGIN_HELPER"):
 if _TESTING and os.environ.get("MCPGW_SUDO_TEST_LOGIN_BACKEND"):
     LOGIN_BACKEND = os.environ["MCPGW_SUDO_TEST_LOGIN_BACKEND"]
 BOOTS = os.path.join(STATE, "boots.json")
+# Crash events for monitoring agents (0.1.7, docs/AGENT-EVENTS.md): what the crash watch saw, with cursors, for the
+# socket op "events" (gateway tool wait_for_crash). No secrets in them.
+EVENTS = os.path.join(STATE, "crash-events.json")
+EVENT_WAIT_MAX = 300       # longest one "events" ask blocks (the gateway tool asks for less)
 # Remote features this laptop allows, each with its local on/off (sudo-broker.json "features"): (default, name).
 # Turning one ON from the phone needs the typed password; turning one OFF never does.
 FEATURES = {
@@ -533,6 +538,11 @@ class Broker:
         self._crash_asks = {}
         self._used_nonces = set()
         self._crash_denied = set()   # incidents he said "Not now" to: an agent's ask then needs his tap again
+        # crash events (0.1.7): the log, the crash a watcher was told about and not yet seen recovered, the last look
+        self.events = None
+        self._open_crash = None      # the crash.at_login_screen event of the open incident, or None
+        self._relogin_for = None     # the incident a crash log-in last worked for (crash.recovered's "how")
+        self._last_view = {"logged_in": None, "at": None}
         # "Log back in without asking" (0.1.6): the running period, persisted like bypass (the password never is)
         self.crash_bypass_on = bool(self.conf.get("crash_bypass_on", False))
         self.crash_bypass_since = self._num(self.conf.get("crash_bypass_since"))
@@ -1152,6 +1162,82 @@ class Broker:
         if unclean and self._prev_boot_clean_in_journal() is True:
             unclean = False             # the journal shows a normal shutdown (the broker was just not stopped)
         self._prev_unclean = unclean
+        self.events_start(previous_unclean=unclean)
+
+    # ---- crash events for monitoring agents (0.1.7, docs/AGENT-EVENTS.md) ------------------------------------------
+    def events_start(self, previous_unclean=False):
+        """Open the event log (at serve start), find a crash a watcher was told about and that is still open (the
+        broker restarted during it: it is not announced twice), and say the broker started."""
+        if CL is None or not hasattr(CL, "EventLog"):
+            return
+        self.events = CL.EventLog(EVENTS)
+        open_ev = None
+        for e in self.events.events():
+            if e["name"] == "crash.at_login_screen":
+                open_ev = e
+            elif e["name"] == "crash.recovered" and open_ev and e["data"].get("incident") == open_ev["data"].get(
+                    "incident"):
+                open_ev = None
+        if open_ev and self._ledger is not None and self._ledger.closed(open_ev["data"].get("incident")):
+            open_ev = None
+        self._open_crash = open_ev
+        self.events.emit("laptop.started", {"laptop": device_name(), "boot": self._boot_id[:8],
+                                            "previous_boot_unclean": bool(previous_unclean),
+                                            "broker_version": VERSION})
+
+    def _emit(self, name, data):
+        if self.events is None:
+            return None
+        return self.events.emit(name, dict(data, laptop=device_name()))
+
+    def _note_crash(self, inc):
+        """The crash watch sees the laptop at the login screen after a crash it detected (feature on, settled)."""
+        if self._open_crash and self._open_crash["data"].get("incident") == inc["id"]:
+            return
+        self._open_crash = self._emit("crash.at_login_screen", {
+            "incident": inc["id"], "kind": inc["kind"], "crash_at": int(inc["at"]), "text": inc["text"],
+            "without_asking": bool(self.crash_bypass_on),
+            "next": "call log_back_in_after_crash to ask for the log-in (it follows the owner's rules)"})
+
+    def _note_back(self, how):
+        """The owner is in a graphical session again after the open crash."""
+        if not self._open_crash:
+            return
+        d = self._open_crash["data"]
+        self._emit("crash.recovered", {"incident": d.get("incident"), "how": how,
+                                       "seconds_since_crash": int(now() - float(d.get("crash_at") or now()))})
+        self._open_crash = None
+
+    def crash_state(self):
+        """What a watcher may know now (no secrets)."""
+        with self.lock:
+            self._crash_bypass_check()
+            wa = {"on": bool(self.crash_bypass_on), "until": self.crash_bypass_until}
+        oc = self._open_crash
+        return {"laptop": device_name(), "crash_login": bool(self.features()["crash_login"]),
+                "logged_in": self._last_view["logged_in"], "checked_at": self._last_view["at"],
+                "open_crash": dict(oc) if oc else None, "without_asking": wa,
+                "cursor": self.events.cursor() if self.events else None}
+
+    def events_wait(self, cursor=None, wait=0, crash_only=True):
+        """Socket op "events": events after `cursor` (none = from now), blocking up to `wait` s for one.
+        crash_only: only crash.at_login_screen counts, and with no cursor an open crash answers at once (a watcher
+        that starts during a crash hears about it). With a cursor only new events count, so a watcher that re-arms
+        after a failed log-in is not woken again by the same crash."""
+        if self.events is None:
+            return {"error": "crash events are not available (the crash log-in module is missing)"}
+        try:
+            wait = min(max(float(wait or 0), 0.0), EVENT_WAIT_MAX)
+        except (TypeError, ValueError):
+            wait = 0.0
+        if cursor is not None and not isinstance(cursor, str):
+            return {"error": "bad_request: cursor must be a string"}
+        if crash_only and not cursor and self._open_crash:
+            return {"events": [dict(self._open_crash)], "cursor": self.events.cursor(), "truncated": False,
+                    "already_open": True, "state": self.crash_state()}
+        match = (lambda e: e["name"] == "crash.at_login_screen") if crash_only else None
+        evs, cur, trunc = self.events.wait(cursor, wait, match)
+        return {"events": evs, "cursor": cur, "truncated": trunc, "already_open": False, "state": self.crash_state()}
 
     def crash_stop(self):
         if self._ledger is not None:
@@ -1186,11 +1272,16 @@ class Broker:
         if sessions is None:
             return None
         user = self._owner
-        if CL.owner_logged_in(sessions, user):
+        logged_in = CL.owner_logged_in(sessions, user)
+        self._last_view = {"logged_in": logged_in, "at": t}
+        if logged_in:
             self._at_login_since = None
             inc = self._incident()
             if inc and not self._ledger.closed(inc["id"]) and t - inc["at"] >= CRASH_CLOSE_GRACE:
                 self._ledger.close(inc["id"])         # he is back: never ask, never log in for this one again
+            oc = self._open_crash
+            if oc and t - float(oc["data"].get("crash_at") or 0) >= CRASH_CLOSE_GRACE:
+                self._note_back("crash log-in" if self._relogin_for == oc["data"].get("incident") else "by hand")
             self._prev_unclean = False
             with self.lock:
                 gone = [rid for rid, r in self.pending.items() if r["action"] == "crash-login"]
@@ -1206,6 +1297,8 @@ class Broker:
         if not self.features()["crash_login"] or t - self._at_login_since < CRASH_SETTLE:
             return None
         inc = self._incident()
+        if inc and not self._ledger.closed(inc["id"]):
+            self._note_crash(inc)                     # watchers hear it even after the phone was asked 3 times
         if not inc or self._ledger.handled(inc["id"]):
             return None
         with self.lock:
@@ -1364,7 +1457,12 @@ class Broker:
                     who = f" for {req['asked_by']}" if req.get("asked_by") and how != "phone-signed" else ""
                     log_event({"time": now(), "cmd": f"[log back in after a crash ({mode}){who}]", "how": how,
                                "exit_code": rc, "chat": req.get("asked_by") if how != "phone-signed" else None})
+                    self._emit("crash.log_in_started" if rc == 0 else "crash.log_in_failed",
+                               {"incident": req["incident"], "mode": mode,
+                                "by": "an agent" if how in ("agent-bypass", "phone-fill") else "the owner's phone",
+                                **({} if rc == 0 else {"exit_code": rc})})
                     if rc == 0:
+                        self._relogin_for = req["incident"]
                         self._ledger.close(req["incident"])
                         if mode == "relogin":
                             threading.Thread(target=self.autologin_watch, kwargs={"force": True}, daemon=True).start()
@@ -2270,6 +2368,10 @@ class LocalHandler(socketserver.StreamRequestHandler):
             return self._send({"error": "bad_request"})
         if msg.get("op") == "status":
             return self._send(BROKER.info())
+        if msg.get("op") == "events":
+            # 0.1.7: a monitoring agent waits for a crash (gateway tool wait_for_crash); no secrets in the answer
+            return self._send(BROKER.events_wait(msg.get("cursor"), msg.get("wait", 0),
+                                                 crash_only=msg.get("crash_only", True) is not False))
         action = msg.get("action", "run")
         cmd = msg.get("cmd", "")
         if action == "reboot-once":
@@ -2291,7 +2393,10 @@ class LocalHandler(socketserver.StreamRequestHandler):
         self._send(BROKER.submit(cmd, cwd, timeout, action, caller=_caller(pid), chat=chat, chat_label=label))
 
     def _send(self, obj):
-        self.wfile.write((json.dumps(obj) + "\n").encode())
+        try:
+            self.wfile.write((json.dumps(obj) + "\n").encode())
+        except (BrokenPipeError, ConnectionResetError):
+            pass                     # the asker went away (a watcher killed while it waited): nothing to tell
 
 
 def _caller(pid):
