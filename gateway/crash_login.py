@@ -151,9 +151,27 @@ CRASH_RES = [
     re.compile(SESSION_UNIT + r": Failed with result '(core-dump|signal|oom-kill|watchdog)'"),
 ]
 SHELL_CRASH_TEXT = re.compile(r"GNOME Shell crashed with signal (\d+)")
+UNIT_NAME = re.compile(r"^([\w@.-]+\.(?:service|target)):")
+UNIT_DIRS = ("/etc/systemd/user", "/usr/local/lib/systemd/user", "/usr/lib/systemd/user", "/lib/systemd/user")
 
 
-def find_session_crash(entries, since=0.0):
+def _sender_is(entry, name):
+    """True when journald saw the line come from the system program `name`. _EXE is set by journald itself; the
+    SYSLOG_IDENTIFIER beside it is chosen by the sender, so it is not used for this."""
+    exe = entry.get("_EXE")
+    return isinstance(exe, str) and os.path.basename(exe) == name and exe.startswith(("/usr/", "/lib/"))
+
+
+def installed_unit(name, dirs=UNIT_DIRS):
+    """True when `name` (or its template) is a unit installed on the system: a transient unit that only borrows a
+    desktop unit's name does not count as the desktop crashing."""
+    names = [name]
+    if "@" in name:
+        names.append(name[:name.index("@") + 1] + name[name.rindex("."):])
+    return any(os.path.exists(os.path.join(d, n)) for d in dirs for n in names)
+
+
+def find_session_crash(entries, since=0.0, unit_ok=None):
     """entries: user-journal records (dicts with MESSAGE, __REALTIME_TIMESTAMP in µs, SYSLOG_IDENTIFIER). The newest
     crash after `since` (epoch s) as {"at", "text", "line"}, or None."""
     best = None
@@ -173,9 +191,11 @@ def find_session_crash(entries, since=0.0):
         if at <= since:
             continue
         hit = None
-        if e.get("SYSLOG_IDENTIFIER") == "systemd" and any(r.search(msg) for r in CRASH_RES):
+        unit = UNIT_NAME.match(msg)
+        if (_sender_is(e, "systemd") and any(r.search(msg) for r in CRASH_RES)
+                and (unit_ok is None or (unit and unit_ok(unit.group(1))))):
             hit = "GNOME crashed" if ("gnome" in msg.lower()) else "the desktop crashed"
-        elif SHELL_CRASH_TEXT.search(msg) and e.get("SYSLOG_IDENTIFIER") in ("gnome-shell", None):
+        elif SHELL_CRASH_TEXT.search(msg) and _sender_is(e, "gnome-shell"):
             hit = "GNOME crashed"
         if hit and (best is None or at > best["at"]):
             best = {"at": at, "text": f"{hit} at {time.strftime('%H:%M', time.localtime(at))}", "line": msg[:300]}

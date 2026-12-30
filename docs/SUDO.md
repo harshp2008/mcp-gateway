@@ -112,6 +112,12 @@ Found in the 2026-12-23 security audit (`docs/experiments/2026-12-23_1833_securi
   trusted chat or device (your phone, your tablet, Duet, the hub, or a program running as you that sends a chat tag)
   can have the laptop log back in after a crash it detected, with no tap and no fingerprint. **No limit keeps that
   open until you turn it off.** docs/plans/safe-login.md 6.4.
+- **Hardening of 2026-12-30 (on main, not yet released).** The broker runs `sudo` and `tailscale` by full path; one approval
+  covers only that request and later ones from the chat, never one already waiting; a command may not start like a
+  reboot, keyring or crash log-in request; every password check is counted in one lockout, one at a time; a crash
+  log-in ask keeps its chat tag only when it comes from the gateway's `sudo_mcp.py`; a crash counts only when
+  systemd or gnome-shell wrote the journal line about an installed unit; `self-update` uses `main` unless told
+  otherwise (record `docs/experiments/2026-12-30_1415_sudo-broker-hardening.md`).
 - **Bypass approves everything.** With bypass on, every `sudo_run` command runs without the phone, **including the
   reboot-and-log-in-once action** (since 2026-12-24, owner's call), editing `/etc/gdm3/custom.conf`, adding users,
   anything root can do. A per-chat grant never covers the reboot action. Keep bypass for short, deliberate windows and
@@ -322,7 +328,8 @@ No tag (an older gateway, or the plain CLI) = the request is handled exactly as 
 ### What the broker does
 
 - When the phone **approves** a request that carries a tag, the broker records a **grant** for that tag on this
-  computer: later requests with the same tag run without asking until the grant ends. The approve answer can opt
+  computer: later requests with the same tag run without asking until the grant ends (a request already waiting when you
+  approved is still asked). The approve answer can opt
   out with `"grant": false` (approve once only).
 - A grant still needs the password in memory. If none is held (after a restart, after the approval window ran out,
   after `/v1/forget`), the request is shown on the phone as before (`needs_password: true`), and approving it with

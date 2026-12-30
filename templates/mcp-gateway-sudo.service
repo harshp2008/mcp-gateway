@@ -5,7 +5,7 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
 Environment=MCPGW_HOME=%h/.mcp-gateway
 ExecStart=/usr/bin/python3 -I %h/.local/lib/mcpgw-sudo/sudo_broker.py serve
 Restart=always

@@ -576,7 +576,7 @@ grep -q testpw "$T/home5/sudo-broker.json" "$T/home5/logs/sudo.jsonl" && bad "pa
 if command -v openssl >/dev/null; then
   printf '[{"Name":"gdm","Type":"wayland","Class":"greeter","State":"active","Seat":"seat0"}]' > "$T/sessions.json"
   NOW=$(date +%s)
-  printf '{"MESSAGE":"org.gnome.Shell@wayland.service: Main process exited, code=dumped, status=5/TRAP","SYSLOG_IDENTIFIER":"systemd","__REALTIME_TIMESTAMP":"%s000000"}\n' $((NOW-60)) > "$T/journal.json"
+  printf '{"MESSAGE":"org.gnome.Shell@wayland.service: Main process exited, code=dumped, status=5/TRAP","SYSLOG_IDENTIFIER":"systemd","_EXE":"/usr/lib/systemd/systemd","__REALTIME_TIMESTAMP":"%s000000"}\n' $((NOW-60)) > "$T/journal.json"
   printf '#!/usr/bin/env bash\nIFS= read -r pw\necho "relogin pwlen=${#pw}" >> "%s/relogin.log"\n' "$T" > "$T/bin/fake-relogin"
   chmod +x "$T/bin/fake-relogin"
   restart MCPGW_SUDO_TEST_SESSIONS="$T/sessions.json" MCPGW_SUDO_TEST_JOURNAL="$T/journal.json" \

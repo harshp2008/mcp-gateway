@@ -71,7 +71,8 @@ VERSION = "0.1.7"          # 0.1.1: bypass time limit; 0.1.2: no-limit, several 
                            # 0.1.4: the block on helpers, features on/off, safe log-in after a crash
                            # 0.1.5: lengths in minutes, "until a time", server-side checks, undo/redo
                            # 0.1.6: "log back in without asking" (crash log-in asked for by an agent)
-                           # 0.1.7: /v1/features: support level per feature, keyring and session (every login screen)
+                           # 0.1.7: /v1/features: support level per feature, keyring and session (every login screen);
+                           # sudo by full path, one counted lockout, grants for later requests only
 HOME = os.path.expanduser("~")
 STATE = os.environ.get("MCPGW_HOME", os.path.join(HOME, ".mcp-gateway"))
 SOCK = os.path.join(STATE, "sudo.sock")
@@ -83,6 +84,18 @@ KEYRING_REQUEST_TTL = 600  # the "unlock the login keyring" request after a no-T
 ARM_DELAY, ARM_WINDOW = int(os.environ.get("MCPGW_SUDO_ARM_DELAY", "25")), 120
 REBOOT_HELPER = "/usr/local/sbin/mcpgw-reboot-once"
 _TESTING = os.environ.get("MCPGW_SUDO_TEST_OWNER_OK") == "1"     # tests only (tests/unit_sudo_broker.sh)
+
+
+def _system_tool(name):
+    """The system's own `name`, by full path, never the first one in PATH: a program running as the owner can put a
+    look-alike `sudo` in a folder such as ~/.local/bin and receive the password. Tests use their fake one in PATH."""
+    if _TESTING:
+        return name
+    paths = [d + "/" + name for d in ("/usr/bin", "/bin", "/usr/local/bin", "/usr/sbin")]
+    return next((p for p in paths if os.path.exists(p)), paths[0])
+
+
+SUDO, TAILSCALE = _system_tool("sudo"), _system_tool("tailscale")
 if _TESTING and os.environ.get("MCPGW_SUDO_TEST_REBOOT_HELPER"):
     REBOOT_HELPER = os.environ["MCPGW_SUDO_TEST_REBOOT_HELPER"]
 MAX_OUT = 200_000
@@ -253,6 +266,10 @@ def blocked_helper(cmd):
                         or (base not in ("", "*") and fnmatch.fnmatchcase(name, base))):
                     return name
     return None
+
+
+# How the app and History show the broker's own requests. An ordinary command must not be able to start like one.
+RESERVED_STARTS = ("[reboot and log in once]", "[unlock the login keyring", "[log back in after a crash")
 
 
 def now():
@@ -761,7 +778,7 @@ class Broker:
     def _sudo(self, argv, pw, cwd=None, timeout=600, pass_on=False):
         """Run argv under sudo with the password on stdin. pass_on=True sends the password a second time, for the
         command itself (only the reboot-once helper, which seals it to the TPM for the one auto-login)."""
-        p = subprocess.Popen(["sudo", "-S", "-k", "-p", ""] + argv, stdin=subprocess.PIPE,
+        p = subprocess.Popen([SUDO, "-S", "-k", "-p", ""] + argv, stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd or HOME)
         try:
             data = pw.encode() if isinstance(pw, str) else bytes(pw)
@@ -772,7 +789,16 @@ class Broker:
         return p.returncode, out, err
 
     def check_password(self, pw):
-        rc, _, err = self._sudo(["--", "/bin/true"], pw, timeout=20)
+        """(ok, sudo's message). The only place a password is tested, so the shared lockout cannot be walked around:
+        checks run one at a time, each is counted before the next may start, and none runs while locked (Locked)."""
+        if any(c in pw for c in "\r\n\0"):          # sudo reads one line: the rest would reach the command
+            return False, "bad characters in the password"
+        with _guess_lock:
+            left = lockout_left()
+            if left:
+                raise Locked(left)
+            rc, _, err = self._sudo(["--", "/bin/true"], pw, timeout=20)
+            note_password_result(rc == 0)
         return rc == 0, err.decode(errors="replace")
 
     def execute(self, req, pw):
@@ -847,12 +873,19 @@ class Broker:
             return "bypass"
         if req["action"] == "reboot-once":
             return None
-        if req.get("chat") and self.live_grant(req["chat"]):
+        # only requests made after the approval: one already waiting was never shown as part of it
+        g = self.live_grant(req["chat"]) if req.get("chat") else None
+        if g and req.get("requested_at", 0) >= float(g.get("created", 0)):
             return "chat"
         return None
 
     def submit(self, cmd, cwd, timeout, action, caller, chat=None, chat_label=None):
         if action == "run":
+            if cmd.lstrip().startswith(RESERVED_STARTS):
+                log_event({"time": now(), "cmd": "\\ " + visible(cmd), "how": "blocked", "exit_code": None,
+                           "caller": caller, "chat": chat_label if chat else None})
+                return {"error": "blocked: a command may not start like one of the broker's own requests "
+                                 "(it would be drawn as a reboot, keyring or crash log-in request)"}
             hit = blocked_helper(cmd)
             if hit:
                 log_event({"time": now(), "cmd": visible(cmd), "how": "blocked", "exit_code": None,
@@ -1127,7 +1160,7 @@ class Broker:
                 return CL.parse_journal_json(f.read())
         try:
             r = subprocess.run(["journalctl", "--user", "-b", "-o", "json", "--no-pager", "-n", "5000",
-                                "--output-fields=MESSAGE,SYSLOG_IDENTIFIER,__REALTIME_TIMESTAMP"],
+                                "--output-fields=MESSAGE,SYSLOG_IDENTIFIER,__REALTIME_TIMESTAMP,_EXE"],
                                capture_output=True, timeout=30)
             return CL.parse_journal_json(r.stdout.decode(errors="replace"))
         except (OSError, subprocess.TimeoutExpired):
@@ -1164,7 +1197,8 @@ class Broker:
         """The newest reason to ask, or None: a shell/session crash in this boot, else an unclean previous boot."""
         t = now()
         bt = boot_time()
-        crash = CL.find_session_crash(self._user_journal(), since=max(bt, t - CRASH_MAX_AGE))
+        crash = CL.find_session_crash(self._user_journal(), since=max(bt, t - CRASH_MAX_AGE),
+                                      unit_ok=None if _TESTING else CL.installed_unit)
         if crash:
             return {"id": f"{self._boot_id[:8]}:s:{int(crash['at'])}", "kind": "session", "at": crash["at"],
                     "text": crash["text"]}
@@ -1331,7 +1365,6 @@ class Broker:
             if not password:
                 return {"ok": False, "error": "password_needed"}
         ok, _ = self.check_password(password)         # outside the lock (about 1 s)
-        note_password_result(ok)
         if not ok:
             return {"ok": False, "error": "wrong_password"}
         with self.lock:
@@ -1564,7 +1597,6 @@ class Broker:
         if left:
             return {"ok": False, "error": "locked", "retry_after": left}
         ok, _ = self.check_password(password)           # outside the lock
-        note_password_result(ok)
         if not ok:
             return {"ok": False, "error": "wrong_password"}
         with self.lock:
@@ -1700,7 +1732,6 @@ class Broker:
         if not password:
             return {"ok": False, "error": "password_needed"}
         ok, _ = self.check_password(password)         # outside the lock (about 1 s)
-        note_password_result(ok)
         if not ok:
             return {"ok": False, "error": "wrong_password"}
         with self.lock:
@@ -2102,7 +2133,7 @@ _pair_lock = threading.Lock()
 
 def _ts_json(args):
     # `--json` must come right after the subcommand: `tailscale whois IP --json` is refused ("too many arguments")
-    out = subprocess.run(["tailscale", args[0], "--json"] + args[1:], capture_output=True, text=True, timeout=10)
+    out = subprocess.run([TAILSCALE, args[0], "--json"] + args[1:], capture_output=True, text=True, timeout=10)
     return json.loads(out.stdout) if out.returncode == 0 and out.stdout.strip() else None
 
 
@@ -2153,6 +2184,17 @@ def gateway_computers():
     return found
 
 
+_guess_lock = threading.Lock()
+
+
+class Locked(Exception):
+    """A password check was asked for while the lockout runs."""
+
+    def __init__(self, retry_after):
+        super().__init__("locked")
+        self.retry_after = retry_after
+
+
 def lockout_left():
     """Seconds left of the shared password lockout (0 = not locked)."""
     with _pair_lock:
@@ -2174,20 +2216,17 @@ def note_password_result(ok):
 
 
 def guarded_password_call(password, fn):
-    """Run fn() (which checks `password` with sudo) under the shared lockout.
-    No password = nothing is guessed, so fn() runs as before."""
+    """Run fn() (which checks `password` with sudo) under the shared lockout: refused while locked. The counting is
+    done by Broker.check_password itself. No password = nothing is guessed, so fn() runs as before."""
     if not password:
         return fn()
     left = lockout_left()
     if left:
         return {"ok": False, "error": "locked", "retry_after": left}
-    r = fn()
-    if isinstance(r, dict):
-        if r.get("error") == "wrong_password":
-            note_password_result(False)
-        elif r.get("ok"):
-            note_password_result(True)
-    return r
+    try:
+        return fn()
+    except Locked as e:                     # it locked while this one was waiting its turn
+        return {"ok": False, "error": "locked", "retry_after": e.retry_after}
 
 
 def body_length(headers, cap):
@@ -2203,50 +2242,44 @@ def body_length(headers, cap):
     return n if 0 <= n <= cap else None
 
 
+def tries_left():
+    with _pair_lock:
+        return 0 if now() < _pair_locked_until else max(PAIR_MAX_FAILS - len(_pair_fails), 0)
+
+
 def check_with_lockout(ip, password):
     """(ok, reply). Shares the pairing lockout: 5 wrong in 10 min locks both for 10 min."""
-    global _pair_locked_until
-    t = now()
-    with _pair_lock:
-        if t < _pair_locked_until:
-            return False, {"ok": False, "error": "locked", "retry_after": int(_pair_locked_until - t)}
+    left = lockout_left()
+    if left:
+        return False, {"ok": False, "error": "locked", "retry_after": left}
     if not password:
         return False, {"ok": False, "error": "password_needed"}
-    ok, _ = BROKER.check_password(password)
-    with _pair_lock:
-        if not ok:
-            _pair_fails[:] = [f for f in _pair_fails if t - f < PAIR_WINDOW] + [t]
-            left = PAIR_MAX_FAILS - len(_pair_fails)
-            if left <= 0:
-                _pair_locked_until = t + PAIR_LOCK
-                _pair_fails.clear()
-            return False, {"ok": False, "error": "wrong_password", "tries_left": max(left, 0)}
-        _pair_fails.clear()
+    try:
+        ok, _ = BROKER.check_password(password)
+    except Locked as e:
+        return False, {"ok": False, "error": "locked", "retry_after": e.retry_after}
+    if not ok:
+        return False, {"ok": False, "error": "wrong_password", "tries_left": tries_left()}
     return True, {"ok": True}
 
 
 def pair_by_password(ip, password, phone):
-    global _pair_locked_until
     t = now()
-    with _pair_lock:
-        if t < _pair_locked_until:
-            return 200, {"ok": False, "error": "locked", "retry_after": int(_pair_locked_until - t)}
+    left = lockout_left()
+    if left:
+        return 200, {"ok": False, "error": "locked", "retry_after": left}
     if not same_tailnet_owner(ip):
         return 200, {"ok": False, "error": "not_your_tailnet"}
     if not password:
         return 200, {"ok": False, "error": "password_needed"}
-    ok, _ = BROKER.check_password(password)
-    with _pair_lock:
-        if not ok:
-            _pair_fails[:] = [f for f in _pair_fails if t - f < PAIR_WINDOW] + [t]
-            left = PAIR_MAX_FAILS - len(_pair_fails)
-            if left <= 0:
-                _pair_locked_until = t + PAIR_LOCK
-                _pair_fails.clear()
-            log_event({"time": t, "cmd": f"[pairing refused: wrong password, from {ip}]", "how": "denied",
-                       "exit_code": None})
-            return 200, {"ok": False, "error": "wrong_password", "tries_left": max(left, 0)}
-        _pair_fails.clear()
+    try:
+        ok, _ = BROKER.check_password(password)
+    except Locked as e:
+        return 200, {"ok": False, "error": "locked", "retry_after": e.retry_after}
+    if not ok:
+        log_event({"time": t, "cmd": f"[pairing refused: wrong password, from {ip}]", "how": "denied",
+                   "exit_code": None})
+        return 200, {"ok": False, "error": "wrong_password", "tries_left": tries_left()}
     name = (phone or "phone")[:40]
     tok = secrets.token_urlsafe(32)
     with BROKER.lock:                          # two phones pairing at once must both stay paired
@@ -2285,6 +2318,8 @@ class LocalHandler(socketserver.StreamRequestHandler):
         elif action == "crash-login":
             # 0.1.6: an AI agent asks (gateway tool log_back_in_after_crash); only the chat tag the gateway sets counts
             chat, label = clean_chat(msg.get("chat"), msg.get("chat_label"))
+            if chat and not _from_gateway(pid):
+                chat, label = None, None            # not the gateway: his phone is asked, as for any local program
             return self._send(BROKER.crash_agent_ask(_caller(pid), chat=chat, chat_label=label))
         elif action != "run" or not isinstance(cmd, str) or not cmd.strip():
             return self._send({"error": "bad_request"})
@@ -2295,6 +2330,25 @@ class LocalHandler(socketserver.StreamRequestHandler):
 
     def _send(self, obj):
         self.wfile.write((json.dumps(obj) + "\n").encode())
+
+
+def _from_gateway(pid):
+    """True when the process asking is sudo_mcp.py started by this user's gateway (mcpproxyd under ~/.mcp-gateway).
+    A chat tag from any other local program is dropped, so that ask is shown on the phone like any local request."""
+    if _TESTING and not os.environ.get("MCPGW_SUDO_TEST_CHECK_CALLER"):
+        return True
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            argv = f.read().split(b"\0")
+        if not any(a.endswith(b"/sudo_mcp.py") for a in argv):
+            return False
+        with open(f"/proc/{pid}/stat") as f:
+            st = f.read()
+        parent = int(st[st.rindex(")") + 2:].split()[1])
+        exe = os.readlink(f"/proc/{parent}/exe").removesuffix(" (deleted)")
+    except (OSError, ValueError, IndexError):
+        return False
+    return os.path.basename(exe) == "mcpproxyd" and exe.startswith(os.path.realpath(STATE) + os.sep)
 
 
 def _caller(pid):
@@ -2459,6 +2513,12 @@ class PhoneHandler(BaseHTTPRequestHandler):
             pw = None
             body.pop("password", None)
             return self._reply(200, r)
+        try:
+            return self._post_more(p, body)
+        except Locked as e:
+            return self._reply(200, {"ok": False, "error": "locked", "retry_after": e.retry_after})
+
+    def _post_more(self, p, body):
         if p == "/v1/crash-login/answer":
             pw = body.get("password") or ""
             pw = pw if (isinstance(pw, str) and body.get("decision") == "approve") else ""
@@ -2531,7 +2591,7 @@ class PhoneHandler(BaseHTTPRequestHandler):
 def tailscale_ip():
     if os.environ.get("MCPGW_SUDO_BIND"):
         return os.environ["MCPGW_SUDO_BIND"]
-    out = subprocess.run(["tailscale", "ip", "-4"], capture_output=True, text=True, timeout=10)
+    out = subprocess.run([TAILSCALE, "ip", "-4"], capture_output=True, text=True, timeout=10)
     ip = out.stdout.strip().splitlines()[0] if out.stdout.strip() else ""
     if not ip:
         raise SystemExit("mcpgw-sudo: no Tailscale address yet (is Tailscale up?)")
@@ -2540,7 +2600,7 @@ def tailscale_ip():
 
 def tailscale_name():
     try:
-        out = subprocess.run(["tailscale", "status", "--self", "--json"], capture_output=True,
+        out = subprocess.run([TAILSCALE, "status", "--self", "--json"], capture_output=True,
                              text=True, timeout=10)
         return json.loads(out.stdout)["Self"]["DNSName"].rstrip(".")
     except Exception:
@@ -2654,7 +2714,7 @@ def cmd_run(args):
 def cmd_self_update(args):
     """Replace this file, and sudo_mcp.py beside it, with gateway/ from the clone's origin branch; restart the service."""
     repo = os.environ.get("MCPGW_SUDO_REPO", os.path.join(HOME, "Documents", "GITHUB PROJECTS", "mcp-gateway"))
-    branch = args[0] if args else "feat/sudo-approval"
+    branch = args[0] if args else "main"
     subprocess.run(["git", "-C", repo, "fetch", "-q", "origin", branch], check=True, timeout=120)
     me = os.path.realpath(__file__)
     mcp = os.path.join(os.path.dirname(me), "sudo_mcp.py")
