@@ -22,14 +22,27 @@ Done:
 - Scratch Claude Code sessions (below): allow, deny, timeout, broker down, phone never answering, two at once, laptop
   Yes and No, auto mode.
 
+- App: own screen, notification, Home card, history words (2bddcab, fix 2 below); `ClaudePermissionTest` 7/7.
+- Docs: docs/PERMISSIONS.md, threat model rows, SECURITY/SUDO/REBOOT/ARCHITECTURE/README/indexes/STATUS/ROADMAP,
+  `templates/claude-permission-hooks.json` (52b35c6).
+
 To do:
-- App screen (Gateway app shows a Claude Code prompt as its own kind). Docs. PR, report.
+- Full app test suite, PR, report, tracker, cleanup.
 
 Bugs:
 1. **Found by the scratch session test, fixed (12f6f20):** Claude Code 2.1.358 shows its own terminal prompt at once,
    while the hook is still waiting, and does not stop the hook when the owner answers there. The phone kept a stale
    prompt until the wait ran out. Fix: the same script also runs on `PostToolUse`/`PostToolUseFailure` (that call's
    prompt) and `Stop`/`StopFailure`/`Interrupt`/`UserPromptSubmit`/`SessionEnd` (the session's prompts).
+
+2. **Found by reading the new screen, fixed:** the "end of the prompt was on screen" check could run before the button
+   bar was laid out (its top still `Float.MAX_VALUE`) and enable Allow on a long prompt. Now both positions must be
+   known first. `longPromptAllowsOnlyOnceTheEndWasOnScreen` checks it.
+3. **Build environment, not code:** the Gradle cache on Main laptop was nearly empty (`modules-2` 22 MB), so the first
+   build downloaded everything; one download hung on a dead socket for over 20 minutes with no progress. Stopped and
+   rerun with `-Dorg.gradle.internal.http.socketTimeout=30000 -Dorg.gradle.internal.http.connectionTimeout=30000`:
+   compiled in 10 min 50 s. Robolectric then failed every test with "Unsupported class file major version 69": the
+   default JDK is 25; with `JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64` (as earlier records do) all pass.
 
 ## What the docs say (checked, not guessed)
 
@@ -95,8 +108,8 @@ screen reuses the sudo screen's parts: `headlineMedium` computer name, `labelLar
 card with `labelMedium` labels and monospace `bodyLarge` text, `LinearWavyProgressIndicator` for the wait, a fixed
 bottom bar with `ButtonDefaults.shapes()` (shape morphing) at `MediumContainerHeight`, Deny as an `OutlinedButton` in
 the error colour, Allow as the filled `Button` in the primary (his green) colour. Deviations:
-- The kind label uses the **tertiary** colour (sudo uses primary) so a Claude Code prompt reads as a different kind at
-  a glance. M3 allows tertiary for "contrasting accents"; noted because the sudo screen is primary.
+- The kind label uses the **tertiary** role (sudo uses primary), M3's role for contrasting accents. In his green
+  theme tertiary is also a green, so the renders look alike; the role is kept so a later theme can tell them apart.
 - Deny is on the left, Allow on the right, in one row (the sudo screen stacks Deny under Approve). M3 dialogs put the
   confirming action last (end side); a two-button row matches that.
 - Not checked on a device; renders only (Robolectric).
