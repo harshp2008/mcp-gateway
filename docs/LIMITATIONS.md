@@ -53,7 +53,7 @@ Future fix: per-sign-in device allowlists in `gateway/devices.go` (`effectiveCap
 
 **L2. Session-id stability is unverified.**
 Why: the scope is keyed by the MCP `Mcp-Session-Id`. Whether claude.ai / Gemini keep one id per chat, per turn, or share one across chats was not observable here.
-Workaround: the footer on every result; `mcp-gateway debug trace on` + `show` tells you what your apps do (docs/MORNING-CHECKLIST.md step 1). The sticky device per sign-in is only a suggestion in the refusal now (see L20).
+Workaround: the footer on every result; `mcp-gateway debug trace on` + `show` tells you what your apps do (docs/MULTIDEVICE-CHECKS.md step 1). The sticky device per sign-in is only a suggestion in the refusal now (see L20).
 Future fix: if an app shares ids across chats, key scopes by (session, something per chat) once one is found; if it rotates per turn, raise `sticky_hours`.
 
 **L3. Which apps let you set a header or add the same server twice is unverified.**

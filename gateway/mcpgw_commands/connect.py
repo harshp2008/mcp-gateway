@@ -185,7 +185,7 @@ def cmd_connect(a):
         section("One connector per computer (optional)", [
             "  Add the same hub more than once in an app, one connector per URL below. A chat in that",
             "  connector can only use that computer: no popup, no question. Which apps accept several",
-            "  connectors to the same hub is NOT verified yet (see docs/MORNING-CHECKLIST.md).", ""] +
+            "  connectors to the same hub is NOT verified yet (see docs/MULTIDEVICE-CHECKS.md).", ""] +
             [f"  {v['label']}:\n        {v['url']}\n" for v in sc.values()])
         if "--qr" in a:
             for v in sc.values():

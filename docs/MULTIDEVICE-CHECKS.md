@@ -1,4 +1,4 @@
-# Morning checklist: verify the multi-device facts on real apps
+# Checks on real apps: several computers
 
 Everything below was built and tested with local stand-ins only. These steps check it with your real apps and a
 second computer. Each step says what to run and what to look for. Nothing here changes your trust list.
