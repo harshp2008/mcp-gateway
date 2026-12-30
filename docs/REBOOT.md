@@ -22,14 +22,14 @@ tested", so a failure there is expected up front). The level is in the code (`mc
 
 | System | Login screen | Feature | Backend | Level | Last tested | Where |
 |---|---|---|---|---|---|---|
-| Ubuntu 24.04 + GNOME 46 | GDM 46 | Restart and log in once | `gdm`, reboot mode | **Tested** | 2026-12-24 02:33 IST | Main laptop (harsh): Core Ultra 7 155H, 22 GiB, Ubuntu 24.04.5, kernel 7.0 |
+| Ubuntu 24.04 + GNOME 46 | GDM 46 | Restart and log in once | `gdm`, reboot mode | **Tested** | 2026-12-24 02:33 IST (gateway version not recorded; before 0.6.0) | Main laptop (harsh): Core Ultra 7 155H, 22 GiB, Ubuntu 24.04.5, kernel 7.0 |
 | Ubuntu 24.04 + GNOME 46 | GDM 46 | Log back in after a crash | `gdm`, relogin mode | **Tested** | 2026-12-26 13:43 IST | Main laptop (harsh), gateway 0.7.2 + sudo broker 0.1.5, password typed in the app (manual test below, record 2026-12-26_1652) |
 | Ubuntu 26.04 + GNOME | GDM | Restart and log in once | `gdm`, reboot mode | **Tested** | 2026-12-30 13:50 IST | old laptop (harsh-patel-asus-vivobook): i7-10510U, 7.1 GiB, Ubuntu 26.04.1, gateway 0.7.4 + sudo broker 0.1.6, bypass on (record 2026-12-30_1336) |
-| Ubuntu 26.04 + GNOME | GDM | Log back in after a crash | `gdm`, relogin mode | **Tested** with the fixes on branch `fix/crash-watch-any-shell-unit` (0.7.4 misses 26.04's crash) | 2026-12-30 14:06 IST | old laptop (harsh-patel-asus-vivobook): i7-10510U, 7.1 GiB, Ubuntu 26.04.1, fingerprint on the phone (record 2026-12-30_1336) |
-| Ubuntu 26.04 + GNOME | GDM | Keyring unlock at the one auto-login | gnome-keyring (PAM module + TPM seal) | **Tested** | 2026-12-30 | old laptop |
-| Ubuntu 24.04 + GNOME 46 | GDM | Keyring unlock at the one auto-login | gnome-keyring (PAM module + TPM seal) | **Tested** | 2026-12-24 | Main laptop |
-| Ubuntu 24.04, no TPM | GDM | Keyring: apps wait, the phone sends the password | gnome-keyring fallback | **Tested** (simulated no-TPM) | 2026-12-24 10:01 IST | Main laptop |
-| Fedora, Debian, Arch, other GDM systems | GDM (`/etc/gdm/custom.conf`) | both | `gdm` | Experimental / not tested | never | |
+| Ubuntu 26.04 + GNOME | GDM | Log back in after a crash | `gdm`, relogin mode | **Tested** with the four fixes now in `0.7.5` (0.7.4 misses 26.04's crash) | 2026-12-30 14:06 IST | old laptop (harsh-patel-asus-vivobook): i7-10510U, 7.1 GiB, Ubuntu 26.04.1, fingerprint on the phone (record 2026-12-30_1336; originally tested on branch `fix/crash-watch-any-shell-unit`) |
+| Ubuntu 26.04 + GNOME | GDM | Keyring unlock at the one auto-login | gnome-keyring (PAM module + TPM seal) | **Tested** | 2026-12-30 (gateway 0.7.4 / broker 0.1.6, then fix branch now in 0.7.5) | old laptop |
+| Ubuntu 24.04 + GNOME 46 | GDM | Keyring unlock at the one auto-login | gnome-keyring (PAM module + TPM seal) | **Tested** | 2026-12-24 (gateway version not recorded; before 0.6.0) | Main laptop |
+| Ubuntu 24.04, no TPM | GDM | Keyring: apps wait, the phone sends the password | gnome-keyring fallback | **Tested** (simulated no-TPM) | 2026-12-24 10:01 IST (gateway version not recorded; before 0.6.0) | Main laptop |
+| Fedora, Debian, Arch, other GDM systems | GDM (`/etc/gdm/custom.conf`) | both | `gdm` | **Not installable with current `install.sh`** (`scripts/linux/reboot-once/install.sh` exits unless `/etc/gdm3/custom.conf` exists) | never | |
 | KDE Plasma | SDDM | both | `sddm` | Experimental / not tested: **stub, not built** | never | |
 | Xfce, MATE, Cinnamon, others | LightDM | both | `lightdm` | Experimental / not tested: **stub, not built** | never | |
 | Sway, Hyprland, others | greetd | both | `greetd` | Experimental / not tested: **stub, not built** | never | |
@@ -39,9 +39,11 @@ tested", so a failure there is expected up front). The level is in the code (`mc
 
 The old laptop runs Ubuntu 26.04 + GNOME/GDM. The helper was installed there on 26 Dec with `crash_login` on
 (building the PAM module needed `libpam0g-dev`) and tested on 30 Dec (record 2026-12-30_1336): the restart passed
-with 0.7.4; the crash log-in needed four fixes, now on branch `fix/crash-watch-any-shell-unit` (26.04 names the
-shell unit `org.gnome.Shell@ubuntu.service`; the dying session counted as the owner being back; the keyring unlocked
-at the login screen; custom.conf was left 0600).
+with 0.7.4; the crash log-in needed four fixes, now included in `0.7.5` (originally tested on branch
+`fix/crash-watch-any-shell-unit`: 26.04 names the shell unit `org.gnome.Shell@ubuntu.service`; the dying session
+counted as the owner being back; the keyring unlocked at the login screen; `custom.conf` was left 0600).
+Note: `mcpgw-login-backend`'s built-in `TESTED_ON` map and docstring still list only Ubuntu 24.04 reboot mode as
+Tested (so `detect` still prints Experimental for relogin mode and Ubuntu 26.04 until that script is updated).
 
 ## One interface, a backend per login screen
 
@@ -90,7 +92,9 @@ bypass on or not. Only `reboot_and_log_in_once` and the crash log-in reach them.
 
 **Tests:** `tests/unit_reboot_block.py` (25 spellings refused, 8 normal commands pass, bypass on and password held
 still refused, nothing run), `tests/unit_login_backend.py` Guard (17 process chains with a fake sudo and broker),
-`tests/live_reboot_once_install.sh` (the same with Ubuntu 24.04's real sudo in a container).
+`tests/live_reboot_once_install.sh` (the same with Ubuntu 24.04's real sudo in a container). *(Version note, 2026-12-30:
+no version/commit was recorded for those 25/17 counts; the 2026-12-25 `0.7.2`-dev record
+`docs/experiments/2026-12-25_1156_crash-login.md` reports `unit_reboot_block` 7 and `unit_login_backend` 36, 1 skipped.)*
 
 **What the block does not stop (honest limits):** root can do anything once a root command runs. A `sudo_run`
 command can still edit `/etc/gdm3/custom.conf` itself and run `systemctl reboot`, or write its own copy of the helper

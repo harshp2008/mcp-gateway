@@ -13,7 +13,7 @@ Claude Desktop / Code ─────────────┼──► mcppro
                       approver.py (user service) polls /approvals/ and shows zenity popups
 ```
 
-- `install.sh`: builds `mcpproxyd` from upstream at `UPSTREAM_COMMIT` + `patches/mcpproxy.patch` into `~/.mcp-gateway/bin`, version-stamped from `VERSION` (a release archive ships it prebuilt). Installs the updater (`gateway/updater.py`, `gateway/platform_adapter.py`, `templates/mcp-gateway-updater.service`). Installs the CLI, the approver and two systemd user units (`templates/`). Before changing anything it backs up all state, and it restores that backup if any step fails.
+- `install.sh`: builds `mcpproxyd` from upstream at `UPSTREAM_COMMIT` + `patches/mcpproxy.patch` into `~/.mcp-gateway/bin`, version-stamped from `VERSION` (a release archive ships it prebuilt). Installs the updater (`gateway/updater.py`, `gateway/platform_adapter.py`, `templates/mcp-gateway-updater.service`), the CLI, the approver, and **three** systemd user units (`mcp-gateway`, `mcp-gateway-approver`, `mcp-gateway-updater` from `templates/`). Before changing anything it backs up all state, and it restores that backup if any step fails.
 - `bin/mcp-gateway` (Python, no dependencies): owns `settings.json`. `render` turns it into `config.yaml` + `gateway.env`. Every screen (`connect`, `funnel`, `pair`, `join`, `doctor`) lives here, as does the QR encoder.
 - `gateway/approver.py`: the popups. "Approve & trust" writes the request's subject to `trusted.json`.
 - State in `~/.mcp-gateway`: `settings.json` (+`.bak`), `gateway.env` (+`.bak`, secrets, mode 600), `config.yaml` (generated), `trusted.json`, `oauth-clients.json`, `oauth-refresh.json` (hashes only), `oauth-signing-key.pem`, `backend-status.json`, `catalogs/`, `sessions/`, `pairing/`.
@@ -140,11 +140,11 @@ Off unless 2+ devices are paired to a hub (`multidevice.enabled` overrides). Off
 | Registry | `gateway/devices.go` (`newMultiDevice`) | Paired device backends + the hub itself (when it has its own backends). Id = backend name, label = `devices.<id>.label` (`mcp-gateway devices rename`). Online = device health (`/healthz` probe). |
 | One tool list | `conn.fanoutToolsList` → `unifiedTools` | Each device's own tool names, merged; descriptions say "[RUNS ON: the computer chosen for this chat, one of: …]"; every tool gets an optional `device` enum. Stable per registry (the rug-pull check fingerprints it). A device's own `gateway_status` is `device_gateway_status`. |
 | Routing | `handleC2S` → `gateOnly` → `md.route` → `dispatch` | Session gate first. Then: explicit `device` (must be allowed), else current, else the only allowed one, else refuse (several, none current) or choose (none yet). The `device` argument is removed before the call reaches the device. |
-| Scope store | `gateway/devscope.go` | `device-scopes.json`: key = SHA-256 of the session id, identity hash, allowed, current, cap (URL/header), how it was chosen, initialize params. Atomic writes, `.corrupt-<time>` on damage, idle expiry 12 h. `device-sticky.json`: last device per sign-in (hash), 4 h. |
+| Scope store | `gateway/devscope.go` | `device-scopes.json`: key = SHA-256 of the session id, identity hash, allowed, current, cap (URL/header), how it was chosen, initialize params. Atomic writes, `.corrupt-<time>` on damage, idle expiry 336 h / 14 days (12 h before 0.1.4; `MD_DEFAULTS["scope_idle_hours"]` in `bin/mcp-gateway`). `device-sticky.json`: last device per sign-in (hash), 4 h. |
 | Resume | `resumeSession` | After a hub restart a known session id with a matching identity is re-created (the client's own initialize, then tools/list through the full pipeline, so the session gate applies again for an untrusted caller). Killed sessions drop their scope first. |
 | Picker | `md.pick` / `runPick` | One run per chat; asks every eligible (online, in cap) device in parallel through the daemon's `DeviceAsker`; first accept binds; timeout = nothing runs (fail closed); 15 s cool-down; a `device_whoami` report or `devices_use` ends the wait. |
 | Popup transport | `cmd/mcpproxyd/devices.go` | Hub → device `POST /device/ask` with the hub's credential on that device (subject must be `client:hub-*`); the device parks a `device-pick`/`device-add` item in its own approval store (heartbeat-wrapped: no popup service = "unavailable" at once). A cancelled ask (another device won) removes the item; the approver closes that popup. |
-| Session code | `md.newCode` / `DeviceReport` | 6 digits, single use, 60 s, bound to one chat, refused if the chat already has another device, never logged. |
+| Session code | `md.newCode` / `DeviceReport` | 6 digits, single use, refusal code 900 s / 15 min (`code_seconds`), init code 12 h (`init_code_hours`, kept in `device-codes.json`), bound to one chat, refused if the chat already has another device, never logged. |
 | Reports | `POST /device/report` | Device identified by constant-time match of its bearer token against the hub's stored device tokens (the token it handed over at join), or the hub's local token for the hub itself. Body has a fixed schema (`DisallowUnknownFields`): kind, code, score, signals, os, device. |
 | Watchdog | `gateway/devwatch.py` (run by `approver.py`) | Linux: `ss` sockets of browser/Claude Desktop processes to the AI hosts (TCP byte deltas, connected UDP for QUIC), GNOME Mutter idle time (logind fallback), gateway host seen. Score 0..1. Windows/macOS: `UnsupportedWatch` (reports nothing). |
 | Proxy (optional) | `gateway/devwatch_proxy.py` | See its header and README. Off by default. |
@@ -154,3 +154,27 @@ Off unless 2+ devices are paired to a hub (`multidevice.enabled` overrides). Off
 | Windows node | `install.ps1`, `WindowsTasks`, `WindowsPopup`, `win-setup` | Written, not tested on Windows. Same binary (cross-compiles), Scheduled Tasks at logon. |
 
 The scope is a seatbelt: it stops honest mistakes (the AI guessing the wrong laptop), not an attacker who can already use the hub.
+
+## Tests
+
+None of these touch the live gateway, its files, or Tailscale:
+
+- Go unit tests: apply `patches/mcpproxy.patch` to upstream `5566d29` and run `go test -race ./...` (above).
+- `tests/live_resilience.py`: crashes, restarts, damaged files, popup service down (real binary, port 18765, throwaway home).
+- `tests/live_pairing.py`: hub and node side by side (ports 18765/18766).
+- `tests/live_install.py`: installer fresh install, upgrade in place (keeps trust/OAuth/signing key), forced failures roll back.
+- `tests/live_cimd.py`: CIMD and DCR end to end with a local HTTPS stand-in for claude.ai (port 18775).
+- `tests/live_multidevice.py`: a real hub and two real devices side by side (ports 18785–18787), paired with `pair`/`join`, in strict mode.
+- `tests/live_hubweb.py`: a headless hub and three devices (ports 18795–18798): default computer, relaxed/strict mode, `devices_probe`, website through a stand-in for `tailscale serve` (`--serve` keeps port 18799 running).
+- `tests/unit_multidevice.py`, `tests/unit_proxy.py`, `tests/unit_windows.py`: activity hint scoring, proxy against local fake HTTPS servers, Windows installer text and generated scripts.
+- `tests/unit_remote_approver.py`: remote approver mode against a fake hub, 32-bit ARM/prebuilt installer path, hub-only tailnet paths.
+- `tests/live_backends.py` and `tests/unit_backends.py`: `cwd`, `backend restart` under open chats, failing `probe` and recovery, gortex preset.
+- `tests/unit_versioning.py` and `tests/live_versioning.py`: update rule, HTTPS-only, `SHA256SUMS`, archive checks, switch/rollback, hub+2 devices against a local fake release server (ports 18820–18823).
+- `tests/unit_setup.py` and `tests/unit_bootstrap.py`: `mcp-gateway setup` (including fresh-laptop Tailscale checks), pty menu, hub discovery, one-line installer against a local fake GitHub.
+- `tests/unit_helper_update.py` and `tests/unit_cli_help.py`: `mcp-gateway update helper`, `update status` helpers section, CLI help/version/suggestions/trailing-flag handling.
+- `tests/unit_sudo_broker.sh` and `tests/unit_lengths_undo.py`: sudo broker against a fake `sudo`, bypass limits, per-chat grants, two phones, custom lengths, undo/redo, "log back in without asking".
+- `android/`: `./gradlew testDebugUnitTest` (unit and Robolectric Compose UI tests) and `./gradlew lintDebug`.
+- `tests/unit_reboot_once_login.sh` and `tests/live_reboot_once_install.sh`: login-keyring PAM module, waiter, gate, installer and `--remove` in a throwaway container (needs Docker).
+- `tests/unit_login_backend.py`, `tests/unit_reboot_block.py`, `tests/unit_crash_login.py`, `tests/unit_setup_reboot.py`: login backends, helper block, crash log-in flow and "without asking", `mcp-gateway setup reboot`.
+- `tests/qr_selftest.py`: built-in QR encoder (needs OpenCV).
+- `tests/oauth-test.py`: OAuth + consent against an already running *test* gateway (`MCPGW_TEST_URL`, `MCPGW_HOME`); never point it at the live one.

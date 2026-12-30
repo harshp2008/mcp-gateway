@@ -56,7 +56,7 @@ stage: dev 1..199 (commits since the last release tag) | alpha.N 200+N | beta.N 
 ## The phone app
 
 Installed and updated **from a laptop over adb** (USB or Wireless debugging); no Play Store, no Google developer
-registration. Details and commands: README, "Install the app".
+registration. Details and commands: [PHONE_APP.md](PHONE_APP.md).
 
 - `mcp-gateway app` (gateway/app_install.py) takes the APK of the latest release that has `app.json`, checks
   `app.json` against `SHA256SUMS`, the APK against both, and the signer against the pinned project key (every
@@ -154,17 +154,81 @@ one. `./install.sh` run by hand does not restart them.
 If the computer loses power between steps 6 and 8, the updater finds the unfinished update in
 `~/.mcp-gateway/update-state.json` at its next start and finishes it (health check) or rolls it back.
 
+## Helpers (sudo helper and root helpers)
+
+The gateway updater does **not** replace the sudo helper (`~/.local/lib/mcpgw-sudo/`) or the root helpers
+(`/usr/local/sbin/mcpgw-*` and `/usr/local/lib/mcpgw/reboot-once/`). `gateway/helper_update.py` checks and updates
+the user-owned sudo helper separately.
+
+### Checking status (`mcp-gateway update status`)
+
+Bare `mcp-gateway update` and `mcp-gateway update status` end with a `helpers:` section that compares the installed
+files byte-for-byte against `~/.mcp-gateway/current/`:
+
+- **sudo helper**: compares `sudo_broker.py`, `sudo_mcp.py`, and `crash_login.py` against `current/gateway/`.
+- **root helpers**: compares the four `/usr/local/sbin/mcpgw-*` files and plain files under
+  `/usr/local/lib/mcpgw/reboot-once/` against `current/scripts/linux/reboot-once/`.
+
+Each line reports one of four states: `up to date`, `behind` (with the exact command to run), `not installed`, or
+`cannot check` (for example, on a flat install without `current/` or when files are symlinks or unreadable).
+
+### Updating the sudo helper (`mcp-gateway update helper`)
+
+```bash
+mcp-gateway update helper               # compares against current/gateway/, prompts y/N, updates
+mcp-gateway update helper --yes         # skips the y/N prompt (also: -y)
+mcp-gateway update helper --rollback    # restores ~/.local/lib/mcpgw-sudo/previous/
+```
+
+What `update helper` does (never run automatically by the updater service):
+
+1. Refuses if the sudo helper is not installed, is a symlink, lives outside your home directory, or is not owned by
+   you (re-run its installer instead).
+2. Refuses if `current/gateway/` is missing, or if `current/VERSION` is missing or older than the recorded
+   `.updated-from-version` marker (no silent downgrade, even with `--yes`). Note: before `update helper` has run once,
+   there is no marker file yet, so the very first run cannot detect a downgrade against an older hand-installed copy.
+3. Reads and `compile()`s every new Python file before touching anything on disk.
+4. Prompts `y/N` unless `--yes` is given.
+5. Backs up existing files, their modes, the version marker, and a `manifest.json` atomically to
+   `~/.local/lib/mcpgw-sudo/previous/`.
+6. Writes the updated files and `.updated-from-version` atomically.
+7. Restarts `mcp-gateway-sudo.service` and checks `is-active`. If it is not active, it restores `previous/` and
+   restarts the service automatically.
+8. Runs `mcp-gateway backend restart sudo` **only** when `sudo_mcp.py` changed (warns without rolling back if that
+   command fails).
+
+`mcp-gateway update helper --rollback` restores `previous/` (removing files that the last update added and restoring
+or removing `.updated-from-version`), restarts `mcp-gateway-sudo.service`, and runs `backend restart sudo` only if
+`sudo_mcp.py` changed.
+
+Current sudo broker version in `gateway/sudo_broker.py` is `0.1.6` (introduced in `0.7.4`). Release `0.7.5` also
+updated `crash_login.py` without changing the broker's internal version string. If you installed from a git clone
+without `current/`, `mcp-gateway-sudo self-update main && mcp-gateway backend restart sudo` still works (run
+`self-update` twice if coming from a broker older than `0.1.4`).
+
+### Updating root helpers
+
+Root helpers require root and are never changed by `update helper`. When `mcp-gateway update status` shows
+`root helpers: behind`, run the exact command it prints:
+
+```bash
+sudo bash ~/.mcp-gateway/current/scripts/linux/reboot-once/install.sh "$USER"
+```
+
+Note: `mcp-gateway setup reboot` skips reinstalling when the root helpers are already present.
+
 ## Pin and roll back
 
 | What | Command |
 |---|---|
-| Hold every computer on a version (also an older one) | on the hub: `mcp-gateway update pin 0.1.0` |
+| Hold every computer on a version (also an older one) | on the hub: `mcp-gateway update pin 0.7.4` |
 | Follow the latest release again | on the hub: `mcp-gateway update unpin` |
 | Back to the previous version on one computer now | `mcp-gateway update rollback` (that version is then skipped here) |
 | Check now | `mcp-gateway update now` (`--force` retries a version that failed here) |
+| Update or roll back the user-owned sudo helper | `mcp-gateway update helper [--yes\|--rollback]` |
 | What is going on | `mcp-gateway update` / `mcp-gateway update log` |
 
-The hub reads its pin from `settings.json` (`"update": {"pin": "0.1.0"}`) and hands it to its devices in the
+The hub reads its pin from `settings.json` (`"update": {"pin": "0.7.4"}`) and hands it to its devices in the
 `/device/version` answer; they follow within about 5 minutes. A pin only names a release: each device fetches and
 verifies it from the release source itself. A standalone computer can pin itself the same way.
 
@@ -201,8 +265,8 @@ A device newer than its hub gets "update the hub first".
 - **Decided for now: no signature check on the devices.** A signature needs a signing key kept off GitHub and a
   verifier on every device (the Python standard library has no Ed25519); GitHub build attestations need `gh` or a
   Sigstore client. The release workflow already records a **build provenance attestation** for every archive
-  (`actions/attest-build-provenance`), so a file can be checked by hand:
-  `gh attestation verify mcp-gateway-0.1.0-linux-amd64.tar.gz --repo harshp2008/mcp-gateway`. Checking that on
+  (`actions/attest-build-provenance`), so a file can be checked by hand (replace `X.Y.Z`):
+  `gh attestation verify mcp-gateway-X.Y.Z-linux-amd64.tar.gz --repo harshp2008/mcp-gateway`. Checking that on
   every device (or a minisign/Ed25519 key pinned at install) is on the to-do list.
 - **The phone app's APK is pinned to the project's signing key** before it reaches a phone (`mcp-gateway app`) and
   by Android itself on every update, so publishing a release alone cannot put another app on a phone. The gateway
@@ -215,13 +279,13 @@ A device newer than its hub gets "update the hub first".
 
 ## Making a release
 
-1. Change `VERSION` (for example `0.2.0`), write `docs/release-notes/0.2.0.md` (added to the release notes),
+1. Change `VERSION` (for example `X.Y.Z`), write `docs/release-notes/X.Y.Z.md` (added to the release notes),
    commit, merge to `main`.
-2. Tag and push the tag: `git tag v0.2.0 && git push origin v0.2.0`.
+2. Tag and push the tag: `git tag vX.Y.Z && git push origin vX.Y.Z`.
 3. The workflow `.github/workflows/release.yml` checks that the tag equals `VERSION`, runs the unit tests, builds
    linux amd64 and linux armv7 with `scripts/release.sh`, checks the archives, records build provenance and
    creates the GitHub Release with the two archives and `SHA256SUMS` **as a draft** (no updater sees a draft).
-4. On Main laptop, `scripts/release.sh --publish-apk v0.2.0` builds and checks the phone app's APK (CI cannot sign
+4. On Main laptop, `scripts/release.sh --publish-apk vX.Y.Z` builds and checks the phone app's APK (CI cannot sign
    it): its versionName must be the tag and its versionCode the scheme's, its signer the pinned key with the lineage.
    It attaches the APK and `app.json`, adds their lines to `SHA256SUMS`, re-checks everything and publishes the
    release ([RELEASING.md](RELEASING.md)). Every release carries the APK.
