@@ -505,6 +505,23 @@ class TheBridge(unittest.TestCase):
         fin = self.take(lambda m: m.get("id") == 7)
         self.assertEqual(fin["result"]["resultType"], "complete")
 
+    def test_the_open_crash_and_the_same_event_are_sent_once(self):
+        class Open(FakeSource):
+            def wait(self, cursor, wait, all_events=False):
+                ev = {"name": "crash.at_login_screen", "eventId": "j-5", "data": {"incident": "i5"}}
+                if cursor is None:                         # first look: the crash is open (and comes as an event)
+                    return {"events": [ev], "cursor": "x", "state": {"open_crash": ev, "logged_in": False}}
+                time.sleep(0.05)
+                return {"events": [ev], "cursor": "x", "state": {"open_crash": ev}}     # repeated by mistake
+        out = []
+        br = cw.Bridge(Open(), channel=True, write=lambda line: out.append(json.loads(line)))
+        threading.Thread(target=br.watch_loop, daemon=True).start()
+        time.sleep(0.5)
+        br.stopped = True
+        chans = [m for m in out if m.get("method") == "notifications/claude/channel"]
+        self.assertEqual(len(chans), 1, chans)
+        self.assertTrue(chans[0]["params"]["content"].startswith("Main laptop is at the login screen"))
+
     def test_poll_with_cursors(self):
         r = self.req(1, "events/poll", {"name": "crash.at_login_screen", "arguments": {}, "cursor": None})["result"]
         self.assertEqual(r["events"], [])

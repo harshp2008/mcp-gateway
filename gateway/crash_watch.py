@@ -338,6 +338,7 @@ class Bridge:
         self._out_lock = threading.Lock()
         self._write = write or self._stdout
         self.stopped = False
+        self._pushed = set()         # upstream eventIds already sent
 
     @staticmethod
     def _stdout(line):
@@ -359,6 +360,8 @@ class Bridge:
     # the watch feeding the buffer
     def push(self, upstream_name, data, upstream=None):
         kind = "crash.at_login_screen" if upstream_name == "crash.at_login_screen" else "laptop.changed"
+        if (upstream or {}).get("eventId"):
+            self._pushed = (self._pushed | {upstream["eventId"]}) if len(self._pushed) < 500 else {upstream["eventId"]}
         with self.cv:
             self.n += 1
             t = time.time()
@@ -376,13 +379,13 @@ class Bridge:
         if self.channel:
             d = ev["data"]
             if kind == "crash.at_login_screen":
-                text = (f"{d.get('laptop', 'The laptop')} is at the login screen: {d.get('text', 'it crashed')}. "
+                text = (f"{self.src.name} is at the login screen: {d.get('text', 'it crashed')}. "
                         "To get the desktop back, call the request_log_in tool (the owner's rules decide).")
             else:
-                text = f"{d.get('laptop', 'The laptop')}: {upstream_name}"
+                text = f"{self.src.name}: {upstream_name}"
             self.send({"jsonrpc": "2.0", "method": "notifications/claude/channel",
                        "params": {"content": text, "meta": {"event": upstream_name.replace(".", "_"),
-                                                            "laptop": str(d.get("laptop", ""))}}})
+                                                            "laptop": str(self.src.name)}}})
         return ev
 
     def watch_loop(self):
@@ -390,7 +393,8 @@ class Bridge:
         delay = RETRY_MIN
         while not self.stopped:
             try:
-                r = self.src.wait(cursor, 60, all_events=True)
+                # the first look returns at once (it gives the cursor and an open crash); then long waits
+                r = self.src.wait(cursor, 60 if cursor else 0, all_events=True)
             except SetupError as e:
                 self.push("watch.error", {"laptop": self.src.name, "error": str(e)[:300]})
                 time.sleep(RETRY_MAX)
@@ -411,10 +415,13 @@ class Bridge:
             self.state = r.get("state") or {}
             first = cursor is None
             cursor = r.get("cursor") or cursor
-            if first and (self.state.get("open_crash")):
+            evs = r.get("events") or []
+            if first and not evs and self.state.get("open_crash"):
                 oc = self.state["open_crash"]          # the watch started during a crash: say so once
                 self.push(oc.get("name", "crash.at_login_screen"), oc.get("data") or {}, oc)
-            for e in r.get("events") or []:
+            for e in evs:
+                if e.get("eventId") and e.get("eventId") in self._pushed:
+                    continue                           # never twice (bug 7 of record 2026-12-30_1557)
                 self.push(e.get("name", "?"), e.get("data") or {}, e)
 
     # MCP
