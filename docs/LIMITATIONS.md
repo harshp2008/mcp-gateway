@@ -80,7 +80,7 @@ Future fix: none on the hub side.
 **L7. Windows is written but NOT tested on a real Windows machine.**
 Why: no Windows machine was available. Only OS-independent parts are tested (`tests/unit_windows.py`), and the gateway cross-compiles for Windows.
 Workaround: use Linux computers as devices; if you try Windows, run `mcp-gateway doctor` and read `logs\install-*.log`. Known gaps: starts at logon (not at boot); no activity hint; dcg for Windows may not exist (then no terminal tools, fail closed).
-Future fix: `install.ps1`, `WindowsTasks` and `WindowsPopup` in `bin/mcp-gateway` / `gateway/approver.py`, a Windows `Watch` in `gateway/devwatch.py`.
+Future fix: `install.ps1`, `WindowsTasks` in `gateway/mcpgw_commands/services.py`, `WindowsPopup` in `gateway/approver.py`, a Windows `Watch` in `gateway/devwatch.py`.
 
 **L8. The optional proxy is untested against the real sites, and the chat format may change.**
 Why: tested only against local fake HTTPS servers with a throwaway CA. claude.ai/Gemini traffic formats are undocumented (and may be compressed or use WebSockets / HTTP/2 framing the substring match does not see).
