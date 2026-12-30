@@ -154,7 +154,11 @@ fun ClaudePermissionScreen(
     val c = MaterialTheme.colorScheme
     var now by remember { mutableDoubleStateOf(nowSec()) }
     var seenEnd by remember { mutableStateOf(false) }
-    var barTop by remember { mutableFloatStateOf(Float.MAX_VALUE) }
+    // where the end of the prompt and the top of the button bar are on screen; 0 = not laid out yet. Allow waits until
+    // both are known and the end has been above the bar once (it then stays allowed when scrolled back up)
+    var endBottom by remember { mutableFloatStateOf(0f) }
+    var barTop by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(endBottom, barTop) { if (endBottom > 0f && barTop > 0f && endBottom <= barTop) seenEnd = true }
     LaunchedEffect(Unit) { while (true) { now = nowSec(); delay(500) } }
     val left = if (expiresAt > 0) expiresAt - now else Double.MAX_VALUE
     val expired = expiresAt > 0 && left <= 0
@@ -188,9 +192,7 @@ fun ClaudePermissionScreen(
                         }
                     }
                     // the end of the input: once it has been above the button bar, everything has been on screen
-                    Spacer(Modifier.height(1.dp).fillMaxWidth().onGloballyPositioned {
-                        if (it.boundsInWindow().bottom <= barTop) seenEnd = true
-                    })
+                    Spacer(Modifier.height(1.dp).fillMaxWidth().onGloballyPositioned { endBottom = it.boundsInWindow().bottom })
                 }
             }
             Column {
