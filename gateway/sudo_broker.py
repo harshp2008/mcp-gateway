@@ -62,7 +62,8 @@ Security rules (docs/SUDO.md has the full list):
     reboot-once; never for the plain CLI (no tag). Same-user malware limit as bypass: it can talk
     to the socket, but it cannot learn another chat's tag from anything this broker keeps.
 """
-import base64, hashlib, hmac, ipaddress, json, os, pwd, re, secrets, socket, socketserver, stat, struct, subprocess
+import base64, hashlib, hmac, ipaddress, json, os, pwd, re, secrets, select, socket, socketserver, stat, struct
+import subprocess
 import sys, threading, time, unicodedata, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
@@ -175,7 +176,14 @@ FEATURES = {
     "remote_restart": (True, "restart and log in once (reboot_and_log_in_once)"),
     "crash_login": (False, "log back in after a crash"),
     "camera_peek": (False, "camera peek during a crash log-in"),
+    "claude_permissions": (False, "Claude Code permission prompts on the phone"),
 }
+# Claude Code permission prompts (docs/PERMISSIONS.md): the hook asks, a phone answers Allow or Deny, nothing runs here
+PERMISSION_TTL = 300       # default wait for the phone, seconds (the hook may ask for 10..3600)
+PERMISSION_TTL_MAX = 3600
+PERMISSION_MAX_PENDING = 6  # more at once are refused, so a runaway program cannot flood the phone
+PERMISSION_TEXT_MAX = 20000  # characters the phone shows in full; a longer ask is refused, never cut and allowed
+PERMISSION_KIND = "claude-permission"
 CRASH_TTL = 600            # a crash log-in request waits this long for the phone
 CRASH_ASKS = 3             # asked at most this many times per incident
 CRASH_ASK_GAP = 0          # extra wait between asks, after one expired
@@ -334,7 +342,8 @@ def blocked_helper(cmd):
 
 
 # How the app and History show the broker's own requests. An ordinary command must not be able to start like one.
-RESERVED_STARTS = ("[reboot and log in once]", "[unlock the login keyring", "[log back in after a crash")
+RESERVED_STARTS = ("[reboot and log in once]", "[unlock the login keyring", "[log back in after a crash",
+                   "[Claude Code")
 
 
 # The current time (epoch seconds).
@@ -354,6 +363,53 @@ def visible(s):
         else:
             out.append("\\u%04x" % ord(ch) if ord(ch) <= 0xFFFF else "\\U%08x" % ord(ch))
     return "".join(out)
+
+
+# Which input fields the phone shows for Claude Code's own tools, in order, with their labels. Any field not named
+# here is still shown (under its own name), so nothing in the input is hidden from the owner.
+_PERMISSION_FIELDS = {
+    "Bash": (("command", "Command"), ("description", "Claude's description"), ("run_in_background", "In background"),
+             ("timeout", "Time limit (ms)")),
+    "PowerShell": (("command", "Command"), ("description", "Claude's description")),
+    "Monitor": (("command", "Command"), ("description", "Claude's description")),
+    "Edit": (("file_path", "File"), ("old_string", "Replace"), ("new_string", "With"), ("replace_all", "Every match")),
+    "MultiEdit": (("file_path", "File"), ("edits", "Edits")),
+    "Write": (("file_path", "File"), ("content", "New content")),
+    "Read": (("file_path", "File"), ("offset", "From line"), ("limit", "Lines")),
+    "NotebookEdit": (("notebook_path", "Notebook"), ("cell_id", "Cell"), ("edit_mode", "Change"),
+                     ("new_source", "New source")),
+    "WebFetch": (("url", "Address"), ("prompt", "Question")),
+    "WebSearch": (("query", "Search"),),
+}
+
+
+def _field_text(v):
+    if isinstance(v, str):
+        return v
+    return json.dumps(v, indent=2, ensure_ascii=False, sort_keys=True)
+
+
+def permission_fields(tool, inp):
+    """What the phone shows for one Claude Code permission prompt: [(label, text)], every input field included, each
+    through visible() so no character can hide or reorder what is asked. tool is the tool's name, inp its input."""
+    names = _PERMISSION_FIELDS.get(tool, ())
+    out, seen = [], set()
+    for key, label in names:
+        if key in inp:
+            out.append((label, visible(_field_text(inp[key]))))
+            seen.add(key)
+    for key in sorted(k for k in inp if k not in seen):
+        out.append((visible(str(key)), visible(_field_text(inp[key]))))
+    return out
+
+
+def permission_summary(tool, inp):
+    """One line for the notification and the history: the tool and its main argument."""
+    for key in ("command", "file_path", "notebook_path", "url", "query"):
+        if isinstance(inp.get(key), str):
+            first = inp[key].strip().splitlines()[0] if inp[key].strip() else ""
+            return visible(f"{tool}: {first}")[:300]
+    return visible(tool)[:300]
 
 
 # The name the phone shows for this computer.
@@ -1068,6 +1124,74 @@ class Broker:
             return "[log back in after a crash]"
         return visible(req["cmd"])
 
+    # ---- Claude Code permission prompts (docs/PERMISSIONS.md) ----------------------------------------------------
+    def permission_ask(self, ask, caller, alive=lambda: True):
+        """A Claude Code PermissionRequest hook asks the owner's phone. Answers {"decision": "allow"|"deny"} only when
+        a phone tapped Allow or Deny for this very request; otherwise {"decision": None, "error": ...} and the hook
+        gives Claude Code no decision, so its own prompt shows. Never covered by bypass, a chat grant or a held
+        password; runs nothing; needs no password. alive() is False once the hook hung up (the owner answered on the
+        laptop, or Claude Code gave up): the request is then taken off the phone at once."""
+        if not self.features()["claude_permissions"]:
+            return {"decision": None, "error": "off: on the laptop run  mcp-gateway-sudo features claude_permissions on"}
+        if not isinstance(ask, dict):
+            return {"decision": None, "error": "bad_request"}
+        tool, inp = ask.get("tool"), ask.get("input")
+        if not isinstance(tool, str) or not tool.strip() or len(tool) > 200 or not isinstance(inp, dict):
+            return {"decision": None, "error": "bad_request"}
+
+        def s(key, cap=4096):
+            v = ask.get(key)
+            return visible(v)[:cap] if isinstance(v, str) and v.strip() else None
+        fields = permission_fields(tool, inp)
+        cwd, session = s("cwd"), s("session_id", 200)
+        if sum(len(a) + len(b) for a, b in fields) + len(cwd or "") > PERMISSION_TEXT_MAX:
+            return {"decision": None, "error": "too_long: answer it on the laptop"}
+        try:
+            wait = int(ask.get("wait", PERMISSION_TTL))
+        except (TypeError, ValueError):
+            wait = PERMISSION_TTL
+        wait = min(max(wait, 10), PERMISSION_TTL_MAX)
+        summary = permission_summary(tool, inp)
+        perm = {"tool": visible(tool), "fields": [{"label": a, "text": b} for a, b in fields], "summary": summary,
+                "session_id": session, "session_name": s("session_name", 200), "agent": s("agent", 200),
+                "mode": s("mode", 40), "asked_by": caller}
+        req = {"id": uuid.uuid4().hex[:16], "cmd": f"[Claude Code] {summary}", "cwd": cwd or "", "action": PERMISSION_KIND,
+               "timeout": wait, "caller": caller, "requested_at": now(), "expires_at": now() + wait, "answer": None,
+               "chat": None, "chat_label": None, "permission": perm}
+        with self.lock:
+            if sum(1 for r in self.pending.values() if r["action"] == PERMISSION_KIND) >= PERMISSION_MAX_PENDING:
+                return {"decision": None, "error": "busy: too many permission prompts are waiting"}
+            self.pending[req["id"]] = req
+            self.lock.notify_all()
+            how, next_switch_look = "expired", now() + 2
+            while now() < req["expires_at"]:
+                if req["answer"] is not None:     # "off" when the switch was turned off meanwhile: no decision
+                    how = {"allow": "allowed", "deny": "denied"}.get(req["answer"], "withdrawn")
+                    break
+                self.lock.release()
+                try:
+                    up = alive()
+                    if up and now() >= next_switch_look:     # the laptop CLI writes the switch straight to the file
+                        up = self.features()["claude_permissions"]
+                        next_switch_look = now() + 2
+                finally:
+                    self.lock.acquire()
+                if req["answer"] is not None:
+                    continue                      # answered while we looked: that answer counts
+                if not up:
+                    how = "withdrawn"
+                    break
+                self.lock.wait(timeout=0.5)
+            self.pending.pop(req["id"], None)
+            self.lock.notify_all()                # phones long-polling learn that it is gone
+        log_event({"time": now(), "cmd": req["cmd"], "how": how, "exit_code": None, "caller": caller,
+                   "session": session})
+        if how == "allowed":
+            return {"decision": "allow", "id": req["id"]}
+        if how == "denied":
+            return {"decision": "deny", "id": req["id"]}
+        return {"decision": None, "error": how, "id": req["id"]}
+
     def phone_may_use_cache(self, phone):
         """A cached-password approval only from a phone paired when the password was supplied.
         phone=None (internal callers, tests of old API) keeps the old rule. Caller holds self.lock."""
@@ -1077,6 +1201,10 @@ class Broker:
 
     # A phone approves or denies a pending request.
     def answer(self, rid, action, password, grant=True, phone=None):
+        with self.lock:
+            req = self.pending.get(rid)
+            if req is not None and req["action"] == PERMISSION_KIND:
+                return self._permission_answer(req, action, phone)
         checked = None
         if action == "approve" and password:
             checked, _ = self.check_password(password)     # outside the lock (takes ~1 s)
@@ -1125,8 +1253,28 @@ class Broker:
             self.lock.notify_all()
             return out
 
+    def _permission_answer(self, req, action, phone):
+        """Allow or Deny for a Claude Code permission prompt: a tap, nothing else. No password is read or kept, no
+        chat grant is made and bypass plays no part. The first answer wins. Caller holds self.lock."""
+        if now() >= req["expires_at"] or req["answer"] is not None:
+            return {"ok": False, "error": "expired"}
+        if action not in ("approve", "deny"):
+            return {"ok": False, "error": "bad_action"}
+        self._told.get(phone, set()).discard(req["id"])
+        req["answer"] = "allow" if action == "approve" else "deny"
+        self.lock.notify_all()
+        # Undo: an Allow lets Claude Code run the tool at once; that is in the past and can't be undone
+        return {"ok": True, "cannot_undo": "Claude Code went ahead at once; this can't be undone."
+                if action == "approve" else None}
+
+    @staticmethod
+    def _seen_by(r, kinds):
+        """Whether a phone that understands these request kinds may see r. A Claude Code permission prompt goes only
+        to an app that says it can show one (?kinds=claude-permission): an older app would draw it as a sudo request."""
+        return r["action"] != PERMISSION_KIND or PERMISSION_KIND in kinds
+
     # The waiting requests as this phone should see them.
-    def pending_view(self, phone=None):
+    def pending_view(self, phone=None, kinds=()):
         with self.lock:
             self._crash_bypass_check()
             c = self.cached() and self.phone_may_use_cache(phone)
@@ -1134,7 +1282,14 @@ class Broker:
             minutes = 0 if self.bypass else self.grant_minutes()
             out = []
             for r in self.pending.values():
-                if now() >= r["expires_at"] or r["answer"] is not None:
+                if now() >= r["expires_at"] or r["answer"] is not None or not self._seen_by(r, kinds):
+                    continue
+                if r["action"] == PERMISSION_KIND:
+                    # no password, no trust: needs_password False also keeps any app's bypass auto-answer away
+                    out.append({"id": r["id"], "cmd": r["cmd"], "cwd": r["cwd"], "action": r["action"],
+                                "requested_at": r["requested_at"], "expires_at": r["expires_at"],
+                                "needs_password": False, "chat": None, "grant_hours": 0, "grant_minutes": 0,
+                                "permission": r["permission"]})
                     continue
                 v = {"id": r["id"], "cmd": self._shown(r), "cwd": r["cwd"], "action": r["action"],
                      "requested_at": r["requested_at"], "expires_at": r["expires_at"],
@@ -1151,17 +1306,19 @@ class Broker:
                 out.append(v)
             return out
 
-    def wait_pending(self, wait, phone=None):
+    def wait_pending(self, wait, phone=None, kinds=()):
         """Long poll. Returns at once when something waits, and also when what this phone was last told
-        about is gone (another phone answered it), so it can take its notification down."""
+        about is gone (another phone answered it), so it can take its notification down. Only requests this
+        phone may see count (kinds), so a hidden one never turns an older app's long poll into a busy loop."""
         end = now() + max(0, min(wait, 30))
         with self.lock:
             while now() < end:
-                live = {r["id"] for r in self.pending.values() if now() < r["expires_at"] and r["answer"] is None}
+                live = {r["id"] for r in self.pending.values()
+                        if now() < r["expires_at"] and r["answer"] is None and self._seen_by(r, kinds)}
                 if live or self._told.get(phone):
                     break
                 self.lock.wait(timeout=min(1.0, max(0.05, end - now())))
-            view = self.pending_view(phone)
+            view = self.pending_view(phone, kinds)
             self._told[phone] = {r["id"] for r in view}
         return view
 
@@ -1190,6 +1347,8 @@ class Broker:
                                "chat_grant_minutes": [0, MAX_GRANT_MIN], "cache_minutes": [0, MAX_CACHE_MIN],
                                "bypass_end_seconds": [BYPASS_END_MIN, BYPASS_END_MAX]},
                     "undo": True,
+                    # Claude Code permission prompts (docs/PERMISSIONS.md): shown to apps asking ?kinds=claude-permission
+                    "claude_permissions": True,
                     "cache": {"minutes": int(self.conf.get("cache_minutes", 15)), "cached": c,
                               "expires_in": (-1 if self._pw_expires == float("inf") else
                                              int(max(0, self._pw_expires - now()))) if c else 0},
@@ -1215,6 +1374,10 @@ class Broker:
             conf.setdefault("features", {})[name] = bool(on)
             save_conf(conf)
             self.conf = conf
+            if not on and name == "claude_permissions":
+                for q in self.pending.values():
+                    if q["action"] == PERMISSION_KIND and q["answer"] is None:
+                        q["answer"] = "off"     # the hook gets no decision: Claude Code shows its own prompt
             if not on and name == "crash_login":
                 for rid in [r for r, q in self.pending.items() if q["action"] == "crash-login"]:
                     self.pending.pop(rid, None)
@@ -2456,6 +2619,12 @@ class LocalHandler(socketserver.StreamRequestHandler):
             if chat and not _from_gateway(pid):
                 chat, label = None, None            # not the gateway: his phone is asked, as for any local program
             return self._send(BROKER.crash_agent_ask(_caller(pid), chat=chat, chat_label=label))
+        elif action == PERMISSION_KIND:
+            # a Claude Code PermissionRequest hook on this laptop (gateway/permission_hook.py). A chat through the
+            # gateway may not send one: what it shows would come from the chat, not from a Claude Code session here.
+            if _gateway_tool(pid):
+                return self._send({"decision": None, "error": "refused: not from the gateway's sudo tool"})
+            return self._send(BROKER.permission_ask(msg.get("permission"), _caller(pid), alive=self._alive))
         elif action != "run" or not isinstance(cmd, str) or not cmd.strip():
             return self._send({"error": "bad_request"})
         cwd = msg.get("cwd") if isinstance(msg.get("cwd"), str) and os.path.isdir(msg["cwd"]) else HOME
@@ -2464,7 +2633,18 @@ class LocalHandler(socketserver.StreamRequestHandler):
         self._send(BROKER.submit(cmd, cwd, timeout, action, caller=_caller(pid), chat=chat, chat_label=label))
 
     def _send(self, obj):
-        self.wfile.write((json.dumps(obj) + "\n").encode())
+        try:
+            self.wfile.write((json.dumps(obj) + "\n").encode())
+        except OSError:
+            pass                                  # the caller hung up first; nothing to tell it
+
+    def _alive(self):
+        """False once the caller closed its end (a readable socket with nothing left to read)."""
+        try:
+            r, _, _ = select.select([self.request], [], [], 0)
+            return not r or self.request.recv(1, socket.MSG_PEEK) != b""
+        except OSError:
+            return False
 
 
 def _from_gateway(pid):
@@ -2472,6 +2652,11 @@ def _from_gateway(pid):
     A chat tag from any other local program is dropped, so that ask is shown on the phone like any local request."""
     if _TESTING and not os.environ.get("MCPGW_SUDO_TEST_CHECK_CALLER"):
         return True
+    return _gateway_tool(pid)
+
+
+def _gateway_tool(pid):
+    """The /proc check behind _from_gateway, with no test shortcut: pid is sudo_mcp.py under the gateway's mcpproxyd."""
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as f:
             argv = f.read().split(b"\0")
@@ -2559,7 +2744,8 @@ class PhoneHandler(BaseHTTPRequestHandler):
             return self._reply(200, BROKER.info(self.phone))
         if u.path == "/v1/pending":
             wait = float(q.get("wait", ["0"])[0] or 0)
-            return self._reply(200, {"requests": BROKER.wait_pending(wait, self.phone)})
+            kinds = tuple(k for v in q.get("kinds", []) for k in v.split(","))
+            return self._reply(200, {"requests": BROKER.wait_pending(wait, self.phone, kinds)})
         if u.path == "/v1/log":
             limit = max(1, min(int(q.get("limit", ["50"])[0] or 50), 500))
             entries = [{k: e.get(k) for k in ("time", "cmd", "how", "exit_code", "chat")} for e in read_log(limit)]
