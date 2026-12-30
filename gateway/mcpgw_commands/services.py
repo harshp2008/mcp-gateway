@@ -9,11 +9,13 @@ import time
 from .base import HOME, IS_WINDOWS, PORT, die, http_get, write_atomic
 
 
+# systemctl --user.
 def sctl(*a):
     env = dict(os.environ, XDG_RUNTIME_DIR=f"/run/user/{os.getuid()}")
     return subprocess.run(["systemctl", "--user", *a], env=env, capture_output=True, text=True)
 
 
+# Wait for the gateway to answer after a start.
 def wait_healthy(timeout=20):
     for _ in range(int(timeout * 4)):
         code, _ = http_get(f"http://127.0.0.1:{PORT}/healthz", timeout=1)
@@ -28,6 +30,7 @@ def wait_healthy(timeout=20):
 
 class SystemdServices:
     """Linux: systemd user units (tested)."""
+    # Is the service installed for this home?
     def installed(self):
         unit = os.path.expanduser("~/.config/systemd/user/mcp-gateway.service")
         try:
@@ -35,6 +38,7 @@ class SystemdServices:
         except FileNotFoundError:
             return False
 
+    # Restart the gateway.
     def restart(self):
         r = sctl("restart", "mcp-gateway.service")
         return r.returncode == 0, r.stderr.strip()
@@ -52,15 +56,18 @@ class WindowsTasks:
     def _q(self, name):
         return subprocess.run(["schtasks", "/Query", "/TN", name, "/FO", "LIST", "/V"], capture_output=True, text=True)
 
+    # Is the scheduled task installed for this home?
     def installed(self):
         r = self._q("mcp-gateway")
         return r.returncode == 0 and HOME.lower() in (r.stdout or "").lower()
 
+    # Stop and start the task.
     def restart(self):
         subprocess.run(["schtasks", "/End", "/TN", "mcp-gateway"], capture_output=True, text=True)
         r = subprocess.run(["schtasks", "/Run", "/TN", "mcp-gateway"], capture_output=True, text=True)
         return r.returncode == 0, (r.stderr or r.stdout).strip()
 
+    # Whether a task exists, runs and starts at log-on.
     def state(self, name):
         r = self._q(name)
         if r.returncode != 0:
@@ -70,6 +77,7 @@ class WindowsTasks:
         return words.lower() == "running", True, words
 
 
+# The service manager of this system.
 def services():
     return WindowsTasks() if IS_WINDOWS else SystemdServices()
 
@@ -81,6 +89,7 @@ def win_ps_quote(s):
     return "'" + str(s).replace("'", "''") + "'"
 
 
+# The PowerShell script that keeps the gateway running on Windows.
 def win_runner_gateway(home, python):
     h = home.rstrip("\\/")
     q = win_ps_quote
@@ -96,6 +105,7 @@ def win_runner_gateway(home, python):
         "}", ""])
 
 
+# The same for the approval popups.
 def win_runner_approver(home, python):
     h = home.rstrip("\\/")
     q = win_ps_quote

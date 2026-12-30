@@ -243,6 +243,7 @@ REPO_URL = "https://github.com/harshp2008/mcp-gateway"   # what a fresh computer
 HUB_PREFS = f"{HOME}/hub-prefs.json"   # what the website (or `devices default/mode`) chose; wins over settings.json
 
 
+# The several-computers settings with defaults.
 def md_settings(s):
     m = s.get("multidevice") if isinstance(s.get("multidevice"), dict) else {}
     out = dict(MD_DEFAULTS)
@@ -269,6 +270,7 @@ def md_enabled(s):
     return len(s.get("devices") or {}) >= 2
 
 
+# The names of the computers a chat can choose from.
 def md_labels(s):
     out = [(spec.get("label") or d.upper()) for d, spec in sorted((s.get("devices") or {}).items())]
     if s.get("backends"):
@@ -276,6 +278,7 @@ def md_labels(s):
     return sorted(out)
 
 
+# That section of config.yaml.
 def multidevice_yaml(s, name):
     m = md_settings(s)
     q = json.dumps
@@ -384,6 +387,7 @@ def fold_pair_results(s):
 SEMVER_RE = re.compile(r"^v?[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(-[0-9A-Za-z.-]{1,40})?(\+[0-9A-Za-z.-]{1,40})?$")
 
 
+# The pinned version, or "".
 def update_pin(s):
     u = s.get("update") if isinstance(s.get("update"), dict) else {}
     p = str(u.get("pin") or "").strip()

@@ -15,6 +15,7 @@ from .tailnet import FUNNEL_PATHS, FUNNEL_PORT, HUB_TAILNET_PATHS, LEGACY_FUNNEL
 from .versions import version_lines
 
 
+# `uninstall`: remove services, links and settings (with --dry-run and keep options).
 def cmd_uninstall(args):
     yes, dry = "--yes" in args, "--dry-run" in args
     keep_data, keep_desktop = "--keep-data" in args, "--keep-desktop" in args
@@ -131,6 +132,7 @@ def cmd_uninstall(args):
     print("\nDone. Remember to: delete the connector in Gemini, and remove the Chrome extension at chrome://extensions if you loaded it.")
 
 
+# `status`: versions, backends and services.
 def cmd_status(_):
     s = load()
     print(f"name: mcp-{machine_name(s)}   url: {s.get('public_url') or '(local only)'}")

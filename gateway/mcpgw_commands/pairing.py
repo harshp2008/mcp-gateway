@@ -34,12 +34,14 @@ def ensure_tailnet_url(s):
     return url
 
 
+# Add a role to the settings.
 def set_role(s, role):
     roles = set((s.get("role") or "standalone").split("+")) - {"standalone"}
     roles.add(role)
     s["role"] = "+".join(sorted(roles)) or "standalone"
 
 
+# `role`: show or change whether this is a hub, a node or standalone.
 def cmd_role(a):
     s = load()
     if not a:

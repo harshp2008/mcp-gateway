@@ -110,6 +110,7 @@ UNIT_DIR = os.path.expanduser("~/.config/systemd/user")
 REBOOT_HELPER = "/usr/local/sbin/mcpgw-reboot-once"
 
 
+# A setup step that could not be done: what, why and what to do next.
 class StepFailed(Exception):
     def __init__(self, what, why, next_step=""):
         super().__init__(f"{what}: {why}")
@@ -127,6 +128,7 @@ def vkey(v):
     return (int(m.group(1)), int(m.group(2)), int(m.group(3)), 0 if pre else 1, pre or "")
 
 
+# A file's stripped text, or "".
 def read_text(p):
     try:
         with open(p) as f:
@@ -135,6 +137,7 @@ def read_text(p):
         return ""
 
 
+# The host part of a URL.
 def hostname(url):
     from urllib.parse import urlparse
     return urlparse(url).hostname or ""
@@ -157,6 +160,7 @@ class Ctx:
         self._log = None
 
     # -------------------------------------------------------------- log (no secrets: answers are not logged)
+    # Start the log file of this setup run.
     def open_log(self):
         try:
             d = os.path.join(self.home, "logs")
@@ -167,16 +171,19 @@ class Ctx:
         except OSError:
             self._log = None
 
+    # Write one line to that log.
     def log(self, s):
         if self._log:
             self._log.write(f"{datetime.datetime.now().strftime('%H:%M:%S')} {s}\n")
             self._log.flush()
 
+    # Note a finished step for the summary.
     def did(self, s):
         self.done.append(s)
         self.log("done: " + s)
         self.ui.ok(s)
 
+    # Note something left for the owner to do, with the command for it.
     def later(self, s, cmd=""):
         self.todo.append((s, cmd))
         self.log(f"to do: {s} | {cmd}")
@@ -231,11 +238,13 @@ class Ctx:
             self.ui.term.fout.flush()
         return r
 
+    # systemctl --user (does nothing in a test home).
     def sctl(self, *a):
         if not self.real:
             return subprocess.CompletedProcess(a, 0, "", "")
         return self.cli.sctl(*a)
 
+    # Whether a user service is active and enabled.
     def unit_state(self, unit):
         if not self.real:
             return "", ""
@@ -244,6 +253,7 @@ class Ctx:
 
 # ---------------------------------------------------------------------------------------------- what is here
 
+# What is already set up on this computer.
 def detect(ctx):
     cli = ctx.cli
     st = {"installed": os.path.isfile(cli.SETTINGS) and os.path.exists(os.path.join(cli.HOME, "bin", "mcpproxyd")),
@@ -285,12 +295,14 @@ def source(ctx, tree_rel, flat_rel=None):
     return None
 
 
+# Is there a desktop session to show windows on?
 def has_display():
     return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
 
 # ---------------------------------------------------------------------------------------------- shared steps
 
+# Install or upgrade the gateway here if needed.
 def ensure_installed(ctx, st, role_flag, name, extra=(), env_extra=None):
     ui = ctx.ui
     tree = find_tree(ctx)
@@ -312,6 +324,7 @@ def ensure_installed(ctx, st, role_flag, name, extra=(), env_extra=None):
     ctx.did(f"installed mcp-gateway {tv}")
 
 
+# Run the release's install.sh.
 def run_installer(ctx, tree, args, env_extra=None):
     env = dict(os.environ)
     env.update(env_extra or {})
@@ -371,6 +384,7 @@ def with_operator(ctx, what, fn, *a, next_step=""):
                          f"sudo tailscale set --operator={user}   then: mcp-gateway setup {ctx.role}")
 
 
+# Offer to run `doctor` at the end.
 def run_doctor(ctx):
     if not ctx.ui.confirm("doctor", "Check everything now (mcp-gateway doctor)?", True):
         return
@@ -386,6 +400,7 @@ def run_doctor(ctx):
         ctx.later(f"the check itself failed ({type(e).__name__}: {e}); setup is done", "mcp-gateway doctor")
 
 
+# Apply the settings and restart the gateway.
 def restart_gateway(ctx):
     ctx.call("Applying settings", ctx.cli.render, True, quiet=True)
     if not ctx.real and not os.environ.get("MCPGW_RESTART_CMD"):
@@ -394,6 +409,7 @@ def restart_gateway(ctx):
         ctx.later("the gateway did not answer after the restart", "mcp-gateway doctor")
 
 
+# Turn the automatic updater service on or off.
 def set_updater(ctx, on):
     if not ctx.real:
         return
@@ -411,6 +427,7 @@ def set_updater(ctx, on):
         ctx.ui.ok("updater " + ("on" if on else "off") + " (as before)")
 
 
+# Offer to connect Claude Desktop and Claude Code on this computer.
 def wire_claude_apps(ctx, whoami_only):
     found = os.path.exists(ctx.cli.DESKTOP_CFG) or shutil.which("claude-desktop") or shutil.which("claude")
     if not found or not ctx.real:
@@ -427,6 +444,7 @@ def wire_claude_apps(ctx, whoami_only):
         ctx.later(f"Claude apps not wired ({e.why})", e.next_step)
 
 
+# Tell the owner if `mcp-gateway` is not yet on their PATH.
 def path_note(ctx):
     if ctx.real and not shutil.which("mcp-gateway"):
         ctx.later("`mcp-gateway` is in ~/.local/bin, which this shell does not search yet",
@@ -435,6 +453,7 @@ def path_note(ctx):
 
 # ---------------------------------------------------------------------------------------------- hub
 
+# This tailnet's DNS suffix.
 def tailnet_suffix(ctx):
     st = ctx.cli.tailscale_status() or {}
     dns = ((st.get("Self") or {}).get("DNSName") or "").rstrip(".")
@@ -446,6 +465,7 @@ def pair_code(ctx):
     ctx.call("Pairing code", ctx.cli.cmd_pair, ["--no-wait", "--no-qr"], next_step="mcp-gateway pair")
 
 
+# `setup hub`.
 def setup_hub(ctx):
     cli, ui = ctx.cli, ctx.ui
     st = detect(ctx)
@@ -760,6 +780,7 @@ def hub_url_of(ctx, text, found):
     return f"https://{host}:{port or ctx.cli.TAILNET_PORT}"
 
 
+# Ask an address whether it is a hub; returns (info, error text).
 def hub_info(ctx, url):
     code, body = ctx.cli.http_get(url.rstrip("/") + "/pair/info", timeout=10)
     if code != 200:
@@ -771,6 +792,7 @@ def hub_info(ctx, url):
         return None, "it answered, but not as a hub"
 
 
+# Why a typed pairing code cannot be right, or None.
 def code_ok(cli, v):
     c = re.sub(r"[\s-]", "", v.upper())
     if len(c) != 8 or any(ch not in cli.CODE_ALPHABET for ch in c):
@@ -788,6 +810,7 @@ def ssh_hub(ctx, target, remote_args, interactive):
     return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
 
 
+# Can that computer be reached over SSH without a password?
 def ssh_works(ctx, target):
     if not shutil.which("ssh"):
         return False
@@ -795,6 +818,7 @@ def ssh_works(ctx, target):
     return r.returncode == 0
 
 
+# The tool servers that can be offered for this computer.
 def backend_options(ctx, s, fresh=False):
     cur = s.get("backends") or {}
     opts = []
@@ -810,6 +834,7 @@ def backend_options(ctx, s, fresh=False):
     return opts
 
 
+# `setup laptop`.
 def setup_laptop(ctx):
     cli, ui = ctx.cli, ctx.ui
     st = detect(ctx)
@@ -1133,6 +1158,7 @@ def setup_laptop(ctx):
     return nxt
 
 
+# Install the sudo broker that the phone app approves through.
 def install_broker(ctx):
     ui = ctx.ui
     if ctx.real and os.path.exists("/etc/mcpgw-sudo.conf"):     # a second, user-level broker must not be put back
@@ -1244,6 +1270,7 @@ def keyring_text(st):
             f"/etc/pam.d/{st.get('pam_service') or '?'} (needs gcc and libpam0g-dev)")
 
 
+# Say what restart and crash log-in support this computer has.
 def show_reboot_status(ui, reb, rel, installed):
     ui.say("")
     ui.say(f"  This computer: {reb.get('os') or '?'}, login screen {reb.get('display_manager') or '?'}")
@@ -1366,6 +1393,7 @@ def setup_reboot(ctx):
 
 # ---------------------------------------------------------------------------------------------- app
 
+# The connected phones and the latest app release.
 def app_rows(ctx):
     r = ctx.run([sys.executable, "-I", ctx.cli_path, "app", "list", "--json"], capture=True, timeout=120,
                 env=dict(os.environ, MCPGW_HOME=ctx.home))
@@ -1376,6 +1404,7 @@ def app_rows(ctx):
     return d.get("phones") or [], d.get("release"), d.get("release_error")
 
 
+# `setup app`: install the phone app.
 def setup_app(ctx):
     ui = ctx.ui
     ui.title("Install the phone app (Gateway)")
@@ -1446,6 +1475,7 @@ def setup_app(ctx):
 USAGE = __doc__.split("\n\n")[0] + "\n\n" + __doc__.split("\n\n")[1]
 
 
+# The help of `mcp-gateway setup`.
 def help_text():
     out = [USAGE, "", "Answers (flag --key-with-dashes VALUE, or key = value in an answers file):"]
     for role in ("hub", "laptop", "app", "reboot"):
@@ -1461,6 +1491,7 @@ def help_text():
     return "\n".join(out)
 
 
+# Read the role and the answers from the arguments and answer files.
 def parse(argv):
     role, answers, files = None, {}, []
     yes = no_upgrade = False
@@ -1596,6 +1627,7 @@ def main(argv, cli, ui=None):
         return 1
 
 
+# What was done and what is left to do.
 def summary(ctx, nxt, ok=True):
     ui = ctx.ui
     ui.say("")

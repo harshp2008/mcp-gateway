@@ -132,6 +132,7 @@ def cmd_connect_window(a):
               "nothing was asked on your computers.")
 
 
+# The address, server name and connector link that clients use.
 def connect_info(s):
     n = machine_name(s)
     url = (s.get("public_url") or "").rstrip("/")

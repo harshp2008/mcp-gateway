@@ -28,6 +28,7 @@ WAIT = os.environ.get("MCPGW_WAIT_KEYRING", os.path.join(HOME, ".local", "bin", 
 ORIG = "X-MCPGW-Orig-Exec="
 
 
+# The user's and the system's autostart file for a name.
 def path_of(name):
     name = name[:-8] if name.endswith(".desktop") else name
     if "/" in name or not name:
@@ -35,6 +36,7 @@ def path_of(name):
     return os.path.join(AUTO, name + ".desktop"), os.path.join(SYS, name + ".desktop")
 
 
+# Make an app wait for the keyring before it starts.
 def add(name):
     p, sysp = path_of(name)
     if not os.path.exists(p):
@@ -57,6 +59,7 @@ def add(name):
     print(f"{name}: now waits for the keyring"); return 0
 
 
+# Put that app's autostart entry back.
 def remove(name):
     p, _ = path_of(name)
     if not os.path.exists(p):
@@ -74,6 +77,7 @@ def remove(name):
     print(f"{name}: back to normal"); return 0
 
 
+# The same wait for a program that D-Bus starts.
 def add_dbus(name):
     if "/" in name or not name:
         sys.exit(f"bad name: {name!r}")
@@ -92,6 +96,7 @@ def add_dbus(name):
     print(f"{name}: now waits for the keyring"); return 0
 
 
+# Remove our D-Bus copy.
 def remove_dbus(name):
     dst = os.path.join(DBUS_USER, name + ".service")
     if not os.path.exists(dst) or MARK not in open(dst).read():

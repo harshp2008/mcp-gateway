@@ -67,6 +67,7 @@ TOOLS = [
 ]
 
 
+# Send one request to the broker over its socket and wait for the answer.
 def ask(msg, wait):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(wait)
@@ -95,6 +96,7 @@ def chat_of(meta):
     return {"chat": tag, "chat_label": label if isinstance(label, str) else ""}
 
 
+# Run one tool; returns (text, is_error).
 def call(name, args, meta=None):
     chat = chat_of(meta)
     if name == "sudo_run":

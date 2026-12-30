@@ -66,9 +66,11 @@ class Env:
     def __init__(self, root=None):
         self.root = root
 
+    # A system path, moved under the test root if there is one.
     def p(self, path):
         return os.path.join(self.root, path.lstrip("/")) if self.root else path
 
+    # A system command by absolute path (a fake one under the test root).
     def cmd(self, name):
         if self.root:
             return os.path.join(self.root, "fakebin", name)
@@ -77,6 +79,7 @@ class Env:
                 return os.path.join(d, name)
         return name
 
+    # Run a command and return (exit code, stdout, stderr); never raises.
     def run(self, *argv, input=None, timeout=60):
         try:
             r = subprocess.run([self.cmd(argv[0])] + list(argv[1:]), input=input, capture_output=True,
@@ -85,6 +88,7 @@ class Env:
         except (OSError, subprocess.TimeoutExpired) as e:
             return 127, "", str(e)
 
+    # A file's text, or the default.
     def read(self, path, default=""):
         try:
             with open(self.p(path)) as f:
@@ -92,6 +96,7 @@ class Env:
         except OSError:
             return default
 
+    # Does this system path exist?
     def exists(self, path):
         return os.path.exists(self.p(path))
 
@@ -197,6 +202,7 @@ def guard_chain(start_pid, owner_uid, allowed=WRAPPERS, testing=False):
     return True, "started by the sudo broker's dedicated action"
 
 
+# The uid of the user who installed the helper, or -1.
 def owner_uid(env):
     u = env.read(USERFILE).strip().splitlines()
     if not u:
@@ -208,6 +214,7 @@ def owner_uid(env):
         return -1
 
 
+# `guard`: exit non-zero unless the caller is one of the phone-approved programs.
 def cmd_guard(env, args):
     testing = os.getuid() != 0 and os.environ.get("MCPGW_GUARD_TEST") == "1"
     allowed = tuple(os.environ.get("MCPGW_GUARD_TEST_ALLOWED", "").split(":")) if testing else WRAPPERS
@@ -222,6 +229,7 @@ def cmd_guard(env, args):
 
 
 # ---- detection ------------------------------------------------------------------------------------------------
+# /etc/os-release as a dictionary.
 def os_release(env):
     out = {}
     for ln in env.read("/etc/os-release").splitlines():
@@ -246,6 +254,7 @@ def display_manager(env):
     return (name or "none"), name
 
 
+# GDM's configuration file, if present.
 def gdm_conf(env):
     for c in ("/etc/gdm3/custom.conf", "/etc/gdm/custom.conf"):
         if env.exists(c):
@@ -253,6 +262,7 @@ def gdm_conf(env):
     return None
 
 
+# Can this computer seal a secret to its TPM?
 def has_tpm2(env):
     rc, _, _ = env.run("systemd-creds", "has-tpm2", timeout=20)
     return rc == 0
@@ -332,6 +342,7 @@ def keyring_info(env, backend):
     return "none", "none"
 
 
+# Is the user listed in this group in /etc/group?
 def user_in_group(env, user, group):
     for ln in env.read("/etc/group").splitlines():
         f = ln.split(":")
@@ -340,11 +351,13 @@ def user_in_group(env, user, group):
     return False
 
 
+# The user the one-time login is for.
 def autologin_user(env):
     return (env.read(USERFILE).strip().splitlines() or [""])[0]
 
 
 # ---- per login screen: where auto-login lives, and why it may not work here -------------------------------------
+# Why GDM's one-time login cannot work here, or "".
 def gdm_check(env, d):
     conf = gdm_conf(env)
     if not conf:
@@ -353,6 +366,7 @@ def gdm_check(env, d):
     return ""
 
 
+# Why SDDM's one-time login cannot work here, or "".
 def sddm_check(env, d):
     d["conf"] = SDDM_DROPIN
     main = ini_sections(env.read("/etc/sddm.conf")).get("Autologin", {})
@@ -367,6 +381,7 @@ def sddm_check(env, d):
     return ""
 
 
+# Why LightDM's one-time login cannot work here, or "".
 def lightdm_check(env, d):
     d["conf"] = LIGHTDM_DROPIN
     secs = ini_sections(env.read("/etc/lightdm/lightdm.conf"))
@@ -393,6 +408,7 @@ def greetd_session_command(env):
     return m.group(1).strip("\"'") if m else ""
 
 
+# The command of greetd's default session.
 def greetd_default_command(env):
     sec = None
     for ln in env.read(GREETD_CONF).splitlines():
@@ -404,6 +420,7 @@ def greetd_default_command(env):
     return ""
 
 
+# Why greetd's one-time login cannot work here, or "".
 def greetd_check(env, d):
     if not env.exists(GREETD_CONF):
         return f"greetd found but no {GREETD_CONF}"
@@ -417,6 +434,7 @@ def greetd_check(env, d):
     return ""
 
 
+# Which login screen and keyring this computer has, and whether a one-time login is supported and tested.
 def detect(env, mode="relogin", platform=None):
     osr = os_release(env)
     osid, ver = osr.get("ID", ""), osr.get("VERSION_ID", "")
@@ -462,6 +480,7 @@ def detect(env, mode="relogin", platform=None):
     return d
 
 
+# `detect` plus what is installed and armed now.
 def status(env, mode="relogin"):
     d = detect(env, mode)
     d["level_text"] = LEVEL_TEXT[d["level"]]
@@ -515,10 +534,12 @@ def greetd_arm_text(text, user, command):
     return "\n".join(out) + "\n"
 
 
+# SDDM's one-time autologin file.
 def sddm_dropin(user, session):
     return f"{MARK_TEXT}\n[Autologin]\nUser={user}\nSession={session}\nRelogin=false\n"
 
 
+# LightDM's one-time autologin file.
 def lightdm_dropin(user, session):
     return (f"{MARK_TEXT}\n[Seat:*]\nautologin-user={user}\nautologin-user-timeout=0\n"
             + (f"autologin-session={session}\n" if session else ""))
@@ -550,6 +571,7 @@ def _remove(env, path):
         pass
 
 
+# Turn on GDM's autologin for the next start, saving the owner's file first.
 def gdm_arm(env, d, user, mode):
     _backup(env, d["conf"], "custom.conf.orig")
     _write(env.p(d["conf"]), gdm_arm_text(env.read(d["conf"]), user))
@@ -570,24 +592,29 @@ def gdm_disarm(env, d):
         _restore(env, conf, "custom.conf.orig", keep=True)    # GDM's copy stays, as mcpgw-reboot-once keeps it
 
 
+# Write SDDM's one-time autologin file.
 def sddm_arm(env, d, user, mode):
     os.makedirs(os.path.dirname(env.p(SDDM_DROPIN)), exist_ok=True)
     _write(env.p(SDDM_DROPIN), sddm_dropin(user, d["session"]))
 
 
+# Remove it.
 def sddm_disarm(env, d):
     _remove(env, SDDM_DROPIN)
 
 
+# Write LightDM's one-time autologin file.
 def lightdm_arm(env, d, user, mode):
     os.makedirs(os.path.dirname(env.p(LIGHTDM_DROPIN)), exist_ok=True)
     _write(env.p(LIGHTDM_DROPIN), lightdm_dropin(user, d.get("session")))
 
 
+# Remove it.
 def lightdm_disarm(env, d):
     _remove(env, LIGHTDM_DROPIN)
 
 
+# The file whose absence makes greetd run its initial session again.
 def greetd_runfile(env):
     sec, run = None, "/run/greetd.run"
     for ln in env.read(GREETD_CONF).splitlines():
@@ -599,6 +626,7 @@ def greetd_runfile(env):
     return run
 
 
+# Add greetd's one-time initial session, saving the owner's file first.
 def greetd_arm(env, d, user, mode):
     _backup(env, GREETD_CONF, "greetd-config.toml.orig")
     _write(env.p(GREETD_CONF), greetd_arm_text(env.read(GREETD_CONF), user, d["session"]))
@@ -608,6 +636,7 @@ def greetd_arm(env, d, user, mode):
         _remove(env, greetd_runfile(env))
 
 
+# Restore the owner's greetd configuration.
 def greetd_disarm(env, d):
     _restore(env, GREETD_CONF, "greetd-config.toml.orig")
 
@@ -620,6 +649,7 @@ def _write(path, text, mode=0o644):
     os.replace(tmp, path)
 
 
+# A line for the system log (a file under the test root).
 def log(env, msg):
     if env.root:
         os.makedirs(env.p("/var/log"), exist_ok=True)
@@ -649,6 +679,7 @@ def graphical_sessions(env):
     return res
 
 
+# The name of a person with a graphical session right now, or None.
 def someone_logged_in(env):
     for name, typ, cls in graphical_sessions(env):
         if name in GREETER_USERS or cls == "greeter":
@@ -746,6 +777,7 @@ def reset(env, d):
 
 
 # ---- other systems: a design only, not built (docs/REBOOT.md "Windows and macOS") ---------------------------------
+# A stand-in for a backend that is only designed: it says so and fails.
 def not_built(name):
     def f(env, d, *a):
         print(f"mcpgw: the {name} backend is a design only, not built", file=sys.stderr)

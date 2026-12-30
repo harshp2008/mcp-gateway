@@ -18,6 +18,7 @@ from .services import restart
 DESKTOP_CFG = os.path.expanduser("~/.config/Claude/claude_desktop_config.json")
 
 
+# The running Claude Desktop processes.
 def desktop_pids():
     out = subprocess.run(["ps", "-eo", "pid,comm", "--no-headers"], capture_output=True, text=True).stdout
     return [int(l.split()[0]) for l in out.splitlines() if l.split()[1:] == ["claude-desktop"]]
@@ -33,6 +34,7 @@ def preset_of(spec):
     return None
 
 
+# Is this MCP server entry one that points at a gateway?
 def is_gateway_entry(name, spec):
     blob = json.dumps(spec)
     return name.startswith("mcp-") or "127.0.0.1:%d" % PORT in blob or ".ts.net" in blob and "mcp-remote" in blob
@@ -64,6 +66,7 @@ def close_desktop(yes, again):
     return True, True
 
 
+# Start Claude Desktop again.
 def open_desktop():
     exe = shutil.which("claude-desktop")
     if exe:
@@ -95,6 +98,7 @@ def write_desktop_cfg(cfg):
 WHOAMI_NAME = "device-whoami"
 
 
+# Is this the real install (not a test or second home)?
 def default_home():
     return os.path.realpath(HOME) == os.path.realpath(os.path.expanduser("~/.mcp-gateway"))
 
@@ -109,21 +113,25 @@ def whoami_wanted(s):
             and bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or os.path.exists(DESKTOP_CFG)))
 
 
+# The MCP server entry that tells a chat which computer it is typed on.
 def whoami_entry():
     # No MCPGW_WHOAMI_DEVICE: the server reads this computer's device name from settings.json.
     return {"command": "python3", "args": ["-I", f"{HOME}/bin/mcp-gateway", "whoami-server"]}
 
 
+# Is that entry already there unchanged?
 def same_entry(spec):
     want = whoami_entry()
     return bool(spec) and all(spec.get(k) == v for k, v in want.items()) and not spec.get("env")
 
 
+# Claude Code's configuration file.
 def claude_code_cfg():
     d = os.environ.get("CLAUDE_CONFIG_DIR")
     return os.path.join(d or os.path.expanduser("~"), ".claude.json")
 
 
+# The whoami entry in it, if any.
 def claude_code_entry():
     try:
         return (json.load(open(claude_code_cfg())).get("mcpServers") or {}).get(WHOAMI_NAME)
@@ -131,6 +139,7 @@ def claude_code_entry():
         return None
 
 
+# Add the whoami server to Claude Code.
 def wire_claude_code():
     path, exe = claude_code_cfg(), shutil.which("claude")
     if not exe or not os.path.isfile(path):
@@ -157,6 +166,7 @@ def wire_claude_code():
         print(f"Claude Code: could not add {WHOAMI_NAME}; restored {path}. {why}")
 
 
+# Add the whoami server to Claude Desktop.
 def wire_whoami_desktop(yes):
     if not os.path.exists(DESKTOP_CFG) and not shutil.which("claude-desktop"):
         print("Claude Desktop not found - skipping."); return
@@ -183,6 +193,7 @@ def wire_whoami_desktop(yes):
             open_desktop()
 
 
+# `desktop`: move Claude Desktop's local servers behind the gateway and connect it.
 def cmd_desktop(args):
     yes = "--yes" in args
     keep = "--keep-duplicates" in args

@@ -35,9 +35,11 @@ class Watch:
     work here, in plain words, for doctor."""
     os_name = "unknown"
 
+    # Which signals can be read here, with the reason for each that cannot.
     def available(self):
         return {"all": f"not supported on {sys.platform} yet (only Linux is implemented)"}
 
+    # One reading of the signals.
     def sample(self):
         return None
 
@@ -100,6 +102,7 @@ def parse_ss(text, with_info):
     return out
 
 
+# Signals on Linux: connections to AI sites and how long since the owner touched the computer.
 class LinuxWatch(Watch):
     os_name = "linux"
 
@@ -144,6 +147,7 @@ class LinuxWatch(Watch):
         self._idle_how = None
         return None
 
+    # Which of those work on this computer.
     def available(self):
         av = {}
         av["connections"] = "ok (ss)" if shutil.which("ss") else "MISSING: the `ss` command (package iproute2)"
@@ -229,6 +233,7 @@ def payload(sc, signals, os_name):
     return p
 
 
+# The watcher for this operating system.
 def make_watch(ai_hosts=None, gateway_host=""):
     if sys.platform.startswith("linux"):
         return LinuxWatch(ai_hosts, gateway_host)

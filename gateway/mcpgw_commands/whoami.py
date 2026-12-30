@@ -40,6 +40,7 @@ def whoami_target(s):
     return None, "this computer is not part of a hub with several computers, so there is nothing to report", None
 
 
+# Tell the hub which computer this chat is typed on.
 def whoami_report(code):
     code = str(code or "").strip()
     if code and not re.fullmatch(r"[0-9]{6}", code):
@@ -102,6 +103,7 @@ def cmd_whoami_server(_a):
             send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "method not found"}})
 
 
+# Print the client configuration for the whoami server.
 def cmd_whoami_config(_a):
     s = load()
     devs = dict(sorted((s.get("devices") or {}).items()))

@@ -41,6 +41,7 @@ TRUE = {"y", "yes", "true", "1", "on"}
 FALSE = {"n", "no", "false", "0", "off"}
 
 
+# An answer key in one form (--add-laptop and add_laptop are the same).
 def norm_key(k):
     return re.sub(r"[^a-z0-9]+", "_", str(k).strip().lower()).strip("_")
 
@@ -99,10 +100,12 @@ def _text(v):
     return "" if v is None else str(v)
 
 
+# One choice in a menu.
 class Option:
     def __init__(self, value, label, detail=""):
         self.value, self.label, self.detail = value, label, detail
 
+    # A choice from an Option, a tuple or a plain value.
     @classmethod
     def of(cls, x):
         if isinstance(x, Option):
@@ -118,6 +121,7 @@ class Terminal:
     def __init__(self, fin, fout):
         self.fin, self.fout = fin, fout
 
+    # The controlling terminal, if there is one (works under `curl | bash`).
     @classmethod
     def open(cls):
         if os.environ.get("MCPGW_NO_TTY"):
@@ -129,6 +133,7 @@ class Terminal:
             return None
         return cls(fin, fout)
 
+    # Can the arrow-key menus be drawn here?
     def can_draw(self):
         if termios is None or os.environ.get("MCPGW_PLAIN") or os.environ.get("TERM", "") in ("", "dumb"):
             return False
@@ -151,6 +156,7 @@ class Terminal:
                 cols = 0
         return max(20, cols or 80)
 
+    # Write to the terminal.
     def write(self, s):
         self.fout.write(s)
         self.fout.flush()
@@ -172,6 +178,7 @@ class Terminal:
             buf += c
         return buf.decode("utf-8", errors="replace").rstrip("\r")
 
+    # Read a line without echoing it.
     def read_secret(self, prompt):
         fd = self.fin.fileno()
         self.write(prompt)
@@ -261,26 +268,33 @@ class UI:
     def _c(self, code, s):
         return f"\x1b[{code}m{s}\x1b[0m" if self.color else s
 
+    # Print a line.
     def say(self, s=""):
         print(s, file=self.out, flush=True)
 
+    # A heading for a whole task.
     def title(self, s):
         self.say("")
         self.say(self._c("1", s))
 
+    # A heading for one step.
     def step(self, s):
         self.say("")
         self.say(self._c("1;36", ("── " if self.fancy else "-- ") + s))
 
+    # Something that worked.
     def ok(self, s):
         self.say(self._c("32", "  ✓ " if self.fancy else "  ok ") + s)
 
+    # Something to look at.
     def warn(self, s):
         self.say(self._c("33", "  ! " if self.fancy else "  warn ") + s)
 
+    # Something that failed.
     def bad(self, s):
         self.say(self._c("31", "  ✗ " if self.fancy else "  FAIL ") + s)
 
+    # Indented explanation.
     def note(self, s):
         for line in s.splitlines() or [""]:
             self.say("    " + line)
@@ -289,6 +303,7 @@ class UI:
         self.say(f"  {question}: {self._c('1', shown)}" + (f"  ({source})" if source else ""))
 
     # ------------------------------------------------------------------ answers given up front
+    # The answer supplied on the command line or in an answers file, if any.
     def given(self, key):
         k = norm_key(key)
         if k in self.answers:
@@ -296,6 +311,7 @@ class UI:
             return self.answers[k]
         return None
 
+    # Supplied answers that no question asked for.
     def unused(self):
         return sorted(set(self.answers) - self.used)
 
@@ -414,6 +430,7 @@ class UI:
                 return opts.index(o)
             self.term.write(f"  Please type a number from 1 to {len(opts)}.\n")
 
+    # A yes/no question.
     def confirm(self, key, question, default=False):
         g = self.given(key)
         if g is not None:

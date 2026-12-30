@@ -38,11 +38,13 @@ FILES = {NEW_KS: "mcpgw-android-release-2026.keystore", PROPS: "mcpgw-android-re
          LINEAGE: "mcpgw-android-release-2026.lineage"}
 
 
+# Print an error and exit.
 def die(msg):
     print(f"android-key: {msg}", file=sys.stderr)
     sys.exit(1)
 
 
+# The newest Android SDK build-tools folder.
 def build_tools():
     sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or os.path.expanduser("~/Android/Sdk")
     bt = os.path.join(sdk, "build-tools")
@@ -66,6 +68,7 @@ def run(cmd, env_extra):
     return r.stdout
 
 
+# The key's properties file.
 def read_props(path=PROPS):
     p = {}
     for line in open(path):
@@ -76,6 +79,7 @@ def read_props(path=PROPS):
     return p
 
 
+# The fingerprint of a key's certificate.
 def cert_sha256(ks, alias, pw_env, pw):
     out = run(["keytool", "-exportcert", "-keystore", ks, "-alias", alias, "-storepass:env", pw_env, "-rfc"],
               {pw_env: pw})
@@ -84,10 +88,12 @@ def cert_sha256(ks, alias, pw_env, pw):
     return hashlib.sha256(der).hexdigest()
 
 
+# Make a file readable by the owner only.
 def private(path):
     os.chmod(path, 0o600)
 
 
+# Make the release signing key once, with its rotation record and a backup.
 def create():
     for f in (NEW_KS, PROPS, LINEAGE) + tuple(os.path.join(BACKUP, b) for b in FILES.values()):
         if os.path.exists(f):
@@ -133,6 +139,7 @@ def create():
     check()
 
 
+# Check that the key files are present, private and consistent.
 def check():
     problems = []
     for f in (OLD_KS, NEW_KS, PROPS, LINEAGE):

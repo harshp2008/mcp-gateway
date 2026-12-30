@@ -48,6 +48,7 @@ CLIENT_ALIASES = {"claude": "claude", "claude.ai": "claude", "claude-ai": "claud
                   "other": "other", "any": "other", "generic": "other"}
 
 
+# Exit with an error message.
 def die(m):
     sys.exit("error: " + m)
 
@@ -139,11 +140,13 @@ def load_json_file(path, default, what):
         return default
 
 
+# A name made safe for ids and hostnames.
 def slug(s):
     s = re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")
     return s[:30] or "pc"
 
 
+# settings.json with defaults filled in.
 def load():
     s = load_json_file(SETTINGS, None, "settings")
     if s is None:
@@ -157,6 +160,7 @@ def load():
     return s
 
 
+# Store it, keeping a copy of the last good one.
 def save(s):
     os.makedirs(HOME, exist_ok=True)
     if os.path.exists(SETTINGS):
@@ -168,6 +172,7 @@ def save(s):
     write_atomic(SETTINGS, json.dumps(s, indent=2) + "\n")
 
 
+# This computer's id-style name.
 def machine_name(s):
     return slug(s.get("name") or socket.gethostname())
 
@@ -208,6 +213,7 @@ def read_env():
     return d
 
 
+# Write gateway.env.
 def write_env(d):
     out = []
     for k, v in d.items():
@@ -218,19 +224,23 @@ def write_env(d):
         write_atomic(ENVF + ".bak", "".join(out))
 
 
+# Create any missing token.
 def ensure_secrets(env):
     for k in ("MCPPROXY_TOKEN", "MCPPROXY_APPROVAL_TOKEN", "OPEN_TERMINAL_API_KEY"):
         env.setdefault(k, secrets.token_urlsafe(32))
 
 
+# Is this computer a hub, node or standalone?
 def has_role(s, r):
     return r in (s.get("role") or "standalone").split("+")
 
 
+# The environment variable name for a client or device.
 def env_var(prefix, name):
     return prefix + re.sub(r"[^A-Z0-9]", "_", name.upper())
 
 
+# A yes/no question on the terminal.
 def ask(q, default=False, yes=False):
     if yes:
         return True
@@ -243,6 +253,7 @@ def ask(q, default=False, yes=False):
     return default if not a else a.startswith("y")
 
 
+# Print the start of one numbered step.
 def step(i, n, what):
     print(f"[{i}/{n}] {what} ...", end=" ", flush=True)
 
@@ -263,6 +274,7 @@ def load_module(name):
 
 
 # ---------------------------------------------------------------- doctor
+# A small HTTP request that returns (status, body) and does not raise.
 def http_get(url, timeout=5, headers=None, data=None, method=None):
     import urllib.request, urllib.error
     req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
@@ -275,6 +287,7 @@ def http_get(url, timeout=5, headers=None, data=None, method=None):
         return 0, str(e).encode()
 
 
+# `tailscale status`, or None without Tailscale.
 def tailscale_status():
     if not shutil.which("tailscale"):
         return None
@@ -285,6 +298,7 @@ def tailscale_status():
         return {}
 
 
+# What tailscale serve and funnel currently expose.
 def serve_config():
     try:
         r = subprocess.run(["tailscale", "serve", "status", "--json"], capture_output=True, text=True, timeout=10)
@@ -293,11 +307,13 @@ def serve_config():
         return {}
 
 
+# Files matching a pattern.
 def glob_mod(p):
     import glob
     return glob.glob(p)
 
 
+# Print a titled block.
 def section(title, lines):
     bar = "-" * 72
     print(f"\n{bar}\n {title}\n{bar}")

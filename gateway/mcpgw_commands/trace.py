@@ -28,6 +28,7 @@ def trace_state():
     return until > datetime.datetime.now(datetime.timezone.utc), until
 
 
+# The recorded trace lines.
 def trace_lines():
     out = []
     for f in (TRACE_FILE + ".1", TRACE_FILE):
@@ -93,6 +94,7 @@ def trace_summary(lines):
     return out
 
 
+# `debug trace`: record one line per MCP request for a day, and summarise it.
 def cmd_debug(a):
     if not a:
         die_usage("debug trace on|off|show\n  on    record one line per MCP request for 24 hours (no tokens, no content; see docs)\n"

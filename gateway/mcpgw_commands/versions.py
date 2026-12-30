@@ -13,6 +13,7 @@ from .base import die_unknown, die_usage
 from .helptext import KNOWN_SUBCOMMANDS
 
 
+# The installed version, or "".
 def installed_version():
     try:
         return open(os.path.join(HOME, "VERSION")).read().strip()

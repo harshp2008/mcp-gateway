@@ -35,6 +35,7 @@ KNOWN_BACKENDS = {  # name -> (description, command-builder, extra settings)
 NEEDS_CWD = {"gortex"}
 
 
+# `backend`: list, add or remove the tool servers behind the gateway.
 def cmd_backend(a):
     s = load()
     sub = a[0] if a else "list"

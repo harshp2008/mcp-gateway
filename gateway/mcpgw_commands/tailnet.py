@@ -30,6 +30,7 @@ TAILNET_PATHS = ["/mcp", "/healthz", "/join", "/pair", "/device"]   # /device: p
 HUB_TAILNET_PATHS = ["/approvals", "/hub"]
 
 
+# This computer's tailnet DNS name; exits with help if Tailscale is not ready.
 def tailnet_dns():
     st = tailscale_status()
     if st is None:
@@ -69,6 +70,7 @@ def cmd_funnel(args):
                 "Next: mcp-gateway connect   (step-by-step for each app)")
 
 
+# The paths published to the tailnet only.
 def tailnet_paths(s=None):
     s = s if s is not None else load()
     return TAILNET_PATHS + (HUB_TAILNET_PATHS if has_role(s, "hub") else [])

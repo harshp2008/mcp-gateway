@@ -210,6 +210,7 @@ def qr_text(text, quiet=2):
     return "\n".join(lines)
 
 
+# Show a QR code in the terminal, or the text if it cannot be drawn.
 def print_qr(text):
     q = qr_text(text)
     if q:

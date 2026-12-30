@@ -12,6 +12,7 @@ from .base import die_unknown, die_usage
 from .helptext import KNOWN_SUBCOMMANDS
 
 
+# The gateway's last health check of each device.
 def device_status_map():
     try:
         return {b["name"]: b for b in json.load(open(f"{HOME}/backend-status.json"))["backends"]}
@@ -19,6 +20,7 @@ def device_status_map():
         return {}
 
 
+# What the "Ran on ..." footer would look like.
 def md_footer_example(s, dev_label, allowed):
     if not md_settings(s)["footer"]:
         return "(footer is off: \"footer\": false in settings.json multidevice)"
@@ -60,6 +62,7 @@ def md_set_prefs(s, default=None, mode=None):
     save(s); render(); restart()
 
 
+# `devices`: the computers behind a hub, their order, default and mode.
 def cmd_devices(a):
     s = load()
     sub = a[0] if a else "list"

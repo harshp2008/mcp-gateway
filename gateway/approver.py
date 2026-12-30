@@ -44,12 +44,14 @@ def token():
     return None
 
 
+# Is there a desktop to show a popup on?
 def can_show_popups():
     if IS_WINDOWS:
         return True     # the Scheduled Task runs in the logged-in user's desktop session
     return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
 
+# Call the gateway's approval API with this computer's token.
 def api(method, path):
     req = urllib.request.Request(BASE + path, method=method,
                                  headers={"Authorization": f"Bearer {token()}"})
@@ -84,6 +86,7 @@ def heartbeat():
         time.sleep(5)
 
 
+# Replace a file in one step, readable by the owner only.
 def write_atomic(path, data):
     tmp = f"{path}.tmp-{os.getpid()}"
     with open(tmp, "w") as f:
@@ -94,6 +97,7 @@ def write_atomic(path, data):
     os.replace(tmp, path)
 
 
+# Add a client to the trusted list.
 def trust_subject(subject):
     path = os.path.join(HOME_DIR, "trusted.json")
     try:
@@ -117,12 +121,15 @@ class Popup:
     """ask() shows a question and returns 'ok', 'extra', 'cancel', 'timeout' or 'gone' (closed because the
     question disappeared). still_pending() is polled every second while the popup is open."""
 
+    # The command line that shows the popup.
     def command(self, title, text, ok, cancel, extra, timeout):
         raise NotImplementedError
 
+    # Read the answer: ok, cancel, extra or timeout.
     def result(self, returncode, stdout, extra):
         raise NotImplementedError
 
+    # Show the popup and wait; close it if the question is answered elsewhere.
     def ask(self, title, text, ok, cancel, extra=None, timeout=280, still_pending=None):
         p = subprocess.Popen(self.command(title, text, ok, cancel, extra, timeout),
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
@@ -139,7 +146,9 @@ class Popup:
         return self.result(p.returncode, out, extra)
 
 
+# Popups through zenity (Linux).
 class ZenityPopup(Popup):
+    # The zenity command line.
     def command(self, title, text, ok, cancel, extra, timeout):
         cmd = ["zenity", "--question", f"--title={title}", "--width=520", f"--ok-label={ok}",
                f"--cancel-label={cancel}", f"--timeout={int(timeout)}", "--no-markup", f"--text={text}"]
@@ -147,6 +156,7 @@ class ZenityPopup(Popup):
             cmd.append(f"--extra-button={extra}")
         return cmd
 
+    # zenity's exit code and output as an answer.
     def result(self, rc, out, extra):
         if rc == 0:
             return "ok"
@@ -179,18 +189,22 @@ $tm.Add_Tick({ $script:r='timeout'; $f.Close() }); $tm.Start()
 """
 
 
+# Popups through PowerShell (Windows).
 class WindowsPopup(Popup):
+    # The PowerShell command line; texts are passed base64-encoded.
     def command(self, title, text, ok, cancel, extra, timeout):
         import base64
         b = lambda s: base64.b64encode(s.encode("utf-8")).decode()
         return ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
                 "& {" + WIN_POPUP_PS + "}", b(title), b(text), ok, cancel, extra or "", str(int(timeout))]
 
+    # The word the script printed.
     def result(self, rc, out, extra):
         word = (out or "").strip().splitlines()[-1:] or ["cancel"]
         return word[0] if word[0] in ("ok", "extra", "cancel", "timeout") else "cancel"
 
 
+# The popup kind for this system.
 def popup():
     return WindowsPopup() if IS_WINDOWS else ZenityPopup()
 
@@ -203,6 +217,7 @@ def notify(title, text):
 
 
 # ---------------------------------------------------------------- the questions
+# A function telling whether the question is still open.
 def pending_check(iid):
     def still():
         try:
@@ -230,6 +245,7 @@ def ask_session(item, dev, still):
     return "once" if r == "ok" else "deny"
 
 
+# Ask whether a new app may connect.
 def ask_oauth(item, dev, still):
     a = item.get("args") or {}
     if a.get("client_id_host"):
@@ -274,6 +290,7 @@ def ask_device(item, dev, still):
     return r == "ok"
 
 
+# Ask whether one tool call may run.
 def ask_tool(item, dev, still):
     args = json.dumps(item.get("args"), indent=2, ensure_ascii=False)
     if len(args) > 1500:
@@ -283,6 +300,7 @@ def ask_tool(item, dev, still):
     return "gone" if r == "gone" else r == "ok"
 
 
+# Show the popup that fits a pending question.
 def ask(item):
     dev = (item.get("device") or "").split(" (hostname")[0] or this_computer()
     still = pending_check(item["id"])
@@ -296,6 +314,7 @@ def ask(item):
     return ask_tool(item, dev, still)
 
 
+# Send the owner's answer back to the gateway.
 def answer(item, res):
     iid = item["id"]
     if res == "gone":
@@ -371,6 +390,7 @@ def app_offers_once(shown, pop=None):
     return written
 
 
+# Ask about installing the phone app when the app watcher offers it.
 def app_offers_runner():
     if REMOTE or IS_WINDOWS:
         return

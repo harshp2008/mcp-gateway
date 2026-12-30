@@ -11,12 +11,14 @@ from .base import die_unknown
 from .helptext import KNOWN_SUBCOMMANDS
 
 
+# The extra AI chat sites from settings.
 def devwatch_hosts(s):
     extra = [h for h in ((s.get("devwatch") or {}).get("ai_hosts_extra") or [])
              if isinstance(h, str) and re.fullmatch(r"[A-Za-z0-9.-]{3,100}", h)]
     return extra
 
 
+# The gateway host that the activity watch looks for.
 def devwatch_gateway_host(s):
     from urllib.parse import urlparse
     if has_role(s, "node") and (s.get("hub") or {}).get("url"):
@@ -43,6 +45,7 @@ def devwatch_report(p):
     return res.get("message")
 
 
+# `devwatch`: turn the "in use elsewhere" signals on or off and show them.
 def cmd_devwatch(a):
     sub = a[0] if a else "status"
     if sub in ("proxy", "chrome"):

@@ -14,6 +14,7 @@ from .base import die_unknown, die_usage
 from .helptext import KNOWN_SUBCOMMANDS
 
 
+# `name`: show or set this computer's name.
 def cmd_name(a):
     s = load()
     if a:
@@ -25,6 +26,7 @@ def cmd_name(a):
         print("Web apps cache the old name: remove + re-add the connector (e.g. in Gemini) to see it.")
 
 
+# `url`: show or set the public address.
 def cmd_url(a):
     s = load()
     if a:
@@ -33,6 +35,7 @@ def cmd_url(a):
     print(s.get("public_url") or "(none - local only. To get one: mcp-gateway funnel)")
 
 
+# `client`: add, show the token of or remove a static-token client.
 def cmd_client(a):
     if not a:
         die_usage("client add NAME | client token NAME | client remove NAME\n"
@@ -70,15 +73,18 @@ def cmd_client(a):
     print(f"Use its token without showing it:  Authorization: Bearer $(mcp-gateway client token {n})")
 
 
+# Who is allowed without asking.
 def load_trust():
     d = load_json_file(TRUST, {}, "trust list")
     return d if isinstance(d, dict) else {}
 
 
+# Store that list.
 def save_trust(d):
     write_atomic(TRUST, json.dumps(d, indent=2))
 
 
+# `trust`: list, add or remove them.
 def cmd_trust(a):
     sub = a[0] if a else "list"
     d = load_trust()
@@ -118,6 +124,7 @@ def cmd_trust(a):
     print("ok")
 
 
+# `ext`: build the browser extension with this gateway's address in it.
 def make_ext(args=(), quiet=False):
     only = []
     args = list(args)

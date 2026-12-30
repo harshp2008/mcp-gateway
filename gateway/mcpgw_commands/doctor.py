@@ -25,6 +25,7 @@ def scope_counts():
     return len(sc), sum(1 for v in sc.values() if isinstance(v, dict) and v.get("allowed"))
 
 
+# Doctor checks for using several computers.
 def doctor_multidevice(s, rec, ts_status):
     m = md_settings(s)
     on = md_enabled(s)
@@ -107,6 +108,7 @@ def doctor_hub(s, rec):
         rec("warn", "this hub has no tools and no devices: Claude would see nothing", "mcp-gateway pair")
 
 
+# Doctor checks for a computer joined to a hub.
 def doctor_node(s, rec):
     hub = s.get("hub") or {}
     var = "CLIENT_TOKEN_" + f"hub-{hub.get('name') or ''}"[:31].upper().replace("-", "_")
@@ -117,6 +119,7 @@ def doctor_node(s, rec):
             "get a code on the hub (mcp-gateway pair), then here: mcp-gateway setup laptop")
 
 
+# Doctor checks for approval popups on this and other computers.
 def doctor_approvals(s, rec):
     remotes = sorted(os.path.basename(f)[:-4] for f in glob_mod(os.path.join(REMOTE_DIR, "*.env")))
     for n in remotes:
@@ -133,6 +136,7 @@ def doctor_approvals(s, rec):
         rec("ok", "approval popups are shown on this computer (see the service line above)")
 
 
+# Doctor checks for the automatic updater.
 def doctor_updates(s, rec, mine):
     if not mine or IS_WINDOWS:
         rec("ok", "updater: no service for this home (test home or Windows)")
@@ -148,6 +152,7 @@ def doctor_updates(s, rec, mine):
             "systemctl --user enable --now mcp-gateway-updater   (why: mcp-gateway update log)")
 
 
+# Doctor checks for the optional parts (sudo from the phone, web-chat proxy).
 def doctor_optional(s, rec, mine):
     lib = os.path.expanduser("~/.local/lib/mcpgw-sudo/sudo_broker.py")
     if mine and os.path.exists("/etc/mcpgw-sudo.conf"):       # scripts/linux/root-broker: a system service
