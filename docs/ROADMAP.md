@@ -101,6 +101,30 @@ code (item 01m's later run). Record: `docs/experiments/2026-12-25_1156_crash-log
   anyone is around before or after a "without asking" log-in (item `gateway-crash-login-bypass`, later backlog).
 - **AirDrop-style LAN pairing** with a short code, plus a desktop GUI.
 - **Screen share over Tailscale**, peer to peer.
+- **Control the phone from the laptop** (Harsh, 30 Dec 2026). The phone already controls the laptop; it should work
+  the other way too. In his words: "if we can control our laptop, we should be able to control our phone and run
+  certain functions on our phone."
+  - Wanted: ring the phone ("ring my phone for me", instead of logging in to the hub website to find it), volume, and
+    notifications, so an agent can read a one-time code that just arrived, if he allows it.
+  - Every function can be switched off on its own, or all of them; some people will not want notification syncing.
+  - Security questions to answer before building (open):
+    - A chat obeys text it reads (mail, web pages). Where does each permission live? Claude's suggestion: on the
+      phone, every function off until turned on there, so neither a chat nor a computer can turn one on.
+    - One-time codes open other accounts. Which notifications may never leave the phone (banks, the gateway's own
+      approval and sign-in notices)? Should reading one need a tap each time, and be shown on the phone afterwards?
+    - Notification text would reach the AI provider's chat history and possibly logs. What is filtered on the phone,
+      and what is never written down?
+    - No function may tap the screen or answer an approval, or a chat could approve its own requests.
+    - Switching off on the phone must work when the hub or a computer is compromised or offline.
+    - Do this after the open security review findings are settled.
+- **Keep working when the hub dies, or with no hub** (Harsh, 30 Dec 2026). Another device takes over, using
+  [ClipSync Lab](https://github.com/harshp2008/clipsync-lab)'s approach or a slightly modified one. He accepts that it
+  will be less elegant than having the hub.
+  - Starting point: ClipSync Lab's `meshcore/` elects a new hub and fails back. As of its docs (18 Dec) this was
+    measured on loopback only, never across real machines, and the Android side is designed, not built.
+  - Open questions: connected apps point at the hub's address, so what address survives a takeover? Sign-in keys,
+    trusted chats and computer tokens live on the hub; which paired devices may hold a copy, given each copy is one
+    more thing to steal? What stops two hubs acting at once? Where do phone approvals go?
 - **Open decisions from the 2026-12-23 audit** (`docs/experiments/2026-12-23_1833_security-audit.md`):
   - D1: chat shells run as the user, so they can read user-owned secrets and rewrite the broker; move the broker and
     secrets out of the user's reach.
