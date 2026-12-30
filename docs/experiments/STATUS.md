@@ -1,6 +1,9 @@
-# Status (newest record: 2026-12-30_1336_old-laptop-reboot-crash-login.md)
+# Status (newest record: 2026-12-30_1340_google-signin.md)
 
 ## Done
+- [x] **0.7.5** (branch `fix/google-signin`): the first Gemini sign-in no longer ends on the closed page, and a
+      repeated or unanswered token renewal no longer signs the app out (record 2026-12-30_1340). Not tried with a
+      real Gemini sign-in yet.
 - [x] **Old laptop (Ubuntu 26.04) tested** (2026-12-30): restart and log in once passed with 0.7.4 (13:50 IST);
       crash log-in failed on 0.7.4 and passed at 14:06 IST with four fixes on branch
       `fix/crash-watch-any-shell-unit` (record 2026-12-30_1336). Main laptop needs them in the next release, and the

@@ -243,7 +243,7 @@ n_fetch, n_seen = len(fetches), len(seen)
 a = authorize(CIMD_ID)
 time.sleep(1)      # the fake owner polls every 0.3 s: give a stray popup time to show up
 check("closed connect window: /authorize -> 403 page, no redirect",
-      a["status"] == 403 and "Connecting a new app is closed" in a["body"] and not (a["loc"] and a["loc"].netloc),
+      a["status"] == 403 and "Waiting for you to allow new apps" in a["body"] and not (a["loc"] and a["loc"].netloc),
       (a["status"], a["body"][:200]))
 check("closed connect window: no popup, no identity document fetched",
       len(seen) == n_seen and len(fetches) == n_fetch, (seen[n_seen:], fetches[n_fetch:]))
@@ -281,8 +281,10 @@ AT2 = tok2.get("access_token", "")
 ok, d = mcp_ok(AT2)
 check("MCP with the refreshed token works", ok, d)
 check("refresh keeps the same identity (subject)", AT2 and sub_of(AT2) == SUB1, (SUB1, AT2 and sub_of(AT2)))
-code, _ = post("/token", {"grant_type": "refresh_token", "refresh_token": RT, "client_id": CIMD_ID})
-check("old refresh token refused after rotation", code == 400, code)
+code, _ = post("/token", {"grant_type": "refresh_token", "refresh_token": tok2.get("refresh_token", ""),
+                          "client_id": CIMD_ID})
+code2, _ = post("/token", {"grant_type": "refresh_token", "refresh_token": RT, "client_id": CIMD_ID})
+check("old refresh token refused once its successor was used", code == 200 and code2 == 400, (code, code2))
 
 # ------------------------------------------------------------------ 3: CIMD refusals (no consent popup for any)
 n_seen = len(seen)
