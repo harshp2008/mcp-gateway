@@ -24,7 +24,7 @@ Claude.ai / Gemini / Desktop / Code
 
 ## Set it up (hub box + laptop)
 
-The guided `setup` command was tested in two Ubuntu 24.04 systemd containers (0.6.0-dev, without real Tailscale, SSH, or a phone). The fresh-laptop Tailscale check has **not** been run on a real fresh machine yet.
+The guided `setup` command was tested in two Ubuntu 24.04 systemd containers (0.6.0-dev, without real Tailscale, SSH, or a phone). The fresh-laptop Tailscale check (0.7.6) was only run in a plain container without Tailscale, **not** on a real fresh machine.
 
 1. **Set up the hub** (an always-on Linux box; SSH is fine):
 

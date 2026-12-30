@@ -1,6 +1,6 @@
 # First-time setup, helper update, CLI help and docs (30 Dec 2026)
 
-Branch `feat/first-run-and-docs`, from v0.7.5 (`2b6c19f`). Not merged, not released.
+Branch `feat/first-run-and-docs`, from v0.7.5 (`2b6c19f`). Released in **0.7.6** the same day (record 2026-12-30_1722_release-0.7.6.md, which has the release gate and the fresh-container run).
 
 **Ran on:** Main laptop (`harsh`): Intel Core Ultra 7 155H, 22 threads, 22 GB RAM, Ubuntu 24.04.5.
 **Written by:** Antigravity (agy 1.6.6, `gemini-helium-xhigh`, headless), briefed and checked by Claude.
@@ -36,3 +36,6 @@ Harsh: "I honestly have no idea how to set up MCP gateway myself if I actually w
 
 ## Undo
 Delete the branch, or `git revert` its commits. Nothing on any device changed.
+
+The "Not tested" list above is from before the release. What was run for 0.7.6 (Go suite, the fresh-setup containers)
+is in the release record.
