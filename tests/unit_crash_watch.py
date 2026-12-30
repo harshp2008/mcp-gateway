@@ -484,6 +484,14 @@ class TheBridge(unittest.TestCase):
         names = [e["name"] for e in self.req(2, "events/list")["result"]["events"]]
         self.assertEqual(names, ["crash.at_login_screen", "laptop.changed"])
 
+    def test_legacy_protocol_refuses_discover_so_the_client_uses_initialize(self):
+        br = cw.Bridge(self.src, channel=True, legacy=True, write=lambda line: self.out.append(json.loads(line)))
+        br.handle({"jsonrpc": "2.0", "id": "d", "method": "server/discover", "params": {"_meta": self.META}})
+        self.assertEqual(self.take(lambda m: m.get("id") == "d")["error"]["code"], -32601)
+        br.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}})
+        r = self.take(lambda m: m.get("id") == 1)["result"]
+        self.assertIn("claude/channel", r["capabilities"]["experimental"])
+
     def test_stream_pushes_the_crash_and_the_channel_says_it(self):
         self.br.handle({"jsonrpc": "2.0", "id": 7, "method": "events/stream",
                         "params": {"name": "crash.at_login_screen", "arguments": {}, "cursor": None,

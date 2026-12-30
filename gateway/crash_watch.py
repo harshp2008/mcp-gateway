@@ -6,8 +6,9 @@ another device, and ask for the log-in. Stdlib only.
   mcp-gateway crash-watch login                                                       asks for the log-in
   mcp-gateway crash-watch wait-back [--timeout S]                                     until the owner is logged in
   mcp-gateway crash-watch status                                                      one look, no waiting
-  mcp-gateway crash-watch serve    [--channel]        stdio MCP server: the MCP events extension (SEP-3415) and a
-                                                       Claude Code channel, fed by the same watch
+  mcp-gateway crash-watch serve    [--channel]        stdio MCP server fed by the same watch: the MCP events
+                                                       extension (SEP-3415), or with --channel a Claude Code
+                                                       channel (then the old initialize handshake, no events)
 
 Where it gets the events (one of):
   --hub URL --device NAME   the hub's /mcp (tailnet), token from MCPGW_CRASH_WATCH_TOKEN or --token-file FILE; the
@@ -329,8 +330,8 @@ class Bridge:
 
     KEEP = 100
 
-    def __init__(self, src, channel=False, offline_after=60.0, write=None):
-        self.src, self.channel, self.offline_after = src, channel, offline_after
+    def __init__(self, src, channel=False, offline_after=60.0, write=None, legacy=False):
+        self.src, self.channel, self.offline_after, self.legacy = src, channel, offline_after, legacy
         self.cv = threading.Condition()
         self.buf, self.n = [], 0
         self.streams = {}            # request id -> {"name", "hb"}
@@ -466,6 +467,8 @@ class Bridge:
             return
         if rid is None:
             return
+        if meth == "server/discover" and self.legacy:
+            return self.send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "method not found"}})
         if meth == "server/discover":
             ver = p.get("_meta", {}).get("io.modelcontextprotocol/protocolVersion")
             if ver and ver != MODERN:
@@ -576,7 +579,7 @@ class Bridge:
 # ---- command line --------------------------------------------------------------------------------------------
 def _opts(argv):
     o, rest, i = {}, [], 0
-    flags = {"--local", "--fresh", "--channel"}
+    flags = {"--local", "--fresh", "--channel", "--legacy-protocol"}
     while i < len(argv):
         a = argv[i]
         if a in flags:
@@ -651,7 +654,11 @@ def main(argv=None):
             print(json.dumps({"state": r.get("state"), "cursor": r.get("cursor")}), flush=True)
             return 0
         if cmd == "serve":
-            Bridge(src, channel=bool(o.get("channel")), offline_after=float(o.get("offline-after") or 60)).serve()
+            # Claude Code 2.1.358 registers a channel only after the old initialize handshake: with 2026-07-28
+            # (server/discover) its notifications are dropped (record 2026-12-30_1557). So --channel speaks legacy
+            # (no events extension then; use serve without --channel for MCP events).
+            Bridge(src, channel=bool(o.get("channel")), offline_after=float(o.get("offline-after") or 60),
+                   legacy=bool(o.get("legacy-protocol") or o.get("channel"))).serve()
             return 0
         print(USAGE, file=sys.stderr)
         return EXIT_SETUP
