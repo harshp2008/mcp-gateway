@@ -1,6 +1,10 @@
-# Status (newest record: 2026-12-30_1340_google-signin.md)
+# Status (newest record: 2026-12-30_1722_release-0.7.6.md)
 
 ## Done
+- [x] **0.7.6** (branch `feat/first-run-and-docs`): a fresh laptop gets Tailscale ready before it looks for the hub;
+      `mcp-gateway update` shows the sudo and root helpers, new `update helper [--rollback]`; help for every command;
+      README and guides rewritten (records 2026-12-30_1550 and 2026-12-30_1722). The new setup order has not run on a
+      real fresh laptop with real Tailscale.
 - [x] **0.7.5** (branch `fix/google-signin`): the first Gemini sign-in no longer ends on the closed page, and a
       repeated or unanswered token renewal no longer signs the app out (record 2026-12-30_1340). Not tried with a
       real Gemini sign-in yet.

@@ -262,7 +262,7 @@ per-computer approval-window setting. Libraries: Compose BOM 2026.12.00 (materia
 stable release with the Material 3 Expressive APIs),
 activity-compose 1.10.1, material-icons-core, and the built-in Tailscale node. Still no
 Firebase, no WorkManager, no androidx.biometric (framework `BiometricPrompt`), no OkHttp. The debug
-APK is ~44.7 MB (unminified Compose + the arm64 Tailscale library).
+APK is ~44.7 MB (unminified Compose + the arm64 Tailscale library; version not recorded for this figure). For `0.7.4`, `mcp-gateway-android-0.7.4.apk` is 46,266,469 bytes (~44.1 MiB; `docs/experiments/2026-12-26_2339_release-0.7.4.md`).
 
 ## Built-in Tailscale (v0.2)
 
@@ -325,7 +325,7 @@ listed. To remove it from the code: drop `implementation(files("libs/tsbridge.aa
 `core/EmbeddedTailnet.kt`, the `EmbeddedTailnet` lines in `App.kt`, `MainActivity.kt` and
 `GatewayClient.kt` (route 1), `app/libs/`, `assets/third_party_licenses.txt` and `NOTICE`.
 
-**Untested so far:** sign-in against the real Tailscale control server from this app, and a
+**Untested so far (still recorded as of 0.7.5, 2026-12-30):** sign-in against the real Tailscale control server from this app, and a
 real request over the built-in node (clipsync tested the same library on the tablet against a
 test control server only). Mobile data, Doze with the screen off, and node-key expiry also
 untested. Licences: `NOTICE` and `app/src/main/assets/third_party_licenses.txt`.

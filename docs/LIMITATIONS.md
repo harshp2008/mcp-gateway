@@ -22,8 +22,9 @@ Workaround: `mcp-gateway update now` on the hub; or pin the old version on the h
 Why: "wait until no command runs" has a maximum, or a computer that is always busy would never update. Calls running at that moment fail and say so.
 Workaround: `"update": {"auto": false}` in settings.json, then `mcp-gateway update now` when it suits you.
 
-**L28. Not verified yet with a real GitHub Release and the real computers.**
-Why: no tag or release exists yet (on purpose); everything ran against a local fake release server, in sandboxes. The first real rollout is by hand (docs/UPDATES.md, "First rollout").
+**L28. Update (2026-12-30): releases `0.1.0` through `0.7.6` now exist.**
+Earlier note (2026-12-04): "no tag or release exists yet; everything ran against a local fake release server, in sandboxes."
+Current status: `v0.1.0` through `v0.7.6` are published (`docs/release-notes/`), and the laptops ran released `v0.1.1` (`docs/experiments/STATUS.md`). First-time manual rollout steps are archived in `docs/archive/2026-12-05-release-0.1.0-0.1.1-checklists.md`.
 
 ## Backend settings (2026-12-20)
 
@@ -39,9 +40,9 @@ Workaround: probe only tools that read.
 Why: the precheck runs as before; `config.yaml` expands `${VAR}` and `$VAR` everywhere.
 Workaround: none needed for ordinary folder names.
 
-**L32. Not tried with the real gortex.**
-Why: the tests use fake backends and never touch the running gateway.
-Workaround: after installing the release, `mcp-gateway backend add gortex --cwd FOLDER`, then ask for `gateway_status`.
+**L32. Real gortex test status is inconsistent across earlier docs (corrected 2026-12-30).**
+`docs/experiments/2026-12-20-backend-cwd-reload.md` and `docs/experiments/STATUS.md` say it was not tried with the real gortex (fake backends only), while `docs/release-notes/0.1.3.md` says "checked with the real gortex, `tests/live_gortex_real.py`" (that test script exists in `tests/`, with no gateway or gortex version recorded in the note).
+Workaround: after installing a release, run `mcp-gateway backend add gortex --cwd FOLDER` and ask for `gateway_status`.
 
 ## Multi-device (several computers behind one hub)
 
@@ -65,9 +66,10 @@ Why: only known to work in Claude Code.
 Workaround: popups on the computers, the session-code text, `devices_use`.
 Future fix: `gateway/devices.go` `choose()` could try elicitation first for clients that advertise it.
 
-**L5. The activity hint (watchdog) is a guess.**
+**L5. The activity hint (watchdog) is a guess (updated 2026-12-30).**
 Why: it sees connections and idle time, not which window or chat you use. Two laptops with claude.ai open look alike; Gemini shares IP addresses with other Google services.
-Workaround: it only decides when ONE computer is clearly active (≥ 0.7, every other < 0.3); otherwise the popup asks. Every result names the computer. `"watchdog": false` turns it off.
+Current behaviour: since 2026-12-03 the activity hint **never chooses a computer** (`MD_DEFAULTS` in `bin/mcp-gateway`). It is only shown in `gateway_status`; `"watchdog": false` turns it off.
+(Earlier text before 2026-12-03 said it decided when one computer was >= 0.7 and every other < 0.3.)
 Future fix: better signals in `gateway/devwatch.py` (e.g. per-tab activity from a browser extension).
 
 **L6. Phones and Gemini on the web give no local signal.**
@@ -146,5 +148,5 @@ Why: that is what relaxed means (you chose it for seamless use). Only computers 
 Workaround: Settings → Strict on the website (or `mcp-gateway devices mode strict`) brings the popup back.
 
 **L23. Not measured: how long Claude Desktop takes to start a chat.**
-Why: no tool here can drive Claude Desktop. The hub's own part is about 0.01-0.1 s per call (measured on the box).
+Why: no tool here can drive Claude Desktop. The hub's own part was measured on 2026-12-04 (pre-versioning, before `0.1.0`; `docs/experiments/2026-12-04-hub-website-and-seamless-devices.md`): 0.01 s first call, 0.11 s call on the old laptop, 0.03 s probe of both laptops.
 Workaround: time a new chat by hand (the to-do in docs/experiments/2026-12-04-hub-website-and-seamless-devices.md).

@@ -11,7 +11,8 @@ one on the phone (Gateway app). Pieces:
 | `mcp-gateway-sudo run -- CMD` | The plain CLI client (same socket). |
 | Gateway app | Lists pending requests, approves or denies them, pairs, bypass mode, settings, history. |
 
-Security rules, short form (the module docstring of `sudo_broker.py` has the full list): the password is never
+Security rules, short form (note: `gateway/sudo_broker.py`'s docstring still says default cache TTL 10 min, but the
+code default for `cache_minutes` is `15`): the password is never
 written to disk, a log, a command line, the environment or an answer; it is held in memory for the "Remember my
 password for" time (`cache_minutes`; while bypass is on, until it goes off) and dropped when `sudo` refuses it, on
 `/v1/forget` and on restart. `sudo -k` on every run. The phone needs a bearer token (only its SHA-256 is stored) and a tailnet address.
@@ -130,7 +131,7 @@ Found in the 2026-12-23 security audit (`docs/experiments/2026-12-23_1833_securi
   Undo: revert commit "bypass covers reboot-once" (one `if` in `Broker._auto`).
 - **The login keyring unlocks inside the one-time auto-login (no prompts).** GDM's auto-login has no password, so
   `pam_gnome_keyring` alone cannot unlock the "login" keyring and apps that start right after login show
-  "Authentication required" (seen twice on Main laptop, 2026-12-24). The fix has three parts:
+  "Authentication required" (seen twice on Main laptop, 2026-12-24; exact gateway version not recorded). The fix has three parts:
   1. When the reboot action runs, the broker sends the password a second time on the helper's stdin (never argv).
      `mcpgw-reboot-once` seals it to this machine's TPM2 with `systemd-creds encrypt --with-key=tpm2` into
      `/var/lib/mcpgw/autologin-once.cred` (root, 0600). Setting `seal_for_autologin` (default true).
@@ -162,8 +163,7 @@ Found in the 2026-12-23 security audit (`docs/experiments/2026-12-23_1833_securi
   root on this same machine. Someone with root here could already read it in other ways; someone who takes the disk
   out cannot decrypt it on another machine. It is deleted at the login, by the reset service, if the reboot fails, or
   when older than 30 minutes. It never goes on a command line, into a log or into a plain file.
-- **Undo:** `sudo /root/mcpgw-backups-20261224/revert.sh` (puts back gdm-autologin, common-auth, sudo and both helpers
-  from the backups, removes the module and any credential), or remove the one `pam_mcpgw_autologin.so` line.
+- **Undo:** `sudo scripts/linux/reboot-once/install.sh --remove` (or `sudo bash ~/.mcp-gateway/current/scripts/linux/reboot-once/install.sh --remove`). On Main laptop specifically, `/root/mcpgw-backups-20261224/revert.sh` was only the one-off 2026-12-24 backup script for that machine.
 - **Howdy:** the stale `pam_howdy.so` lines (the `.so` is missing, so PAM logged "faulty module" on every login and
   sudo) were removed from `/etc/pam.d/common-auth` and `/etc/pam.d/sudo` on 2026-12-24 with the owner's yes; the
   `pam_python.so /lib/security/howdy/pam.py` line was kept. Backups and revert as above.
@@ -175,8 +175,9 @@ for the limit to be a setting that can also be switched off.
 
 - **Length:** `bypass_hours`, default **2**, allowed **0.5 to 24** until broker 0.1.4 (**5 min to 7 days** in minutes
   since 0.1.5, see "Any length" below), or the string **`"none"`** = no limit (0, negative, over the range, booleans and any other string are refused; JSON `null` means "not set"). Set it with
-  `POST /v1/settings {"bypass_hours": 4}`; app 0.7.0 offers it as **Don't ask me for**: Off, 30 min, 1 h, 4 h, 24 h
-  and **No limit** (another length, such as the default 2 h, shows as its own chip while it is running). Turning on
+  `POST /v1/settings {"bypass_hours": 4}`; app `0.7.0` offered **Don't ask me for** as Off, 30 min, 1 h, 4 h, 24 h
+  and **No limit**, and app `0.7.2+` offers Off, 1 h, 4 h and **No limit** plus Custom (5 min to 7 days, or until a
+  time; another length, such as the default 2 h, shows as its own chip while it is running). Turning on
   always goes through the warning, the countdown and the password; No limit adds its own warning there.
 - **No limit, the trade-off:** anything running as you gets sudo with no tap until you turn bypass off. The timer
   never ends it and a broker restart keeps it on (the phone re-sends the password, as with a timed bypass). Choose it
@@ -272,7 +273,7 @@ each undo or redo renews it, and only the phone that made the change can use it.
 - Undo of Turn off turns bypass on again **without the countdown and the password dialog**: it restores a state turned
   on with the full gate moments ago, within 30 s, with the password still held. Otherwise it needs the normal turn-on.
 - Every undo and redo is a History line ("[you undid: turned off not asking]").
-- Tests: `tests/unit_lengths_undo.py` (40), plus the flow suite `tests/unit_sudo_broker.sh`.
+- Tests: `tests/unit_lengths_undo.py` (40/40 on `v0.7.2` dev branch, broker `0.1.5`; `docs/experiments/2026-12-25_2334_app-fix.md`), plus the flow suite `tests/unit_sudo_broker.sh`.
 
 ## Two phones on one computer (phone and tablet, broker 0.1.2)
 
