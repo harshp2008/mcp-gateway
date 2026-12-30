@@ -97,7 +97,7 @@ See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) (symptom -> check -> fix,
 - Terminal commands pass through `dcg`. WhatsApp sends are not filtered.
 - Hub-to-laptop traffic, approvals, and the hub website use Tailscale (`:8766`), never Funnel.
 - Device scoping is a seatbelt against picking the wrong computer, not a security boundary.
-- Sudo broker code and secrets belong to your Linux user, so anything running as you can rewrite them. Full notes: [docs/SECURITY.md](docs/SECURITY.md) and [docs/SUDO.md](docs/SUDO.md).
+- Sudo broker code and secrets belong to your Linux user, so anything running as you can rewrite them (an optional root-owned broker, on main and not released yet, is in [docs/ROOT-BROKER.md](docs/ROOT-BROKER.md)). Full notes: [docs/SECURITY.md](docs/SECURITY.md) and [docs/SUDO.md](docs/SUDO.md).
 
 ## Supported systems
 
