@@ -272,7 +272,7 @@ def tearDownModule():
 
 def reset_broker(prev_clean=True, features=None):
     """A fresh broker (fresh ledger, no requests) with the crash log-in on unless told otherwise."""
-    for f in ("boots.json",):
+    for f in ("boots.json", "crash-events.json"):
         p = os.path.join(HOME, f)
         if os.path.exists(p):
             os.unlink(p)
@@ -1199,6 +1199,270 @@ class Camera(unittest.TestCase):
         os.environ["MCPGW_SUDO_TEST_CAMERA_CMD"] = "false"
         _, _, data = self.get(self.rid)
         self.assertEqual(json.loads(data)["error"], "camera_failed")
+
+
+class Events(unittest.TestCase):
+    """0.1.7, crash events for monitoring agents (docs/AGENT-EVENTS.md; Harsh, 26 Dec 13:53 IST): a watcher hears
+    about a crash as it happens (blocking wait, no polling), then asks for the log-in, which follows the usual rules."""
+
+    ME = None
+
+    def setUp(self):
+        Events.ME = {"Name": OWNER, "Type": "wayland", "Class": "user", "State": "active", "Seat": "seat0"}
+        for k in ("crash_bypass_on", "crash_bypass_since", "crash_bypass_until", "crash_bypass_minutes"):
+            conf = sb.load_conf(); conf.pop(k, None); sb.save_conf(conf)
+
+    def logged_in(self):
+        set_world(sessions=GREETER + [self.ME], journal=[])
+
+    def names(self, b):
+        return [e["name"] for e in b.events.events()]
+
+    # ---- the log itself
+    def test_log_cursor_gap_and_trim(self):
+        path = os.path.join(TMP, f"ev-{secrets.token_hex(3)}.json")
+        log = CL.EventLog(path)
+        c0 = log.cursor()
+        e1 = log.emit("crash.at_login_screen", {"incident": "x"})
+        self.assertEqual(log.wait(c0, 0)[0], [e1])
+        self.assertEqual(log.wait(None, 0)[0], [])                       # no cursor = from now
+        again = CL.EventLog(path)                                        # survives a restart, same journal
+        self.assertEqual(again.cursor(), log.cursor())
+        evs, _, trunc = again.wait("deadbeef.1", 0)                      # a cursor of another (lost) log
+        self.assertTrue(trunc)
+        self.assertEqual(len(evs), 1)
+        small = CL.EventLog(os.path.join(TMP, f"ev-{secrets.token_hex(3)}.json"))
+        small.KEEP = 3
+        c = small.cursor()
+        for i in range(5):
+            small.emit("crash.recovered", {"i": i})
+        evs, _, trunc = small.wait(c, 0)
+        self.assertTrue(trunc)                                           # 2 events were dropped
+        self.assertEqual([e["data"]["i"] for e in evs], [2, 3, 4])
+        with open(path, "w") as f:
+            f.write("{torn")
+        self.assertEqual(CL.EventLog(path).events(), [])                 # damaged file: a fresh log
+        for e in log.events():
+            self.assertEqual(set(e) - {"seq", "time"}, {"eventId", "name", "timestamp", "data", "cursor"})
+            self.assertRegex(e["timestamp"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$")
+
+    def test_wait_blocks_without_polling_and_skips_other_events(self):
+        log = CL.EventLog(os.path.join(TMP, f"ev-{secrets.token_hex(3)}.json"))
+        c = log.cursor()
+        out = {}
+        th = threading.Thread(target=lambda: out.update(r=log.wait(c, 10, lambda e: e["name"] == "crash.x")))
+        t0 = time.time()
+        th.start()
+        time.sleep(0.2)
+        log.emit("laptop.started", {})                                    # skipped
+        time.sleep(0.2)
+        self.assertTrue(th.is_alive())
+        log.emit("crash.x", {})
+        th.join(5)
+        self.assertLess(time.time() - t0, 2)
+        self.assertEqual([e["name"] for e in out["r"][0]], ["crash.x"])
+        t0 = time.time()
+        self.assertEqual(log.wait(log.cursor(), 0.3)[0], [])              # times out with nothing
+        self.assertGreaterEqual(time.time() - t0, 0.29)
+
+    # ---- the broker
+    def test_simulated_crash_is_delivered_to_a_waiting_watcher(self):
+        self.logged_in()
+        b = reset_broker()
+        b.crash_tick()
+        self.assertEqual(self.names(b), ["laptop.started"])
+        cur = b.events.cursor()
+        out = {}
+        th = threading.Thread(target=lambda: out.update(r=b.events_wait(cur, 10)))
+        th.start()
+        time.sleep(0.2)
+        set_world()                                                       # GNOME crashed: login screen + journal
+        t0 = time.time()
+        b.crash_tick()
+        th.join(5)
+        latency = time.time() - t0
+        r = out["r"]
+        self.assertEqual([e["name"] for e in r["events"]], ["crash.at_login_screen"])
+        d = r["events"][0]["data"]
+        self.assertEqual((d["kind"], d["laptop"]), ("session", sb.device_name()))
+        self.assertIn("GNOME crashed", d["text"])
+        self.assertFalse(r["state"]["logged_in"])
+        self.assertLess(latency, 1.0)                                     # from the watch's look to the watcher
+        print(f"\n    crash watch look -> watcher woken: {latency * 1000:.1f} ms", file=sys.stderr)
+
+    def test_open_crash_answers_at_once_without_a_cursor_not_with_one(self):
+        set_world()
+        b = reset_broker()
+        b.crash_tick()
+        t0 = time.time()
+        r = b.events_wait(None, 10)
+        self.assertLess(time.time() - t0, 0.5)
+        self.assertTrue(r["already_open"])
+        self.assertEqual(r["events"][0]["name"], "crash.at_login_screen")
+        t0 = time.time()
+        r2 = b.events_wait(r["cursor"], 0.5)                              # re-armed: the same crash does not wake it
+        self.assertEqual(r2["events"], [])
+        self.assertGreaterEqual(time.time() - t0, 0.45)
+        b.crash_tick()
+        self.assertEqual(self.names(b).count("crash.at_login_screen"), 1)   # announced once
+
+    def test_feature_off_or_plain_logout_or_unknown_sessions_send_nothing(self):
+        set_world()
+        b = reset_broker(features={})
+        b.crash_tick()
+        self.assertEqual(self.names(b), ["laptop.started"])
+        set_world(journal=LOGOUT_LINES)
+        b = reset_broker()
+        b.crash_tick()
+        self.assertEqual(self.names(b), ["laptop.started"])
+        set_world()
+        b = reset_broker()
+        b._sessions = lambda: None                                        # loginctl failed: never on a guess
+        b.crash_tick()
+        self.assertEqual(self.names(b), ["laptop.started"])
+
+    def test_unclean_boot_is_a_crash_and_the_start_says_so(self):
+        set_world(journal=[])
+        b = reset_broker(prev_clean=False)
+        started = b.events.events()[-1]
+        self.assertEqual(started["name"], "laptop.started")
+        self.assertTrue(started["data"]["previous_boot_unclean"])
+        b.crash_tick()
+        self.assertEqual(b.events.events()[-1]["data"]["kind"], "boot")
+
+    def test_dying_session_is_not_recovered_and_by_hand_is(self):
+        fresh = time.time() - 2
+        set_world(journal=[jline("org.gnome.Shell@ubuntu.service: Main process exited, code=dumped, "
+                                 "status=6/ABRT", at=fresh)])
+        b = reset_broker()
+        b.crash_tick()
+        self.assertEqual(self.names(b)[-1], "crash.at_login_screen")
+        set_world(sessions=GREETER + [self.ME], journal=[jline("org.gnome.Shell@ubuntu.service: Main process "
+                                                               "exited, code=dumped, status=6/ABRT", at=fresh)])
+        b.crash_tick()                                                    # 2 s after the crash: the dying session
+        self.assertNotIn("crash.recovered", self.names(b))
+        b._open_crash["data"]["crash_at"] = time.time() - 60              # later: he is really back
+        b.crash_tick()
+        back = b.events.events()[-1]
+        self.assertEqual((back["name"], back["data"]["how"]), ("crash.recovered", "by hand"))
+
+    def test_broker_restart_during_a_crash_does_not_announce_it_twice(self):
+        set_world()
+        b = reset_broker()
+        b.crash_tick()
+        b2 = sb.Broker()
+        b2.crash_start()                                                  # same ledger and event log
+        sb.BROKER = b2
+        self.assertIsNotNone(b2._open_crash)
+        b2.crash_tick()
+        self.assertEqual(self.names(b2).count("crash.at_login_screen"), 1)
+        self.assertEqual(self.names(b2).count("laptop.started"), 2)
+
+    # ---- the item's cases end to end, through the real socket and the gateway tool
+    def _socket_tools(self):
+        path = os.path.join(TMP, f"sock-{secrets.token_hex(3)}")
+        srv = sb.LocalServer(path, sb.LocalHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        spec2 = importlib.util.spec_from_file_location("sudo_mcp", os.path.join(REPO, "gateway", "sudo_mcp.py"))
+        mcp = importlib.util.module_from_spec(spec2)
+        spec2.loader.exec_module(mcp)
+        mcp.SOCK = path
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
+        return mcp
+
+    def _json(self, text):
+        return json.loads(text.rsplit("\n", 1)[1])
+
+    def test_crash_event_then_the_agent_asks_and_is_refused_when_the_timer_is_off_then_logs_in(self):
+        self.logged_in()
+        b = reset_broker()
+        tok = pair(f"phone-{secrets.token_hex(3)}")
+        key = PhoneKey()
+        self.assertTrue(API.call("POST", "/v1/crash-login/key", {"public_key": key.spki_b64, "password": "testpw"},
+                                 tok)["ok"])
+        b.crash_tick()
+        mcp = self._socket_tools()
+        meta = {"mcpgw/chat": TAG, "mcpgw/chat_label": LABEL}
+        self.assertIn("wait_for_crash", [t["name"] for t in mcp.TOOLS])
+        text, err = mcp.call("wait_for_crash", {"timeout": 0}, meta)       # armed: nothing yet
+        self.assertFalse(err, text)
+        self.assertTrue(text.startswith("no crash"), text)
+        cur = self._json(text)["cursor"]
+        out = {}
+        th = threading.Thread(target=lambda: out.update(r=mcp.call("wait_for_crash", {"timeout": 20,
+                                                                                      "cursor": cur}, meta)))
+        th.start()
+        time.sleep(0.3)
+        set_world()                                                       # simulated crash
+        b.crash_tick()
+        th.join(10)
+        text, err = out["r"]
+        self.assertFalse(err, text)
+        self.assertTrue(text.startswith("CRASH:"), text)
+        j = self._json(text)
+        self.assertTrue(j["crashed"])
+        self.assertIn("which is off", text)
+        # the agent asks: refused without his tap while "Log back in without asking" is off, even with the password held
+        with b.lock:
+            b.remember("testpw")
+        text, err = mcp.call("log_back_in_after_crash", {}, meta)
+        self.assertTrue(err and "needs_tap" in text, text)
+        self.assertFalse(os.path.exists(HELPER_LOG))
+        self.assertNotIn("crash.log_in_started", self.names(b))
+        # he turns the timer on: the same ask logs in
+        self.assertTrue(API.call("POST", "/v1/crash-login/bypass", {"action": "on", "minutes": 60,
+                                                                     "password": "testpw"}, tok)["ok"])
+        text, err = mcp.call("log_back_in_after_crash", {}, meta)
+        self.assertFalse(err, text)
+        self.assertIn("logged back in", text)
+        self.assertEqual(len(CL_read(HELPER_LOG).decode().splitlines()), 1)
+        started = b.events.events()[-1]
+        self.assertEqual((started["name"], started["data"]["by"]), ("crash.log_in_started", "an agent"))
+        # the watcher checks the laptop is back, then re-arms
+        text, err = mcp.call("wait_for_crash", {"timeout": 0, "cursor": j["cursor"], "all_events": True}, meta)
+        self.assertEqual([e["name"] for e in self._json(text)["events"]], ["crash.log_in_started"])
+        self.logged_in()
+        b.crash_tick()
+        back = b.events.events()[-1]
+        self.assertEqual((back["name"], back["data"]["how"]), ("crash.recovered", "crash log-in"))
+        self.assertTrue(b.crash_state()["logged_in"])
+        text, err = mcp.call("wait_for_crash", {"timeout": 1, "cursor": self._json(text)["cursor"]}, meta)
+        self.assertTrue(text.startswith("no crash") and "logged in" in text, text)
+        # no secrets anywhere a watcher can read
+        blob = CL_read(os.path.join(HOME, "crash-events.json")).decode() + text
+        for secret in ("testpw", TAG, tok):
+            self.assertNotIn(secret, blob)
+
+    def test_unpaired_or_untagged_asks_stay_refused_with_the_timer_on(self):
+        set_world()
+        b = reset_broker()
+        tok = pair(f"phone-{secrets.token_hex(3)}")
+        self.assertTrue(API.call("POST", "/v1/crash-login/bypass", {"action": "on", "minutes": 60,
+                                                                     "password": "testpw"}, tok)["ok"])
+        with b.lock:
+            b.remember("testpw")
+        b.crash_tick()
+        mcp = self._socket_tools()
+        text, _ = mcp.call("wait_for_crash", {"timeout": 0}, None)        # a watcher with no chat tag hears it
+        self.assertTrue(text.startswith("CRASH:"))
+        text, err = mcp.call("log_back_in_after_crash", {}, None)         # but its ask needs his tap
+        self.assertTrue(err and "needs_tap" in text, text)
+        self.assertFalse(os.path.exists(HELPER_LOG))
+        st, _, _ = API.call("GET", "/v1/pending", token="not-a-token", raw=True)
+        self.assertEqual(st, 401)
+
+    def test_bad_arguments(self):
+        set_world(journal=[])
+        reset_broker()
+        mcp = self._socket_tools()
+        text, err = mcp.call("wait_for_crash", {"timeout": "soon"}, None)
+        self.assertTrue(err)
+        r = sb.BROKER.events_wait(123, 0)
+        self.assertIn("error", r)
+        t0 = time.time()
+        text, err = mcp.call("wait_for_crash", {"timeout": -5}, None)     # clamped to 0: answers at once
+        self.assertFalse(err)
+        self.assertLess(time.time() - t0, 2)
 
 
 if __name__ == "__main__":

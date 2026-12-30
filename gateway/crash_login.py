@@ -10,11 +10,14 @@ broker calls these.
   owner_logged_in(sessions, user)         is the owner in a graphical session (from loginctl)
   find_session_crash(entries, since)      newest shell/session crash in the user journal entries
   Ledger                                  boot ledger: did the previous boot end cleanly; incidents already asked
+  EventLog                                crash events for monitoring agents (docs/AGENT-EVENTS.md), with cursors
 
 The verifier is a plain textbook implementation (affine coordinates, Python ints). It handles only public data (key,
 message, signature), so its timing leaks nothing secret.
 """
 import hashlib
+import secrets
+import threading
 import json
 import os
 import re
@@ -278,3 +281,94 @@ class Ledger:
 
     def closed(self, incident):
         return incident in self.d["closed"]
+
+
+# ---- crash events for monitoring agents (docs/AGENT-EVENTS.md) ------------------------------------------------------
+# What a watcher hears: the laptop's broker started (it booted, or the broker restarted), the laptop is at the login
+# screen after a crash it detected, a crash log-in started or failed, and the owner is back. Events carry no secrets:
+# no password, no token, no chat tag, no command. The shape follows the MCP events extension (SEP-3415): eventId, name,
+# timestamp (ISO 8601), data, cursor.
+EVENT_NAMES = ("laptop.started", "crash.at_login_screen", "crash.log_in_started", "crash.log_in_failed",
+               "crash.recovered")
+
+
+class EventLog:
+    """~/.mcp-gateway/crash-events.json: the last KEEP events with a sequence number. A cursor is "<journal>.<seq>";
+    the journal id changes only when the file is lost or damaged, so an old cursor is then seen as a gap (truncated),
+    never silently mistaken for a position in the new log. Thread-safe; wait() blocks without polling."""
+
+    KEEP = 200
+
+    def __init__(self, path, clock=time.time):
+        self.path, self.clock = path, clock
+        self.cv = threading.Condition()
+        try:
+            with open(path) as f:
+                d = json.load(f)
+            if not (isinstance(d, dict) and isinstance(d.get("journal"), str) and isinstance(d.get("seq"), int)
+                    and isinstance(d.get("events"), list)):
+                raise ValueError("bad event log")
+        except (OSError, ValueError):
+            d = {"journal": secrets.token_hex(4), "seq": 0, "events": []}
+        self.d = d
+
+    def cursor(self):
+        with self.cv:
+            return f"{self.d['journal']}.{self.d['seq']}"
+
+    def _save(self):
+        tmp = self.path + ".tmp"
+        try:
+            with open(tmp, "w") as f:
+                json.dump(self.d, f)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self.path)
+        except OSError:
+            pass                     # memory still has it; a watcher only loses history across a broker restart
+
+    def emit(self, name, data, t=None):
+        t = self.clock() if t is None else t
+        with self.cv:
+            self.d["seq"] += 1
+            seq = self.d["seq"]
+            ev = {"eventId": f"{self.d['journal']}-{seq}", "name": name,
+                  "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + f".{int(t * 1000) % 1000:03d}Z",
+                  "data": dict(data), "cursor": f"{self.d['journal']}.{seq}", "seq": seq, "time": t}
+            self.d["events"] = (self.d["events"] + [ev])[-self.KEEP:]
+            self._save()
+            self.cv.notify_all()
+        return ev
+
+    def events(self):
+        with self.cv:
+            return list(self.d["events"])
+
+    def _after(self, cursor):
+        """(events after cursor, truncated). No cursor = start from now (nothing)."""
+        if not cursor:
+            return [], False
+        j, _, n = str(cursor).partition(".")
+        evs = self.d["events"]
+        if j != self.d["journal"] or not n.isdigit() or int(n) > self.d["seq"]:
+            return list(evs), True   # another log (lost or damaged file): everything we have, flagged
+        n = int(n)
+        first = evs[0]["seq"] if evs else self.d["seq"] + 1
+        return [e for e in evs if e["seq"] > n], n < first - 1
+
+    def wait(self, cursor, timeout, match=None):
+        """Block up to timeout s for events after cursor (those match() accepts, if given).
+        Returns (events, new_cursor, truncated). The cursor moves past events match() skips too."""
+        end = self.clock() + max(0.0, float(timeout))
+        if not cursor:
+            cursor = self.cursor()
+        trunc_any = False
+        with self.cv:
+            while True:
+                evs, trunc = self._after(cursor)
+                trunc_any = trunc_any or trunc
+                hit = [e for e in evs if match is None or match(e)]
+                new = f"{self.d['journal']}.{self.d['seq']}"
+                if hit or self.clock() >= end:
+                    return hit, new, trunc_any
+                cursor = new          # skipped events stay skipped
+                self.cv.wait(timeout=min(5.0, max(0.05, end - self.clock())))
