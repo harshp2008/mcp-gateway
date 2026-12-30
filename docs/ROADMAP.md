@@ -104,6 +104,12 @@ four fixes now in 0.7.5 (record `docs/experiments/2026-12-30_1336_old-laptop-reb
 - **Camera check around an automatic log-in (OpenCV)**: use the existing camera peek with OpenCV to check whether
   anyone is around before or after a "without asking" log-in (item `gateway-crash-login-bypass`, later backlog).
 - **AirDrop-style LAN pairing** with a short code, plus a desktop GUI.
+- **App features planned, not built** (ideas that used to be kept as empty packages under `features/` in the app; each
+  would be its own screens on top of `core/GatewayClient`):
+  - Screen: view a paired computer's screen from the phone over Tailscale (a low-rate frame stream from the broker or a
+    sibling service; keep it light for the Android TV box).
+  - Files: browse and fetch files on a paired computer, or let a computer reach the phone's storage.
+  - Tools: call the gateway's MCP tools from the phone, typing the arguments.
 - **Screen share over Tailscale**, peer to peer.
 - **Control the phone from the laptop** (Harsh, 30 Dec 2026). The phone already controls the laptop; it should work
   the other way too. In his words: "if we can control our laptop, we should be able to control our phone and run
