@@ -2475,10 +2475,6 @@ def token_hash(header):
     return h if ok else None
 
 
-def token_ok(header):
-    return token_hash(header) is not None
-
-
 class PhoneHandler(BaseHTTPRequestHandler):
     server_version = "mcpgw-sudo/" + VERSION
 

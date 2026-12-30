@@ -273,13 +273,6 @@ class Ledger:
                 b["clean_stop"] = True
         self.save()
 
-    def previous(self, boot_id):
-        boots = self.d["boots"]
-        for i, b in enumerate(boots):
-            if b["id"] == boot_id:
-                return boots[i - 1] if i else None
-        return boots[-1] if boots else None
-
     def handled(self, incident):
         return incident in self.d["handled"]
 
