@@ -190,7 +190,8 @@ class Detection(unittest.TestCase):
         self.assertIsNone(CL.find_session_crash(CRASH_LINES, since=T_CRASH + 1))
 
     def test_other_desktops(self):
-        for m in ("plasma-kwin_wayland.service: Main process exited, code=dumped, status=11/SEGV",
+        for m in ("org.gnome.Shell@ubuntu.service: Main process exited, code=dumped, status=6/ABRT",
+                  "plasma-kwin_wayland.service: Main process exited, code=dumped, status=11/SEGV",
                   "org.gnome.Shell@x11.service: Failed with result 'core-dump'.",
                   "gnome-session-manager@ubuntu.service: Main process exited, code=killed, status=9/KILL"):
             self.assertIsNotNone(CL.find_session_crash([jline(m)]), m)
