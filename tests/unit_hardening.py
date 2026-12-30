@@ -178,6 +178,35 @@ class Pieces(unittest.TestCase):
         with open(os.path.join(REPO, "templates", "mcp-gateway-sudo.service")) as f:
             self.assertNotIn(".local/bin:", f.read().split("ExecStart")[0])
 
+    def test_root_broker_imports_phones_but_nothing_that_widens_approval(self):
+        with tempfile.TemporaryDirectory() as t:
+            m = load(BROKER, "b_imp", {"MCPGW_HOME": t})
+            good = {"name": "phone", "token_sha256": "a" * 64, "added": 5}
+            out = m.clean_import({"phones": [good, {"name": "x", "token_sha256": "short"}, "junk"],
+                                  "crash_keys": {"a" * 64: {"key_id": "k"}, "b" * 64: {"key_id": "other"}},
+                                  "bypass_on": True, "features": {"crash_login": True}, "chat_grants": [1],
+                                  "chat_grant_minutes": 10080, "camera_device": "/etc/shadow"})
+            self.assertEqual(out, {"phones": [good], "crash_keys": {"a" * 64: {"key_id": "k"}}})
+            self.assertEqual(m.clean_import(None), {"phones": [], "crash_keys": {}})
+
+    def test_root_broker_reads_the_owners_files_as_plain_data_only(self):
+        with tempfile.TemporaryDirectory() as t:
+            m = load(BROKER, "b_json", {"MCPGW_HOME": t})
+            with open(t + "/a.json", "w") as f:
+                f.write('{"name": "box"}')
+            os.symlink(t + "/a.json", t + "/link.json")
+            os.mkfifo(t + "/fifo.json")
+            self.assertEqual(m.owner_json(t + "/a.json"), {"name": "box"})
+            self.assertIsNone(m.owner_json(t + "/link.json"))
+            self.assertIsNone(m.owner_json(t + "/fifo.json"))
+            self.assertIsNone(m.owner_json(t + "/a.json", cap=3))
+            self.assertFalse(m.root_only(t + "/a.json"), "a file of an ordinary user is not root's")
+            self.assertEqual(m.root_only("/usr/bin/env"), os.stat("/usr/bin/env").st_uid == 0)
+            with open(t + "/conf", "w") as f:
+                f.write("root\n")
+            self.assertIsNone(m.read_root_owner(t + "/conf"), "it never serves root")
+            self.assertIsNone(m.read_root_owner(t + "/missing"))
+
     def test_only_the_gateways_sudo_tool_counts_as_an_agent(self):
         with tempfile.TemporaryDirectory() as t:
             os.makedirs(t + "/bin")

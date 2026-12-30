@@ -13,7 +13,10 @@ No tag (an older gateway, or a direct caller) = the request is sent exactly as b
 import json, os, socket, sys
 
 STATE = os.environ.get("MCPGW_HOME", os.path.expanduser("~/.mcp-gateway"))
-SOCK = os.path.join(STATE, "sudo.sock")
+# A root-owned broker (scripts/linux/root-broker) listens in a folder only root can write. /etc/mcpgw-sudo.conf marks
+# it, so a look-alike socket in the user's own folder is never used on such a computer (tests keep their own socket).
+ROOT_MODE = os.path.exists("/etc/mcpgw-sudo.conf") and os.environ.get("MCPGW_SUDO_TEST_OWNER_OK") != "1"
+SOCK = "/run/mcpgw-sudo/sudo.sock" if ROOT_MODE else os.path.join(STATE, "sudo.sock")
 TTL = 120
 META_CHAT, META_LABEL = "mcpgw/chat", "mcpgw/chat_label"
 
@@ -70,7 +73,8 @@ def ask(msg, wait):
     try:
         s.connect(SOCK)
     except OSError:
-        return {"error": "the sudo broker is not running on this computer (systemctl --user status mcp-gateway-sudo)"}
+        how = "systemctl status mcpgw-sudo" if ROOT_MODE else "systemctl --user status mcp-gateway-sudo"
+        return {"error": f"the sudo broker is not running on this computer ({how})"}
     s.sendall((json.dumps(msg) + "\n").encode())
     buf = b""
     while not buf.endswith(b"\n"):
