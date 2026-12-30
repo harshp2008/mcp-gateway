@@ -67,6 +67,7 @@ else:
     raise SystemExit("gateway did not start; log tail:\n" + open(f"{S}/gw.log").read()[-2000:])
 
 popups = []
+polled = threading.Event()      # set after each poll the running gateway answered
 
 
 def owner():          # answers every popup with Approve, like the owner clicking it
@@ -74,7 +75,9 @@ def owner():          # answers every popup with Approve, like the owner clickin
     while True:
         try:
             req = urllib.request.Request(URL + "/approvals/", headers={"Authorization": "Bearer " + APPROVAL})
-            for it in json.loads(urllib.request.urlopen(req, timeout=5).read() or b"[]"):
+            waiting = json.loads(urllib.request.urlopen(req, timeout=5).read() or b"[]")
+            polled.set()
+            for it in waiting:
                 if it["id"] in done:
                     continue
                 done.add(it["id"])
@@ -187,6 +190,9 @@ for _ in range(100):
         time.sleep(0.1)
 st6, f = token(grant_type="refresh_token", refresh_token=c.get("refresh_token", ""), client_id=CID)
 check("renewal after a gateway restart", st6 == 200, (st6, f))
+# A new sign-in is refused until the popup service has polled this gateway once: wait for that, not for luck.
+polled.clear()
+polled.wait(10)
 
 # ---- the waiting page carries its sign-in on once a window opens
 verifier, path = authorize_path(CID)
