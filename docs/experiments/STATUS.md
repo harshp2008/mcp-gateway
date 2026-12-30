@@ -1,6 +1,11 @@
-# Status (newest record: 2026-12-30_1722_release-0.7.6.md)
+# Status (newest record: 2026-12-30_1934_merge-40-redteam-42.md)
 
 ## Done
+- [x] **Sudo broker hardening and an optional root-owned broker** (branch `fix/sudo-hardening-20261230`, merged
+      into main 30 Dec, not released): full paths, grants for later requests only, one counted lockout, stricter
+      crash checks; `scripts/linux/root-broker` (docs/ROOT-BROKER.md); `update helper` knows a root-owned install
+      (records 2026-12-30_1415, 1430, 1456, 1934). The old laptop runs the root-owned broker from the earlier
+      local branch; Main laptop and the hub are unchanged.
 - [x] **Every login screen behind the one interface** (PR 40, branch `gateway-reboot-setup`, merged into main
       30 Dec, not released): SDDM, LightDM, greetd and KWallet built and container-tested (Experimental / not
       tested on hardware), Windows and macOS stubs in code, the installer and `setup reboot` for any login screen
