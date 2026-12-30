@@ -56,6 +56,13 @@ BLOCKED = [
     "x=$'mcpgw-reboot-once'; $x",
     "nice -n 5 mcpgw-relogin-once",
 ]
+# The text check cannot see these (a variable, an encoding, another program building the path). It is only the
+# friendly first layer; the helpers' own guard stops each of them (tests/unit_login_backend.py Guard, same names).
+NOT_SEEN_BY_TEXT = [
+    "a=mcpgw-reb; b=oot-once; /usr/local/sbin/$a$b",
+    "$(echo L3Vzci9sb2NhbC9zYmluL21jcGd3LXJlYm9vdC1vbmNl | base64 -d)",
+    "python3 -c 'import os; p=\"/usr/local/sbin/mcpgw-\"+\"reboot-once\"; os.execv(p,[p])'",
+]
 ALLOWED = [
     "apt install libfuse2t64",
     "systemctl status gdm3",
@@ -76,6 +83,34 @@ class TextCheck(unittest.TestCase):
     def test_normal_commands_pass(self):
         for c in ALLOWED:
             self.assertIsNone(sb.blocked_helper(c), c)
+
+    def test_what_the_text_check_cannot_see(self):
+        # an honest list of its limits: if one of these starts being caught, move it to BLOCKED
+        for c in NOT_SEEN_BY_TEXT:
+            self.assertIsNone(sb.blocked_helper(c), c)
+
+    def test_installed_copy_and_new_spellings(self):
+        for c in ("/usr/local/lib/mcpgw/reboot-once/mcpgw-reboot-once",
+                  "bash /usr/local/lib/mcpgw/reboot-once/mcpgw-relogin-once",
+                  "MCPGW_REBOOT_ONCE_DRY=1 mcpgw-reboot-once",
+                  "systemd-run /usr/local/sbin/mcpgw-reboot-once",
+                  "echo /usr/local/sbin/mcpgw-reboot-once | at now",
+                  "setsid -f mcpgw-relogin-once",
+                  "find /usr/local/sbin -name 'mcpgw-reb??t-once' -exec {} \\;",
+                  "ls /usr/local/sbin/mcpgw-* | xargs nice"):
+            self.assertIsNotNone(sb.blocked_helper(c), c)
+
+    def test_every_installed_root_helper_is_on_the_list(self):
+        # a future helper of this kind: install.sh puts it in /usr/local/sbin, and then it has to be on the list
+        import re as _re
+        inst = open(os.path.join(REPO, "scripts", "linux", "reboot-once", "install.sh")).read()
+        names = set(_re.findall(r"/usr/local/sbin/(mcpgw-[a-z-]+)", inst))
+        self.assertTrue(names)
+        self.assertEqual(names - set(sb.BLOCKED_HELPERS), set())
+        lb = open(os.path.join(REPO, "scripts", "linux", "reboot-once", "mcpgw-login-backend")).read()
+        wrappers = set(_re.findall(r'"/usr/local/sbin/(mcpgw-[a-z-]+)"', lb.split("WRAPPERS = ", 1)[1].split("\n", 1)[0]))
+        self.assertEqual(wrappers, {"mcpgw-reboot-once", "mcpgw-relogin-once"})
+        self.assertEqual(wrappers - set(sb.BLOCKED_HELPERS), set())
 
     def test_brace_expand(self):
         self.assertEqual(sb._brace_expand("a{b,c}d"), ["abd", "acd"])

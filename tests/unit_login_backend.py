@@ -608,6 +608,41 @@ class Guard(unittest.TestCase):
     def test_not_under_sudo(self):
         self.refused(self.helper, broker=True)
 
+    def test_empty_argument(self):
+        # an empty argument is still an argument (the command line used to be read without empty ones)
+        self.refused(self.sudo, "--", self.helper, "")
+
+    # Spellings the broker's text check cannot see (tests/unit_reboot_block.py, NOT_SEEN_BY_TEXT): this layer stops
+    # them, because sudo was asked to run /bin/bash -c ..., never the helper itself.
+    def test_variables(self):
+        self.refused(self.sudo, "--", "/bin/bash", "-c", "a=mcpgw-reb; b=oot-once; sbin/$a$b")
+
+    def test_base64(self):
+        import base64
+        enc = base64.b64encode(self.helper.encode()).decode()
+        self.refused(self.sudo, "--", "/bin/bash", "-c", f"$(echo {enc} | base64 -d)")
+
+    def test_python_execv(self):
+        self.refused(self.sudo, "--", "/bin/bash", "-c",
+                     f"python3 -c 'import os; os.execv(\"{self.helper}\", [\"{self.helper}\"])'")
+
+    def test_find_exec(self):
+        self.refused(self.sudo, "--", "/bin/bash", "-c", "find sbin -name 'mcpgw-reb*' -exec {} \\;")
+
+    def test_xargs(self):
+        self.refused(self.sudo, "--", "/bin/bash", "-c", f"echo {self.helper} | xargs nice")
+
+    def test_hard_link(self):
+        hard = os.path.join(self.dir, "hard-link")
+        if not os.path.exists(hard):
+            os.link(self.helper, hard)
+        self.refused(self.sudo, "--", hard)                     # same file, another path
+
+    def test_detached_double_fork(self):
+        # setsid -f: the helper is reparented away from sudo (to init or a subreaper), so it is not under sudo
+        rc, out = self.chain(self.sudo, "--", "/bin/bash", "-c", f"setsid -f {self.helper}; sleep 1")
+        self.assertEqual(rc, 77, out)
+
     def test_sudo_target_parsing(self):
         self.assertEqual(B._sudo_target(["sudo", "-S", "-k", "-p", "", "--", "/x"]), ["/x"])
         self.assertEqual(B._sudo_target(["sudo", "-u", "root", "/x", "a"]), ["/x", "a"])

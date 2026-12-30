@@ -130,7 +130,11 @@ def _ids(pid):
 
 
 def _argv(pid):
-    return [a.decode(errors="replace") for a in _proc(pid, "cmdline").split(b"\0") if a]
+    """The command line, empty arguments kept (`sudo -- HELPER ""` has an argument); only the final NUL is dropped."""
+    parts = _proc(pid, "cmdline").split(b"\0")
+    if parts and parts[-1] == b"":
+        parts.pop()
+    return [a.decode(errors="replace") for a in parts]
 
 
 def _comm(pid):
