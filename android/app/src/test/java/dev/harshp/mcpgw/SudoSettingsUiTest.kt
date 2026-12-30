@@ -26,7 +26,6 @@ import dev.harshp.mcpgw.features.sudo.Grants
 import dev.harshp.mcpgw.features.sudo.SudoInfo
 import dev.harshp.mcpgw.features.sudo.SudoJson
 import dev.harshp.mcpgw.features.sudo.SudoSettings
-import dev.harshp.mcpgw.features.sudo.SudoSettings.NoAsk
 import dev.harshp.mcpgw.features.sudo.SudoSettingsActions
 import dev.harshp.mcpgw.features.sudo.SudoSettingsSection
 import org.json.JSONObject
