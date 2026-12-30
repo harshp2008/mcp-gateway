@@ -311,9 +311,12 @@ def keyring_info(env, backend):
     """(keyring name, how it unlocks after the one auto-login, level). How: 'at log-in' when our PAM line is in the
     login screen's auto-login PAM file, 'phone' (apps wait, the phone re-sends the password) otherwise, 'none' when
     there is no keyring module."""
-    pam = (BACKENDS.get(backend) or {}).get("pam")
-    texts = [env.read("/etc/pam.d/" + n) for n in ((pam,) if pam else ()) + ((backend,) if backend else ())]
-    for name in ("kwallet", "gnome-keyring"):
+    b = BACKENDS.get(backend) or {}
+    pam = b.get("pam")
+    texts = [env.read("/etc/pam.d/" + n) for n in (pam, b.get("pam_password")) if n]
+    # both may be listed (Ubuntu's sddm and greetd files name both): KDE's login screen means KWallet, any other
+    # gnome-keyring
+    for name in (("kwallet", "gnome-keyring") if backend == "sddm" else ("gnome-keyring", "kwallet")):
         if any(KEYRING_RE[name].search(t) for t in texts):
             how = "at log-in" if pam and "pam_mcpgw_autologin.so" in env.read("/etc/pam.d/" + pam) else "phone"
             return name, how
@@ -428,7 +431,7 @@ def detect(env, mode="relogin", platform=None):
         d["level_text"] = LEVEL_TEXT[d["level"]]
         return d
     b = BACKENDS[dm]
-    d.update(backend=dm, built=True, pam_service=b.get("pam"))
+    d.update(backend=dm, built=True, pam_service=b.get("pam"), pam_password_service=b.get("pam_password"))
     kr, how = keyring_info(env, dm)
     d.update(keyring=kr, keyring_unlock=how)
     if dm == "greetd" and kr != "none":
@@ -764,13 +767,13 @@ GREETD_CONF = "/etc/greetd/config.toml"
 # One entry per login screen: the same five steps (detect via check, enable-once via arm, reset via disarm, status,
 # uninstall by install.sh) with the login screen's own files. `pam` is its auto-login PAM service (keyring unlock).
 BACKENDS = {
-    "gdm": {"check": gdm_check, "arm": gdm_arm, "disarm": gdm_disarm, "pam": "gdm-autologin",
+    "gdm": {"check": gdm_check, "arm": gdm_arm, "disarm": gdm_disarm, "pam": "gdm-autologin", "pam_password": "gdm-password",
             "what": "GNOME's login screen (GDM): built"},
-    "sddm": {"check": sddm_check, "arm": sddm_arm, "disarm": sddm_disarm, "pam": "sddm-autologin",
+    "sddm": {"check": sddm_check, "arm": sddm_arm, "disarm": sddm_disarm, "pam": "sddm-autologin", "pam_password": "sddm",
              "what": "KDE's login screen (SDDM): built, a one-time file in /etc/sddm.conf.d"},
-    "lightdm": {"check": lightdm_check, "arm": lightdm_arm, "disarm": lightdm_disarm, "pam": "lightdm-autologin",
+    "lightdm": {"check": lightdm_check, "arm": lightdm_arm, "disarm": lightdm_disarm, "pam": "lightdm-autologin", "pam_password": "lightdm",
                 "what": "LightDM: built, a one-time file in /etc/lightdm/lightdm.conf.d"},
-    "greetd": {"check": greetd_check, "arm": greetd_arm, "disarm": greetd_disarm, "pam": None,
+    "greetd": {"check": greetd_check, "arm": greetd_arm, "disarm": greetd_disarm, "pam": None, "pam_password": "greetd",
                "what": "greetd: built, a one-time [initial_session] in /etc/greetd/config.toml"},
 }
 

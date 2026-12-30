@@ -1,6 +1,6 @@
 #!/bin/bash
 # Root-only, run at boot by mcpgw-autologin-reset.service when the one-time flag exists.
-# Waits until the auto-login session of that user is up (max 3 min), then puts custom.conf back,
+# Waits until the auto-login session of that user is up (max 3 min), then turns the one-time auto-login off,
 # so the NEXT boot shows the login screen again. Restores even if no session appeared.
 set -u
 STATE=/var/lib/mcpgw
@@ -12,7 +12,11 @@ for _ in $(seq 1 90); do
     sleep 2
 done
 sleep 5
-if [ -f "$STATE/custom.conf.orig" ]; then
+# Every login screen's one-time setting (GDM's custom.conf, SDDM's and LightDM's one-time file, greetd's
+# initial_session) through the login backend; the older GDM-only copy as the fallback.
+if [ -x /usr/bin/python3 ] && [ -f /usr/local/sbin/mcpgw-login-backend ]; then
+    /usr/bin/python3 -I /usr/local/sbin/mcpgw-login-backend reset || true
+elif [ -f "$STATE/custom.conf.orig" ]; then
     cp -a "$STATE/custom.conf.orig" /etc/gdm3/custom.conf
 fi
 rm -f "$STATE/autologin-once" "$STATE/autologin-once.cred"
