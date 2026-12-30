@@ -464,6 +464,189 @@ check("mcp-gateway setup with no terminal and no role: says which roles, exit 2"
 check("CLI help mentions setup first", "mcp-gateway setup" in subprocess.run([sys.executable, "-I", CLI, "help"],
                                                                             capture_output=True, text=True).stdout.split("Connect apps")[0])
 
+# ------------------------------------------------------------------------------------------------ fresh laptop Tailscale
+class LaptopFakeCli:
+    TAILNET_PORT = 8766
+    PORT = 8765
+    CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+
+    def __init__(self, home, status_box, answers=None):
+        self.HOME = home
+        self.SETTINGS = os.path.join(home, "settings.json")
+        self.REMOTE_DIR = os.path.join(home, "remote-approvers")
+        self.DESKTOP_CFG = os.path.join(home, "no-desktop.json")
+        self.__file__ = os.path.join(home, "bin", "mcp-gateway")
+        self.status_box = status_box
+        self.answers = answers or {}
+
+    def load(self):
+        return json.load(open(self.SETTINGS))
+
+    def save(self, s):
+        json.dump(s, open(self.SETTINGS, "w"))
+
+    def tailscale_status(self):
+        return self.status_box["st"]
+
+    def http_get(self, url, timeout=5, **kw):
+        return self.answers.get(url, (0, b"connection refused"))
+
+    def cmd_join(self, args):
+        return None
+
+    @staticmethod
+    def slug(s):
+        return s.lower().replace(" ", "-")
+
+
+class ScriptUI(tui.UI):
+    def __init__(self, answers, out, interactive=True):
+        super().__init__(dict(answers), interactive=False, out=out, term=None)
+        self.interactive = interactive
+
+    def confirm(self, key, question, default=False):
+        if tui.norm_key(key) in self.answers:
+            return super().confirm(key, question, default)
+        return default
+
+    def choose(self, key, question, options, default=None):
+        if tui.norm_key(key) in self.answers:
+            return super().choose(key, question, options, default)
+        return default if default is not None else options[0][0]
+
+    def text(self, key, question, default="", validate=None, secret=False, required=True, transform=None):
+        if tui.norm_key(key) in self.answers:
+            return super().text(key, question, default, validate=validate, secret=secret, required=required,
+                                transform=transform)
+        return transform(default) if transform else default
+
+    def checklist(self, key, question, options, checked=()):
+        if tui.norm_key(key) in self.answers:
+            return super().checklist(key, question, options, checked)
+        return list(checked)
+
+
+def run_fresh_laptop(tag, status_box, answers=None, interactive=False, env_ts_url=None, http_answers=None, run_fn=None):
+    lap_dir = tempfile.mkdtemp(prefix=f"mcpgw-fresh-{tag}-", dir=TMP)
+    open(os.path.join(lap_dir, "settings.json"), "w").write(json.dumps({"role": "standalone", "name": "lap1", "backends": {}}))
+    os.makedirs(os.path.join(lap_dir, "bin"), exist_ok=True)
+    open(os.path.join(lap_dir, "bin", "mcpproxyd"), "w").write("#!/bin/sh\nexit 0\n")
+    open(os.path.join(lap_dir, "VERSION"), "w").write("0.7.5\n")
+    fcli = LaptopFakeCli(lap_dir, status_box, http_answers)
+    buf = io.StringIO()
+    ui = ScriptUI(answers or {}, buf, interactive=interactive)
+    ctx = es.Ctx(fcli, ui, "laptop", no_upgrade=True)
+    ran = []
+
+    def fake_run(cmd, **kw):
+        ran.append(list(cmd))
+        if run_fn:
+            return run_fn(cmd, **kw)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    ctx.run = fake_run
+    order = []
+    old_broker, old_reboot = es.BROKER_LIB, es.REBOOT_HELPER
+    old_ts_ready, old_find_hubs = es.tailscale_ready, es.find_hubs
+    old_env = os.environ.get("MCPGW_TAILNET_URL")
+    err = None
+    try:
+        es.BROKER_LIB = os.path.join(lap_dir, "no-broker")
+        es.REBOOT_HELPER = os.path.join(lap_dir, "no-reboot")
+        if env_ts_url is None:
+            os.environ.pop("MCPGW_TAILNET_URL", None)
+        else:
+            os.environ["MCPGW_TAILNET_URL"] = env_ts_url
+
+        def spy_ts(c, why):
+            order.append("tailscale_ready")
+            return old_ts_ready(c, why)
+
+        def spy_find(c, timeout=4.0):
+            order.append("find_hubs")
+            return old_find_hubs(c, timeout=timeout)
+
+        es.tailscale_ready = spy_ts
+        es.find_hubs = spy_find
+        es.setup_laptop(ctx)
+    except Exception as e:  # noqa: BLE001
+        err = e
+    finally:
+        es.BROKER_LIB, es.REBOOT_HELPER = old_broker, old_reboot
+        es.tailscale_ready, es.find_hubs = old_ts_ready, old_find_hubs
+        if old_env is None:
+            os.environ.pop("MCPGW_TAILNET_URL", None)
+        else:
+            os.environ["MCPGW_TAILNET_URL"] = old_env
+    return ctx, order, ran, buf.getvalue(), err
+
+
+# 1) Missing Tailscale, non-interactive: tailscale_ready runs before find_hubs, no sudo, records todo.
+ctx, order, ran, shown, err = run_fresh_laptop("no-ts", {"st": None}, {"backends": "none"}, interactive=False)
+check("fresh laptop (no Tailscale, --yes): checks Tailscale first, does not run sudo",
+      err is None and order == ["tailscale_ready"] and ran == [] and any("Tailscale" in w for w, _ in ctx.todo),
+      (err, order, ran, ctx.todo))
+
+# 2) Logged-out Tailscale, non-interactive: does not block or run sudo.
+ctx, order, ran, shown, err = run_fresh_laptop("logged-out", {"st": {"BackendState": "NeedsLogin"}},
+                                               {"backends": "none"}, interactive=False)
+check("fresh laptop (NeedsLogin, --yes): no sudo, notes Tailscale login",
+      err is None and order == ["tailscale_ready"] and ran == [] and any("Tailscale" in w for w, _ in ctx.todo),
+      (err, order, ran, ctx.todo))
+
+# 3) Interactive: logging in during tailscale_ready lets find_hubs run right after and find the hub.
+ts_box = {"st": {"BackendState": "NeedsLogin"}}
+ts_running = {"BackendState": "Running", "Self": {"UserID": 1, "DNSName": "me.tail1.ts.net."},
+              "Peer": {"h": {"DNSName": "hub1.tail1.ts.net.", "HostName": "hub1", "OS": "linux", "Online": True, "UserID": 1}}}
+
+
+def fake_ts_up(cmd, **kw):
+    if cmd == ["sudo", "tailscale", "up"]:
+        ts_box["st"] = ts_running
+    return subprocess.CompletedProcess(cmd, 0, "", "")
+
+
+ctx, order, ran, shown, err = run_fresh_laptop(
+    "login-then-find", ts_box,
+    {"tailscale_up": "yes", "hub_pick": "none", "backends": "none", "updater": "no", "go": "yes"},
+    interactive=True,
+    http_answers={"https://hub1.tail1.ts.net:8766/pair/info": (200, b'{"hub_name": "hub1"}')},
+    run_fn=fake_ts_up,
+)
+check("fresh laptop (interactive): tailscale_ready runs before find_hubs and discovers hub after login",
+      err is None and order == ["tailscale_ready", "find_hubs"] and ["sudo", "tailscale", "up"] in ran and "found: hub1" in shown,
+      (err, order, ran, shown[-400:]))
+
+# 4) Explicit hub name with Tailscale missing (non-interactive): stops cleanly before hub_info, no sudo.
+ctx, order, ran, shown, err = run_fresh_laptop("named-no-ts", {"st": None},
+                                               {"hub": "rk3188-box", "backends": "none"}, interactive=False)
+check("fresh laptop (--hub NAME, no Tailscale, --yes): stops cleanly without sudo",
+      isinstance(err, es.StepFailed) and err.what == "Finding the hub" and order == ["tailscale_ready"] and ran == []
+      and any("Tailscale" in w for w, _ in ctx.todo),
+      (err, order, ran, ctx.todo))
+
+# 5) --hub none skips tailscale_ready.
+ctx, order, ran, shown, err = run_fresh_laptop("hub-none", {"st": None},
+                                               {"hub": "none", "backends": "none"}, interactive=False)
+check("fresh laptop (--hub none): skips tailscale_ready",
+      err is None and order == [] and ran == [], (err, order, ran))
+
+# 6) Loopback URL skips tailscale_ready.
+ctx, order, ran, shown, err = run_fresh_laptop(
+    "hub-loopback", {"st": None},
+    {"hub": "http://127.0.0.1:18866", "code": "ABCD-EFGH", "backends": "none"},
+    interactive=False,
+    http_answers={"http://127.0.0.1:18866/pair/info": (200, b'{"hub_name": "localhub"}')},
+)
+check("fresh laptop (loopback URL): skips tailscale_ready and joins",
+      err is None and order == [] and ran == [], (err, order, ran))
+
+# 7) MCPGW_TAILNET_URL skips tailscale_ready.
+ctx, order, ran, shown, err = run_fresh_laptop("env-ts-url", {"st": None}, {"backends": "none"},
+                                               interactive=False, env_ts_url="http://127.0.0.1:18866")
+check("fresh laptop (MCPGW_TAILNET_URL set): skips tailscale_ready",
+      err is None and "tailscale_ready" not in order and ran == [], (err, order, ran))
+
 shutil.rmtree(TMP, ignore_errors=True)
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

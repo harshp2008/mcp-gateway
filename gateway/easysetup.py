@@ -139,6 +139,10 @@ def hostname(url):
     return urlparse(url).hostname or ""
 
 
+def _is_loopback_url(url):
+    return hostname(url).lower().strip("[]") in ("127.0.0.1", "localhost", "::1")
+
+
 class Ctx:
     """One setup run: the CLI module, the questions, what was done and what is left."""
 
@@ -834,6 +838,7 @@ def setup_laptop(ctx):
 
     # ---- the hub
     hub_url = ""
+    ts_ok = None
     joined = bool(st["hub"].get("url")) and "node" in roles
     if joined:
         keep = ui.choose("switch_hub", f"This computer is already a device of the hub {st['hub'].get('name')}. Keep it?", [
@@ -846,35 +851,53 @@ def setup_laptop(ctx):
         given = ui.given("hub")
         if given is not None and given.strip().lower() in ("none", "no", "skip"):
             hub_url = "none"
-        else:
-            found, why = ([], "") if given else find_hubs(ctx)
-            if given:
-                u = hub_url_of(ctx, given, found)
-                if not u:
+        elif given:
+            if "://" in given:
+                pre = hub_url_of(ctx, given, [])
+                if not pre:
                     raise tui.AnswerError(f"hub={given!r} is not a hub name or https URL")
-                ui._echo_answer("Hub", u, "given")
-                hub_url = u
+                is_local = _is_loopback_url(pre)
             else:
-                if found:
-                    ui.ok("found: " + ", ".join(f"{h['name']} ({h['host']})" for h in found))
-                elif why:
-                    ui.warn(why + ".")
-                opts = [(h["url"], f"{h['name']}", h["host"]) for h in found]
-                opts += [("type", "Type the hub's address", "its name on your tailnet, or the URL from `mcp-gateway pair`"),
-                         ("none", "No hub for now", "this computer works on its own (standalone)")]
-                pick = ui.choose("hub_pick", "Which hub should this computer join?", opts,
-                                 default=found[0]["url"] if len(found) == 1 else ("type" if ui.interactive else "none"))
-                if pick == "type":
-                    def check(v):
-                        u = hub_url_of(ctx, v, found)
-                        if not u:
-                            return "type the hub's tailnet name (e.g. rk3188-box) or its https:// URL"
-                        info, why2 = hub_info(ctx, u)
-                        return None if info else f"no hub answered at {u} ({why2})"
-                    typed = ui.text("hub_typed", "Hub address", validate=check)
-                    hub_url = hub_url_of(ctx, typed, found)
-                else:
-                    hub_url = pick
+                if not re.fullmatch(r"[A-Za-z0-9.-]+(:\d+)?", given.strip()):
+                    raise tui.AnswerError(f"hub={given!r} is not a hub name or https URL")
+                is_local = False
+            if not is_local and not os.environ.get("MCPGW_TAILNET_URL"):
+                ts_ok = tailscale_ready(ctx, "to find and reach your hub")
+                if not ts_ok:
+                    raise StepFailed("Finding the hub", "Tailscale is not ready on this computer",
+                                     "install Tailscale and log in (sudo tailscale up), then run: mcp-gateway setup laptop")
+            u = hub_url_of(ctx, given, [])
+            if not u:
+                raise tui.AnswerError(f"hub={given!r} is not a hub name or https URL")
+            ui._echo_answer("Hub", u, "given")
+            hub_url = u
+        else:
+            if not os.environ.get("MCPGW_TAILNET_URL"):
+                ts_ok = tailscale_ready(ctx, "to find and reach your hub")
+            if ts_ok is False:
+                found, why = [], ""
+            else:
+                found, why = find_hubs(ctx)
+            if found:
+                ui.ok("found: " + ", ".join(f"{h['name']} ({h['host']})" for h in found))
+            elif why:
+                ui.warn(why + ".")
+            opts = [(h["url"], f"{h['name']}", h["host"]) for h in found]
+            opts += [("type", "Type the hub's address", "its name on your tailnet, or the URL from `mcp-gateway pair`"),
+                     ("none", "No hub for now", "this computer works on its own (standalone)")]
+            pick = ui.choose("hub_pick", "Which hub should this computer join?", opts,
+                             default=found[0]["url"] if len(found) == 1 else ("type" if ui.interactive else "none"))
+            if pick == "type":
+                def check(v):
+                    u = hub_url_of(ctx, v, found)
+                    if not u:
+                        return "type the hub's tailnet name (e.g. rk3188-box) or its https:// URL"
+                    info, why2 = hub_info(ctx, u)
+                    return None if info else f"no hub answered at {u} ({why2})"
+                typed = ui.text("hub_typed", "Hub address", validate=check)
+                hub_url = hub_url_of(ctx, typed, found)
+            else:
+                hub_url = pick
     info = None
     if hub_url and hub_url != "none":
         info, why = hub_info(ctx, hub_url)
@@ -981,10 +1004,12 @@ def setup_laptop(ctx):
     elif not need_join:
         ui.ok(f"already a device of the hub {st['hub'].get('name')} ({hub_url})")
     else:
-        local = re.match(r"^http://(127\.0\.0\.1|localhost)", hub_url)
-        if not local and not tailscale_ready(ctx, "to reach the hub"):
-            raise StepFailed("Joining the hub", "Tailscale is not ready on this computer",
-                             "sudo tailscale up   then: mcp-gateway setup laptop")
+        local = _is_loopback_url(hub_url)
+        if not local:
+            ready = ts_ok if ts_ok is not None else tailscale_ready(ctx, "to reach the hub")
+            if not ready:
+                raise StepFailed("Joining the hub", "Tailscale is not ready on this computer",
+                                 "sudo tailscale up   then: mcp-gateway setup laptop")
         if code_from == "ssh":
             ui.say(f"  Getting a pairing code from the hub over SSH ({target}) ...")
             rc, out, err = ssh_hub(ctx, target, ["pair", "--no-wait", "--code-only"], ui.interactive)

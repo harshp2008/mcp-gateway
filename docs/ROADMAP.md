@@ -5,11 +5,12 @@ and an experiment record in `docs/experiments/`. The backlog at the end is not s
 
 ## 1. Install and update design (phone app and gateway)
 
-**Status (2026-12-26): built on branch `feat/app-install-update`, released in 0.5.0.** Done: one version
+**Status (2026-12-30): built on branch `feat/app-install-update`, released in 0.5.0.** Done: one version
 (0.5.0) with a versionCode that only goes up and `app.json`; the new private key with v3 rotation; `mcp-gateway app`
 (list / identify / install / update / pair / forget); the plug-in watcher in the updater service with laptop popups;
-the in-app updater on app.json with the mobile-data question and the 2027 note; docs. Left: try the rotated APK on
-one real phone before the release (no device was touched); adb on the TV box (`apt install adb`, not done); the hub
+the in-app updater on app.json with the mobile-data question and the 2027 note; docs. The rotated APK (0.5.0+ key)
+has been installed and opened on the tablet (`SM-X616B`, 0.7.3 in `docs/experiments/2026-12-26_1335_release-0.7.3.md`).
+Left: updating the phone (`SM-A556E`, still listed as open in `docs/experiments/STATUS.md`); adb on the TV box (`apt install adb`, not done); the hub
 website's Phones page (offers wait in `mcp-gateway app list` there for now). Record:
 `docs/experiments/2026-12-23_2243_app-install-update.md`.
 
@@ -21,7 +22,7 @@ one shared version number, and the app's versionCode only ever goes up. A new `m
 updated silently if the app is installed, asked first before a first install, and "Identify" makes the phone show
 itself (like UScreen Pro). The in-app updater stays optional and asks before a ~45 MB download on mobile data. Note:
 from 2027 Android needs a one-time "advanced flow" on the phone before an unregistered app can update itself; updates
-over ADB from a laptop never need it. Check that adb works on the TV box hub.
+over ADB from a laptop never need it. Check that adb works on the TV box hub. (The 0.7.4 APK is 46,266,469 bytes, about 44.1 MiB; `docs/experiments/2026-12-26_2339_release-0.7.4.md`.)
 
 ## 2. Easy setup for all three roles
 
@@ -77,10 +78,12 @@ gateway logs in after a crash without the tap; broker 0.1.6; PR 36, record 2026-
 Done: the block (plain `sudo_run` never reaches the reboot/log-in helpers), one login-backend interface with GDM built
 and SDDM/LightDM/greetd as Experimental stubs, support levels, `mcp-gateway setup reboot`, local feature switches and
 the remote on/off API, crash detection (session crash and unclean boot), the signed phone answer, camera peek, the app
-screen, the watchdog plan (not applied). Left: a crash test on the old laptop (helper installed 26 Dec, not tested);
+screen, the watchdog plan (not applied). Left: a crash test on the old laptop (tested 2026-12-30, passed after four fixes now in 0.7.5);
 the 0.7.4 saved-password variant on a real laptop; Harsh's yes for the watchdog; the
 app's feature switches (gateway-reboot-app-toggle); SDDM/LightDM/greetd/KWallet backends; Windows and macOS stubs in
-code (item 01m's later run). Record: `docs/experiments/2026-12-25_1156_crash-login.md`.
+code (item 01m's later run). Update (2026-12-30): the old laptop (Ubuntu 26.04) restart passed on 0.7.4 and its crash
+log-in passed at 14:06 IST with four fixes now in 0.7.5 (record `docs/experiments/2026-12-30_1336_old-laptop-reboot-crash-login.md`;
+its installed `mcpgw-login-backend` still needs the helper reinstall for the `custom.conf` mode fix). Record: `docs/experiments/2026-12-25_1156_crash-login.md`.
 
 ## Backlog (not scheduled)
 
@@ -125,16 +128,27 @@ code (item 01m's later run). Record: `docs/experiments/2026-12-25_1156_crash-log
   - Open questions: connected apps point at the hub's address, so what address survives a takeover? Sign-in keys,
     trusted chats and computer tokens live on the hub; which paired devices may hold a copy, given each copy is one
     more thing to steal? What stops two hubs acting at once? Where do phone approvals go?
+- **Tell the agent when a long job is done** (idea, not decided, not to be built yet).
+  - Wanted: a long-running process reports progress and wakes the AI agent when done.
+  - Facts checked 30 Dec 2026:
+    - MCP Tasks extension, Claude Code 2.1.304+: polls a long tool call and returns the result to the running session; interactive sessions only, not `claude -p`.
+    - MCP Events extension (SEP-3415 final, extension in beta, protocol 2026-07-28): lets a server wake a client. In Claude Code it is public beta: 2.1.345+, Pro/Max/Ultra sign-in, local interactive terminal, `CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1`, not through claude.ai connectors.
+    - Claude Code Channels: research preview, only allowlisted plugins without a development flag, events arrive only while the session is open.
+  - None of these today wakes a claude.ai chat through this gateway.
+  - Likely first step if ever built: MCP Tasks on the gateway's own long commands, since it needs no new client setup.
+  - Also check whether the pinned mcpproxy base passes protocol 2026-07-28 and the extensions through: not checked.
+  - Sources: https://code.claude.com/docs/en/mcp.md , https://code.claude.com/docs/en/channels , https://modelcontextprotocol.io/extensions/events/overview
+- **Every device on the newest version**: once tests have settled and a release has a version number, install it on every device (hub, both laptops, sudo helper, root helpers, phone, tablet) and check each one, so none lags.
 - **Open decisions from the 2026-12-23 audit** (`docs/experiments/2026-12-23_1833_security-audit.md`):
   - D1: chat shells run as the user, so they can read user-owned secrets and rewrite the broker; move the broker and
     secrets out of the user's reach.
-  - D2: bypass is on on both laptops and approves everything; keep it short, maybe an auto-off timer.
+  - D2: bypass is on on both laptops and approves everything; keep it short, maybe an auto-off timer. **Auto-off timer built** in broker 0.1.1 (default 2 h; `"No limit"` optional in 0.1.2; custom lengths in 0.1.5).
   - D3: whatsapp-bridge listens on `*:8080` with no auth; bind it to 127.0.0.1 before using shared Wi-Fi.
   - D4: `ptrace_scope = 0` on Main laptop lets any user process read others' memory; set it back to 1.
   - D5: an OAuth consent over public Funnel can be started by a stranger; add a "connect window". **Built** on branch
     `feat/connect-window` (`docs/experiments/2026-12-23_2020_connect-window.md`), released in 0.1.5.
   - D6: both updaters trust GitHub alone; sign releases with an offline key and pin it.
-  - D7: the Android key is a copy of a debug key with the public default password; rotate to a strong new key.
+  - D7: the Android key is a copy of a debug key with the public default password; rotate to a strong new key. **Done** in 0.5.0 (v3 key rotation, cert `ea386e85...`, lineage from `61c2d6f5...`).
   - D8: the approver popup truncates long commands at 1500 characters; show head and tail.
   - D9: `mcp-gateway-sudo self-update` defaults to an old branch; require a branch or follow the release.
   - D10: fluidsynth `*:9800` and Quick Share are reachable on the LAN; bind fluidsynth to localhost.
