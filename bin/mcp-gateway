@@ -25,6 +25,11 @@ Phone app (Gateway, Android; installed and updated from this computer over adb; 
   mcp-gateway app update [PHONE | --all]     update phones that already have the app (never downgrades)
   mcp-gateway app pair [--code [HOST:PORT CODE]]   Wireless debugging pairing (QR in the terminal, or a code)
   mcp-gateway app forget PHONE               disconnect + remove this computer's pairing record (never uninstalls)
+Crash events for monitoring agents (docs/AGENT-EVENTS.md; on any device of the tailnet, e.g. the other laptop)
+  mcp-gateway crash-watch watch --hub URL --device NAME   blocks until NAME is at the login screen after a crash
+                                   (exit 0, one JSON line); token in MCPGW_CRASH_WATCH_TOKEN or --token-file
+  mcp-gateway crash-watch login | wait-back | status | serve [--channel]   ask for the log-in (its rules decide),
+                                   wait until logged in, one look, or an MCP events/channel server for Claude Code
 Backends (MCP servers behind the gateway)
   mcp-gateway backend list | add NAME [--optional] [--cwd DIR] [--hint TEXT] [--precheck CMD] [-- command args]
   mcp-gateway backend remove NAME
@@ -2517,6 +2522,12 @@ def cmd_setup(a):
     sys.exit(load_module("easysetup").main(a, sys.modules[__name__]))
 
 
+def cmd_crash_watch(a):
+    """Crash events for monitoring agents: mcp-gateway crash-watch watch|login|wait-back|status|serve ...
+    (gateway/crash_watch.py, docs/AGENT-EVENTS.md)"""
+    sys.exit(load_module("crash_watch").main(a))
+
+
 def cmd_app(a):
     """The phone app over adb: list | identify | install | update | pair | forget | watch (gateway/app_install.py)"""
     sys.exit(load_module("app_install").cli(a, print_qr=print_qr))
@@ -3380,7 +3391,7 @@ def main():
         fn = {"pair": cmd_pair, "join": cmd_join, "devices": cmd_devices, "role": cmd_role, "desktop": cmd_desktop,
               "connect": cmd_connect, "doctor": cmd_doctor, "debug": cmd_debug, "devwatch": cmd_devwatch,
               "approver": cmd_approver, "uninstall": cmd_uninstall, "whoami-config": cmd_whoami_config,
-              "update": cmd_update, "version": cmd_version, "app": cmd_app}.get(c)
+              "update": cmd_update, "version": cmd_version, "app": cmd_app, "crash-watch": cmd_crash_watch}.get(c)
         if c == "setup":          # setup prints its own, longer help (every answer's key)
             cmd_setup(["--help"])
         doc = (fn.__doc__ or "").strip() if fn else ""
@@ -3391,7 +3402,8 @@ def main():
              "doctor": cmd_doctor, "pair": cmd_pair, "join": cmd_join, "devices": cmd_devices, "role": cmd_role,
              "debug": cmd_debug, "whoami-server": cmd_whoami_server, "whoami-config": cmd_whoami_config,
              "devwatch": cmd_devwatch, "win-setup": cmd_win_setup, "approver": cmd_approver,
-             "version": cmd_version, "update": cmd_update, "app": cmd_app, "setup": cmd_setup}
+             "version": cmd_version, "update": cmd_update, "app": cmd_app, "setup": cmd_setup,
+             "crash-watch": cmd_crash_watch}
     if c in table:
         table[c](rest)
     elif c == "render":

@@ -2393,7 +2393,10 @@ class LocalHandler(socketserver.StreamRequestHandler):
         self._send(BROKER.submit(cmd, cwd, timeout, action, caller=_caller(pid), chat=chat, chat_label=label))
 
     def _send(self, obj):
-        self.wfile.write((json.dumps(obj) + "\n").encode())
+        try:
+            self.wfile.write((json.dumps(obj) + "\n").encode())
+        except (BrokenPipeError, ConnectionResetError):
+            pass                     # the asker went away (a watcher killed while it waited): nothing to tell
 
 
 def _caller(pid):
