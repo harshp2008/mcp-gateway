@@ -1,7 +1,7 @@
 # Status (newest record: 2026-12-30_1557_crash-events-for-agents.md)
 
 ## Done
-- [x] **Crash events for monitoring agents** (branch `gateway-crash-events-for-agents`, draft PR, not released; sudo
+- [x] **Crash events for monitoring agents** (branch `gateway-crash-events-for-agents`, draft PR 43, not released; sudo
       broker 0.1.7): tool `wait_for_crash`, `mcp-gateway crash-watch` (run from another device; background task,
       MCP events or channel), docs/AGENT-EVENTS.md with the research. Tested only against a sandbox laptop: real
       Claude Code sessions logged it back in 3.4 to 5.4 s after the (sandbox) crash and cost nothing while waiting

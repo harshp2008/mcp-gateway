@@ -7,7 +7,7 @@
 - **Run:** work-queue item `gateway-crash-events-for-agents` (unattended), Claude Opus 5.5, attempt 1. At the start:
   load 10.9 (16:01), 12 claude processes, 7 GiB available, other runs in tmux: `wq-cleanup-kairos`,
   `wq-clipsync-shizuku-mode`.
-- **Repo:** `harshp2008/mcp-gateway`, branch `gateway-crash-events-for-agents` from `origin/main` `2b6c19f` (0.7.5),
+- **Repo:** `harshp2008/mcp-gateway`, draft PR 43, branch `gateway-crash-events-for-agents` from `origin/main` `2b6c19f` (0.7.5),
   worktree `/tmp/w11c-sandbox.CKTNuA/wt`. The main checkout (`3138d4a`, far behind) was not switched.
 - **Tools:** Python 3.12.3, git 2.43.0, Claude Code 2.1.358.
 - **Request:** Harsh, 26 Dec 13:53 IST: monitoring agents (Claude Code, Claude Duet, Grok...) should get "a
