@@ -140,7 +140,9 @@ def owner_logged_in(sessions, user):
 # A shell or session unit of the user manager dying, as the user journal shows it (25 Dec 2026 11:45:38 on Main
 # laptop: "org.gnome.Shell@wayland.service: Main process exited, code=dumped, status=5/TRAP"). A plain log-out stops
 # these units ("Stopped ..."), it never makes them fail, so a log-out is never taken for a crash.
-SHELL_UNIT = r"(org\.gnome\.Shell@(wayland|x11)\.service|gnome-shell-(wayland|x11)\.service|plasma-kwin_(wayland|x11)\.service|plasma-plasmashell\.service)"
+# Ubuntu 26.04 names the unit after the session ("org.gnome.Shell@ubuntu.service", old laptop 30 Dec 2026), so any
+# instance name counts, not only wayland/x11.
+SHELL_UNIT = r"(org\.gnome\.Shell@[\w.-]+\.service|gnome-shell-(wayland|x11)\.service|plasma-kwin_(wayland|x11)\.service|plasma-plasmashell\.service)"
 SESSION_UNIT = r"(gnome-session-[\w@.-]+\.(service|target)|plasma-[\w@.-]+\.service)"
 CRASH_RES = [
     re.compile(SHELL_UNIT + r": Main process exited, code=(dumped|killed)"),

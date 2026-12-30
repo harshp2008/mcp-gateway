@@ -24,7 +24,9 @@ tested", so a failure there is expected up front). The level is in the code (`mc
 |---|---|---|---|---|---|---|
 | Ubuntu 24.04 + GNOME 46 | GDM 46 | Restart and log in once | `gdm`, reboot mode | **Tested** | 2026-12-24 02:33 IST | Main laptop (harsh): Core Ultra 7 155H, 22 GiB, Ubuntu 24.04.5, kernel 7.0 |
 | Ubuntu 24.04 + GNOME 46 | GDM 46 | Log back in after a crash | `gdm`, relogin mode | **Tested** | 2026-12-26 13:43 IST | Main laptop (harsh), gateway 0.7.2 + sudo broker 0.1.5, password typed in the app (manual test below, record 2026-12-26_1652) |
-| Ubuntu 26.04 + GNOME | GDM | Log back in after a crash | `gdm`, relogin mode | Experimental / not tested | never | old laptop: helper installed with `crash_login` on 26 Dec (needed `libpam0g-dev`), no crash test yet |
+| Ubuntu 26.04 + GNOME | GDM | Restart and log in once | `gdm`, reboot mode | **Tested** | 2026-12-30 13:50 IST | old laptop (harsh-patel-asus-vivobook): i7-10510U, 7.1 GiB, Ubuntu 26.04.1, gateway 0.7.4 + sudo broker 0.1.6, bypass on (record 2026-12-30_1336) |
+| Ubuntu 26.04 + GNOME | GDM | Log back in after a crash | `gdm`, relogin mode | **Tested** with the fixes on branch `fix/crash-watch-any-shell-unit` (0.7.4 misses 26.04's crash) | 2026-12-30 14:06 IST | old laptop (harsh-patel-asus-vivobook): i7-10510U, 7.1 GiB, Ubuntu 26.04.1, fingerprint on the phone (record 2026-12-30_1336) |
+| Ubuntu 26.04 + GNOME | GDM | Keyring unlock at the one auto-login | gnome-keyring (PAM module + TPM seal) | **Tested** | 2026-12-30 | old laptop |
 | Ubuntu 24.04 + GNOME 46 | GDM | Keyring unlock at the one auto-login | gnome-keyring (PAM module + TPM seal) | **Tested** | 2026-12-24 | Main laptop |
 | Ubuntu 24.04, no TPM | GDM | Keyring: apps wait, the phone sends the password | gnome-keyring fallback | **Tested** (simulated no-TPM) | 2026-12-24 10:01 IST | Main laptop |
 | Fedora, Debian, Arch, other GDM systems | GDM (`/etc/gdm/custom.conf`) | both | `gdm` | Experimental / not tested | never | |
@@ -35,9 +37,11 @@ tested", so a failure there is expected up front). The level is in the code (`mc
 | Windows | | both | AutoAdminLogon + LSA secret | design only | never | |
 | macOS | | both | kcpassword | design only; FileVault blocks it | never | |
 
-The old laptop now runs Ubuntu 26.04 + GNOME/GDM. Harsh installed the reboot helper there with `crash_login` on
-(26 Dec; building the PAM module needed `libpam0g-dev`), but no record shows a reboot-once or crash log-in test there,
-so nothing is listed as Tested for it.
+The old laptop runs Ubuntu 26.04 + GNOME/GDM. The helper was installed there on 26 Dec with `crash_login` on
+(building the PAM module needed `libpam0g-dev`) and tested on 30 Dec (record 2026-12-30_1336): the restart passed
+with 0.7.4; the crash log-in needed four fixes, now on branch `fix/crash-watch-any-shell-unit` (26.04 names the
+shell unit `org.gnome.Shell@ubuntu.service`; the dying session counted as the owner being back; the keyring unlocked
+at the login screen; custom.conf was left 0600).
 
 ## One interface, a backend per login screen
 
@@ -275,7 +279,8 @@ phone.
    phone (0.7.4), "Set up with fingerprint"; else type the laptop password.
    `mcp-gateway-sudo crash-login keys` lists the key.
 3. Save your work, then make the same kind of crash as on 25 Dec (a normal log-out does **not** count):
-   `systemctl --user kill --signal=SIGABRT org.gnome.Shell@wayland.service`. On Wayland this ends the session and
+   `systemctl --user kill --signal=SIGABRT org.gnome.Shell@wayland.service` (Ubuntu 24.04; on 26.04 the unit is
+   `org.gnome.Shell@ubuntu.service`, `systemctl --user list-units 'org.gnome.Shell@*'` shows it). This ends the session and
    the journal gets `Main process exited, code=dumped, status=6/ABRT`. Background work (tmux, user services) keeps
    running.
 4. Wait about 40 s at the login screen: the phone shows "Main laptop is at the login screen". Tap the camera card if

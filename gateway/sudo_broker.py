@@ -106,6 +106,10 @@ CRASH_ASKS = 3             # asked at most this many times per incident
 CRASH_ASK_GAP = 0          # extra wait between asks, after one expired
 CRASH_SETTLE = 30          # seconds at the login screen before asking
 CRASH_POLL = 10
+# Right after a shell crash, loginctl can still list the dying session as active for a few seconds (old laptop,
+# 30 Dec 2026: crash 13:58:11, session gone 13:58:19). Being "logged in" only closes an incident once the crash is
+# at least this old, so the dying session is never taken for the owner being back.
+CRASH_CLOSE_GRACE = 30
 CRASH_MAX_AGE = 6 * 3600   # a crash older than this is not asked about
 # "Log back in without asking" (0.1.6, docs/plans/safe-login.md 3.8): a timer like bypass, only for the crash log-in,
 # and only used when an AI agent asks through the gateway. Its length setting is crash_bypass_minutes (5 min..7 days, or
@@ -118,6 +122,7 @@ if _TESTING:
     CRASH_SETTLE = float(os.environ.get("MCPGW_SUDO_TEST_CRASH_SETTLE", CRASH_SETTLE))
     CRASH_TTL = float(os.environ.get("MCPGW_SUDO_TEST_CRASH_TTL", CRASH_TTL))
     CRASH_POLL = float(os.environ.get("MCPGW_SUDO_TEST_CRASH_POLL", CRASH_POLL))
+    CRASH_CLOSE_GRACE = float(os.environ.get("MCPGW_SUDO_TEST_CRASH_CLOSE_GRACE", CRASH_CLOSE_GRACE))
 
 
 def _load_crash_login():
@@ -438,10 +443,31 @@ def close_leftover_prompts():
 _keyring_lock = threading.Lock()      # two phones re-sending the password at once unlock it once
 
 
+def _owner_on_seat():
+    """True when this user has a graphical session on a seat that is not closing (loginctl)."""
+    me = str(os.getuid())
+    try:
+        r = subprocess.run(["loginctl", "list-sessions", "--no-legend"], capture_output=True, timeout=20)
+        for ln in r.stdout.decode(errors="replace").splitlines():
+            f = ln.split()
+            if len(f) < 4 or f[1] != me or not f[3].startswith("seat"):
+                continue
+            p = subprocess.run(["loginctl", "show-session", f[0], "-p", "Type", "-p", "Class", "-p", "State"],
+                               capture_output=True, timeout=20).stdout.decode(errors="replace")
+            d = dict(x.split("=", 1) for x in p.splitlines() if "=" in x)
+            if d.get("State") != "closing" and d.get("Class") == "user" and d.get("Type") in ("x11", "wayland", "mir"):
+                return True
+    except Exception:
+        return False
+    return False
+
+
 def unlock_keyring_if_locked(pw):
     try:
         with _keyring_lock:
-            if not os.path.exists(AUTOLOGIN_USED) or not _secrets_running():
+            # old laptop, 30 Dec 2026: after a crash at the login screen the phone's re-send unlocked the keyring
+            # with nobody logged in, because this boot's auto-login marker was still there
+            if not os.path.exists(AUTOLOGIN_USED) or not _secrets_running() or not _owner_on_seat():
                 return
             if keyring_locked() is not True:
                 return
@@ -1163,7 +1189,7 @@ class Broker:
         if CL.owner_logged_in(sessions, user):
             self._at_login_since = None
             inc = self._incident()
-            if inc and not self._ledger.closed(inc["id"]):
+            if inc and not self._ledger.closed(inc["id"]) and t - inc["at"] >= CRASH_CLOSE_GRACE:
                 self._ledger.close(inc["id"])         # he is back: never ask, never log in for this one again
             self._prev_unclean = False
             with self.lock:

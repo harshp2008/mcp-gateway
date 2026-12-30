@@ -190,7 +190,8 @@ class Detection(unittest.TestCase):
         self.assertIsNone(CL.find_session_crash(CRASH_LINES, since=T_CRASH + 1))
 
     def test_other_desktops(self):
-        for m in ("plasma-kwin_wayland.service: Main process exited, code=dumped, status=11/SEGV",
+        for m in ("org.gnome.Shell@ubuntu.service: Main process exited, code=dumped, status=6/ABRT",
+                  "plasma-kwin_wayland.service: Main process exited, code=dumped, status=11/SEGV",
                   "org.gnome.Shell@x11.service: Failed with result 'core-dump'.",
                   "gnome-session-manager@ubuntu.service: Main process exited, code=killed, status=9/KILL"):
             self.assertIsNotNone(CL.find_session_crash([jline(m)]), m)
@@ -323,6 +324,20 @@ class Watch(unittest.TestCase):
         self.assertEqual(sb.read_log(1)[-1]["how"], "withdrawn")
         set_world()                                        # logged out again, same crash in the journal
         self.assertIsNone(b.crash_tick())
+
+    def test_dying_session_right_after_crash_is_not_him_back(self):
+        # old laptop, 30 Dec 2026: for ~5 s after the crash loginctl still listed the dying session as active
+        fresh = time.time() - 2
+        me = {"Name": OWNER, "Type": "wayland", "Class": "user", "State": "active", "Seat": "seat0"}
+        crash = [jline("org.gnome.Shell@ubuntu.service: Main process exited, code=dumped, status=6/ABRT", at=fresh)]
+        set_world(sessions=GREETER + [me], journal=crash)
+        b = reset_broker()
+        self.assertIsNone(b.crash_tick())
+        inc = b._incident()
+        self.assertIsNotNone(inc)
+        self.assertFalse(b._ledger.closed(inc["id"]))      # not closed: the session is the dying one
+        set_world(journal=crash)                           # at the login screen now
+        self.assertIsNotNone(b.crash_tick())               # so it asks the phone
 
     def test_plain_logout_does_not_ask(self):
         set_world(journal=LOGOUT_LINES)
