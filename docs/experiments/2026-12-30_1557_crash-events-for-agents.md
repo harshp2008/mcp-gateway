@@ -25,18 +25,32 @@ Baseline on `2b6c19f`: `unit_crash_login` 80 OK; `unit_sudo_broker.sh` 180 passe
 
 ## Done / To do / Bugs (kept from the start)
 - [x] Research (16:00 to 16:20): see docs/AGENT-EVENTS.md "Research"
-- [x] Probe of Claude Code 2.1.358's MCP handshake (sandbox config dir, logging stub)
-- [ ] Broker: crash event log, socket op `events`
-- [ ] Gateway tool `wait_for_crash` (universal blocking fallback)
-- [ ] `mcp-gateway crash-watch` (watch / login / wait-back / status) for a watcher on another device
-- [ ] MCP events bridge (`crash-watch serve`): SEP-3415 events extension + Claude Code channel
-- [ ] Tests: simulated crash, event delivered, agent asks for the log-in, refused when the timer is off
+- [x] Probe of Claude Code 2.1.358's MCP handshake (sandbox config dir, logging stub): it sends `server/discover`
+      (protocol 2026-07-28) first and falls back to `initialize` 2025-11-25
+- [x] Broker 0.1.7: crash event log (`crash_login.EventLog`), socket op `events` (16:25, commit 6ce97f4)
+- [x] Gateway tool `wait_for_crash` (universal blocking fallback), same commit; 11 tests, 4 mutation checks
+- [x] `mcp-gateway crash-watch` watch / login / wait-back / status (f2aadb8), `--config` (063aaaf)
+- [x] MCP events bridge `crash-watch serve` (SEP-3415 events/list, events/stream, events/poll + Claude Code channel)
+- [x] Tests: `unit_crash_watch.py` 18 (fake hub over HTTP in front of the real broker; the program as a process)
+- [x] Sandbox laptop for agent tests (`tests/live_crash_watch_agent.py`); CLI smoke test passed
 - [ ] Claude Code watcher session test (background task, re-arm), timings, idle cost, watcher death
+- [ ] Claude Code MCP events test (`CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1`) and channel test
 - [ ] Duet options (PR comment, URL watch, check-ins)
 - [ ] Docs page, README, STATUS, ROADMAP, tracker, PR, report
 
 ## Bugs
-(none yet)
+1. Old, fixed: `gateway/sudo_mcp.py` `ask()` never closed its socket (closed only by the garbage collector;
+   ResourceWarning in the tests). Now a `with` block.
+2. Fixed before commit: a watcher killed while it waited made the broker print a BrokenPipe traceback when the wait
+   ended; `LocalHandler._send` now ignores a gone asker.
+3. Fixed before commit: a watcher killed during its first long wait lost its place (the cursor was saved only after
+   a wait returned), so a crash while it was dead was missed. `watch` now looks once without waiting first and saves
+   that cursor (test `test_killed_watcher_rearmed_later_still_hears_a_crash_from_while_it_was_dead`).
+4. Flake, not reproduced: `unit_crash_watch.py` had 1 error in 1 of 17 runs (during a full-suite loop at load ~11);
+   16 runs clean, also 4 copies in parallel. The error text was not kept. Open.
+5. Own mistake: one `mcp-gateway crash-watch status --local` during development reached the **live** broker's socket
+   (0.1.6). It answered `bad_request` and did nothing (an unknown op is refused before anything is asked or run).
+   Every later test used its own socket. `--local` against a broker older than 0.1.7 now says so plainly.
 
 ## Choices (each with its undo)
 (filled in as made)
