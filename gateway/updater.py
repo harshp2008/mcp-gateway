@@ -27,7 +27,7 @@ A device follows the hub: it waits (at most 24 h) while the hub runs an older ve
   python3 -I updater.py check [--force] [--trigger NAME]
   python3 -I updater.py status [--json] | rollback | selftest
 """
-import datetime, hashlib, json, os, random, re, shutil, socket, subprocess, sys, tarfile, time
+import datetime, glob, hashlib, json, os, random, re, shutil, socket, subprocess, sys, tarfile, time
 import urllib.error, urllib.parse, urllib.request
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -446,6 +446,12 @@ def migrate():
             dst = os.path.join(snap, tree_rel)
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             shutil.copy2(src, dst)
+    # The CLI's modules are not linked (a release keeps them inside its own tree), but the snapshot needs its copy:
+    # a later install.sh replaces the ones in HOME.
+    modules = os.path.join(HOME, "mcpgw_commands")
+    if os.path.isdir(modules):
+        shutil.copytree(modules, os.path.join(snap, "gateway", "mcpgw_commands"),
+                        ignore=shutil.ignore_patterns("__pycache__"))
     p.link(os.path.relpath(snap, HOME), CUR)
     for home_rel, tree_rel in p.managed_files():
         if os.path.exists(os.path.join(snap, tree_rel)):
@@ -485,7 +491,9 @@ def validate(tree, v):
         raise InstallError(f"the new gateway does not run here: {e}")
     if not out.startswith(f"mcpproxyd {v} protocol "):
         raise InstallError(f"the new gateway reports {out[:80]!r}, expected version {v}")
-    for rel in ["bin/mcp-gateway"] + [r for _, r in plat().managed_files() if r.endswith(".py")]:
+    modules = glob.glob(os.path.join(glob.escape(tree), "gateway", "mcpgw_commands", "*.py"))   # none before the split
+    for rel in (["bin/mcp-gateway"] + [r for _, r in plat().managed_files() if r.endswith(".py")]
+                + [os.path.relpath(m, tree) for m in sorted(modules)]):
         try:
             compile(open(os.path.join(tree, rel)).read(), rel, "exec")
         except (SyntaxError, ValueError, OSError) as e:

@@ -248,6 +248,8 @@ class Switch(unittest.TestCase):
         self.assertIn("mcpproxyd 0.2.0", subprocess.run([os.path.join(home, "bin", "mcpproxyd"), "-version"],
                                                         capture_output=True, text=True).stdout)
         self.assertEqual(u.tree_version(os.path.realpath(u.PREV)), "0.1.0")    # the old version is kept
+        self.assertTrue(os.path.isfile(os.path.join(os.path.realpath(u.PREV), "gateway", "mcpgw_commands", "base.py")),
+                        "the snapshot of a flat install keeps the CLI's modules")
         self.assertEqual(os.readlink(os.path.join(home, "bin", "mcpproxyd")), "../current/bin/mcpproxyd")
         self.assertNotIn("pending", u.load_state())
         log = open(u.LOGF).read()
@@ -294,6 +296,11 @@ class Switch(unittest.TestCase):
         with self.assertRaises(u.InstallError) as cm:
             u.install(self.release(t))
         self.assertIn("does not compile", str(cm.exception))
+        t = make_tree(os.path.join(ROOT, f"t{_n[0]}c"), "0.2.0")
+        open(os.path.join(t, "gateway", "mcpgw_commands", "doctor.py"), "a").write("\ndef broken(:\n")
+        with self.assertRaises(u.InstallError) as cm:
+            u.install(self.release(t))
+        self.assertIn("mcpgw_commands/doctor.py in the archive does not compile", str(cm.exception))
         self.assertFalse(os.path.islink(os.path.join(self.home, "bin", "mcpproxyd")))
 
     def test_waits_for_running_calls(self):
