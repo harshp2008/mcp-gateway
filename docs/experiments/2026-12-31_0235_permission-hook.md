@@ -26,8 +26,11 @@ Done:
 - Docs: docs/PERMISSIONS.md, threat model rows, SECURITY/SUDO/REBOOT/ARCHITECTURE/README/indexes/STATUS/ROADMAP,
   `templates/claude-permission-hooks.json` (52b35c6).
 
-To do:
-- Full app test suite, PR, report, tracker, cleanup.
+- Full test runs (below), draft PR, report, tracker, cleanup.
+
+To do (later runs):
+- After a release: try it with his real phone; then switch it on only where he says (NEEDS_HARSH).
+- Bug 4 below (test paths with a space).
 
 Bugs:
 1. **Found by the scratch session test, fixed (12f6f20):** Claude Code 2.1.358 shows its own terminal prompt at once,
@@ -43,6 +46,11 @@ Bugs:
    rerun with `-Dorg.gradle.internal.http.socketTimeout=30000 -Dorg.gradle.internal.http.connectionTimeout=30000`:
    compiled in 10 min 50 s. Robolectric then failed every test with "Unsupported class file major version 69": the
    default JDK is 25; with `JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64` (as earlier records do) all pass.
+
+4. **Open, existing before this branch:** `tests/unit_login_backend.py` (25 of 62) and `tests/unit_setup_reboot.py`
+   (3 of 11) fail when the checkout path has a space ("GITHUB PROJECTS"): the printed command quotes the path, and the
+   tests' patterns expect none. The same branch passes both (62 with 1 skipped, and 11) from a folder without a space,
+   and `origin/main` behaves the same. Not fixed here (outside this item).
 
 ## What the docs say (checked, not guessed)
 
@@ -119,3 +127,26 @@ the error colour, Allow as the filled `Button` in the primary (his green) colour
 - Whether to switch it on, and where: his own sessions (`~/.claude/settings.json`), only the queue's sessions
   (`--settings` in the queue's command line), or neither. Steps in docs/PERMISSIONS.md "Switching it on and off".
 - A real-phone test after the broker and app are released (the tests here used a scratch broker and Robolectric).
+
+## Counts (31 Dec, Main laptop)
+
+| Suite | Result |
+| --- | --- |
+| `tests/unit_permission_hook.py` (new) | 28 / 28, 55.7 s |
+| `tests/unit_sudo_broker.sh` | 180 PASS, 0 FAIL |
+| `tests/unit_reboot_once_login.sh` | 30 PASS |
+| `tests/unit_crash_login.py` | 81 / 81 (one expected list of default features updated for the new switch) |
+| Other `tests/unit_*.py` | apksig 12, app_install 40, appversion 14, backends 17, bootstrap 19, cli_help 8, connect_window 11, hardening 10, helper_update 33, lengths_undo 40, multidevice 27, proxy 11, reboot_block 10, remote_approver 9, setup 89, versioning OK, whoami_wiring 6, windows 14 (1 skipped): all pass |
+| `tests/unit_login_backend.py`, `tests/unit_setup_reboot.py` | pass from a path without a space (62 with 1 skipped; 11); fail from the worktree's path with a space (bug 4, existing) |
+| Android unit tests (Robolectric, JDK 21) | 301 / 301 in 27 classes, among them `ClaudePermissionTest` 7 / 7 |
+| Scratch Claude Code sessions | 12 cases in the table above, plus the template with the hook file missing (fails closed: the call is denied in `-p`, nothing created) |
+
+Builds: `:app:compileDebugUnitTestKotlin` 10 min 50 s (cold cache, one worker, 1.5 GB heap); the full app test run
+1 min 24 s after that. Load while building: other queue runs in tmux (`wq-hotswap-trust-check`,
+`wq-win11clip-small-bugs`, `wq-keepalive`), about 5 to 8 GB available. No timing or soak measurement was part of this
+item.
+
+## Revert
+
+`git revert` the merge of the PR (or of each commit from 0644cd2 on). Nothing outside the repository was changed:
+the hooks are in no settings file, the switch is on in no broker, no app was installed.
