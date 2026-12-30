@@ -97,7 +97,9 @@ T_CRASH = time.time() - 600
 
 
 def jline(msg, ident="systemd", at=None):
-    return {"MESSAGE": msg, "SYSLOG_IDENTIFIER": ident, "__REALTIME_TIMESTAMP": str(int((at or T_CRASH) * 1e6))}
+    exe = "/usr/bin/gnome-shell" if ident == "gnome-shell" else "/usr/lib/systemd/systemd"     # set by journald
+    return {"MESSAGE": msg, "SYSLOG_IDENTIFIER": ident, "_EXE": exe,
+            "__REALTIME_TIMESTAMP": str(int((at or T_CRASH) * 1e6))}
 
 
 CRASH_LINES = [

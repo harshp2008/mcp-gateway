@@ -13,6 +13,9 @@ version. The sudo helper (~/.local/lib/mcpgw-sudo/) and root helpers (/usr/local
                   rolls back automatically if the unit is not active afterwards, never downgrades silently).
   rollback_helper(): restore previous/ and restart mcp-gateway-sudo.service (and backend restart sudo if
                   sudo_mcp.py changed). Never run automatically.
+  Root-owned broker (/etc/mcpgw-sudo.conf, docs/ROOT-BROKER.md): status compares /usr/local/lib/mcpgw-sudo/ and
+                  offers no command; update and rollback are refused (only its installer updates it); the root
+                  helpers are not offered from a release whose login backend does not know that broker.
 
 All paths and the command runner are injectable for tests. Stdlib only.
 """
@@ -38,6 +41,15 @@ ROOT_SBIN_FILES = (
     "mcpgw-login-backend",
 )
 ROOT_LIB_SUBDIR = "reboot-once"
+# The optional root-owned broker (scripts/linux/root-broker, docs/ROOT-BROKER.md): this file marks it, and its code
+# lives in ROOT_BROKER_DIR. It is updated only by running its installer again, never from current/ by this module.
+ROOT_BROKER_CONF = "/etc/mcpgw-sudo.conf"
+ROOT_BROKER_DIR = "/usr/local/lib/mcpgw-sudo"
+ROOT_BROKER_HOW = ("the sudo broker is root-owned here (docs/ROOT-BROKER.md): update it by running "
+                   "sudo scripts/linux/root-broker/install.sh again from a checkout you have read, "
+                   "not with mcp-gateway update helper")
+# A login backend that knows the root-owned broker names its file; an older one would refuse that broker's requests.
+ROOT_BROKER_MARK = b"/usr/local/lib/mcpgw-sudo/sudo_broker.py"
 MARKER_NAME = ".updated-from-version"
 MANIFEST_NAME = "manifest.json"
 SEMVER_RE = re.compile(
@@ -144,8 +156,12 @@ def _resolve(
     expected_uid=None,
     cli_path=None,
     backend_restart_cmd=None,
+    root_conf=None,
+    root_broker_dir=None,
 ):
     uh = user_home if user_home is not None else os.path.expanduser("~")
+    if root_conf is None:     # tests point it into their sandbox, so a root-owned test laptop runs them unchanged
+        root_conf = os.environ.get("MCPGW_TEST_ROOT_BROKER_CONF") or ROOT_BROKER_CONF
     home = mcpgw_home if mcpgw_home is not None else (os.environ.get("MCPGW_HOME") or os.path.join(uh, ".mcp-gateway"))
     cur = current_dir if current_dir is not None else os.path.join(home, "current")
     s_src = sudo_src_dir if sudo_src_dir is not None else os.path.join(cur, "gateway")
@@ -170,7 +186,14 @@ def _resolve(
         "user_home": uh,
         "expected_uid": uid,
         "backend_restart_cmd": list(backend_restart_cmd),
+        "root_conf": root_conf,
+        "root_broker_dir": root_broker_dir if root_broker_dir is not None else ROOT_BROKER_DIR,
     }
+
+
+def root_owned(p):
+    """True when this computer runs the root-owned broker (its marker file exists)."""
+    return os.path.lexists(p["root_conf"])
 
 
 def _default_run(cmd, timeout=60):
@@ -291,7 +314,44 @@ def _current_user_name():
 
 # ---------------------------------------------------------------- status
 
+def _root_broker_status(p):
+    """Status of the root-owned broker's copy against current/gateway/. Never offers a command: only its installer
+    updates it."""
+    out = {"status": "cannot-check", "changed": [], "missing": [], "unreadable": [], "detail": "", "command": "",
+           "current_version": _norm_ver(_read_text(os.path.join(p["current_dir"], "VERSION"))),
+           "marker_version": "", "downgrade": False, "user_owned": False, "root_owned": True}
+    if not os.path.isdir(p["sudo_src_dir"]):
+        out["detail"] = f"root-owned; no release files at {p['sudo_src_dir']}"
+        return out
+    for name in SUDO_FILES:
+        src = os.path.join(p["sudo_src_dir"], name)
+        dst = os.path.join(p["root_broker_dir"], name)
+        if not os.path.isfile(src):
+            continue
+        try:
+            same = _read_bytes(src) == _read_bytes(dst)
+        except FileNotFoundError:
+            out["missing"].append(name)
+            continue
+        except OSError:
+            out["unreadable"].append(name)
+            continue
+        if not same:
+            out["changed"].append(name)
+    if out["changed"] or out["missing"]:
+        out["status"] = "behind"
+        out["detail"] = ROOT_BROKER_HOW
+    elif out["unreadable"]:
+        out["detail"] = "root-owned; unreadable: " + ", ".join(out["unreadable"])
+    else:
+        out["status"] = "up-to-date"
+        out["detail"] = "root-owned (docs/ROOT-BROKER.md)"
+    return out
+
+
 def _sudo_status(p):
+    if root_owned(p):
+        return _root_broker_status(p)
     broker = os.path.join(p["sudo_dir"], "sudo_broker.py")
     own_state, own_msg = check_user_owned_broker(p["sudo_dir"], p["user_home"], p["expected_uid"])
     user_owned = own_state == "ok"
@@ -490,6 +550,18 @@ def _root_status(p):
         out["status"] = "cannot-check"
         out["detail"] = f"no release files at {r_src}"
         return out
+    if root_owned(p) and "mcpgw-login-backend" in changed:
+        # the root broker's installer put in a login backend that knows it; one from an older current/ would not
+        try:
+            installed = _read_bytes(os.path.join(p["root_sbin_dir"], "mcpgw-login-backend"))
+            offered = _read_bytes(os.path.join(r_src, "mcpgw-login-backend"))
+        except OSError:
+            installed = offered = b""
+        if ROOT_BROKER_MARK in installed and ROOT_BROKER_MARK not in offered:
+            out["status"] = "cannot-check"
+            out["detail"] = ("the installed mcpgw-login-backend knows the root-owned broker and the one in current/ "
+                             "does not: do not reinstall the root helpers from this release")
+            return out
     if changed or (installed_any and missing and len(missing) < len(pairs)):
         out["status"] = "behind"
         out["command"] = cmd
@@ -768,6 +840,11 @@ def update_helper(
         settle_seconds = 1.0 if is_real_runner else 0.0
     p = _resolve(**kwargs)
 
+    # 0. The root-owned broker is updated only by its own installer; the user-level copy must not come back.
+    if root_owned(p):
+        err(f"refused: {ROOT_BROKER_HOW}; nothing was changed")
+        return 1
+
     # 1. Refuse if not installed or not a plain user-owned file in the user's own directory.
     own_state, own_msg = check_user_owned_broker(p["sudo_dir"], p["user_home"], p["expected_uid"])
     if own_state != "ok":
@@ -929,6 +1006,10 @@ def rollback_helper(run=None, out=print, err=None, settle_seconds=None, **kwargs
     if settle_seconds is None:
         settle_seconds = 1.0 if is_real_runner else 0.0
     p = _resolve(**kwargs)
+
+    if root_owned(p):
+        err(f"refused: {ROOT_BROKER_HOW}; nothing was changed")
+        return 1
 
     own_state, own_msg = check_user_owned_broker(p["sudo_dir"], p["user_home"], p["expected_uid"])
     if own_state != "ok":

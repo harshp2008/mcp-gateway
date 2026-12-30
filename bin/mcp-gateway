@@ -2949,7 +2949,14 @@ def doctor_updates(s, rec, mine):
 
 def doctor_optional(s, rec, mine):
     lib = os.path.expanduser("~/.local/lib/mcpgw-sudo/sudo_broker.py")
-    if os.path.exists(lib):
+    if mine and os.path.exists("/etc/mcpgw-sudo.conf"):       # scripts/linux/root-broker: a system service
+        up = subprocess.run(["systemctl", "is-active", "mcpgw-sudo.service"], capture_output=True, text=True)
+        if up.stdout.strip() == "active":
+            rec("ok", "sudo broker running, root-owned (sudo approved on the phone; docs/SUDO.md)")
+        else:
+            rec("FAIL", "the root-owned sudo broker is not running",
+                "sudo systemctl restart mcpgw-sudo   (why: journalctl -u mcpgw-sudo -n 30)")
+    elif os.path.exists(lib):
         act = sctl("is-active", "mcp-gateway-sudo.service").stdout.strip() if mine else "unknown"
         if act == "active":
             rec("ok", "sudo broker running (sudo approved on the phone; docs/SUDO.md)")

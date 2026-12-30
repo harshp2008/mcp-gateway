@@ -1,0 +1,22 @@
+[Unit]
+Description=MCP gateway sudo broker, root-owned (runs a root command only after the owner approves it; docs/SUDO.md)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/bin/python3 -I /usr/local/lib/mcpgw-sudo/sudo_broker.py serve
+Restart=always
+RestartSec=5
+RuntimeDirectory=mcpgw-sudo
+RuntimeDirectoryMode=0755
+StateDirectory=mcpgw-sudo
+StateDirectoryMode=0700
+UMask=0077
+LimitCORE=0
+# Deliberately no sandboxing: approved commands are this service's children and must see the real system.
+
+[Install]
+WantedBy=multi-user.target

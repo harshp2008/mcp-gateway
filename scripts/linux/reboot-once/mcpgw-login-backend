@@ -57,6 +57,7 @@ WRAPPERS = ("/usr/local/sbin/mcpgw-reboot-once", "/usr/local/sbin/mcpgw-relogin-
 INSTALLED_REMOVER = "/usr/local/lib/mcpgw/reboot-once/install.sh"
 STATE = "/var/lib/mcpgw"
 USERFILE = "/etc/mcpgw/autologin-user"
+ROOT_BROKER = "/usr/local/lib/mcpgw-sudo/sudo_broker.py"
 GREETER_USERS = ("gdm", "gdm3", "sddm", "lightdm", "greeter", "_greetd")
 
 
@@ -188,7 +189,9 @@ def guard_chain(start_pid, owner_uid, allowed=WRAPPERS, testing=False):
         if ids and (ids[0] != owner_uid or ids[1] != 0):
             return False, "the sudo below the broker is not the owner's setuid sudo"
     broker = _argv(pid)
-    if _uid(pid) != owner_uid:
+    # the root-owned broker (scripts/linux/root-broker) runs as root from a file only root can change
+    root_broker = _uid(pid) == 0 and ROOT_BROKER in broker
+    if _uid(pid) != owner_uid and not root_broker:
         return False, "the process above sudo is not the owner's"
     if not (any(a.endswith("sudo_broker.py") for a in broker) and "serve" in broker):
         return False, "the process above sudo is not the sudo broker"

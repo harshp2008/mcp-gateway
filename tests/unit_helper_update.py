@@ -83,6 +83,8 @@ class Sandbox:
         self.root_sbin_dir = os.path.join(self.root, "sbin")
         self.root_lib_dir = os.path.join(self.root, "lib", "mcpgw")
         self.fakebin = os.path.join(self.root, "fakebin")
+        self.root_conf = os.path.join(self.root, "etc", "mcpgw-sudo.conf")
+        self.root_broker_dir = os.path.join(self.root, "lib", "mcpgw-sudo")
         os.makedirs(self.user_home, exist_ok=True)
         os.makedirs(self.mcpgw_home, exist_ok=True)
         write(os.path.join(self.fakebin, "systemctl"), "#!/bin/sh\necho inactive\nexit 3\n", 0o755)
@@ -119,6 +121,8 @@ class Sandbox:
             "user_home": self.user_home,
             "expected_uid": os.getuid(),
             "cli_path": os.path.join(self.mcpgw_home, "bin", "mcp-gateway"),
+            "root_conf": self.root_conf,
+            "root_broker_dir": self.root_broker_dir,
         }
         d.update(overrides)
         return d
@@ -163,7 +167,14 @@ class Sandbox:
             "MCPGW_PORT": str(free_port()),
             "PATH": self.fakebin + ":/usr/bin:/bin",
             "NO_COLOR": "1",
+            "MCPGW_TEST_ROOT_BROKER_CONF": self.root_conf,
         }
+
+    def make_root_owned(self, broker="VERSION = '1'\n", mcp="MCP = '1'\n", crash="CRASH = '1'\n"):
+        """The root-owned broker as scripts/linux/root-broker/install.sh leaves it (in the sandbox)."""
+        write(self.root_conf, "tester\n", 0o644)
+        for name, data in (("sudo_broker.py", broker), ("sudo_mcp.py", mcp), ("crash_login.py", crash)):
+            write(os.path.join(self.root_broker_dir, name), data, 0o644)
 
 
 class HelperStatusTests(unittest.TestCase):
@@ -242,6 +253,85 @@ class HelperStatusTests(unittest.TestCase):
         self.assertEqual(st["sudo"]["status"], "behind")
         self.assertEqual(st["sudo"]["command"], "")
         self.assertIn("re-run its installer", st["sudo"]["detail"])
+
+
+class RootOwnedBrokerTests(unittest.TestCase):
+    """0.7.6 on the old laptop (30 Dec): with the root-owned broker, update status said "behind" for the old user-level
+    copy and offered update helper, which would have restarted the disabled user broker."""
+
+    def setUp(self):
+        self.sb = Sandbox()
+        self.sb.install_sudo_current(broker="B = 2\n")
+        self.sb.install_sudo_local(broker="B = 1\n")          # the old user-level copy, left behind by the installer
+
+    def tearDown(self):
+        self.sb.cleanup()
+
+    def test_status_compares_the_root_copy_and_offers_no_command(self):
+        self.sb.make_root_owned(broker="B = 1\n")
+        st = hu.status(**self.sb.kw())["sudo"]
+        self.assertEqual(st["status"], "behind")
+        self.assertEqual(st["changed"], ["sudo_broker.py"])
+        self.assertEqual(st["command"], "")
+        self.assertTrue(st["root_owned"])
+        self.assertIn("root-broker/install.sh", st["detail"])
+        lines = "\n".join(hu.format_status(hu.status(**self.sb.kw())))
+        self.assertNotIn("run: mcp-gateway update helper", lines)
+        self.assertIn("root-broker/install.sh", lines)
+
+    def test_status_up_to_date_when_the_root_copy_matches(self):
+        self.sb.make_root_owned(broker="B = 2\n")
+        st = hu.status(**self.sb.kw())["sudo"]
+        self.assertEqual(st["status"], "up-to-date")
+        self.assertIn("root-owned", st["detail"])
+
+    def test_update_is_refused_and_nothing_is_touched(self):
+        self.sb.make_root_owned()
+        runner, errs = FakeRunner(), []
+        before = read_bytes(os.path.join(self.sb.sudo_dir, "sudo_broker.py"))
+        rc = hu.update_helper(yes=True, run=runner, err=errs.append, **self.sb.kw())
+        self.assertEqual(rc, 1)
+        self.assertIn("root-owned", errs[0])
+        self.assertEqual(runner.calls, [])                    # no systemctl restart of the user broker
+        self.assertEqual(read_bytes(os.path.join(self.sb.sudo_dir, "sudo_broker.py")), before)
+        self.assertFalse(os.path.exists(self.sb.prev_dir))
+
+    def test_rollback_is_refused(self):
+        self.sb.make_root_owned()
+        runner, errs = FakeRunner(), []
+        rc = hu.rollback_helper(run=runner, err=errs.append, **self.sb.kw())
+        self.assertEqual(rc, 1)
+        self.assertIn("root-owned", errs[0])
+        self.assertEqual(runner.calls, [])
+
+    def test_root_helpers_not_offered_from_a_release_that_does_not_know_the_root_broker(self):
+        self.sb.make_root_owned()
+        self.sb.install_root_pair(src_ver="v1", dst_ver="v1")
+        mark = hu.ROOT_BROKER_MARK.decode()
+        write(os.path.join(self.sb.root_sbin_dir, "mcpgw-login-backend"), f"ROOT_BROKER = '{mark}'\n", 0o755)
+        st = hu.status(**self.sb.kw())["root"]
+        self.assertEqual(st["status"], "cannot-check")
+        self.assertEqual(st["command"], "")
+        self.assertIn("do not reinstall", st["detail"])
+        # a release whose backend knows it is offered as usual
+        write(os.path.join(self.sb.root_src_dir, "mcpgw-login-backend"), f"ROOT_BROKER = '{mark}'  # newer\n", 0o755)
+        st = hu.status(**self.sb.kw())["root"]
+        self.assertEqual(st["status"], "behind")
+        self.assertIn("install.sh", st["command"])
+
+    def test_without_the_marker_nothing_changes(self):
+        st = hu.status(**self.sb.kw())["sudo"]
+        self.assertEqual(st["status"], "behind")
+        self.assertEqual(st["command"], "mcp-gateway update helper")
+
+    def test_cli_update_status_on_a_root_owned_computer(self):
+        self.sb.make_root_owned(broker="B = 1\n")
+        r = subprocess.run([sys.executable, "-I", CLI, "update", "status"],
+                           env=self.sb.env(), capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("sudo helper: behind", r.stdout)
+        self.assertNotIn("run: mcp-gateway update helper", r.stdout)
+        self.assertIn("root-broker/install.sh", r.stdout)
 
 
 class HelperUpdateTests(unittest.TestCase):

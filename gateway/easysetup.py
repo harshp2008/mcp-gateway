@@ -1136,6 +1136,9 @@ def setup_laptop(ctx):
 
 def install_broker(ctx):
     ui = ctx.ui
+    if ctx.real and os.path.exists("/etc/mcpgw-sudo.conf"):     # a second, user-level broker must not be put back
+        ui.ok("sudo broker is root-owned here (update: sudo scripts/linux/root-broker/install.sh)")
+        return
     b = source(ctx, "gateway/sudo_broker.py", "sudo_broker.py")
     m = source(ctx, "gateway/sudo_mcp.py", "sudo_mcp.py")
     cl = source(ctx, "gateway/crash_login.py", "crash_login.py")      # since 0.1.4 (crash log-in); optional
