@@ -170,6 +170,7 @@ Per laptop, kept in `~/.mcp-gateway/sudo-broker.json` under `"features"`:
 | `remote_restart` | on | `reboot_and_log_in_once` refuses: "remote restart is turned off on this laptop" |
 | `crash_login` | off | the crash watch never asks; a signed answer gets `feature_off`; a waiting request is withdrawn |
 | `camera_peek` | off | the camera endpoint answers `camera_off` |
+| `claude_permissions` | off | a Claude Code permission prompt gets no decision (Claude Code's own prompt shows); waiting ones are withdrawn ([PERMISSIONS.md](PERMISSIONS.md)) |
 
 - At the laptop: `mcp-gateway-sudo features` (list), `mcp-gateway-sudo features crash_login on|off`.
 - From the phone: `GET /v1/features` (broker 0.1.7 adds `support` per feature with its level and reason,

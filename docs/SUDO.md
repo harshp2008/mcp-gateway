@@ -10,6 +10,7 @@ one on the phone (Gateway app). Pieces:
 | `gateway/sudo_mcp.py` | Stdio MCP backend with `sudo_run(command, cwd, timeout)`, `reboot_and_log_in_once` and (broker 0.1.6) `log_back_in_after_crash`. Talks to the socket only; it can approve nothing. |
 | `mcp-gateway-sudo run -- CMD` | The plain CLI client (same socket). |
 | Gateway app | Lists pending requests, approves or denies them, pairs, bypass mode, settings, history. |
+| `gateway/permission_hook.py` | A Claude Code hook (31 Dec, off by default): sends a Claude Code permission prompt to the phone as a `claude-permission` request; Allow or Deny only, no password, never bypass. [PERMISSIONS.md](PERMISSIONS.md). |
 
 Security rules, short form (note: `gateway/sudo_broker.py`'s docstring still says default cache TTL 10 min, but the
 code default for `cache_minutes` is `15`): the password is never

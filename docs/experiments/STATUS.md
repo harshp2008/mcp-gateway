@@ -1,6 +1,10 @@
-# Status (newest record: 2026-12-30_1934_merge-40-redteam-42.md)
+# Status (newest record: 2026-12-31_0235_permission-hook.md)
 
 ## Done
+- [x] **Claude Code permission prompts on the phone, built** (branch `gateway-permission-hook`, draft PR, not merged,
+      not switched on anywhere): a PermissionRequest hook asks the phone through the sudo broker; Allow or Deny there
+      answers; anything else gives no decision (docs/PERMISSIONS.md, record 2026-12-31_0235). Tested with scratch
+      Claude Code sessions and a scratch broker; not yet with his real phone.
 - [x] **Codebase cleanup, no behaviour change** (PR 42, branch `cleanup/2026-12`, rebased onto main after PR 40
       and the sudo broker hardening, merged 30 Dec, not released): dead code removed, the CLI split into
       `gateway/mcpgw_commands/` (redone on 0.7.6's CLI; help texts in `helptext.py`), a purpose comment on every

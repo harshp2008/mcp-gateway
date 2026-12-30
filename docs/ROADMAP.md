@@ -91,6 +91,10 @@ four fixes now in 0.7.5 (record `docs/experiments/2026-12-30_1336_old-laptop-reb
 
 ## Backlog (not scheduled)
 
+- **Claude Code permission prompts on the phone** (Harsh, 31 Dec 01:51 IST): built on branch
+  `gateway-permission-hook` (draft PR, docs/PERMISSIONS.md). Left: merge, release broker and app, try with his phone,
+  then switch it on where he says (his own sessions, the queue's, or neither).
+
 - **Secret vault: agents fill passwords without ever seeing them** (Harsh, 29 Dec 2026).
   - Store more than the sudo password: Google and other account passwords, in an existing open-source password
     store if one fits (candidates to check: KeePassXC, Vaultwarden/Bitwarden, pass, the desktop Secret Service).
