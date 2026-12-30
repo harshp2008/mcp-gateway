@@ -22,9 +22,9 @@ Workaround: `mcp-gateway update now` on the hub; or pin the old version on the h
 Why: "wait until no command runs" has a maximum, or a computer that is always busy would never update. Calls running at that moment fail and say so.
 Workaround: `"update": {"auto": false}` in settings.json, then `mcp-gateway update now` when it suits you.
 
-**L28. Update (2026-12-30): releases `0.1.0` through `0.7.5` now exist.**
+**L28. Update (2026-12-30): releases `0.1.0` through `0.7.6` now exist.**
 Earlier note (2026-12-04): "no tag or release exists yet; everything ran against a local fake release server, in sandboxes."
-Current status: `v0.1.0` through `v0.7.5` are published (`docs/release-notes/`), and the laptops ran released `v0.1.1` (`docs/experiments/STATUS.md`). First-time manual rollout steps are archived in `docs/archive/2026-12-05-release-0.1.0-0.1.1-checklists.md`.
+Current status: `v0.1.0` through `v0.7.6` are published (`docs/release-notes/`), and the laptops ran released `v0.1.1` (`docs/experiments/STATUS.md`). First-time manual rollout steps are archived in `docs/archive/2026-12-05-release-0.1.0-0.1.1-checklists.md`.
 
 ## Backend settings (2026-12-20)
 

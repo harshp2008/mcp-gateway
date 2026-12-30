@@ -9,7 +9,7 @@ mcp-gateway setup reboot                                                        
 
 Where `mcp-gateway` is installed already, run `mcp-gateway setup hub|laptop|app|reboot`, or `mcp-gateway setup` (asks which). `mcp-gateway setup --help` lists every question's key.
 
-**Fresh-machine status:** `setup` shipped in `0.6.0` (current `VERSION` is `0.7.5`). It was timed in two Ubuntu 24.04 systemd containers (`0.6.0`-dev; `docs/experiments/2026-12-24_0150_easy-setup.md`), without real Tailscale, SSH, Funnel, or a phone. Running it on a real fresh TV box, a real fresh laptop with the new Tailscale-first check, or a real phone for `setup app` has **not** been done yet.
+**Fresh-machine status:** `setup` shipped in `0.6.0` (current `VERSION` is `0.7.6`). It was timed in two Ubuntu 24.04 systemd containers (`0.6.0`-dev; `docs/experiments/2026-12-24_0150_easy-setup.md`), without real Tailscale, SSH, Funnel, or a phone. Running it on a real fresh TV box, a real fresh laptop with the new Tailscale-first check, or a real phone for `setup app` has **not** been done yet.
 
 ## Prerequisites
 
