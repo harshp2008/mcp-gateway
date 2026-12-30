@@ -43,6 +43,7 @@ def check(name, ok, detail=""):
 os.makedirs(f"{S}/bin")
 shutil.copy(BIN, f"{S}/bin/mcpproxyd")
 shutil.copy(os.path.join(REPO, "bin", "mcp-gateway"), f"{S}/bin/mcp-gateway")
+shutil.copytree(os.path.join(REPO, "gateway", "mcpgw_commands"), f"{S}/mcpgw_commands")   # the CLI's modules (PR 42)
 json.dump({"name": "signin-sandbox", "role": "hub", "public_url": ISSUER, "tailnet_url": ORIGIN,
            "clients": [], "backends": {}}, open(f"{S}/settings.json", "w"))
 ENV = dict(os.environ, MCPGW_HOME=S, MCPGW_PORT=str(PORT), MCPGW_NO_NOTIFY="1")
