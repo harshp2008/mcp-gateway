@@ -29,13 +29,18 @@ tested", so a failure there is expected up front). The level is in the code (`mc
 | Ubuntu 26.04 + GNOME | GDM | Keyring unlock at the one auto-login | gnome-keyring (PAM module + TPM seal) | **Tested** | 2026-12-30 (gateway 0.7.4 / broker 0.1.6, then fix branch now in 0.7.5) | old laptop |
 | Ubuntu 24.04 + GNOME 46 | GDM | Keyring unlock at the one auto-login | gnome-keyring (PAM module + TPM seal) | **Tested** | 2026-12-24 (gateway version not recorded; before 0.6.0) | Main laptop |
 | Ubuntu 24.04, no TPM | GDM | Keyring: apps wait, the phone sends the password | gnome-keyring fallback | **Tested** (simulated no-TPM) | 2026-12-24 10:01 IST (gateway version not recorded; before 0.6.0) | Main laptop |
-| Fedora, Debian, Arch, other GDM systems | GDM (`/etc/gdm/custom.conf`) | both | `gdm` | **Not installable with current `install.sh`** (`scripts/linux/reboot-once/install.sh` exits unless `/etc/gdm3/custom.conf` exists) | never | |
-| KDE Plasma | SDDM | both | `sddm` | Experimental / not tested: **stub, not built** | never | |
-| Xfce, MATE, Cinnamon, others | LightDM | both | `lightdm` | Experimental / not tested: **stub, not built** | never | |
-| Sway, Hyprland, others | greetd | both | `greetd` | Experimental / not tested: **stub, not built** | never | |
-| KDE | | Keyring unlock | KWallet | Experimental / not tested: **stub, not built** | never | |
-| Windows | | both | AutoAdminLogon + LSA secret | design only | never | |
-| macOS | | both | kcpassword | design only; FileVault blocks it | never | |
+| Fedora, Debian, Arch, other GDM systems | GDM (`/etc/gdm3` or `/etc/gdm/custom.conf`) | both | `gdm` | Experimental / not tested | never | |
+| KDE Plasma (Kubuntu, Fedora KDE, ...) | SDDM | both | `sddm`: one-time `/etc/sddm.conf.d/zz-mcpgw-autologin.conf` | Experimental / not tested: **built**, container test only | 2026-12-30 (container) | Ubuntu 24.04 container, sddm 0.20.0, on Main laptop |
+| Xfce, MATE, Cinnamon, LXQt, ... | LightDM | both | `lightdm`: one-time `/etc/lightdm/lightdm.conf.d/zz-mcpgw-autologin.conf` | Experimental / not tested: **built**, container test only | 2026-12-30 (container) | Ubuntu 24.04 container, lightdm 1.30.0 (its own `--show-config` reads the file) |
+| Sway, Hyprland, others | greetd | both | `greetd`: one-time `[initial_session]` in `/etc/greetd/config.toml` | Experimental / not tested: **built**, container test only | 2026-12-30 (container) | Ubuntu 24.04 container, greetd 0.9.0 |
+| KDE | SDDM | Keyring unlock | KWallet (`pam_kwallet5`, same PAM module + TPM seal) | Experimental / not tested: **built**, container test only | 2026-12-30 (container) | libpam-kwallet5 5.27.11; PAM stack checked with pamtester |
+| greetd systems | greetd | Keyring unlock | none at log-in (initial_session has no PAM auth step); apps wait, the phone sends it | Experimental / not tested | never | |
+| Windows | | both | `windows-autoadminlogon`: AutoAdminLogon + LSA secret | design only (a stub in `PLATFORM_STUBS`: detect says why, enable-once refuses) | never | |
+| macOS | | both | `macos-kcpassword`: kcpassword | design only (stub); FileVault blocks it | never | |
+
+A container pass is not a hardware test: the container has the login screen's real packages, PAM files, config
+parser (LightDM) and the real sudo, but no display, no real restart and no real log-in. Those rows stay
+"Experimental / not tested" until someone runs the manual test below on such a laptop.
 
 The old laptop runs Ubuntu 26.04 + GNOME/GDM. The helper was installed there on 26 Dec with `crash_login` on
 (building the PAM module needed `libpam0g-dev`) and tested on 30 Dec (record 2026-12-30_1336): the restart passed
@@ -58,14 +63,34 @@ Tested (so `detect` still prints Experimental for relogin mode and Ubuntu 26.04 
 | `uninstall` | yes | the installed copy of `install.sh --remove` |
 | `guard` | internal | the block (below) |
 
-A backend is a small set of functions (`enable_once`, `reset`) chosen by `detect` from the
-`display-manager.service` link (or Debian's `/etc/X11/default-display-manager`). GDM is built; SDDM, LightDM and greetd
-are detected and refuse with "not built yet (Experimental / not tested stub)". Adding one means writing its two
-functions and its auto-login file edit (`[Autologin]` in `/etc/sddm.conf.d/`, `autologin-user=` in
-`/etc/lightdm/lightdm.conf`, `[initial_session]` in `/etc/greetd/config.toml`).
+A backend is one entry in `BACKENDS` (mcpgw-login-backend), chosen by `detect` from the `display-manager.service`
+link (or Debian's `/etc/X11/default-display-manager`): `check` (why it cannot work here, or nothing), `arm`,
+`disarm`, and the login screen's PAM services. `enable-once`, `reset` and `status` are the same code for every login
+screen, so the interface is the same and only these few functions differ:
+
+| Backend | Arm (one log-in) | Disarm | Says "not supported here" when |
+|---|---|---|---|
+| `gdm` | `[daemon] AutomaticLoginEnable/AutomaticLogin` in `/etc/gdm3/custom.conf` or `/etc/gdm/custom.conf` (copy kept) | the copy back, only while armed | no custom.conf |
+| `sddm` | `/etc/sddm.conf.d/zz-mcpgw-autologin.conf`: `[Autologin] User, Session, Relogin=false` | delete that file | `/etc/sddm.conf` has its own `[Autologin]` (read last, it would win); no session found |
+| `lightdm` | `/etc/lightdm/lightdm.conf.d/zz-mcpgw-autologin.conf`: `[Seat:*] autologin-user`, timeout 0, session if known | delete that file | `lightdm.conf` sets `autologin-user` itself; the PAM file wants group `autologin` and the user is not in it (the fix is printed) |
+| `greetd` | `[initial_session] command, user` in `/etc/greetd/config.toml` (copy kept); relogin also deletes greetd's runfile, or a restart shows the greeter again | the copy back | no config.toml; no session command |
+| `windows-autoadminlogon`, `macos-kcpassword` | stubs: refuse | | always (design only) |
+
+The session (SDDM, LightDM, greetd): `install.sh USER --session NAME` or `setup reboot` asks; otherwise the
+backend takes the obvious one (plasma, gnome, ... if installed, or the only one; greetd: the greeter's `--cmd`) and
+never guesses between two. Adding another login screen means one more entry with these functions and a container
+test like `tests/live_login_screens.sh`.
+
+**Keyring step, per login screen.** `install.sh` puts `pam_mcpgw_autologin.so` right before the keyring's auth line
+in the auto-login PAM file (`gdm-autologin`, `sddm-autologin`, `lightdm-autologin`). Ubuntu's `sddm-autologin` and
+`lightdm-autologin` have no keyring lines at all, so the installer also copies the password log-in's keyring lines
+(`-auth`/`-session optional pam_gnome_keyring.so` or `pam_kwallet5.so`) into the auto-login file, each after a mark
+line, so `--remove` takes exactly those out. SDDM means KWallet; other login screens gnome-keyring. greetd's
+`initial_session` skips PAM's auth step, so there the keyring always waits for the phone.
 
 Two no-argument wrappers are what the broker runs:
-- `/usr/local/sbin/mcpgw-reboot-once`: the Tested reboot path, unchanged except for the guard line at the top.
+- `/usr/local/sbin/mcpgw-reboot-once`: the Tested reboot path for GDM in `/etc/gdm3`, unchanged except for the guard
+  line at the top; every other login screen goes on to `mcpgw-login-backend enable-once --mode reboot`.
 - `/usr/local/sbin/mcpgw-relogin-once`: guard, then `mcpgw-login-backend enable-once --mode relogin`.
 
 ### Why relogin and not a reboot after a crash
@@ -90,34 +115,51 @@ bypass on or not. Only `reboot_and_log_in_once` and the crash log-in reach them.
    `sudo -- /bin/bash -c CMD` in the chain, so this fails for every spelling: full path, relative path, symlink,
    `sh -c`, `env`, `exec`, sudo-in-sudo, a copy, extra arguments, a fake `sudo` program.
 
-**Tests:** `tests/unit_reboot_block.py` (25 spellings refused, 8 normal commands pass, bypass on and password held
-still refused, nothing run), `tests/unit_login_backend.py` Guard (17 process chains with a fake sudo and broker),
-`tests/live_reboot_once_install.sh` (the same with Ubuntu 24.04's real sudo in a container). *(Version note, 2026-12-30:
-no version/commit was recorded for those 25/17 counts; the 2026-12-25 `0.7.2`-dev record
-`docs/experiments/2026-12-25_1156_crash-login.md` reports `unit_reboot_block` 7 and `unit_login_backend` 36, 1 skipped.)*
+**Tests:** `tests/unit_reboot_block.py` (33 spellings refused, 8 normal commands pass, bypass on and password held
+still refused, nothing run; 3 spellings the text check honestly cannot see; every root helper `install.sh` puts in
+`/usr/local/sbin` must be on the list), `tests/unit_login_backend.py` Guard (25 process chains with a fake sudo and
+broker: also variables, base64, python `execv`, `xargs`, a hard link, a detached double fork, an empty argument),
+`tests/live_reboot_once_install.sh` and `tests/live_login_screens.sh` (the same with Ubuntu 24.04's real sudo in a
+container, for GDM, SDDM, LightDM and greetd). Counts from the reboot-setup run, record
+`docs/experiments/2026-12-30_1102_reboot-setup.md`.
 
 **What the block does not stop (honest limits):** root can do anything once a root command runs. A `sudo_run`
 command can still edit `/etc/gdm3/custom.conf` itself and run `systemctl reboot`, or write its own copy of the helper
 without the guard; the block only stops the helpers from being used as a shortcut. Same-user malware can do what the
 owner can (docs/SUDO.md "What it does NOT protect against"). A root process that writes into sudo's memory could fake
-the chain. With bypass on, every sudo_run command still runs without asking, exactly as before.
+the chain. A `sudo_run` command (root) could also start a fake "sudo_broker.py serve" as the owner, give the owner a
+password-less sudo rule and have it run the helper: the chain would then look right. That is still "root can do
+anything": the same command could edit the login screen's file itself. The block makes the helpers useless as a
+shortcut, it is not a sandbox for root. A root command can likewise ask the broker's own socket for
+`reboot_and_log_in_once`, which is the dedicated action and asks the phone (or, by Harsh's 24 Dec rule, not while
+bypass is on). With bypass on, every sudo_run command still runs without asking, exactly as before.
 
-**Dry run:** `MCPGW_REBOOT_ONCE_DRY=1` (root only, does everything but the reboot and puts the file back) skips the
-guard, for the installer test.
+**Dry run:** `MCPGW_REBOOT_ONCE_DRY=1` (root only, does everything but the restart and puts the files back) skips the
+guard, for the installer tests; for every login screen it prints the armed lines.
 
 ## Setup
 
 ```
 mcp-gateway setup reboot                 # terminal: shows the support level, asks, installs, sets the features
 mcp-gateway setup reboot --yes --reboot-action status
-mcp-gateway setup reboot --yes --reboot-action install --reboot-once sudo --crash-login yes [--experimental-ok yes]
+mcp-gateway setup reboot --yes --reboot-action install --reboot-once sudo --crash-login yes [--experimental-ok yes] \
+                         [--reboot-session plasma]
 mcp-gateway setup reboot --yes --reboot-action remove --reboot-remove-now yes
 scripts/linux/reboot-once/install.sh --detect          # level and reason, no root
-sudo scripts/linux/reboot-once/install.sh USER          # install by hand
+sudo scripts/linux/reboot-once/install.sh USER [--session NAME] [--experimental-ok]   # install by hand
 sudo scripts/linux/reboot-once/install.sh --remove      # or: sudo mcpgw-login-backend uninstall
 ```
 On a computer that is not supported, setup says so and why, and offers nothing. Before anything Experimental it
-warns and needs an explicit yes (`--experimental-ok yes` without a terminal).
+warns and needs an explicit yes (`--experimental-ok yes` without a terminal); the installer asks too (type `yes`, or
+`--experimental-ok`). What `setup reboot` shows and does, in order:
+1. **Status**: the computer, the login screen, each feature's level (with where it was tested), the keyring and
+   how it unlocks after the one auto-login, the session, installed or not, armed now or not.
+2. **Install** (needs root once): with sudo here, approved on the phone, or the command shown. A login screen that
+   cannot tell the session gets a question for it.
+3. **Keyring step**: said plainly: unlocks at the auto-login (TPM seal), or no TPM (apps wait, the phone sends the
+   password), or greetd (always the phone), or not added yet (the installer command to add it).
+4. **Features**: the local on/off of each remote feature (below).
+Re-run it any time; `setup laptop` offers the install only where detection says the login screen has a backend.
 
 ## Turning features on and off
 
@@ -130,12 +172,17 @@ Per laptop, kept in `~/.mcp-gateway/sudo-broker.json` under `"features"`:
 | `camera_peek` | off | the camera endpoint answers `camera_off` |
 
 - At the laptop: `mcp-gateway-sudo features` (list), `mcp-gateway-sudo features crash_login on|off`.
-- From the phone: `GET /v1/features`; `POST /v1/features {"name", "on": true, "password"}`. **On needs the laptop
-  password** (checked with sudo, counted in the lockout; when the app gets these switches it fills a saved password
+- From the phone: `GET /v1/features` (broker 0.1.7 adds `support` per feature with its level and reason,
+  `change: {"on": "password", "off": "none"}`, `reboot` and `relogin` backend status with keyring and session);
+  `POST /v1/features {"name", "on": true, "password"}`. **On needs the laptop password** (checked with sudo, counted in the lockout; when the app gets these switches it fills a saved password
   after a fingerprint, as everywhere else); **off never needs one**.
 - Every change is logged (`[log back in after a crash turned on]`).
 - The Gateway app's switch for these comes in a later app run (gateway-reboot-app-toggle); the crash log-in screen
-  itself is in this one.
+  itself is already in the app. What that run needs: a row per feature from `GET /v1/features` (`features`, `names`,
+  `support[name].level_text` shown as Tested or Experimental / not tested, `reason` when not supported, then no
+  switch); turning on asks for the password (the saved one after a fingerprint, as everywhere) and posts `on: true`
+  with it; turning off posts `on: false` with nothing; an `unknown_feature` or `bad_request` answer from an older
+  broker means "update the sudo helper". Undo of a switch follows the undo rule (one step: the user's own change).
 
 ## Log back in after a crash: how it works
 
@@ -247,23 +294,40 @@ has no TCO timer it says so; `softdog` is the software fallback (it misses a dea
 ## Why not every Linux system?
 
 The idea is the same everywhere (turn on auto-login for one log-in, hand the keyring its password, turn it off
-again), but each piece is different:
-- **Login screen:** GDM, SDDM, LightDM, greetd and others each keep auto-login in a different file with a different
-  format, and restart differently. Each needs its own backend; only GDM is built.
-- **Keyring:** gnome-keyring is unlocked by its PAM module from the login password; KWallet has its own PAM module and
-  file format. Without a TPM there is nothing safe to keep the password in for the one boot.
-- **Distro paths:** `/etc/gdm3/` on Debian/Ubuntu, `/etc/gdm/` on Fedora/Arch; PAM files and module folders differ.
-- **Immutable systems** (Fedora Silverblue, ostree): `/etc` is writable but the helpers in `/usr/local` and PAM
-  changes are not tested there.
-- **Encrypted home** (ecryptfs, systemd-homed): auto-login cannot unlock a home that needs the password; not
-  supported.
-- **Wayland and X11:** both work with GDM; the crash detection knows GNOME's and KDE's shell units.
-So the design is portable (one interface, a backend per system), but each backend has to be written and tried on real
-hardware before it is "Tested".
+again), but each piece is different from one distro and desktop to the next:
+- **Login screen (display manager):** GDM, SDDM, LightDM, greetd and others each keep auto-login in a different file
+  with a different format (`custom.conf`, `sddm.conf.d`, `lightdm.conf.d`, TOML), restart differently, and some add
+  their own rules (Arch's LightDM only auto-logs in the group `autologin`; greetd runs its one-time session only on
+  its first start, so a relogin removes its runfile). Each needs its own backend. **Built: GDM, SDDM, LightDM,
+  greetd.** Not covered: LXDM, XDM, Ly, a console `getty` log-in, and anything without systemd's
+  `display-manager.service` link.
+- **Keyring:** gnome-keyring and KWallet are both unlocked by their PAM modules from the log-in password; at an
+  auto-login there is no password, so this design hands over the one sealed to the TPM. Some distros' auto-login PAM
+  files have no keyring line at all (Ubuntu's SDDM and LightDM), so the installer adds them. greetd's auto-login has
+  no PAM password step, so there the phone sends the password after the log-in. Without a TPM nothing safe can keep
+  the password over a restart, so the phone sends it then too. Other password stores (KeePassXC, pass) are not
+  covered.
+- **Distro paths:** `/etc/gdm3/` on Debian/Ubuntu, `/etc/gdm/` on Fedora/Arch; PAM files and module folders differ
+  (the installer finds the module folder; it needs `gcc` and the PAM headers to build the module).
+- **Immutable systems** (Fedora Silverblue/Kinoite, ostree, NixOS): `/usr/local` and `/etc/pam.d` may be read-only
+  or rebuilt from a configuration; detect notes ostree, nothing is tested there. NixOS would need a module instead.
+- **Encrypted home** (ecryptfs, systemd-homed, fscrypt): the home needs the password before the session can start;
+  auto-login cannot unlock it. Not supported.
+- **Wayland and X11:** the backends do not care; the session file decides. The crash detection knows GNOME's and
+  KDE's shell units only.
+- **Hardware:** without TPM 2.0 the keyring falls back to the phone; secure boot and full-disk encryption at boot
+  (LUKS) are not affected (the disk is unlocked before the login screen, by whatever does it today).
 
-Windows (design only): `AutoAdminLogon=1` + `DefaultUserName` in `HKLM\...\Winlogon`, the password as an LSA secret
-(`DefaultPassword`), `AutoLogonCount=1` so Windows clears it after one log-in. macOS (design only):
-`/etc/kcpassword` + `autoLoginUser`, but FileVault refuses auto-login, so it only works without FileVault.
+So the design is portable (one interface, a backend per login screen, chosen by detection), and adding a system is
+one backend entry and a container test. But every combination is "Experimental / not tested" until it has run on
+real hardware; today only Ubuntu 24.04 + GNOME/GDM on Main laptop is Tested.
+
+Windows (design only, a stub that refuses in `PLATFORM_STUBS`): `AutoAdminLogon=1` + `DefaultUserName` in
+`HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon`, the password as the LSA secret `DefaultPassword`
+(never in the registry), `AutoLogonCount=1` so Windows clears it after one log-in; the block would be a service
+that only accepts the broker's request. macOS (design only, a stub): `/etc/kcpassword` + `autoLoginUser` in
+`/Library/Preferences/com.apple.loginwindow`, but FileVault refuses auto-login, so it could only work with FileVault
+off, which this design does not ask anyone to do.
 
 ## Manual test of the crash log-in (for Harsh, once, on Main laptop)
 

@@ -175,6 +175,7 @@ None of these touch the live gateway, its files, or Tailscale:
 - `tests/unit_sudo_broker.sh` and `tests/unit_lengths_undo.py`: sudo broker against a fake `sudo`, bypass limits, per-chat grants, two phones, custom lengths, undo/redo, "log back in without asking".
 - `android/`: `./gradlew testDebugUnitTest` (unit and Robolectric Compose UI tests) and `./gradlew lintDebug`.
 - `tests/unit_reboot_once_login.sh` and `tests/live_reboot_once_install.sh`: login-keyring PAM module, waiter, gate, installer and `--remove` in a throwaway container (needs Docker).
-- `tests/unit_login_backend.py`, `tests/unit_reboot_block.py`, `tests/unit_crash_login.py`, `tests/unit_setup_reboot.py`: login backends, helper block, crash log-in flow and "without asking", `mcp-gateway setup reboot`.
+- `tests/live_login_screens.sh`: SDDM, LightDM and greetd with Ubuntu 24.04 real packages, PAM files and sudo in a throwaway container (needs Docker).
+- `tests/unit_login_backend.py`, `tests/unit_reboot_block.py`, `tests/unit_crash_login.py`, `tests/unit_setup_reboot.py`: login backends (GDM, SDDM, LightDM, greetd, KWallet; Windows and macOS stubs), helper block, crash log-in flow and "without asking", `mcp-gateway setup reboot`.
 - `tests/qr_selftest.py`: built-in QR encoder (needs OpenCV).
 - `tests/oauth-test.py`: OAuth + consent against an already running *test* gateway (`MCPGW_TEST_URL`, `MCPGW_HOME`); never point it at the live one.
