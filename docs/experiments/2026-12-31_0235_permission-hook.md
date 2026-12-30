@@ -65,3 +65,44 @@ given only with `--settings` on that command line.
 | Two prompts, one session | `-p`, two parallel Bash calls | Claude Code asks them one after the other; both allowed, both files |
 | Two sessions at once | two `-p` runs in parallel | both waiting on the phone together, each got its own Allow |
 | Auto mode | `-p --permission-mode auto` | the classifier allowed it: no prompt, the hook never ran (it only runs when a prompt would show) |
+
+## Choices made (each with its undo)
+
+| # | Choice | Why | Undo |
+| --- | --- | --- | --- |
+| 1 | The prompt travels as a new broker request kind, `claude-permission`, on the existing owner-only socket and the phone's existing `/v1/pending` and `/v1/answer` | "the same approval path sudo approvals use"; no new port, no new token | revert 0644cd2 |
+| 2 | A tap is the only answer: no password, no chat grant, bypass and the held password never count | "it never auto-allows"; a sudo password has nothing to do with a Claude Code prompt | (by design) |
+| 3 | Off by default, laptop switch `claude_permissions` (`mcp-gateway-sudo features claude_permissions on`) | a second gate besides the settings file; an instant off switch at the laptop | `features claude_permissions on`, or drop the entry from `FEATURES` |
+| 4 | Prompts are shown only to apps that ask `?kinds=claude-permission` | an older app would draw one as "sudo on ..." with a one-tap Approve | drop `_seen_by` |
+| 5 | Refused when it comes from the gateway's own `sudo_mcp.py` | a chat through the hub must not be able to raise "Claude Code asks" prompts | remove the `_gateway_tool` check in `LocalHandler` |
+| 6 | Over 20,000 characters is never sent (no decision) instead of cut | "the phone shows exactly what is being asked"; a cut-off prompt must not be allowed | raise `PERMISSION_TEXT_MAX` |
+| 7 | At most six prompts wait at once | a runaway program cannot flood the phone | `PERMISSION_MAX_PENDING` |
+| 8 | Default wait 300 s, hook timeout 330 s in the template | long enough to reach for the phone; the hook always ends before Claude Code would kill it | `MCPGW_PERMISSION_WAIT`, template `timeout` |
+| 9 | Settle hooks on PostToolUse, PostToolUseFailure, Stop, StopFailure, Interrupt, UserPromptSubmit, SessionEnd (bug 1) | Claude Code does not stop the hook when the laptop answers | remove those blocks from the template; revert 12f6f20 |
+| 10 | No "Always allow" or "switch mode" on the phone; the hook never returns `updatedInput` or `updatedPermissions` | a phone tap should never change rules or what runs | (by design) |
+| 11 | App: Allow only after the end of the prompt was on screen; notifications and Home cards offer Review and Deny, never one-tap Allow | the sudo screen only hints; a Claude prompt can be a whole file | drop `seenEnd` from the Allow button's `enabled` |
+| 12 | Broker `VERSION` stays 0.1.7 (not released yet); apps find the feature by `/v1/info` `claude_permissions: true` | the release run picks the number | bump `VERSION` in the release |
+| 13 | History keeps the one-line summary only | a Write's whole content does not belong in the log | log `fields` too |
+
+Undo and redo (rule 15): an Allow lets Claude Code go ahead at once, which is in the past, so nothing can be undone;
+the answer says so (`cannot_undo`) and the screen says it before the tap. Deny has nothing to undo either. No undo
+step was added.
+
+## Material 3 Expressive (rule 14)
+
+Checked 31 Dec: the app is on Compose BOM 2026.12.00 = material3 1.5.0, the newest stable (1.6.0 is alpha03). The new
+screen reuses the sudo screen's parts: `headlineMedium` computer name, `labelLarge` kind label, `surfaceContainerHighest`
+card with `labelMedium` labels and monospace `bodyLarge` text, `LinearWavyProgressIndicator` for the wait, a fixed
+bottom bar with `ButtonDefaults.shapes()` (shape morphing) at `MediumContainerHeight`, Deny as an `OutlinedButton` in
+the error colour, Allow as the filled `Button` in the primary (his green) colour. Deviations:
+- The kind label uses the **tertiary** colour (sudo uses primary) so a Claude Code prompt reads as a different kind at
+  a glance. M3 allows tertiary for "contrasting accents"; noted because the sudo screen is primary.
+- Deny is on the left, Allow on the right, in one row (the sudo screen stacks Deny under Approve). M3 dialogs put the
+  confirming action last (end side); a two-button row matches that.
+- Not checked on a device; renders only (Robolectric).
+
+## NEEDS_HARSH
+
+- Whether to switch it on, and where: his own sessions (`~/.claude/settings.json`), only the queue's sessions
+  (`--settings` in the queue's command line), or neither. Steps in docs/PERMISSIONS.md "Switching it on and off".
+- A real-phone test after the broker and app are released (the tests here used a scratch broker and Robolectric).
