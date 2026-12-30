@@ -28,6 +28,7 @@ loginctl and systemd-creds from DIR/fakebin, so tests/unit_login_backend.py runs
 """
 import json
 import os
+import shutil
 import re
 import subprocess
 import sys
@@ -411,6 +412,7 @@ def gdm_enable_once(env, d, mode):
     if not os.path.exists(flag):
         with open(conf) as f, open(orig + ".tmp", "w") as g:
             g.write(f.read())
+        shutil.copymode(conf, orig + ".tmp")       # keep the original's mode (sudo's umask 077 made it 0600)
         os.replace(orig + ".tmp", orig)
     with open(conf) as f:
         text = f.read()

@@ -443,10 +443,31 @@ def close_leftover_prompts():
 _keyring_lock = threading.Lock()      # two phones re-sending the password at once unlock it once
 
 
+def _owner_on_seat():
+    """True when this user has a graphical session on a seat that is not closing (loginctl)."""
+    me = str(os.getuid())
+    try:
+        r = subprocess.run(["loginctl", "list-sessions", "--no-legend"], capture_output=True, timeout=20)
+        for ln in r.stdout.decode(errors="replace").splitlines():
+            f = ln.split()
+            if len(f) < 4 or f[1] != me or not f[3].startswith("seat"):
+                continue
+            p = subprocess.run(["loginctl", "show-session", f[0], "-p", "Type", "-p", "Class", "-p", "State"],
+                               capture_output=True, timeout=20).stdout.decode(errors="replace")
+            d = dict(x.split("=", 1) for x in p.splitlines() if "=" in x)
+            if d.get("State") != "closing" and d.get("Class") == "user" and d.get("Type") in ("x11", "wayland", "mir"):
+                return True
+    except Exception:
+        return False
+    return False
+
+
 def unlock_keyring_if_locked(pw):
     try:
         with _keyring_lock:
-            if not os.path.exists(AUTOLOGIN_USED) or not _secrets_running():
+            # old laptop, 30 Dec 2026: after a crash at the login screen the phone's re-send unlocked the keyring
+            # with nobody logged in, because this boot's auto-login marker was still there
+            if not os.path.exists(AUTOLOGIN_USED) or not _secrets_running() or not _owner_on_seat():
                 return
             if keyring_locked() is not True:
                 return

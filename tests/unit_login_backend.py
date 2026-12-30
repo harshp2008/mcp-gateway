@@ -222,6 +222,20 @@ class Gdm(unittest.TestCase):
         finally:
             r.close()
 
+    def test_saved_original_keeps_the_file_mode(self):
+        # old laptop, 30 Dec 2026: under sudo's umask 077 the saved copy came out 0600, and the reset copied that
+        # back over /etc/gdm3/custom.conf, which then only root could read
+        r = Root()
+        old = os.umask(0o077)
+        try:
+            os.chmod(r.p("/etc/gdm3/custom.conf"), 0o644)
+            rc, out, err = r.run("enable-once", "--mode", "relogin", stdin=b"")
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(stat.S_IMODE(os.stat(r.p("/var/lib/mcpgw/custom.conf.orig")).st_mode), 0o644)
+        finally:
+            os.umask(old)
+            r.close()
+
     def test_reset_restores(self):
         r = Root()
         try:
