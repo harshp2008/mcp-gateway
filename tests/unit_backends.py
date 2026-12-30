@@ -181,7 +181,7 @@ class Gortex(unittest.TestCase):
         for args in (["render"], ["backend", "add", "terminal"], ["backend", "list"]):
             h.cli(*args)
         self.assertNotIn("gortex", h.settings()["backends"])
-        src = read(CLI)
+        src = read(os.path.join(REPO, "gateway", "mcpgw_commands", "desktop.py"))
         preset_of = src[src.index("def preset_of"):src.index("def is_gateway_entry")]
         self.assertNotIn("gortex", preset_of)     # `desktop` import never turns a Desktop entry into the preset
 

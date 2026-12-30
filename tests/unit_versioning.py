@@ -54,6 +54,8 @@ def make_tree(base, version, protocol=1, broken_updater=False):
     shutil.copy(os.path.join(REPO, "bin", "mcp-gateway"), os.path.join(t, "bin", "mcp-gateway"))
     for f in ("approver.py", "devwatch.py", "devwatch_proxy.py", "updater.py", "platform_adapter.py"):
         shutil.copy(os.path.join(REPO, "gateway", f), os.path.join(t, "gateway", f))
+    shutil.copytree(os.path.join(REPO, "gateway", "mcpgw_commands"), os.path.join(t, "gateway", "mcpgw_commands"),
+                    ignore=shutil.ignore_patterns("__pycache__"))
     if broken_updater:
         open(os.path.join(t, "gateway", "updater.py"), "a").write("\ndef broken(:\n")
     return t
@@ -71,6 +73,8 @@ def flat_install(home, version):
     shutil.copy(os.path.join(REPO, "bin", "mcp-gateway"), os.path.join(home, "bin", "mcp-gateway"))
     for f in ("approver.py", "devwatch.py", "devwatch_proxy.py", "updater.py", "platform_adapter.py"):
         shutil.copy(os.path.join(REPO, "gateway", f), os.path.join(home, f))
+    shutil.copytree(os.path.join(REPO, "gateway", "mcpgw_commands"), os.path.join(home, "mcpgw_commands"),
+                    ignore=shutil.ignore_patterns("__pycache__"), dirs_exist_ok=True)
     open(os.path.join(home, "VERSION"), "w").write(version + "\n")
     json.dump({"name": "t", "public_url": "", "role": "standalone", "backends": {}, "clients": []},
               open(os.path.join(home, "settings.json"), "w"))
@@ -526,7 +530,7 @@ class StatusVersions(unittest.TestCase):
             json.dump(state, open(os.path.join(home, "update-state.json"), "w"))
         cli = load_cli(home)
         info = {"version": "0.1.1", "protocol": 1, "devices": devices}
-        cli.http_get = lambda url, timeout=5, headers=None, data=None, method=None: (200, json.dumps(info).encode())
+        sys.modules["mcpgw_commands.versions"].http_get = lambda url, timeout=5, headers=None, data=None, method=None: (200, json.dumps(info).encode())
         return cli, cli.version_lines({"role": role})
 
     def test_offline_keeps_version_and_never_seen_is_unknown(self):

@@ -99,6 +99,7 @@ threading.Thread(target=srv.serve_forever, daemon=True).start()
 os.makedirs(f"{S}/bin")
 shutil.copy(BIN, f"{S}/bin/mcpproxyd")
 shutil.copy(os.path.join(REPO, "bin", "mcp-gateway"), f"{S}/bin/mcp-gateway")
+shutil.copytree(os.path.join(REPO, "gateway", "mcpgw_commands"), f"{S}/mcpgw_commands")
 LIVE = os.path.expanduser("~/.mcp-gateway")
 live = json.load(open(os.path.join(LIVE, "settings.json")))["backends"]          # read only: reuse its terminal backend
 json.dump({"name": "cimd-sandbox", "public_url": ISSUER, "clients": [],

@@ -183,6 +183,7 @@ for d in ("bin", "home", "state", "work/alpha one", "work/alpha two", "work/beta
     os.makedirs(os.path.join(S, d))
 shutil.copy(BIN, PROXYD)
 shutil.copy(os.path.join(REPO, "bin", "mcp-gateway"), CLI[2])
+shutil.copytree(os.path.join(REPO, "gateway", "mcpgw_commands"), os.path.join(S, "mcpgw_commands"))
 fake = os.path.join(S, "fake_backend.py")
 with open(fake, "w") as f:
     f.write(FAKE)

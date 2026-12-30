@@ -44,6 +44,7 @@ class Instance:
         os.makedirs(os.path.join(self.home, "bin"))
         shutil.copy(BIN, os.path.join(self.home, "bin", "mcpproxyd"))
         shutil.copy(os.path.join(REPO, "bin", "mcp-gateway"), os.path.join(self.home, "bin", "mcp-gateway"))
+        shutil.copytree(os.path.join(REPO, "gateway", "mcpgw_commands"), os.path.join(self.home, "mcpgw_commands"))
         if os.path.exists(os.path.join(LIVE, "bin", "dcg")):
             os.symlink(os.path.join(LIVE, "bin", "dcg"), os.path.join(self.home, "bin", "dcg"))
         json.dump({"name": name, "public_url": "", "role": role, "backends": backends, "clients": []},

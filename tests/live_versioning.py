@@ -202,6 +202,7 @@ class Computer:
                                    ("devwatch_proxy.py", "gateway/devwatch_proxy.py"), ("updater.py", "gateway/updater.py"),
                                    ("platform_adapter.py", "gateway/platform_adapter.py"), ("VERSION", "VERSION")):
             shutil.copy2(os.path.join(tree, tree_rel), os.path.join(self.home, home_rel))
+        shutil.copytree(os.path.join(tree, "gateway", "mcpgw_commands"), os.path.join(self.home, "mcpgw_commands"))
         be = {"command": [sys.executable, "-I", WHERE], "env": {"WHO": name}}
         json.dump({"name": name, "public_url": "", "role": role, "backends": {"probe": be}, "clients": [],
                    "multidevice": {"mode": "relaxed", "popup_delay_seconds": 0}},

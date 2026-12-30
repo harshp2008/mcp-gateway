@@ -521,6 +521,9 @@ install_dcg() {
 }
 
 install_files() {
+  # The CLI's modules first, so bin/mcp-gateway never runs without them. A release tree keeps them in gateway/.
+  mkdir -p "$HOME_DIR/mcpgw_commands"
+  install -m 644 "$REPO_DIR"/gateway/mcpgw_commands/*.py "$HOME_DIR/mcpgw_commands/"
   install -m 755 "$REPO_DIR/bin/mcp-gateway" "$HOME_DIR/bin/mcp-gateway"
   install -m 644 "$REPO_DIR/gateway/approver.py" "$HOME_DIR/approver.py"
   install -m 644 "$REPO_DIR/gateway/devwatch.py" "$HOME_DIR/devwatch.py"

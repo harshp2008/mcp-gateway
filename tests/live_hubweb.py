@@ -125,6 +125,7 @@ class Instance:
         os.makedirs(os.path.join(self.home, "bin"))
         shutil.copy(BIN, os.path.join(self.home, "bin", "mcpproxyd"))
         shutil.copy(os.path.join(REPO, "bin", "mcp-gateway"), os.path.join(self.home, "bin", "mcp-gateway"))
+        shutil.copytree(os.path.join(REPO, "gateway", "mcpgw_commands"), os.path.join(self.home, "mcpgw_commands"))
         for f in ("devwatch.py", "approver.py"):
             shutil.copy(os.path.join(REPO, "gateway", f), os.path.join(self.home, f))
         be = {}

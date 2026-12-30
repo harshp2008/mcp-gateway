@@ -96,6 +96,7 @@ def children_of(pid):
 os.makedirs(os.path.join(S, "bin"))
 shutil.copy(BIN, os.path.join(S, "bin", "mcpproxyd"))
 shutil.copy(os.path.join(REPO, "bin", "mcp-gateway"), os.path.join(S, "bin", "mcp-gateway"))
+shutil.copytree(os.path.join(REPO, "gateway", "mcpgw_commands"), os.path.join(S, "mcpgw_commands"))
 if os.path.exists(os.path.join(LIVE, "bin", "dcg")):
     os.symlink(os.path.join(LIVE, "bin", "dcg"), os.path.join(S, "bin", "dcg"))
 live = json.load(open(os.path.join(LIVE, "settings.json")))            # copy of the live backends
