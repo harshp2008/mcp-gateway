@@ -113,3 +113,116 @@ no more. Tailscale requires at least one tag on such a client; the guide makes a
 (`tag:gateway-hub-key` with an empty owner list, so nobody can apply it: kb/1068 "A tag can also have an empty list of
 owners"; kb oauth-clients "Owners and Admins can create an OAuth client with any scope and any tag that is in the
 tailnet") and the helper never sends a tag.
+
+## Emulator run (31 Dec 16:12-16:22 IST)
+
+Sandbox `/tmp/w11c-sandbox.*` on the Main laptop: a fake Tailscale API (port 18770; five devices: a new
+`gateway-pixel-9` waiting for approval, this emulator's `gateway-sdk-gphone64-x86-64-1` just joined, its old offline
+copy, a guest's waiting `gateway-guest`, the laptop), a scratch sudo broker 0.1.9 (loopback 18768, fake sudo, joined to
+a hub "tvbox") and the hub helper (loopback 18769, test seams, `set` from stdin with a made-up client). Emulator: AVD
+Android 15 google_apis x86_64 in the sandbox, headless, private adb server (`-P 5038`, ports 5600/5601), `iptables`
+DNAT on the emulator of fake tailnet addresses 100.64.77.77:8768 and 100.64.77.78:8769 to the host. Debug APK of this
+branch. Nothing else on the laptop or the tailnet was touched; everything was stopped after.
+
+| Step | Seen in the app | Seen at the fake API |
+|---|---|---|
+| Add a computer by address 100.64.77.77, Pair with the sudo password | "Paired" | - |
+| Home, about 10 s later | card *New devices on your tailnet*: gateway-pixel-9 "Waiting for approval · signed in 5 min ago" with **Approve**; this device "Joined 7 min ago · key expiry is on" with **Turn off key expiry** and **Remove old copy**; log "Key stored on the hub". The guest's device and the laptop are not on the card | token asked with `scope=devices:core` |
+| Approve | "Approved gateway-pixel-9; key expiry off."; the device leaves the card; log has both lines "sdk_gphone64_x86_64 via laptop" | `POST /device/nPIXEL/authorized {authorized: true}`, `POST /device/nPIXEL/key {keyExpiryDisabled: true}` |
+| Turn off key expiry | the button goes | `POST /device/nEMU/key` |
+| Remove old copy, **Cancel** | dialog "Remove gateway-sdk-gphone64-x86-64 from your tailnet? ... last online 2 days ago. This can't be undone ..." | nothing |
+| Remove old copy, **Remove** | "Removed gateway-sdk-gphone64-x86-64." | `DELETE /device/nEMUOLD` |
+| Helper stopped | the card is gone within 25 s | - |
+| Fixed build, fresh fake tailnet | "Your hub tvbox ..." (bug 4), Approve again works | the same two POSTs |
+
+Not on the emulator: the setup step's one tap. It needs the built-in Tailscale node in its approval or key-expiry
+stage, and the committed `tsbridge.aar` is arm64 only; the step's three states are covered by the Robolectric
+renders (`HubKeyUiTest`), and the step itself is the one from PR 50.
+
+## Security review
+
+What each attacker can do with this feature on (and what they could already do without it).
+
+**An attacker on the tailnet** (a device of another user in his tailnet, a shared-in device, a tagged server):
+- Reaches only port 8769 on the hub's tailnet address (never Funnel or the internet). `GET /v1/hello` says the
+  service, version and on/off, nothing more.
+- Everything else needs the caller's address to belong to the owner's Tailscale user (`tailscale whois`; a tagged
+  node has no user): otherwise `not_your_device`, no token is forwarded, nothing reaches Tailscale. 20 refusals a
+  minute and the helper answers 429 for the rest of the minute.
+- A device they sign in with their own account, even named `gateway-...`, is never on the card and is refused
+  (`not_yours`; tested with `gateway-guest`).
+- One of **his own** devices taken over: passes the whois check but still needs a phone's pairing token, which only
+  the phone holds (the broker keeps its SHA-256). With a stolen token: only the three actions within the rules.
+- The token is only ever sent to the broker of a computer in the hub's own list, at a tailnet address of the owner,
+  never at the hub itself (`computer_is_hub`), never through a redirect or a proxy (tests
+  `test_a_computer_on_the_hub_itself_is_refused`, `test_a_redirect_from_a_broker_is_not_followed`).
+- Residual: someone who has **his** Tailscale login could sign in a device named `gateway-...` and wait for him to
+  tap Approve on Home. The card says "Only approve a device you are setting up now" and the device must be under
+  30 minutes old. Without the feature the Machines page shows the same device with the same Approve. A match code
+  (next steps) would close this.
+
+**A chat on a laptop** (runs as Harsh's user, can use that laptop's terminal):
+- Cannot read the secret: it is on the hub, root only. Cannot read a phone's pairing token (only hashes on the laptop).
+- Can (audit D1) rewrite the user-level sudo broker so that `/v1/whoami` says yes to any token, then call the hub
+  from that laptop. It then gets exactly the three actions within the rules: approve one of his own `gateway-...`
+  devices that has waited under 30 minutes, turn key expiry off for one that joined in the last hour, remove an
+  offline older copy of such a device (`confirmed` is just a field it can send). Everything is logged on the hub and
+  shown on the card ("... via laptop"). It cannot act on any other device, approve something older, or make keys.
+  The root-owned broker (docs/ROOT-BROKER.md) closes this for a laptop that uses it.
+- A chat on **the hub** (if the hub serves its own terminal): cannot read `/etc/mcpgw-tskey` (root, 0700), cannot
+  change the code the service runs (a root-owned copy in `/usr/local/lib/mcpgw-tskey`), cannot stop it. It can edit
+  the hub's `settings.json`, which is why a computer pointing at the hub is refused (found and fixed in this review:
+  bug 5). If the hub's user can use sudo without a password, it could read the secret: see NEEDS_HARSH.
+- No answer of the service or of `mcp-gateway tailscale-key status|log` contains the secret or a token (tests
+  `test_stored_root_only_and_never_shown`, `test_secret_in_no_log_or_answer`,
+  `test_tailscale_error_is_reported_without_the_secret`).
+
+**Someone with the box** (it is in his home; an RK3188 TV box with no disk encryption, so root through its storage
+is easy):
+- Already, without this feature: they hold the hub's Tailscale node (a device on his tailnet as him) and the gateway's
+  own secrets.
+- With it: the OAuth secret, which works from anywhere until revoked and is not bound by the hub's rules: list every
+  device, approve, remove, and (Tailscale's words) "manipulate tags on devices". Not: make auth keys (no `auth_keys`
+  scope, the helper never asks for one), change the policy file, users or DNS, or read traffic. Since they cannot
+  make keys, approving only helps them for a device signed in with an account of his tailnet.
+- What to do: revoke the client in the admin console, which works without the box (docs/TAILSCALE_HUB_KEY.md).
+
+## Choices (each with its undo)
+
+| # | Choice | Why | Undo |
+|---|---|---|---|
+| 1 | A separate root service on the hub (`mcpgw-tskey`, port 8769), not part of `mcpproxyd` | keeps the secret out of the gateway user's processes and files | `mcp-gateway tailscale-key wipe`; revert c34b670 |
+| 2 | The app proves itself with its existing pairing token, which the hub checks with the issuing broker (`GET /v1/whoami`, broker 0.1.9) | no new secret on the phone, no new pairing step; the token goes only to the broker that issued it | revert ace94d0 (the endpoint is read-only) and the Gate |
+| 3 | Only the owner's untagged, not shared-in devices named `gateway-...`, 30 min to approve, 60 min for key expiry and old copies | the narrowest set that covers a Gateway setup | `HOST_PREFIX`, `APPROVE_WINDOW`, `RECENT_WINDOW` in `gateway/ts_hubkey.py` |
+| 4 | Approve also turns key expiry off (one tap) | the item asks for one tap for both | the app sends `key_expiry_off: false` (`HubKeyApi.approve(keyOff = false)`) |
+| 5 | Approval from another paired app's Home; the step offers the tap only when the device can reach the hub | a waiting device cannot reach the tailnet, a new one has no pairing | remove `HubKeySection` from Home / the offer in `TailscaleStep` |
+| 6 | Remove needs the user's yes (dialog) and `confirmed: true`; no undo | Tailscale deletes the entry; the dialog says it can't be undone | - |
+| 7 | Tokens asked with `scope=devices:core` only, never tags | no more power than needed even if the client has more scopes | `SCOPE` |
+| 8 | The tag in the guide has no owners | nobody can put it on a device | the guide's step 1 |
+| 9 | Off by default: no unit until `set`; `serve` exits 0 without a secret | the item: optional, off | - |
+| 10 | Refused actions log no name of devices that are not his Gateway devices | the app shows the log (bug 1) | `Service._log` |
+| 11 | The service runs a root-owned copy of its code; `mcp-gateway tailscale-key update` after a gateway update | the gateway's own copy belongs to the hub's user | `ExecStart` in the unit |
+| 12 | A computer whose broker is the hub itself is refused; no redirects, no env proxies | bug 5 | `Gate.check`, `OPENER` |
+| 13 | The app looks for the hub once a minute while none answers, every 5 min when one does; Home reads the card every 10 s | little traffic when the feature is off | `HubKeyLive` |
+| 14 | The card shows only with something to do, or an action in the last 24 h | Home stays as it was when nothing happens | `HubKeySection` |
+| 15 | The hub's name comes from the computer's `/v1/whoami` | bug 4 | `HubKey.hubOf` |
+
+**Undo and redo.** None added. The three actions change Tailscale, not the app; approval and key expiry can be
+reversed only on the Machines page (deauthorize, enable key expiry), and removal not at all, as the dialog says.
+Offering an "undo" for approval would mean removing the device, which signs it out: not a mirror of the action.
+
+## Material 3 Expressive
+
+Kept: `SectionCard` as elsewhere on Home; filled **Approve** at `MediumContainerHeight` with the expressive shapes;
+outlined secondary actions; text buttons with `ButtonDefaults.shapes()`; `LoadingIndicator` while working; an
+`AlertDialog` with a warning icon in the error colour and the destructive confirm in the error colour (as Home's other
+destructive dialog); UScreen Pro green from the theme; light and dark rendered.
+Deviation: **Remove old copy** is one line and ends with "…" for long names (the full name is in the dialog), to keep
+the card short.
+
+## Revert
+
+- Before release: close the draft PR and delete the branch; nothing else changed.
+- After release: on the hub `mcp-gateway tailscale-key wipe`, then revoke the client in the admin console and remove
+  the tag line; `git revert` the commits of this branch (broker 0.1.9's `/v1/whoami` is read-only and may stay); the
+  app without the card is the previous release.

@@ -14,7 +14,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -155,7 +155,7 @@ fun HubKeyCard(
     asking?.let { (o, d) ->
         AlertDialog(
             onDismissRequest = { asking = null },
-            icon = { Icon(Icons.Filled.Info, null) },
+            icon = { Icon(Icons.Filled.Warning, null, tint = colors.error) },
             title = { Text("Remove the old copy?") },
             text = { Text(HubKey.removeQuestion(o, d, nowSec), style = MaterialTheme.typography.bodyMedium) },
             confirmButton = {
