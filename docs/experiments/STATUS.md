@@ -1,6 +1,12 @@
-# Status (newest record: 2026-12-31_0428_permission-hook-on.md)
+# Status (newest record: 2026-12-31_0608_onboarding-tailscale-fix.md)
 
 ## Done
+- [x] **App: setup's built-in Tailscale step stays until the device is usable** (31 Dec, branch
+      `gateway-onboarding-tailscale-fix`, draft PR, not released; record 2026-12-31_0608): sign in, approval (one
+      button to the Machines page, the app returns by itself) and key expiry (turn off or keep), Next only when done,
+      Back keeps it; a second setup after clearing data names the old offline entry. Emulator run against Tailscale's
+      test control server; not yet on the tablet or with the real tailnet. The hub minting pre-approved tagged keys
+      was researched and not built (tagged devices cannot pair with the sudo broker).
 - [x] **Release 0.7.7** (31 Dec, record 2026-12-31_0428_permission-hook-on, in progress): PR 48 merged with PRs 40,
       47 and 42 already on `main`. Switch-on, tablet and real-device test: see that record.
 - [x] **Claude Code permission prompts on the phone, built** (PR 48, released in 0.7.7): a PermissionRequest hook asks the phone through the sudo broker; Allow or Deny there
@@ -113,6 +119,12 @@
       hub + laptop timed in two containers on the old laptop (record 2026-12-24_0150).
 
 ## To do
+- [ ] **Tablet (SM-X616B): the new Tailscale step with the real tailnet** after a release of branch
+      `gateway-onboarding-tailscale-fix` (Harsh's yes): Run setup again (or clear data), sign in, Approve this
+      device, Disable key expiry. And remove the stale `gateway-sm-x616b` node (offline, left by the re-setup of
+      31 Dec 06:05) on the Machines page, with Harsh's yes.
+- [ ] Decide on the hub holding a Tailscale OAuth client with `devices:core` (approve, key expiry, remove old copies;
+      docs/ROADMAP.md backlog).
 - [ ] **OLD-LAPTOP: do not run `mcp-gateway update helper` or the installer line `update status` prints** there (bug
       below) until it runs a release with the fix; its sudo broker is the root-owned one (now on main, PR 47).
 - [ ] **Do not run `mcp-gateway-sudo self-update main`** on any computer before the next release: it pulls the broker
