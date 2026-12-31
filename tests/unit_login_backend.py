@@ -10,6 +10,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -527,7 +528,7 @@ class Guard(unittest.TestCase):
         cls.broker = os.path.join(cls.dir, "lib", "sudo_broker.py")
         write(cls.broker, FAKE_BROKER)
         cls.helper = os.path.join(cls.dir, "sbin", "mcpgw-reboot-once")
-        write(cls.helper, HELPER.format(backend=BACKEND), 0o755)
+        write(cls.helper, HELPER.format(backend=shlex.quote(BACKEND)), 0o755)
         cls.link = os.path.join(cls.dir, "link-to-helper")
         os.symlink(cls.helper, cls.link)
         cls.copy = os.path.join(cls.dir, "copy-of-helper")
