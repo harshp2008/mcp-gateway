@@ -118,7 +118,8 @@ Found in the 2026-12-23 security audit (`docs/experiments/2026-12-23_1833_securi
   reboot, keyring or crash log-in request; every password check is counted in one lockout, one at a time; a crash
   log-in ask keeps its chat tag only when it comes from the gateway's `sudo_mcp.py`; a crash counts only when
   systemd or gnome-shell wrote the journal line about an installed unit; `self-update` uses `main` unless told
-  otherwise (record `docs/experiments/2026-12-30_1415_sudo-broker-hardening.md`). An optional root-owned mode moves
+  otherwise (record `docs/experiments/2026-12-30_1415_sudo-broker-hardening.md`; since broker 0.1.8, not released
+  yet, it takes the newest release instead and never an older broker, [UPDATES.md](UPDATES.md)). An optional root-owned mode moves
   the broker's code, settings and history to root: [ROOT-BROKER.md](ROOT-BROKER.md).
 - **Bypass approves everything.** With bypass on, every `sudo_run` command runs without the phone, **including the
   reboot-and-log-in-once action** (since 2026-12-24, owner's call), editing `/etc/gdm3/custom.conf`, adding users,

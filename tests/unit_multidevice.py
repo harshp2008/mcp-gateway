@@ -6,7 +6,7 @@ Every CLI call runs in a throwaway home. Never touches the live gateway.
 
   python3 -I tests/unit_multidevice.py
 """
-import importlib.util, io, json, os, shutil, subprocess, sys, tempfile, time, unittest, urllib.error
+import importlib.util, io, json, os, re, shutil, subprocess, sys, tempfile, time, unicodedata, unittest, urllib.error
 from unittest import mock
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -198,6 +198,117 @@ class Approver(unittest.TestCase):
         cmd = z.command("T", "X", "Yes", "No", None, 60)
         self.assertIn("--no-markup", cmd)
         self.assertIn("--timeout=60", cmd)
+
+    # ---- long arguments (security audit D8)
+
+    LONG = "echo start; " + "x" * 3000 + " ; echo END-OF-COMMAND"
+
+    def tool_popup(self, args, answers=("ok",), show=(), can_show_all=True):
+        """Run one tool question against a popup that gives the listed answers. -> (result, the full views)."""
+        test, viewed, answers, show = self, [], list(answers), list(show)
+
+        class Scripted(self.ap.Popup):
+            def ask(self, title, text, ok, cancel, extra=None, timeout=280, still_pending=None):
+                test.shown.append((title, text, ok, cancel, extra, timeout))
+                return answers.pop(0)
+
+            def show(self, title, text, ok, cancel, timeout, still_pending=None):
+                viewed.append((title, text, ok, cancel))
+                return show.pop(0)
+        Scripted.can_show_all = can_show_all
+        self.ap.popup = Scripted
+        r = self.ap.ask_tool({"tool": "terminal_run_command", "args": args, "user": "client:a"}, "LAPTOP-2", None)
+        self.assertEqual(answers, [], "not every popup was shown")
+        return r, viewed
+
+    def test_long_command_shows_its_start_and_end(self):
+        r, _ = self.tool_popup({"command": self.LONG, "cwd": "/srv/x"})
+        self.assertIs(r, True)
+        title, text, _ok, _no, extra, _t = self.shown[0]
+        self.assertIn("echo start;", text)
+        self.assertIn("echo END-OF-COMMAND", text)
+        self.assertIn("/srv/x", text)
+        self.assertEqual(extra, "Show all")
+        hidden = int(re.search(r"LONG: ([\d,]+) characters", text).group(1).replace(",", ""))
+        self.assertGreater(hidden, 1800)
+        self.assertIn(f"[... {hidden:,} characters NOT SHOWN ...]", text)
+        self.assertLessEqual(len(self.ap.wrap(text).split("\n")), 27)          # fits a 720 px screen
+        self.assertLessEqual(max(map(len, self.ap.wrap(text).split("\n"))), self.ap.WRAP_COLS)
+
+    def test_short_arguments_are_shown_whole_without_a_note(self):
+        self.tool_popup({"command": "ls -la", "cwd": "/tmp"})
+        _title, text, _ok, _no, extra, _t = self.shown[0]
+        self.assertIn('"command": "ls -la"', text)
+        self.assertIsNone(extra)
+        self.assertNotIn("LONG", text)
+        self.assertNotIn("NOT SHOWN", text)
+
+    def test_many_short_lines_keep_the_last_ones(self):
+        self.tool_popup({"files": [f"f{i}" for i in range(400)] + ["LAST-FILE"]})
+        text = self.shown[0][1]
+        self.assertIn('"f0"', text)
+        self.assertIn("LAST-FILE", text)
+        self.assertNotIn('"f200"', text)
+
+    def test_head_and_tail_accounts_for_every_character(self):
+        src = "a b " * 100 + "漢" * 500 + "\n\n" + "z" * 900
+        spans = self.ap.wrap_spans(src)
+        self.assertEqual("".join(src[s:e] for s, e in spans), src.replace("\n", ""))
+        width = lambda line: sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in line)
+        self.assertLessEqual(max(width(src[s:e]) for s, e in spans), self.ap.WRAP_COLS)
+        shown, hidden = self.ap.head_and_tail(src)
+        head, tail = re.split(r"\n\n\[\.\.\. [\d,]+ characters NOT SHOWN \.\.\.\]\n\n", shown)
+        head, tail = head.replace("\n", ""), tail.replace("\n", "")
+        flat = src.replace("\n", "")
+        self.assertTrue(flat.startswith(head))
+        self.assertTrue(flat.endswith(tail))
+        self.assertEqual(hidden, len(src) - spans[self.ap.ARGS_HEAD - 1][1] - (len(src) - spans[-self.ap.ARGS_TAIL][0]))
+        self.assertGreater(hidden, 0)
+        self.assertEqual(self.ap.head_and_tail("one\ntwo"), ("one\ntwo", 0))
+        self.assertEqual(self.ap.head_and_tail(""), ("", 0))
+
+    def test_show_all_holds_everything_and_back_returns_to_the_question(self):
+        r, viewed = self.tool_popup({"command": self.LONG}, answers=("extra", "ok"), show=("ok",))
+        self.assertIs(r, True)
+        self.assertIn(self.LONG, viewed[0][1])
+        self.assertEqual(viewed[0][2:], ("Back to the question", "Deny"))
+        self.assertEqual(len(self.shown), 2)
+
+    def test_show_all_never_approves(self):
+        r, _ = self.tool_popup({"command": self.LONG}, answers=("extra", "cancel"), show=("ok",))
+        self.assertIs(r, False)             # "Back" is not "Approve"
+        for answer in ("cancel", "timeout"):
+            r, _ = self.tool_popup({"command": self.LONG}, answers=("extra",), show=(answer,))
+            self.assertIs(r, False, answer)
+        r, _ = self.tool_popup({"command": self.LONG}, answers=("extra",), show=("gone",))
+        self.assertEqual(r, "gone")
+
+    def test_show_all_keeps_the_end_of_an_enormous_text(self):
+        text = self.ap.capped("START" + "y" * 500_000 + "END")
+        self.assertTrue(text.startswith("START"))
+        self.assertTrue(text.endswith("END"))
+        self.assertIn("too long to show", text)
+        self.assertLess(len(text), 201_000)
+
+    def test_popup_without_a_full_view_says_to_deny(self):
+        r, viewed = self.tool_popup({"command": self.LONG}, answers=("cancel",), can_show_all=False)
+        self.assertIs(r, False)
+        self.assertIsNone(self.shown[0][4])
+        self.assertIn("Deny if unsure", self.shown[0][1])
+        self.assertEqual(viewed, [])
+
+    def test_zenity_wraps_long_words_and_feeds_the_full_view(self):
+        cmd = self.ap.ZenityPopup().command("T", "w" * 500, "Yes", "No", None, 60)
+        text = [c for c in cmd if c.startswith("--text=")][0][len("--text="):]
+        self.assertLessEqual(max(map(len, text.split("\n"))), self.ap.WRAP_COLS)
+        out = os.path.join(self.sb.home, "viewed")
+
+        class Cat(self.ap.ZenityPopup):
+            def show_command(self, title, ok, cancel, timeout):
+                return ["sh", "-c", 'cat >"$1"', "sh", out]
+        self.assertEqual(Cat().show("T", "q" * 200_000 + "END", "Back", "Deny", 30), "ok")
+        got = open(out).read()
+        self.assertEqual(got.replace("\n", ""), "q" * 200_000 + "END")
 
     def test_windows_popup_script_passes_text_safely(self):
         w = self.ap.WindowsPopup()

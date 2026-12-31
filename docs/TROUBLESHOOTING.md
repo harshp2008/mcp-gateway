@@ -107,7 +107,7 @@ The tables below cover every check in `mcp-gateway doctor` (`bin/mcp-gateway`) a
 | Sudo broker installed but not running | `systemctl --user status mcp-gateway-sudo` | `systemctl --user restart mcp-gateway-sudo`; inspect `journalctl --user -u mcp-gateway-sudo -n 30` (it exits if Tailscale is not running) |
 | Sudo broker runs, but chats have no `sudo` tools | `mcp-gateway doctor` | Run `mcp-gateway setup laptop` to add the `sudo` tool server |
 | Sudo broker differs from this release | `mcp-gateway update status` | Run `mcp-gateway update helper` (and `mcp-gateway backend restart sudo` if `sudo_mcp.py` changed) |
-| Sudo helper on older version lacks Custom times / `log_back_in_after_crash` | `mcp-gateway-sudo status` | Run `mcp-gateway update helper` (or `mcp-gateway-sudo self-update main && mcp-gateway backend restart sudo` from a clone; run `self-update` twice if coming from before broker 0.1.4) |
+| Sudo helper on older version lacks Custom times / `log_back_in_after_crash` | `mcp-gateway-sudo status` | Run `mcp-gateway update helper` (or `mcp-gateway-sudo self-update && mcp-gateway backend restart sudo` from a clone; on a broker older than 0.1.8 write `self-update main`, and run it twice if coming from before 0.1.4) |
 | `reboot_once` installer exits on Fedora/Arch | Check `/etc/gdm3/custom.conf` | `scripts/linux/reboot-once/install.sh` currently requires `/etc/gdm3/custom.conf` ([REBOOT.md](REBOOT.md)) |
 | `adb` not found when running `setup app` | `mcp-gateway doctor` | `sudo apt install adb`, then `mcp-gateway setup app` |
 | Phone app update stuck on "Android will ask you to confirm" (app 0.7.2) | Check app version on phone | Open Android Settings > Apps > Gateway > **Force stop**, open Gateway again, and retry (fixed in 0.7.3) |

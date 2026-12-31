@@ -11,6 +11,7 @@
 - **Claude's published identity (CIMD) is shared by every Claude.ai account.** The gateway never trusts a bare `oauth:https://...` identity. "Approve & trust" trusts only that one sign-in (`oauth:https://claude.ai/...#<id>`, kept across token refreshes). `mcp-gateway trust add` without `#<id>` is refused, and bare entries in `trusted.json` are ignored (`doctor` warns).
 - **CIMD SSRF protection.** Identity documents are fetched only from allowlisted hosts (default `claude.ai`), over HTTPS, never from private/loopback/Tailscale addresses, with no redirects, at most 64 KiB.
 - **Refresh token reuse window (since 0.7.5).** A rotated refresh token stays usable until its successor is used (at most 7 days and 5 renewals), so a repeated or lost renewal does not sign an app out. A stolen copy of a replaced token is accepted during that same window. Refused renewals are logged without tokens.
+- **The approval shows what runs (audit D8, on the source tree, not released yet).** The desktop popup and the hub website show the start and the end of long arguments, say how much is left out and offer it all ("Show all"; that view can only go back or deny). Invisible and direction-changing characters are written as `\uXXXX`. See [LIMITATIONS.md](LIMITATIONS.md) L34.
 - **Dangerous terminal commands are blocked.** Terminal commands go through [dcg](https://github.com/Dicklesworthstone/destructive_command_guard) (pinned `v0.17.0` in `install.sh`). WhatsApp sends are not filtered by dcg.
 - **Device links stay private.** Hub-to-node traffic, `/device/ask`, `/device/report`, `/approvals` and the hub website `/hub` run on the Tailscale-only port (`8766`), never on Funnel. Devices authenticate reports with their join token.
 - **Device scoping is a seatbelt, not a security boundary.** Anyone the hub trusts can name any enrolled computer. The real gates are OAuth, the popup, and dcg.
@@ -27,7 +28,7 @@
 
 ## Optional: Claude Code permission prompts on the phone (off by default)
 
-- A Claude Code hook on the laptop sends "Do you want to proceed?" to the phone through the sudo broker; Allow or Deny there answers it ([PERMISSIONS.md](PERMISSIONS.md)). Built on branch `gateway-permission-hook`, not switched on anywhere.
+- A Claude Code hook on the laptop sends "Do you want to proceed?" to the phone through the sudo broker; Allow or Deny there answers it ([PERMISSIONS.md](PERMISSIONS.md)). Released in 0.7.7; off unless you turn `claude_permissions` on (on Main laptop since 2026-12-31).
 - It never allows on its own: a timeout, the broker down, the switch off or any error gives no decision, and Claude Code's own prompt stays. Bypass and chat grants never answer it.
 - Only programs running as you on that laptop can send one (owner-only socket); a chat through the hub cannot. Turn it off at once with `mcp-gateway-sudo features claude_permissions off`.
 

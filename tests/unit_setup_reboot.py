@@ -13,6 +13,8 @@ import unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CLI = os.path.join(REPO, "bin", "mcp-gateway")
+# the installer line for user "tester"; the path is quoted when the checkout's path has a space
+INSTALL_AS_TESTER = r"install\.sh'? tester"
 
 
 class SetupReboot(unittest.TestCase):
@@ -106,7 +108,7 @@ class SetupRebootOnOtherSystems(unittest.TestCase):
         self.assertIn("Restart and log in once:       Tested", out)
         self.assertIn("Log back in after a crash:     Tested", out)
         self.assertNotIn("Experimental", out)
-        self.assertRegex(out, r"sudo bash \S+install\.sh tester\n")              # no --experimental-ok
+        self.assertRegex(out, r"sudo bash .+install\.sh'? tester\n")              # no --experimental-ok
         self.assertIn("Keyring step: GNOME keyring: not unlocked at the auto-login yet", out)
 
     def test_sddm_is_experimental_shows_kwallet_and_stops_without_yes(self):
@@ -115,21 +117,21 @@ class SetupRebootOnOtherSystems(unittest.TestCase):
         self.assertIn("KWallet", out)
         self.assertIn("Session after the auto-login:  plasma", out)
         self.assertIn("--experimental-ok yes", out)
-        self.assertNotIn("install.sh tester", out)                                 # nothing offered to run
+        self.assertNotRegex(out, INSTALL_AS_TESTER)                                # nothing offered to run
 
     def test_sddm_with_yes_passes_it_on_to_the_installer(self):
         rc, out = self.run_on("sddm", SDDM, "--reboot-action", "install", "--experimental-ok", "yes")
-        self.assertIn("install.sh tester --experimental-ok", out)
+        self.assertRegex(out, INSTALL_AS_TESTER + " --experimental-ok")
 
     def test_session_asked_when_the_login_screen_cannot_tell(self):
         files = {"/usr/share/xsessions/a.desktop": "x", "/usr/share/xsessions/b.desktop": "x",
                  "/etc/pam.d/sddm-autologin": "auth required pam_permit.so\n"}
         rc, out = self.run_on("sddm", files, "--reboot-action", "install", "--experimental-ok", "yes")
         self.assertIn("Not supported here: no desktop session found", out)
-        self.assertNotIn("install.sh tester", out)
+        self.assertNotRegex(out, INSTALL_AS_TESTER)
         rc, out = self.run_on("sddm", files, "--reboot-action", "install", "--experimental-ok", "yes",
                               "--reboot-session", "b")
-        self.assertIn("install.sh tester --session b --experimental-ok", out)
+        self.assertRegex(out, INSTALL_AS_TESTER + " --session b --experimental-ok")
 
     def test_greetd_keyring_waits_for_the_phone(self):
         rc, out = self.run_on("greetd", GREETD, "--reboot-action", "status")
@@ -140,7 +142,7 @@ class SetupRebootOnOtherSystems(unittest.TestCase):
         rc, out = self.run_on("xdm", {}, "--reboot-action", "install")
         self.assertIn("Not supported here: no supported login screen found (xdm)", out)
         self.assertIn("Why not every Linux system?", out)
-        self.assertNotIn("install.sh tester", out)
+        self.assertNotRegex(out, INSTALL_AS_TESTER)
 
     def test_windows_and_macos_say_design_only(self):
         for plat, word in (("win32", "AutoAdminLogon"), ("darwin", "FileVault")):

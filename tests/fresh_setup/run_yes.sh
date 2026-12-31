@@ -13,6 +13,8 @@ DIST="${DIST:?set DIST to a folder with a release archive + SHA256SUMS: scripts/
 INST="${INST:-$REPO/install.sh}"
 OUT="${OUT:-/tmp/mcpgw-fresh-out}/yes"; rm -rf "$OUT"; mkdir -p "$OUT"
 V=$(tr -d ' \n' < "$REPO/VERSION")   # the archive in DIST is built from this checkout
+fail=0      # the exit status: 1 after any step that failed, so a run whose containers died does not pass
+step() { [ "$1" = 0 ] || { fail=1; echo "FAILED (rc=$1): $2" | tee -a "$OUT/times.txt"; }; }
 now() { date +%s.%N; }
 dt() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.1f", b - a }'; }
 start_c() {
@@ -42,32 +44,43 @@ BOOT="MCPGW_API_BASE=http://127.0.0.1:8800/api MCPGW_WEB_BASE=http://127.0.0.1:8
 t0=$(now)
 ux $H "curl -fsSL http://127.0.0.1:8800/install.sh | env $BOOT MCPGW_TAILNET_URL=http://127.0.0.1:8765 bash -s -- hub --yes --name fresh-hub --access tailnet --approvals laptop --add-laptop print" > "$OUT/1-hub.log" 2>&1
 rc=$?; t1=$(now)
-echo "hub setup (bootstrap, slow+cut download, --yes): rc=$rc $(dt "$t0" "$t1") s" | tee "$OUT/times.txt"
+echo "hub setup (bootstrap, slow+cut download, --yes): rc=$rc $(dt "$t0" "$t1") s" | tee -a "$OUT/times.txt"
+step $rc "hub setup"
 CODE=$(grep -o 'mcp-gateway join http://127.0.0.1:8765 [A-Z0-9-]*' "$OUT/1-hub.log" | tail -1 | awk '{print $4}')
 echo "code from the hub's output: ${CODE:+(found)}" | tee -a "$OUT/times.txt"
+[ -n "$CODE" ]; step $? "the hub printed a join code"
 
 t0=$(now)
 ux $L "curl -fsSL http://127.0.0.1:8800/install.sh | env $BOOT MCPGW_TAILNET_URL=http://127.0.0.1:18766 bash -s -- laptop --yes --hub http://127.0.0.1:18765 --code $CODE --label 'Fresh laptop'" > "$OUT/2-laptop.log" 2>&1
 rc=$?; t1=$(now)
 echo "laptop setup (bootstrap, --yes, joins the hub): rc=$rc $(dt "$t0" "$t1") s" | tee -a "$OUT/times.txt"
+step $rc "laptop setup"
 
 # The hub's website is off with an http tailnet address (tests), so the hub applies the join at its next restart.
 ux $H "~/.local/bin/mcp-gateway restart && ~/.local/bin/mcp-gateway devices list" > "$OUT/3-hub-devices.log" 2>&1
+step $? "hub restart and device list"
 ux $H 'M=~/.local/bin/mcp-gateway; $M client add e2e >/dev/null 2>&1; $M trust add client:e2e >/dev/null 2>&1; T=$($M client token e2e);
   python3 -I ~/.mcp-gateway/app/tests/mcpclient.py http://127.0.0.1:8765 "$T" list;
   python3 -I ~/.mcp-gateway/app/tests/mcpclient.py http://127.0.0.1:8765 "$T" call fresh-laptop_run_command "{\"command\": \"hostname; whoami\", \"wait\": 20}"' > "$OUT/4-e2e.log" 2>&1
+step $? "tool call from the hub to the laptop"
 
 t0=$(now)
 ux $H "~/.local/bin/mcp-gateway setup hub --yes --add-laptop skip" > "$OUT/5-hub-again.log" 2>&1
 rc=$?; t1=$(now)
 echo "hub setup again (--yes, nothing given): rc=$rc $(dt "$t0" "$t1") s" | tee -a "$OUT/times.txt"
+step $rc "hub setup again"
 t0=$(now)
 ux $L "~/.local/bin/mcp-gateway setup laptop --yes" > "$OUT/6-laptop-again.log" 2>&1
 rc=$?; t1=$(now)
 echo "laptop setup again (--yes, nothing given): rc=$rc $(dt "$t0" "$t1") s" | tee -a "$OUT/times.txt"
+step $rc "laptop setup again"
 ux $H "~/.local/bin/mcp-gateway doctor" > "$OUT/7-hub-doctor.log" 2>&1
 ux $L "~/.local/bin/mcp-gateway doctor" > "$OUT/8-laptop-doctor.log" 2>&1
 ux $H "cat ~/.mcp-gateway/settings.json" > "$OUT/9-hub-settings.json" 2>&1
 ux $L "cat ~/.mcp-gateway/settings.json" > "$OUT/9-laptop-settings.json" 2>&1
 docker exec $H cat /tmp/fakegh.log > "$OUT/fakegh-hub.log" 2>&1
+for c in $H $L; do
+  [ "$(docker inspect -f '{{.State.Running}}' "$c" 2>/dev/null)" = true ]; step $? "container $c is still running"
+done
 echo DONE | tee -a "$OUT/times.txt"
+exit $fail

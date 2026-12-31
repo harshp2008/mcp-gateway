@@ -6541,10 +6541,10 @@ index 0000000..1e0b686
 +}
 diff --git a/cmd/mcpproxyd/hubweb.go b/cmd/mcpproxyd/hubweb.go
 new file mode 100644
-index 0000000..d1a8957
+index 0000000..16ae86a
 --- /dev/null
 +++ b/cmd/mcpproxyd/hubweb.go
-@@ -0,0 +1,631 @@
+@@ -0,0 +1,696 @@
 +package main
 +
 +// Local patch (2026-12-03, CC-hub-website-and-seamless-devices): the hub's own
@@ -6574,6 +6574,7 @@ index 0000000..d1a8957
 +// 'none', a CSP that allows only this site's own script and style.
 +
 +import (
++	"bytes"
 +	"context"
 +	"crypto/hmac"
 +	"crypto/rand"
@@ -6594,6 +6595,7 @@ index 0000000..d1a8957
 +	"strings"
 +	"sync/atomic"
 +	"time"
++	"unicode"
 +
 +	"github.com/hoophq/mcpproxy/approval"
 +	"github.com/hoophq/mcpproxy/auth/authserver"
@@ -7001,8 +7003,69 @@ index 0000000..d1a8957
 +type item struct {
 +	ID, Kind, Title, Device, Who, Detail string
 +	Args                                 string
++	FullArgs                             string // set only when Args leaves the middle out
++	Hidden                               int    // characters Args leaves out
 +	CanTrust                             bool
 +	Created                              time.Time
++}
++
++// How much of a call's arguments the approvals page shows before "Show all":
++// the start and the end, so a long command cannot hide what it does at the
++// end (security audit D8). Counted in characters.
++const (
++	argsHead    = 900
++	argsTail    = 600
++	argsFullMax = 200_000
++)
++
++// readableJSON indents a call's arguments the way they will run: "&&" and ">"
++// stay as typed (the default encoder writes them as \u0026 and \u003e).
++func readableJSON(raw json.RawMessage) string {
++	var v any
++	d := json.NewDecoder(bytes.NewReader(raw))
++	d.UseNumber()
++	if len(raw) == 0 || d.Decode(&v) != nil {
++		return string(raw)
++	}
++	var b bytes.Buffer
++	e := json.NewEncoder(&b)
++	e.SetEscapeHTML(false)
++	e.SetIndent("", "  ")
++	if e.Encode(v) != nil {
++		return string(raw)
++	}
++	return strings.TrimSuffix(b.String(), "\n")
++}
++
++// visible writes invisible and direction-changing characters as \uXXXX, so
++// what the owner reads is what runs. Newline and tab are kept. Display only
++// (the desktop popup and the phone do the same, security audit F5).
++func visible(s string) string {
++	var b strings.Builder
++	for _, c := range s {
++		switch {
++		case c != '\n' && c != '\t' && unicode.In(c, unicode.Cc, unicode.Cf, unicode.Co, unicode.Cs, unicode.Zl, unicode.Zp):
++			if c <= 0xFFFF {
++				fmt.Fprintf(&b, "\\u%04x", c)
++			} else {
++				fmt.Fprintf(&b, "\\U%08x", c)
++			}
++		default:
++			b.WriteRune(c)
++		}
++	}
++	return b.String()
++}
++
++// headAndTail returns the first and last characters of a long text with a line
++// in between that says how many are left out, and that number (0 = all of s).
++func headAndTail(s string, head, tail int) (string, int) {
++	r := []rune(s)
++	if len(r) <= head+tail {
++		return s, 0
++	}
++	hidden := len(r) - head - tail
++	return fmt.Sprintf("%s\n\n[... %d characters NOT SHOWN ...]\n\n%s", string(r[:head]), hidden, string(r[len(r)-tail:])), hidden
 +}
 +
 +func (w *hubWeb) items() []item {
@@ -7038,16 +7101,18 @@ index 0000000..d1a8957
 +		default:
 +			it.Kind = "tool"
 +			it.Title = "Run " + v.Tool + " on " + it.Device + "?"
-+			if b, err := json.MarshalIndent(json.RawMessage(v.Args), "", "  "); err == nil {
-+				it.Args = string(b)
-+				if len(it.Args) > 1500 {
-+					it.Args = it.Args[:1500] + "\n…(cut)"
++			if full := visible(readableJSON(v.Args)); full != "" {
++				it.Args, it.Hidden = headAndTail(full, argsHead, argsTail)
++				if it.Hidden > 0 {
++					it.FullArgs, _ = headAndTail(full, argsFullMax/2, argsFullMax/2)
 +				}
 +			}
 +		}
 +		if _, err := trustable(v); err == nil && w.trust != nil && w.trust.path != "" {
 +			it.CanTrust = true
 +		}
++		// An app chooses its own name: mark what cannot be seen or reorders text.
++		it.Title, it.Detail, it.Who = visible(it.Title), visible(it.Detail), visible(it.Who)
 +		out = append(out, it)
 +	}
 +	return out
@@ -7193,10 +7258,10 @@ index 0000000..7be7808
 +{{end}}
 diff --git a/cmd/mcpproxyd/hubweb/approvals.html b/cmd/mcpproxyd/hubweb/approvals.html
 new file mode 100644
-index 0000000..be03952
+index 0000000..1a3de72
 --- /dev/null
 +++ b/cmd/mcpproxyd/hubweb/approvals.html
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,29 @@
 +{{define "title"}}Approvals{{end}}
 +{{define "content"}}
 +<h1>Approvals</h1>
@@ -7217,6 +7282,8 @@ index 0000000..be03952
 +{{with .Detail}}<p>{{.}}</p>{{end}}
 +<p class="muted">On {{.Device}} · from {{.Who}} · <time datetime="{{clock .Created}}">{{utc .Created}}</time></p>
 +{{with .Args}}<pre class="args">{{.}}</pre>{{end}}
++{{if .FullArgs}}<p><strong>{{.Hidden}} characters in the middle are not shown above.</strong></p>
++<details><summary>Show all arguments</summary><pre class="args full">{{.FullArgs}}</pre></details>{{end}}
 +<form method="post" action="/hub/approvals/{{.ID}}" class="buttons"><input type="hidden" name="csrf" value="{{$.CSRF}}">
 +{{if eq .Kind "oauth"}}{{if .CanTrust}}<button class="big primary" name="action" value="trust">Approve &amp; trust</button>{{end}}<button class="big{{if not .CanTrust}} primary{{end}}" name="action" value="approve">Approve once</button>
 +{{else}}<button class="big primary" name="action" value="approve">Approve</button>{{if .CanTrust}}<button class="big" name="action" value="trust">Approve &amp; trust</button>{{end}}{{end}}
@@ -7464,7 +7531,7 @@ index 0000000..b6bced9
 +})();
 diff --git a/cmd/mcpproxyd/hubweb/static/style.css b/cmd/mcpproxyd/hubweb/static/style.css
 new file mode 100644
-index 0000000..e5414c4
+index 0000000..5863e17
 --- /dev/null
 +++ b/cmd/mcpproxyd/hubweb/static/style.css
 @@ -0,0 +1,34 @@
@@ -7498,22 +7565,23 @@ index 0000000..e5414c4
 +.code{font-family:ui-monospace,monospace;letter-spacing:.1em}
 +.qr{background:#fff;padding:.5rem;border-radius:8px;max-width:280px}.qr svg{width:100%;height:auto;display:block}
 +.opt{display:flex;gap:.6rem;align-items:center;padding:.6rem 0;min-height:44px}.opt input{width:22px;height:22px;flex:0 0 auto}
-+.args{max-height:14rem;overflow:auto}
++.args.full{max-height:60vh;overflow:auto}summary{cursor:pointer;padding:.6rem 0}
 +footer{color:var(--muted);font-size:.8rem;text-align:center;padding:1.5rem 1rem}
 +a{color:var(--acc)}
 +.sys{border-collapse:collapse;width:100%}.sys th,.sys td{border-bottom:1px solid var(--line);text-align:left;padding:.4rem .3rem}.warnt{color:var(--warn)}
 diff --git a/cmd/mcpproxyd/hubweb_test.go b/cmd/mcpproxyd/hubweb_test.go
 new file mode 100644
-index 0000000..1348f85
+index 0000000..8b0972d
 --- /dev/null
 +++ b/cmd/mcpproxyd/hubweb_test.go
-@@ -0,0 +1,359 @@
+@@ -0,0 +1,391 @@
 +package main
 +
 +import (
 +	"bytes"
 +	"context"
 +	"encoding/json"
++	"fmt"
 +	"log/slog"
 +	"net/http"
 +	"net/http/httptest"
@@ -7525,6 +7593,7 @@ index 0000000..1348f85
 +	"sync"
 +	"testing"
 +	"time"
++	"unicode/utf8"
 +
 +	"github.com/hoophq/mcpproxy/approval"
 +	"github.com/hoophq/mcpproxy/config"
@@ -7865,6 +7934,36 @@ index 0000000..1348f85
 +	}
 +	if files, _ := filepath.Glob(filepath.Join(wt.dir, "codes", "*.json")); len(files) != 1 {
 +		t.Fatal("the code was spent although the device could not be reached")
++	}
++}
++
++// The approvals page is where a tool call is judged: it must show a command as
++// it runs (not HTML-escaped JSON), mark invisible characters, and never hide
++// the end of a long one (security audit D8).
++func TestHubWebApprovalArguments(t *testing.T) {
++	wt := newWebT(t)
++	long := "echo start; " + strings.Repeat("é", 4000) + " ; echo END-OF-COMMAND"
++	for i, cmd := range []string{"a && b > c < d", "echo safe \u202e txt", long} {
++		args, _ := json.Marshal(map[string]string{"command": cmd})
++		wt.store.Hold(context.Background(), gateway.HeldCall{Session: fmt.Sprint("s", i), User: "client:x",
++			Tool: "terminal_run_command", Rule: "approval", Args: args, Device: "Main laptop"})
++	}
++	page := wt.req("GET", "/hub/approvals", nil, nil).Body.String()
++	if !strings.Contains(page, "a &amp;&amp; b &gt; c &lt; d") || strings.Contains(page, `\u0026`) {
++		t.Fatalf("a command is not shown as it runs: %s", page)
++	}
++	if strings.Contains(page, "\u202e") || !strings.Contains(page, `echo safe \u202e txt`) {
++		t.Fatal("a direction override is not marked")
++	}
++	preview := page[strings.LastIndex(page, `<pre class="args">`):]
++	preview = preview[:strings.Index(preview, "</pre>")]
++	if !strings.Contains(preview, "echo start;") || !strings.Contains(preview, "echo END-OF-COMMAND") ||
++		!strings.Contains(preview, "characters NOT SHOWN") || !utf8.ValidString(preview) || len([]rune(preview)) > 1700 {
++		t.Fatalf("preview of a long command: %d runes: %s", len([]rune(preview)), preview)
++	}
++	if strings.Count(page, "<details>") != 1 || !strings.Contains(page, "Show all arguments") ||
++		!strings.Contains(page, strings.Repeat("é", 4000)) {
++		t.Fatal("the whole long command is not one click away (and only for the long one)")
 +	}
 +}
 diff --git a/cmd/mcpproxyd/icon.go b/cmd/mcpproxyd/icon.go
@@ -10893,10 +10992,10 @@ index 0000000..450f8b2
 +}
 diff --git a/gateway/chattag.go b/gateway/chattag.go
 new file mode 100644
-index 0000000..7a27766
+index 0000000..4266180
 --- /dev/null
 +++ b/gateway/chattag.go
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,225 @@
 +package gateway
 +
 +// Local patch (2026-12-23, per-chat sudo approval): a per-chat tag on every
@@ -10934,6 +11033,7 @@ index 0000000..7a27766
 +	"crypto/sha256"
 +	"encoding/hex"
 +	"encoding/json"
++	"log/slog"
 +	"os"
 +	"strings"
 +	"unicode"
@@ -10965,23 +11065,34 @@ index 0000000..7a27766
 +}
 +
 +func loadOrCreateChatKey(path string, g *Gateway) []byte {
++	var log *slog.Logger
++	if g != nil {
++		log = g.log
++	}
++	return loadOrCreateKey(path, "chat key", "chats are asked again", log)
++}
++
++// loadOrCreateKey reads a 32-byte key from path (hex, mode 600), or makes one
++// there. what and lost name it in the log. With no path, or a path that cannot
++// be written, the key lives in memory until the process ends.
++func loadOrCreateKey(path, what, lost string, log *slog.Logger) []byte {
 +	if path != "" {
 +		if b, err := os.ReadFile(path); err == nil {
 +			if k, derr := hex.DecodeString(strings.TrimSpace(string(b))); derr == nil && len(k) == chatKeyBytes {
 +				return k
 +			}
-+			if g != nil && g.log != nil {
-+				g.log.Warn("chat key file is damaged; making a new one (chats are asked again)", "file", path)
++			if log != nil {
++				log.Warn(what+" file is damaged; making a new one ("+lost+")", "file", path)
 +			}
 +		}
 +	}
 +	k := make([]byte, chatKeyBytes)
 +	if _, err := rand.Read(k); err != nil {
-+		panic("chat key: no randomness: " + err.Error())
++		panic(what + ": no randomness: " + err.Error())
 +	}
 +	if path != "" {
-+		if err := atomicfile.Write(path, []byte(hex.EncodeToString(k)+"\n"), 0o600); err != nil && g != nil && g.log != nil {
-+			g.log.Warn("chat key not saved; it lives in memory until restart", "file", path, "err", err)
++		if err := atomicfile.Write(path, []byte(hex.EncodeToString(k)+"\n"), 0o600); err != nil && log != nil {
++			log.Warn(what+" not saved; it lives in memory until restart", "file", path, "err", err)
 +		}
 +	}
 +	return k
@@ -12542,10 +12653,10 @@ index 0000000..41ce94e
 +}
 diff --git a/gateway/devcodes.go b/gateway/devcodes.go
 new file mode 100644
-index 0000000..2661723
+index 0000000..bbee1b2
 --- /dev/null
 +++ b/gateway/devcodes.go
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,196 @@
 +package gateway
 +
 +// Local patch: session codes that survive a hub restart.
@@ -12556,8 +12667,9 @@ index 0000000..2661723
 +// laptop restarted, held a code the hub no longer knew ("wrong, expired or
 +// already used"). Now:
 +//
-+//   - codes are kept on disk (CodeFile) as SHA-256 hashes, never in clear
-+//     text (a code is not logged or written anywhere in the clear);
++//   - codes are kept on disk (CodeFile) as HMACs under this hub's own key
++//     (session-code.key beside it), never in clear text (a code is not
++//     logged or written anywhere in the clear);
 +//   - a spent or expired code stays as a short-lived tombstone, so the hub
 +//     can say WHY a code does not work (and what to do next);
 +//   - a chat may hold a few live codes at once (the one in its instructions
@@ -12568,11 +12680,13 @@ index 0000000..2661723
 +// per-device attempt limits (10/min, 30 failures/hour) still apply.
 +
 +import (
++	"crypto/hmac"
 +	"crypto/sha256"
 +	"encoding/hex"
 +	"encoding/json"
 +	"errors"
 +	"os"
++	"path/filepath"
 +	"time"
 +
 +	"github.com/hoophq/mcpproxy/internal/atomicfile"
@@ -12612,9 +12726,38 @@ index 0000000..2661723
 +	Codes map[string]*pendingCode `json:"codes"`
 +}
 +
-+func codeKey(code string) string {
++// codeKeyFile is where the key for the stored codes lives: beside the code
++// file. No code file = no file, the key lives in memory.
++func codeKeyFile(codeFile string) string {
++	if codeFile == "" {
++		return ""
++	}
++	return filepath.Join(filepath.Dir(codeFile), "session-code.key")
++}
++
++// codeKey is a code's name in the map and in the code file. It is an HMAC
++// under this hub's key, so the code file alone does not give the codes away (a
++// plain hash of 6 digits falls to a million guesses, security audit D12).
++func (md *multiDevice) codeKey(code string) string {
++	m := hmac.New(sha256.New, md.codeSecret)
++	m.Write([]byte("mcpgw-session-code:" + code))
++	return hex.EncodeToString(m.Sum(nil))
++}
++
++// oldCodeKey is how a hub from before the key named a code. Codes it handed
++// out keep working until they expire; nothing new is stored this way.
++func oldCodeKey(code string) string {
 +	h := sha256.Sum256([]byte("mcpgw-session-code:" + code))
 +	return hex.EncodeToString(h[:])
++}
++
++// findCodeLocked finds a code's entry under either name; md.mu must be held.
++func (md *multiDevice) findCodeLocked(code string) (*pendingCode, bool) {
++	if pc, ok := md.codes[md.codeKey(code)]; ok {
++		return pc, true
++	}
++	pc, ok := md.codes[oldCodeKey(code)]
++	return pc, ok
 +}
 +
 +// loadCodes reads the code file (md.mu need not be held: called at start).
@@ -12670,7 +12813,7 @@ index 0000000..2661723
 +	if !codeRe.MatchString(code) {
 +		return nil, codeUnknown
 +	}
-+	pc, ok := md.codes[codeKey(code)]
++	pc, ok := md.findCodeLocked(code)
 +	switch {
 +	case !ok:
 +		return nil, codeUnknown
@@ -12712,13 +12855,17 @@ index 0000000..2661723
 +}
 diff --git a/gateway/devcodes_test.go b/gateway/devcodes_test.go
 new file mode 100644
-index 0000000..d51dedd
+index 0000000..2cb5e6a
 --- /dev/null
 +++ b/gateway/devcodes_test.go
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,357 @@
 +package gateway_test
 +
 +import (
++	"crypto/hmac"
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
 +	"os"
 +	"path/filepath"
 +	"regexp"
@@ -12964,12 +13111,117 @@ index 0000000..d51dedd
 +		t.Fatalf("the real code must survive guessing from another computer: %q", msg)
 +	}
 +}
++
++// storedCodes is the code file's map: stored name -> entry.
++func storedCodes(t *testing.T, dir string) map[string]json.RawMessage {
++	t.Helper()
++	b, err := os.ReadFile(filepath.Join(dir, "codes.json"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	var f struct{ Codes map[string]json.RawMessage }
++	if err := json.Unmarshal(b, &f); err != nil {
++		t.Fatal(err)
++	}
++	return f.Codes
++}
++
++func plainHash(code string) string {
++	h := sha256.Sum256([]byte("mcpgw-session-code:" + code))
++	return hex.EncodeToString(h[:])
++}
++
++// A 6-digit code's plain hash falls to a million guesses, so the stored name is
++// an HMAC under this hub's own key (security audit D12).
++func TestCodeStoredUnderThisHubsKey(t *testing.T) {
++	dir := t.TempDir()
++	h := codeHub(t, dir, twoNodes(t), nil)
++	waitOnline(t, h)
++	code := initCode(t, h.client(t, "/mcp"))
++
++	keyFile := filepath.Join(dir, "session-code.key")
++	st, err := os.Stat(keyFile)
++	if err != nil || st.Mode().Perm() != 0o600 {
++		t.Fatalf("key file: %v %v", st, err)
++	}
++	b, _ := os.ReadFile(keyFile)
++	key, err := hex.DecodeString(strings.TrimSpace(string(b)))
++	if err != nil || len(key) != 32 {
++		t.Fatalf("key: %d bytes, %v", len(key), err)
++	}
++	m := hmac.New(sha256.New, key)
++	m.Write([]byte("mcpgw-session-code:" + code))
++	codes := storedCodes(t, dir)
++	if _, ok := codes[hex.EncodeToString(m.Sum(nil))]; !ok {
++		t.Fatalf("the code is not stored as its HMAC: %v", codes)
++	}
++	if _, ok := codes[plainHash(code)]; ok {
++		t.Fatal("the code is stored as a plain hash")
++	}
++}
++
++// Codes a hub from before the key handed out keep working after the update.
++func TestCodeFromBeforeTheKeyStillWorks(t *testing.T) {
++	nodes, dir := twoNodes(t), t.TempDir()
++	h := codeHub(t, dir, nodes, nil)
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	code := initCode(t, c)
++	h.front.Close()
++	h.gw.Close()
++
++	codes := storedCodes(t, dir)
++	if len(codes) != 1 {
++		t.Fatalf("codes: %v", codes)
++	}
++	for _, entry := range codes {
++		b, _ := json.Marshal(map[string]any{"codes": map[string]json.RawMessage{plainHash(code): entry}})
++		if err := os.WriteFile(filepath.Join(dir, "codes.json"), b, 0o600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if err := os.Remove(filepath.Join(dir, "session-code.key")); err != nil {
++		t.Fatal(err)
++	}
++	h2 := codeHub(t, dir, nodes, nil)
++	waitOnline(t, h2)
++	if msg, ok := whoami(h2, "laptop-b", code); !ok || !strings.Contains(msg, "Done") {
++		t.Fatalf("a code from before the update: ok=%v %q", ok, msg)
++	}
++}
++
++// A lost or damaged key only costs the outstanding codes; it is not an error
++// for the chat, and a new key is written.
++func TestCodeKeyDamaged(t *testing.T) {
++	nodes, dir := twoNodes(t), t.TempDir()
++	h := codeHub(t, dir, nodes, nil)
++	waitOnline(t, h)
++	code := initCode(t, h.client(t, "/mcp"))
++	h.front.Close()
++	h.gw.Close()
++	keyFile := filepath.Join(dir, "session-code.key")
++	if err := os.WriteFile(keyFile, []byte("not a key\n"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	h2 := codeHub(t, dir, nodes, nil)
++	waitOnline(t, h2)
++	if msg, ok := whoami(h2, "laptop-b", code); !ok || !strings.Contains(msg, "no longer valid") {
++		t.Fatalf("old code under a new key: ok=%v %q", ok, msg)
++	}
++	if b, _ := os.ReadFile(keyFile); len(strings.TrimSpace(string(b))) != 64 {
++		t.Fatalf("no new key: %q", b)
++	}
++	c := h2.client(t, "/mcp")
++	if msg, ok := whoami(h2, "laptop-b", initCode(t, c)); !ok || !strings.Contains(msg, "Done") {
++		t.Fatalf("a new code: %q", msg)
++	}
++}
 diff --git a/gateway/devfirstuse_test.go b/gateway/devfirstuse_test.go
 new file mode 100644
-index 0000000..2891eca
+index 0000000..19e7261
 --- /dev/null
 +++ b/gateway/devfirstuse_test.go
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,134 @@
 +package gateway_test
 +
 +// Local patch (0.1.1): nothing is sent to a device before the hub has heard in
@@ -12977,7 +13229,11 @@ index 0000000..2891eca
 +// startup probe runs, so only the first use itself can ask.
 +
 +import (
++	"net/http"
++	"net/http/httptest"
++	"runtime"
 +	"strings"
++	"sync/atomic"
 +	"testing"
 +	"time"
 +
@@ -13050,6 +13306,54 @@ index 0000000..2891eca
 +	}
 +	if st := deviceState(hub, "main-laptop"); !st.UpdateNeeded {
 +		t.Fatalf("state: %+v", st)
++	}
++}
++
++// Close must end the device health checks it started: one left running reads the protocol numbers that the next
++// test (or the rest of the program) writes. The health URL here never answers, so a check is in flight at Close.
++func TestCloseEndsRunningDeviceChecks(t *testing.T) {
++	f := newFlakyNode(t)
++	release := make(chan struct{})
++	var stall atomic.Bool
++	entered := make(chan struct{}, 1)
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if stall.Load() && r.URL.Path == "/healthz" {
++			select {
++			case entered <- struct{}{}:
++			default:
++			}
++			select {
++			case <-release:
++			case <-r.Context().Done():
++			}
++			return
++		}
++		f.srv.Config.Handler.ServeHTTP(w, r)
++	}))
++	t.Cleanup(func() { close(release); srv.Close() })
++	watchers := func() int {
++		buf := make([]byte, 1<<22)
++		return strings.Count(string(buf[:runtime.Stack(buf, true)]), "gateway.(*health).deviceWatch(")
++	}
++	before := watchers() // gateways that other tests never closed
++	hub, _, _ := newFlakyHub(t, srv.URL, 0, func(o *gateway.Options) { o.DeviceProbeTimeout = time.Minute })
++	stall.Store(true)
++	select {
++	case <-entered:
++	case <-time.After(5 * time.Second):
++		t.Fatal("no heartbeat arrived")
++	}
++	start := time.Now()
++	hub.Close()
++	if d := time.Since(start); d > 10*time.Second {
++		t.Fatalf("Close took %s: it waited for the check instead of cancelling it", d)
++	}
++	deadline := time.Now().Add(2 * time.Second) // a goroutine that has signalled done may not have exited yet
++	for watchers() > before {
++		if time.Now().After(deadline) {
++			t.Fatal("a device check is still running after Close")
++		}
++		time.Sleep(10 * time.Millisecond)
 +	}
 +}
 diff --git a/gateway/devhealth.go b/gateway/devhealth.go
@@ -13748,10 +14052,10 @@ index 0000000..eed1369
 +}
 diff --git a/gateway/devices.go b/gateway/devices.go
 new file mode 100644
-index 0000000..199e9dd
+index 0000000..141f7cc
 --- /dev/null
 +++ b/gateway/devices.go
-@@ -0,0 +1,1780 @@
+@@ -0,0 +1,1782 @@
 +package gateway
 +
 +// Local patch: several computers behind one hub ("multi-device").
@@ -13931,11 +14235,12 @@ index 0000000..199e9dd
 +	log    *slog.Logger
 +	now    func() time.Time
 +
-+	mu      sync.Mutex
-+	hints   map[string]Hint
-+	codes   map[string]*pendingCode // hash of code -> session (see devcodes.go)
-+	picks   map[string]*pickRun     // session key -> latest picker
-+	waiters map[string][]chan struct{}
++	mu         sync.Mutex
++	hints      map[string]Hint
++	codes      map[string]*pendingCode // hash of code -> session (see devcodes.go)
++	codeSecret []byte                  // names the codes; see devcodes.go
++	picks      map[string]*pickRun     // session key -> latest picker
++	waiters    map[string][]chan struct{}
 +	// whoamiHits: recent code reports per device (rate limit).
 +	whoamiHits  map[string][]time.Time
 +	whoamiFails map[string][]time.Time // failed codes per device, last hour
@@ -14004,6 +14309,7 @@ index 0000000..199e9dd
 +	}
 +	sort.Slice(md.devs, func(i, j int) bool { return md.devs[i].Label < md.devs[j].Label })
 +	md.scopes = newScopeStore(o.ScopeFile, o.ScopeIdle, g.log)
++	md.codeSecret = loadOrCreateKey(codeKeyFile(o.CodeFile), "session code key", "chats get fresh codes", g.log)
 +	md.loadCodes()
 +	md.sticky = newStickyStore(o.StickyFile, o.StickyTTL, g.log)
 +	md.prefs = newPrefsStore(o.PrefsFile, Prefs{DefaultDevice: o.DefaultDevice, Mode: o.Mode}, g.log)
@@ -14701,8 +15007,8 @@ index 0000000..199e9dd
 +		if code == "" {
 +			continue
 +		}
-+		if _, used := md.codes[codeKey(code)]; !used {
-+			md.codes[codeKey(code)] = &pendingCode{Key: key, Expires: now.Add(ttl), Issued: now, plain: code}
++		if _, used := md.findCodeLocked(code); !used {
++			md.codes[md.codeKey(code)] = &pendingCode{Key: key, Expires: now.Add(ttl), Issued: now, plain: code}
 +			md.saveCodesLocked()
 +			return code
 +		}
@@ -17804,7 +18110,7 @@ index 0000000..3112c09
 +	g.health.checked[name] = time.Time{}
 +}
 diff --git a/gateway/gateway.go b/gateway/gateway.go
-index dd4228f..0c9c0bd 100644
+index dd4228f..179b058 100644
 --- a/gateway/gateway.go
 +++ b/gateway/gateway.go
 @@ -11,10 +11,12 @@ import (
@@ -17981,7 +18287,7 @@ index dd4228f..0c9c0bd 100644
  	}
 +	for name := range opts.Backends {
 +		if g.spec(name).Kind == config.BackendKindDevice {
-+			go g.health.deviceWatch(name)
++			g.health.check(func() { g.health.deviceWatch(name) })
 +		}
 +	}
 +	if opts.ProbeOnStart {
@@ -18063,7 +18369,15 @@ index dd4228f..0c9c0bd 100644
  	conns := make([]*conn, 0, len(g.sess))
  	for _, c := range g.sess {
  		conns = append(conns, c)
-@@ -177,12 +345,23 @@ func (g *Gateway) reaper() {
+@@ -154,6 +322,7 @@ func (g *Gateway) Close() {
+ 	for _, c := range conns {
+ 		c.shutdown()
+ 	}
++	g.health.wait()
+ }
+ 
+ func (g *Gateway) reaper() {
+@@ -177,12 +346,23 @@ func (g *Gateway) reaper() {
  			g.log.Info("reaping idle session", "sid", c.state.ID())
  			c.shutdown()
  		}
@@ -18089,7 +18403,7 @@ index dd4228f..0c9c0bd 100644
  	c := &conn{
  		g:        g,
  		state:    st,
-@@ -192,24 +371,13 @@ func (g *Gateway) startSession(ctx context.Context, identity inspect.Identity) (
+@@ -192,24 +372,13 @@ func (g *Gateway) startSession(ctx context.Context, identity inspect.Identity) (
  	}
  	c.touch()
  	c.setCaller(ctx)
@@ -18122,10 +18436,10 @@ index dd4228f..0c9c0bd 100644
  	g.sink.Emit(ctx, audit.Event{
 diff --git a/gateway/health.go b/gateway/health.go
 new file mode 100644
-index 0000000..c963ae5
+index 0000000..1fac1c7
 --- /dev/null
 +++ b/gateway/health.go
-@@ -0,0 +1,1018 @@
+@@ -0,0 +1,1050 @@
 +package gateway
 +
 +// Local patch: per-backend health. One backend in any state (failing to
@@ -18228,6 +18542,12 @@ index 0000000..c963ae5
 +	callSeq  uint64
 +	stop     chan struct{}
 +	stopOnce sync.Once
++	// The goroutines that check devices: close cancels the check in flight (ctx) and wait returns once they ended.
++	ctx      context.Context
++	cancel   context.CancelFunc
++	checks   sync.WaitGroup
++	checksMu sync.Mutex // no goroutine is added once closed: Add must not race Wait
++	closed   bool       // under checksMu
 +	hookMu   sync.Mutex // serialises hook calls so the status file is never written out of order
 +	catMu    sync.Mutex // serialises catalog saves: compare, remember and write as one step
 +
@@ -18251,6 +18571,7 @@ index 0000000..c963ae5
 +		calls:    map[string]map[uint64]context.CancelCauseFunc{},
 +		stop:     make(chan struct{}),
 +	}
++	h.ctx, h.cancel = context.WithCancel(context.Background())
 +	now := time.Now()
 +	for name := range g.opts.Backends {
 +		h.checked[name] = now // the first periodic probe is one interval after the start-up check
@@ -18271,10 +18592,31 @@ index 0000000..c963ae5
 +
 +func (h *health) close() {
 +	h.stopOnce.Do(func() {
++		h.checksMu.Lock()
++		h.closed = true
++		h.checksMu.Unlock()
 +		close(h.stop)
++		h.cancel()
 +		h.saveDevices(true)
 +	})
 +}
++
++// check runs a device check in a goroutine that wait waits for; after close it does nothing.
++func (h *health) check(f func()) {
++	h.checksMu.Lock()
++	defer h.checksMu.Unlock()
++	if h.closed {
++		return
++	}
++	h.checks.Add(1)
++	go func() {
++		defer h.checks.Done()
++		f()
++	}()
++}
++
++// wait returns once every device check started with check has ended. Not under g.mu: a check may need it.
++func (h *health) wait() { h.checks.Wait() }
 +
 +// setVersion records what a device's health answer said about its version.
 +func (h *health) setVersion(name, version string, protocol int, updateNeeded bool) {
@@ -18542,15 +18884,19 @@ index 0000000..c963ae5
 +	}
 +	var wg sync.WaitGroup
 +	for _, n := range names {
++		if h.g.spec(n).Kind == config.BackendKindDevice {
++			h.check(func() {
++				if h.state(n).State == StateUnknown { // else a session got there first
++					h.heartbeat(n)
++				}
++			})
++			continue
++		}
 +		wg.Add(1)
 +		go func(n string) {
 +			defer wg.Done()
 +			if h.state(n).State != StateUnknown {
 +				return // a session got there first
-+			}
-+			if h.g.spec(n).Kind == config.BackendKindDevice {
-+				h.heartbeat(n)
-+				return
 +			}
 +			gen := h.generation(n)
 +			reason, tail, err := h.g.probe(n)
@@ -18695,7 +19041,7 @@ index 0000000..c963ae5
 +		return err.Error(), nil, err
 +	}
 +	if sp.Kind == config.BackendKindDevice && sp.HealthURL != "" {
-+		ctx, cancel := context.WithTimeout(context.Background(), g.opts.DeviceProbeTimeout)
++		ctx, cancel := context.WithTimeout(g.health.ctx, g.opts.DeviceProbeTimeout)
 +		defer cancel()
 +		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, sp.HealthURL, nil)
 +		resp, err := g.probeClient.Do(req)
@@ -23171,7 +23517,7 @@ index 0000000..559b5f1
 +func (g *Gateway) TraceOn() bool { return g.tr.enabled() }
 diff --git a/gateway/version.go b/gateway/version.go
 new file mode 100644
-index 0000000..2e7de4b
+index 0000000..c644dc5
 --- /dev/null
 +++ b/gateway/version.go
 @@ -0,0 +1,125 @@
@@ -23296,7 +23642,7 @@ index 0000000..2e7de4b
 +		g.health.setVersion(name, version, protocol, true) // markDown keeps the flag only for this reason; set it again anyway
 +	}
 +	if compatible && st.UpdateNeeded {
-+		go func() { _, _, _ = g.probeNow(name) }()
++		g.health.check(func() { _, _, _ = g.probeNow(name) })
 +	}
 +	return compatible
 +}

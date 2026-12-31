@@ -203,8 +203,15 @@ or removing `.updated-from-version`), restarts `mcp-gateway-sudo.service`, and r
 
 The last released sudo broker version is `0.1.7` (introduced in `0.7.7`; `0.1.6` came with `0.7.4`). Release `0.7.5` also
 updated `crash_login.py` without changing the broker's internal version string. If you installed from a git clone
-without `current/`, `mcp-gateway-sudo self-update main && mcp-gateway backend restart sudo` still works (run
-`self-update` twice if coming from a broker older than `0.1.4`).
+without `current/`, `mcp-gateway-sudo self-update && mcp-gateway backend restart sudo` still works.
+
+`self-update` (broker `0.1.8`, on the source tree, not released yet):
+
+- with no name it takes the files from the newest release tag (`vX.Y.Z`) on your clone's `origin`, and refuses if
+  that release's broker is older than the running one;
+- `self-update v0.7.7` installs that release, older or not; `self-update main` (or any branch) installs unreleased code;
+- brokers older than `0.1.8` pull a branch when no name is given (`main`, or before the 30 Dec hardening an old
+  feature branch), so name `main` there, and run it twice if coming from a broker older than `0.1.4`.
 
 ### Updating root helpers
 

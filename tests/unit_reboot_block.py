@@ -5,6 +5,8 @@ tests/unit_login_backend.py.) No root, no real sudo.
 
     python3 -I tests/unit_reboot_block.py
 """
+import atexit
+import shutil
 import importlib.util
 import os
 import tempfile
@@ -12,6 +14,7 @@ import unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TMP = tempfile.mkdtemp(prefix="mcpgw-block-")
+atexit.register(shutil.rmtree, TMP, ignore_errors=True)
 os.environ.update(MCPGW_HOME=os.path.join(TMP, "home"), MCPGW_SUDO_TEST_OWNER_OK="1")
 os.makedirs(os.environ["MCPGW_HOME"], exist_ok=True)
 BIN = os.path.join(TMP, "bin")

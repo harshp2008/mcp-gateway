@@ -16,6 +16,7 @@ Pieces (stdlib only):
   pair NAME      prints a pairing string for the phone app (token stored only as SHA-256).
   phones         lists paired phones;  unpair NAME  removes one.
   status         asks the running broker for its state (no secrets).
+  self-update [TAG|BRANCH]  replaces the broker from your clone's origin; with no name, the newest release.
   features [NAME on|off]   this laptop's remote features (remote_restart, crash_login, camera_peek).
   crash-login keys | forget-key PHONE | mode relogin|reboot   the phones' crash log-in keys and the mode.
   crash-login without-asking off   turns off "log back in without asking" (0.1.6; on only from the phone).
@@ -68,12 +69,13 @@ import sys, threading, time, unicodedata, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "0.1.7"          # 0.1.1: bypass time limit; 0.1.2: no-limit, several phones; 0.1.3: expired stays expired
+VERSION = "0.1.8"          # 0.1.1: bypass time limit; 0.1.2: no-limit, several phones; 0.1.3: expired stays expired
                            # 0.1.4: the block on helpers, features on/off, safe log-in after a crash
                            # 0.1.5: lengths in minutes, "until a time", server-side checks, undo/redo
                            # 0.1.6: "log back in without asking" (crash log-in asked for by an agent)
                            # 0.1.7: /v1/features: support level per feature, keyring and session (every login screen);
                            # sudo by full path, one counted lockout, grants for later requests only, root-owned mode
+                           # 0.1.8: self-update with no name takes the newest release, never an older broker
 _TESTING = os.environ.get("MCPGW_SUDO_TEST_OWNER_OK") == "1"     # tests only (tests/unit_sudo_broker.sh)
 
 # Root-owned mode (scripts/linux/root-broker/install.sh): this file, its state and its systemd unit belong to root, so a
@@ -3134,11 +3136,54 @@ def cmd_run(args):
     sys.exit(r["exit_code"])
 
 
+RELEASE_TAG = re.compile(r"v(\d+)\.(\d+)\.(\d+)")      # a release; a pre-release (v1.2.3-rc1) is not one
+
+
+def release_tags(repo):
+    """-> {tag name: commit} of the release tags on origin."""
+    out = subprocess.run(["git", "-C", repo, "ls-remote", "--tags", "origin"], check=True, capture_output=True,
+                         text=True, timeout=120).stdout
+    tags = {}
+    for line in out.splitlines():
+        sha, ref = line.split("\t", 1)
+        name = ref.removeprefix("refs/tags/")
+        peeled = name.endswith("^{}")                   # the commit of an annotated tag
+        name = name.removesuffix("^{}")
+        if RELEASE_TAG.fullmatch(name) and (peeled or name not in tags):
+            tags[name] = sha
+    return tags
+
+
+def version_of(source):
+    """The VERSION a broker file declares, as numbers; () when it declares none."""
+    m = re.search(rb'^VERSION = "(\d+(?:\.\d+)*)"', source, re.M)
+    return tuple(int(n) for n in m.group(1).split(b".")) if m else ()
+
+
 def cmd_self_update(args):
-    """Replace this file, and sudo_mcp.py beside it, with gateway/ from the clone's origin branch; restart the service."""
+    """self-update [TAG or BRANCH]: replace this file, and sudo_mcp.py beside it, with gateway/ from the clone's
+    origin; restart the service. With no name: the newest release tag, and never an older broker than this one."""
     repo = os.environ.get("MCPGW_SUDO_REPO", os.path.join(HOME, "Documents", "GITHUB PROJECTS", "mcp-gateway"))
-    branch = args[0] if args else "main"
-    subprocess.run(["git", "-C", repo, "fetch", "-q", "origin", branch], check=True, timeout=120)
+    want = args[0] if args else None
+    tags = release_tags(repo) if want is None or RELEASE_TAG.fullmatch(want) else {}
+    if want is None:
+        if not tags:
+            raise SystemExit("mcpgw-sudo: nothing changed: origin has no release tag (vX.Y.Z); name a branch: "
+                             "mcp-gateway-sudo self-update BRANCH")
+        tag = max(tags, key=lambda t: tuple(map(int, RELEASE_TAG.fullmatch(t).groups())))
+        print(f"newest release: {tag}")
+    else:
+        tag = want if want in tags else None
+    subprocess.run(["git", "-C", repo, "fetch", "-q", "origin", f"refs/tags/{tag}" if tag else want],
+                   check=True, timeout=120)
+    ref = tags[tag] if tag else f"origin/{want}"        # a tag by the commit origin names, not a local tag
+    if want is None:
+        theirs = subprocess.run(["git", "-C", repo, "--no-pager", "show", f"{ref}:gateway/sudo_broker.py"],
+                                check=True, capture_output=True, timeout=60).stdout
+        if version_of(theirs) < version_of(f'VERSION = "{VERSION}"'.encode()):
+            old = ".".join(map(str, version_of(theirs))) or "with no version"
+            raise SystemExit(f"mcpgw-sudo: nothing changed: the newest release ({tag}) has broker {old}, older than "
+                             f"this one ({VERSION}). To install it anyway: mcp-gateway-sudo self-update {tag}")
     me = os.path.realpath(__file__)
     mcp = os.path.join(os.path.dirname(me), "sudo_mcp.py")
     changed = []
@@ -3146,7 +3191,7 @@ def cmd_self_update(args):
                        ("crash_login.py", os.path.join(os.path.dirname(me), "crash_login.py"))):
         if not os.path.exists(path) and name != "crash_login.py":
             continue
-        got = subprocess.run(["git", "-C", repo, "--no-pager", "show", f"origin/{branch}:gateway/{name}"],
+        got = subprocess.run(["git", "-C", repo, "--no-pager", "show", f"{ref}:gateway/{name}"],
                              check=name != "crash_login.py", capture_output=True, timeout=60)
         if got.returncode != 0:
             continue              # a branch from before 0.1.4 has no crash_login.py: keep what is here

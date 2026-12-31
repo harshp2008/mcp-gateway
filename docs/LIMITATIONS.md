@@ -51,6 +51,21 @@ The app also cannot approve the device, turn key expiry off or remove an old cop
 in the admin page or its API (proposal in docs/ROADMAP.md, backlog).
 Workaround: the step's buttons open the Machines page; the app comes back when it is done.
 
+**L34. A long command's middle is only shown on request (desktop popup and hub website).**
+Why: a popup has a screen's height, so both show the start and the end of the arguments and say how many characters are
+left out; a caller can pad both ends to move something into the middle. The Windows popup (not tested on Windows) has
+no full view and may clip even the shown part.
+Workaround: press "Show all" ("Show all arguments" on the website) whenever the note appears, or Deny.
+
+**L35. `self-update` counts a pushed release tag as a release (broker 0.1.8).**
+Why: it reads your clone's `origin` with git, which has the tag before the GitHub release draft is published.
+Workaround: name the version you want (`mcp-gateway-sudo self-update v0.7.7`), or use `mcp-gateway update helper`.
+
+**L36. The session code key sits beside the codes it protects (audit D12).**
+Why: both are mode 600 files in one folder, so the HMAC only helps if the code file leaks on its own (a copy, a paste,
+a partial backup). Whoever can read the folder can still try all the codes.
+Workaround: none needed; a code is bound to one chat and expires (12 h by default).
+
 ## Multi-device (several computers behind one hub)
 
 **L1. Device scoping is a seatbelt, not a security boundary.**

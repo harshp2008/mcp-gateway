@@ -486,6 +486,24 @@ echo 'def (' > "$T/clone/gateway/sudo_mcp.py"; echo '# newer' >> "$T/clone/gatew
 git -C "$T/clone" -c user.name=t -c user.email=t@t commit -q -am broken; git -C "$T/clone" push -q origin HEAD:main
 su_ >/dev/null 2>&1; rc=$?
 [ $rc != 0 ] && cmp -s "$T/lib/sudo_broker.py" "$REPO/gateway/sudo_broker.py" && ok "self-update with a broken file on the branch changes neither" || bad "broken self-update (rc=$rc)"
+# with no name, self-update follows the newest release tag, never a branch (audit D9). main is broken at this point.
+G(){ git -C "$T/clone" -c user.name=t -c user.email=t@t "$@"; }
+su0(){ MCPGW_SUDO_REPO="$T/clone" python3 -I "$T/lib/sudo_broker.py" self-update "$@"; }
+R=$(su0 2>&1); rc=$?
+[ $rc != 0 ] && echo "$R" | grep -q 'no release tag' && ok "self-update with no release tag: nothing changed, says to name a branch" || bad "no release tag (rc=$rc $R)"
+G checkout -q HEAD~1
+release(){ cp "$REPO/gateway/sudo_broker.py" "$REPO/gateway/sudo_mcp.py" "$T/clone/gateway/"; echo "# release $1" >> "$T/clone/gateway/sudo_broker.py"
+  G commit -q -am "$1"; G tag $2 "$1"; G push -q origin "refs/tags/$1"; }
+release v0.9.0 ""; release v0.10.0 "-a -m v0.10.0"; release v0.11.0-rc1 ""
+R=$(su0 2>&1)
+grep -qx '# release v0.10.0' "$T/lib/sudo_broker.py" && echo "$R" | grep -q 'v0.10.0' && ok "self-update takes the newest release tag (0.10 after 0.9, annotated, no pre-release)" || bad "newest release ($R)"
+R=$(su0 2>&1)
+echo "$R" | grep -qx 'already up to date' && ok "self-update on the newest release: nothing to do" || bad "release twice ($R)"
+sed -i 's/^VERSION = "[0-9.]*"/VERSION = "9.0.0"/' "$T/lib/sudo_broker.py"; cp "$T/lib/sudo_broker.py" "$T/newer"
+R=$(su0 2>&1); rc=$?
+[ $rc != 0 ] && cmp -s "$T/lib/sudo_broker.py" "$T/newer" && echo "$R" | grep -q 'self-update v0.10.0' && ok "self-update never goes back to an older broker unless it is named" || bad "older release (rc=$rc $R)"
+su0 v0.9.0 >/dev/null 2>&1
+grep -qx '# release v0.9.0' "$T/lib/sudo_broker.py" && ok "self-update v0.9.0 installs the release it names, older or not" || bad "named release"
 # ---- 9: the three settings together, on a fake clock through the real HTTP handler (in one process): the password is
 # held for a whole bypass even when "remember my password" is shorter, and an expired password stays expired
 cat > "$T/hold.py" <<'EOF'
