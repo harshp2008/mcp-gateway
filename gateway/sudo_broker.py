@@ -69,13 +69,14 @@ import sys, threading, time, unicodedata, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "0.1.8"          # 0.1.1: bypass time limit; 0.1.2: no-limit, several phones; 0.1.3: expired stays expired
+VERSION = "0.1.9"          # 0.1.1: bypass time limit; 0.1.2: no-limit, several phones; 0.1.3: expired stays expired
                            # 0.1.4: the block on helpers, features on/off, safe log-in after a crash
                            # 0.1.5: lengths in minutes, "until a time", server-side checks, undo/redo
                            # 0.1.6: "log back in without asking" (crash log-in asked for by an agent)
                            # 0.1.7: /v1/features: support level per feature, keyring and session (every login screen);
                            # sudo by full path, one counted lockout, grants for later requests only, root-owned mode
                            # 0.1.8: self-update with no name takes the newest release, never an older broker
+                           # 0.1.9: /v1/whoami (phone name, joined hub) for the hub's Tailscale key helper
 _TESTING = os.environ.get("MCPGW_SUDO_TEST_OWNER_OK") == "1"     # tests only (tests/unit_sudo_broker.sh)
 
 # Root-owned mode (scripts/linux/root-broker/install.sh): this file, its state and its systemd unit belong to root, so a
@@ -2729,6 +2730,29 @@ def token_hash(header):
     return h if ok else None
 
 
+def phone_name(h):
+    """The name a paired phone gave at pairing, by its token hash."""
+    for p in load_conf()["phones"]:
+        if hmac.compare_digest(h or "", str(p.get("token_sha256", ""))):
+            return str(p.get("name") or "phone")[:40]
+    return "phone"
+
+
+def joined_hub():
+    """{host, name, device} of the hub this computer is joined to (settings.json `hub`), or None."""
+    s = owner_json(os.path.join(GATEWAY_DIR, "settings.json"))
+    hub = (s or {}).get("hub") if isinstance(s, dict) else None
+    if not isinstance(hub, dict) or not hub.get("url"):
+        return None
+    try:
+        host = urlparse(str(hub["url"])).hostname
+    except ValueError:
+        host = None
+    if not host:
+        return None
+    return {"host": host, "name": str(hub.get("name") or "hub")[:64], "device": str(hub.get("device") or "")[:64]}
+
+
 # The HTTP API for paired phones, served on the tailnet address only.
 class PhoneHandler(BaseHTTPRequestHandler):
     server_version = "mcpgw-sudo/" + VERSION
@@ -2771,6 +2795,12 @@ class PhoneHandler(BaseHTTPRequestHandler):
         if not self._auth():
             return
         u = urlparse(self.path); q = parse_qs(u.query)
+        if u.path == "/v1/whoami":
+            # 0.1.9: which phone this token is (the hub's Tailscale key helper checks a token here before it acts,
+            # docs/TAILSCALE_HUB_KEY.md) and which hub this computer is joined to (the app finds the helper there).
+            # Read only: no state changes, nothing logged.
+            return self._reply(200, {"ok": True, "service": "mcpgw-sudo", "device": device_name(),
+                                     "phone": phone_name(self.phone), "hub": joined_hub()})
         if u.path == "/v1/info":
             return self._reply(200, BROKER.info(self.phone))
         if u.path == "/v1/pending":
