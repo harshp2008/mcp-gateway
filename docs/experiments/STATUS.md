@@ -125,10 +125,8 @@
       31 Dec 06:05) on the Machines page, with Harsh's yes.
 - [ ] Decide on the hub holding a Tailscale OAuth client with `devices:core` (approve, key expiry, remove old copies;
       docs/ROADMAP.md backlog).
-- [ ] **OLD-LAPTOP: do not run `mcp-gateway update helper` or the installer line `update status` prints** there (bug
-      below) until it runs a release with the fix; its sudo broker is the root-owned one (now on main, PR 47).
-- [ ] **Do not run `mcp-gateway-sudo self-update main`** on any computer before the next release: it pulls the broker
-      from main, which now has broker 0.1.7 and the hardening (merged 30 Dec, released in 0.7.7).
+- [ ] OLD-LAPTOP runs 0.7.7 since 31 Dec (record 2026-12-31_0428), which has the fix for the root-owned helper check
+      (PR 47); its root-owned broker is still 0.1.6 (that record's NEEDS_HARSH 3).
 - [ ] **Phone (SM-A556E): update to app 0.7.7 (it has 0.7.4, record 2026-12-31_0428).** Open Gateway, menu, **Check for updates** (from 0.7.2, if it sticks on
       "Android will ask you to confirm": Force stop in Android's app settings, open, retry). Then look at the duration
       rows and the Custom time sheet, and tap the first and last button of each setting's group (the touch check below).
