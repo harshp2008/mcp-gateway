@@ -57,6 +57,7 @@ class HubKeyTest {
     @Test fun errorWords() {
         assertEquals("That device is not one of your Gateway devices.", HubKey.errorText(JSONObject("""{"error":"not_yours"}""")))
         assertTrue(HubKey.errorText(JSONObject("""{"error":"broker_too_old"}""")).contains("0.1.9"))
+        assertTrue(HubKey.errorText(JSONObject("""{"error":"computer_is_hub"}""")).contains("points at the hub itself"))
         assertEquals("The hub refused (weird).", HubKey.errorText(JSONObject("""{"error":"weird"}""")))
         assertEquals("The hub did not answer.", HubKey.errorText(JSONObject("{}")))
     }

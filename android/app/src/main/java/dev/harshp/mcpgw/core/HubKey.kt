@@ -113,6 +113,7 @@ object HubKey {
         "token_rejected", "unauthorized" -> "The hub could not check this phone's pairing. Pair the computer again."
         "broker_too_old" -> "The computer's sudo helper is too old (needs 0.1.9). Update it, then try again."
         "broker_unreachable" -> "The hub could not reach your computer to check this phone. Is it on?"
+        "computer_is_hub" -> "The hub refused: its entry for this computer points at the hub itself. Check the hub's list of computers."
         "too_many_refusals" -> "The hub refused too many requests just now. Try again in a minute."
         "tailscale" -> "Tailscale said no: " + j.optString("message").take(160)
         "" -> "The hub did not answer."
