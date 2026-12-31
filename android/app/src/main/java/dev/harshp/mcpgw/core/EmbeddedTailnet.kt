@@ -143,7 +143,13 @@ object EmbeddedTailnet {
      * 0.7.8: offline older copies of this device on the tailnet (TailscaleSetup.staleCopies).
      * Blocking like [peers]; call off the main thread.
      */
-    fun staleCopies(): List<TailPeer> = TailscaleSetup.staleCopies(status?.name.orEmpty(), myHostname, peers())
+    fun staleCopies(): List<TailPeer> {
+        val all = peers()
+        val stale = TailscaleSetup.staleCopies(status?.name.orEmpty(), myHostname, all)
+        // Counts only: no names or addresses in the log.
+        Log.i(TAG, "tailnet: ${all.size} peers, ${all.count { !it.online }} offline, ${stale.size} older copies of this device")
+        return stale
+    }
 
     /** One line for the main screen. */
     fun summary(): String {
