@@ -117,6 +117,8 @@ fun HomeScreen(nav: Nav) {
     val iconShapes = IconButtonDefaults.shapes()
 
     LaunchedEffect(Unit) { while (true) { Infos.refresh(ctx); delay(30_000) } }
+    // the hub's Tailscale key card: read every 10 s while Home is on screen (nothing when the hub has no key)
+    LaunchedEffect(Unit) { while (true) { withContext(Dispatchers.IO) { HubKeyLive.refresh(ctx) }; delay(10_000) } }
 
     var now by remember { mutableDoubleStateOf(nowSec()) }        // for the bypass time left
     LaunchedEffect(Unit) { while (true) { now = nowSec(); delay(15_000) } }
@@ -182,6 +184,7 @@ fun HomeScreen(nav: Nav) {
             ),
             modifier = Modifier.padding(pad),
             status = { TailnetChip() },
+            hubKey = { HubKeySection(ctx) },
             waiting = if (pending.isEmpty()) null else {
                 { pending.forEach { (device, r) -> key("$device/${r.id}") { RequestCard(device, r) { m, u -> said(device, m, u) } } } }
             },
@@ -233,6 +236,8 @@ fun HomeContent(
     modifier: Modifier = Modifier,
     status: @Composable () -> Unit = {},
     waiting: (@Composable () -> Unit)? = null,
+    /** The hub's Tailscale key card (docs/TAILSCALE_HUB_KEY.md); draws nothing when the hub has no key. */
+    hubKey: @Composable () -> Unit = {},
 ) {
     val colors = MaterialTheme.colorScheme
     CardColumn(modifier) {
@@ -256,6 +261,7 @@ fun HomeContent(
             SectionTitle("Waiting for you")
             waiting()
         }
+        hubKey()
 
         // 0.7.2: Q1 a computer that is not asking is an amber caution row with Turn off right there (never error red:
         // it is a state the user chose); Q8 an offline one is at the top only if it was online in the last hour.
