@@ -29,6 +29,8 @@ class GatewayClient(
     private val token: String,
     /** 0.5.2: discovery asks computers that may not run the broker, so it waits less. */
     private val connectTimeoutMs: Int = 8_000,
+    /** Extra request headers (the hub's Tailscale key helper wants `X-Mcpgw-Computer`, docs/TAILSCALE_HUB_KEY.md). */
+    private val headers: Map<String, String> = emptyMap(),
 ) {
 
     /** A broker call that failed, with the HTTP status if there was one. */
@@ -85,6 +87,7 @@ class GatewayClient(
             c.setRequestProperty("Authorization", "Bearer $token")
             c.setRequestProperty("Accept", "application/json")
             if (hostHeader != null) c.setRequestProperty("Host", hostHeader)
+            headers.forEach { (k, v) -> c.setRequestProperty(k, v) }
             if (body != null) {
                 val bytes = body.toString().toByteArray(Charsets.UTF_8)
                 c.doOutput = true
