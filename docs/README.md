@@ -8,7 +8,7 @@ Start with the [main README](../README.md) (what the gateway is, install, daily 
 | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) | What to do when something does not work. |
 | [CLI.md](CLI.md) | Every `mcp-gateway` command (generated from the CLI's help: `scripts/gen_cli_docs.py`). |
 | [TOOLS.md](TOOLS.md) | The MCP tools the gateway itself offers to chats. |
-| [PHONE_APP.md](PHONE_APP.md) | Installing the phone app and checking it. |
+| [PHONE_APP.md](PHONE_APP.md) | Installing the phone app, its built-in Tailscale setup step, and checking it. |
 | [MULTIDEVICE.md](MULTIDEVICE.md) | Roles, the hub website and using several computers. |
 | [SECURITY.md](SECURITY.md) | Who can do what, and revoking access. |
 | [SUDO.md](SUDO.md) | Approving `sudo` from the phone: the settings, the API, what it does not protect against. |

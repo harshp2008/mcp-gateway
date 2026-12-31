@@ -27,6 +27,25 @@ From then on, plugging the phone into a laptop running the gateway **updates the
 - Update by hand: `mcp-gateway app update` (or `--all`).
 - Remove this laptop's Wi-Fi pairing: `mcp-gateway app forget PHONE` (never uninstalls the app).
 
+## Built-in Tailscale in setup
+
+Setup's Built-in Tailscale step (0.7.8, not released yet) stays until this device can really be reached:
+
+1. **Sign in and connect.** Sign in (opens the browser), sign in with the account that owns your tailnet, tap
+   Connect. The app comes back by itself.
+2. **Approved on your tailnet**, if your tailnet asks for new devices to be approved: tap **Approve this device**.
+   The Machines page opens; your device is at the top, marked *Needs approval*: its menu, **Approve**. In the same
+   menu, **Disable key expiry** saves the next part. The app comes back by itself.
+3. **Key expiry off, or kept on by you.** Without it, Tailscale signs the device out after about 180 days and
+   requests stop reaching it. **Turn off key expiry** opens the same page (menu, **Disable key expiry**); **Keep it on**
+   is the other choice, and can be changed later on the same step.
+
+Next stays off until the three are done (Skip leaves setup altogether). Going back keeps what is done.
+
+Set up again after clearing the app's data or reinstalling: the device joins as a new machine
+(`gateway-<model>-1`), and the step names the old, offline entry with a button to remove it on the Machines page.
+Screens: [screenshots/onboarding-tailscale](screenshots/onboarding-tailscale/README.md).
+
 ## Verification and safety rules
 
 Before anything reaches the phone, the laptop checks:

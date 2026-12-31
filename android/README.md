@@ -278,7 +278,14 @@ clipsync-lab's built-in Tailscale spike (`feat/embedded-tailscale`):
   `Node.Peers()` (name, host, IP, OS, online, same Tailscale user of every peer) for the computer
   list. Build: Go 1.27.4 and NDK 28.2.13676358, e.g. on Main laptop
   `GO=~/go-toolchains/go1.27.4/bin TSBRIDGE_TOOLS=~/.cache/tsbridge-tools ANDROID_NDK_HOME=~/.cache/tsbridge-tools/sdk/ndk/28.2.13676358 scripts/build_tsbridge.sh`;
-  Go tests: `cd android/tsbridge && go test -tags "$(cat build_tags.txt)" .`. Its Java package is still
+  Go tests: `cd android/tsbridge && go test -tags "$(cat build_tags.txt)" .`.
+  **A device against a test control server** (0.7.8): `TestHarness` in `harness_test.go` runs Tailscale's
+  testcontrol on the laptop's LAN address; its loopback admin URL switches device approval (`/approval`,
+  `/approve`), key expiry (`/expiry-on`, `/expiry-off`) and acts out a device set up twice (`/dedupe`,
+  `/offline`). A debuggable build reads the control URL from `no_backup/test-control-url`
+  (`echo URL | adb shell "run-as dev.harshp.mcpgw tee no_backup/test-control-url"`); release builds ignore it. An
+  x86_64 emulator needs an aar built with `-target=android/arm64,android/amd64` (Go dies under arm64 translation);
+  never commit that one. Steps and results: record 2026-12-31_0608. Its Java package is still
   `app.clipsync.tsnet` (renaming it would change nothing for users and is not worth a migration).
 - `core/EmbeddedTailnet.kt` is the Android glue, adapted from clipsync's `tailnet/Tailnet.kt`:
   starts the node in `App.onCreate` (so with the app, the watcher service and after
@@ -306,14 +313,30 @@ tailnet IP (still in `100.64.0.0/10`, so their peer check passes).
 **Sign in once (per phone).**
 
 1. Open **Gateway**. Onboarding's Built-in Tailscale step (or the Tailscale chip on Home) says
-   "Not signed in".
-2. Tap **Sign in (opens the browser)**. A Tailscale page opens; sign in with the account
-   that owns the tailnet and approve the device if asked.
-3. Go back to Gateway: it turns green, "Signed in as gateway-... (100.x.y.z)".
-4. In the Tailscale admin page (Machines), open that machine's menu and **Disable key expiry**,
-   otherwise it needs signing in again after about 180 days.
-5. Test: switch the Tailscale app off, run `sudo true` through the gateway on a laptop, and the
+   "Not signed in". The step lists three parts: sign in and connect, approved on your tailnet, key
+   expiry off (or kept on by you). **Next stays off until all three are done** (0.7.8).
+2. Tap **Sign in (opens the browser)**. A Tailscale page opens in a tab over the app; sign in with
+   the account that owns the tailnet and tap Connect. The app comes back by itself.
+3. If the tailnet asks for new devices to be approved, the step says so and has one button,
+   **Approve this device**. It opens the Machines page (login.tailscale.com/admin/machines, in the same
+   browser, so you are still signed in): the device is at the top, marked Needs approval; its menu
+   has Approve and, in the same menu, Disable key expiry. The app comes back by itself once the
+   device is approved and key expiry is off, or 30 s after the approval if key expiry is still on.
+   Approving from another device works too: the step turns green by itself.
+4. Key expiry: if it is still on, the step shows the date the device would be signed out and
+   **Turn off key expiry** (the same page, menu, Disable key expiry; the app comes back when it is off)
+   or **Keep it on**. A kept expiry shows **Turn key expiry off instead** later. Tailscale has no
+   setting the device can change itself; doing it from the hub is a proposal in record
+   2026-12-31_0608.
+5. Ready: the card turns green and setup moves on to pairing after 1.5 s. Going Back keeps all of it.
+6. Test: switch the Tailscale app off, run `sudo true` through the gateway on a laptop, and the
    approval notification should still arrive.
+
+**Set up again after clearing the app's data or reinstalling.** The node's keys go with the app's data, so the
+device joins as a new machine and Tailscale names it `gateway-<model>-1`. Once connected, the step says so and
+names the old entry (offline, no longer used), with a button to the Machines page to remove it. The app cannot
+remove it itself (that needs a Tailscale API key); the old entry does no harm meanwhile. The laptops still list
+the old pairing until the device pairs again.
 
 If your tailnet has access rules narrower than allow-all, the new machine needs access to the
 laptops' port 8768.
@@ -327,7 +350,8 @@ listed. To remove it from the code: drop `implementation(files("libs/tsbridge.aa
 
 **Untested so far (still recorded as of 0.7.5, 2026-12-30):** sign-in against the real Tailscale control server from this app, and a
 real request over the built-in node (clipsync tested the same library on the tablet against a
-test control server only). Mobile data, Doze with the screen off, and node-key expiry also
+test control server only). Tested 2026-12-31 on an emulator against the test control server: device
+approval, key expiry turned off, and a second setup after clearing data (record 2026-12-31_0608). Mobile data, Doze with the screen off, and node-key expiry also
 untested. Licences: `NOTICE` and `app/src/main/assets/third_party_licenses.txt`.
 
 ## What it does
@@ -335,8 +359,8 @@ untested. Licences: `NOTICE` and `app/src/main/assets/third_party_licenses.txt`.
 - **Onboarding** (first run; again from Home > menu > Run setup again): Welcome -> Notifications
   permission -> Keep running in the background (asks for the battery-optimisation exemption with
   `ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`, and explains why) -> Built-in Tailscale (live
-  status, Sign in opens the browser, says to approve the phone in the admin page when the tailnet
-  asks for that) -> Pair your computers (found automatically, see below; tap one, type its sudo
+  status; sign in, approval and key expiry each with its button, the app returning by itself after
+  each; Next only once the device is usable, see "Sign in once" above) -> Pair your computers (found automatically, see below; tap one, type its sudo
   password, repeat) -> Done. Skip is always there. An upgrade from 0.2.x with a computer already
   paired goes straight to Home, which shows a **Finish setup** card while notifications, the
   battery exemption or the Tailscale sign-in are missing.
@@ -513,7 +537,9 @@ app/src/main/java/dev/harshp/mcpgw/
   ui/Components.kt            status dot, Tailscale chip/dialog, secure password dialog
   ui/MainActivity.kt          Compose host + tiny back stack (Route / Nav)
   ui/HomeScreen.kt            Home (requests, computers, setup card)
-  ui/OnboardingScreen.kt      onboarding steps, ComputerFinder, Add a computer
+  ui/OnboardingScreen.kt      onboarding steps (TailscaleStepContent), ComputerFinder, Add a computer
+  core/TailscaleSetup.kt      0.7.8 Tailscale step stages, AdminWatch (admin page), AutoAdvance, old copies
+  ui/SignInReturn.kt          opens the sign-in and admin pages, comes back by itself
   features/sudo/              SudoApi, WatchService, Watchdog(+Receiver), ApprovalActivity,
                               Approver, ComputerScreen, SudoSettingsSection, CustomTimeSheet,
                               HistoryScreen, SudoState (Infos), DenyReceiver, PendingStore
