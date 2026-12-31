@@ -83,7 +83,12 @@ class HubKeyTest {
     @Test fun theHubOfAComputer() {
         val ok = JSONObject("""{"ok": true, "service": "mcpgw-sudo", "phone": "tablet",
             "hub": {"host": "tvbox.tail1234.ts.net", "name": "tvbox", "device": "laptop"}}""")
-        assertEquals("tvbox.tail1234.ts.net" to "laptop", HubKey.hubOf(ok))
+        assertEquals(HubKey.JoinedHub("tvbox.tail1234.ts.net", "tvbox", "laptop"), HubKey.hubOf(ok))
+        // found on the emulator run: an address as host gave "Your hub 100"; the hub's name is used, never the address
+        val byIp = JSONObject("""{"ok": true, "service": "mcpgw-sudo", "hub": {"host": "100.64.77.78", "name": "tvbox", "device": "laptop"}}""")
+        assertEquals("tvbox", HubKey.hubOf(byIp)?.name)
+        val noName = JSONObject("""{"ok": true, "service": "mcpgw-sudo", "hub": {"host": "100.64.77.78", "device": "laptop"}}""")
+        assertEquals("100.64.77.78", HubKey.hubOf(noName)?.name)
         assertNull(HubKey.hubOf(JSONObject("""{"ok": true, "service": "mcpgw-sudo", "hub": null}""")))
         assertNull(HubKey.hubOf(JSONObject("""{"ok": true, "service": "other", "hub": {"host": "a.ts.net", "device": "x"}}""")))
         // a broker never sends the app's token to a host outside the tailnet

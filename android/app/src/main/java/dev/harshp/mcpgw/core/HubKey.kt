@@ -45,14 +45,19 @@ object HubKey {
     /** How to reach the helper: the hub's base URL and the paired computer whose token vouches for this app. */
     data class Route(val base: String, val token: String, val computer: String, val hubName: String)
 
+    /** The hub a computer is joined to: its tailnet host, its name, and the name it knows the computer by. */
+    data class JoinedHub(val host: String, val name: String, val device: String)
+
     /** The hub this computer is joined to, from the broker's `/v1/whoami` (null: not joined, or an older broker). */
-    fun hubOf(whoami: JSONObject): Pair<String, String>? {
+    fun hubOf(whoami: JSONObject): JoinedHub? {
         if (!whoami.optBoolean("ok") || whoami.optString("service") != "mcpgw-sudo") return null
         val hub = whoami.optJSONObject("hub") ?: return null
         val host = hub.optString("host").trim()
         val device = hub.optString("device").trim()
         if (host.isEmpty() || device.isEmpty() || !hostOk(host)) return null
-        return host to device
+        // the hub's own name; without one its address (the first label of a name, never of an IP address)
+        val name = hub.optString("name").trim().ifEmpty { if (host.any { it.isLetter() }) host.substringBefore('.') else host }
+        return JoinedHub(host, name.take(40), device)
     }
 
     /** A host name or address the app may send a token to: a tailnet one (checked again by GatewayClient). */
@@ -222,11 +227,11 @@ class HubKeyApi(private val route: HubKey.Route) {
         fun find(devices: List<dev.harshp.mcpgw.core.Device>): HubKey.Route? {
             for (d in devices) {
                 val who = try { d.client().get("/v1/whoami", readTimeoutMs = 8_000) } catch (e: Exception) { continue }
-                val (host, name) = HubKey.hubOf(who) ?: continue
-                val base = HubKey.baseUrl(host)
+                val hub = HubKey.hubOf(who) ?: continue
+                val base = HubKey.baseUrl(hub.host)
                 val hello = try { GatewayClient(base, "", connectTimeoutMs = 5_000).get("/v1/hello", 5_000) } catch (e: Exception) { continue }
                 if (hello.optString("service") == "mcpgw-tskey" && hello.optBoolean("enabled")) {
-                    return HubKey.Route(base, d.token, name, host.substringBefore('.'))
+                    return HubKey.Route(base, d.token, hub.device, hub.name)
                 }
             }
             return null
