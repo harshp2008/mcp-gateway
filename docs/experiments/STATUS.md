@@ -129,10 +129,10 @@
       below) until it runs a release with the fix; its sudo broker is the root-owned one (now on main, PR 47).
 - [ ] **Do not run `mcp-gateway-sudo self-update main`** on any computer before the next release: it pulls the broker
       from main, which now has broker 0.1.7 and the hardening (merged 30 Dec, released in 0.7.7).
-- [ ] **Phone (SM-A556E): update to app 0.7.6.** Open Gateway, menu, **Check for updates** (from 0.7.2, if it sticks on
+- [ ] **Phone (SM-A556E): update to app 0.7.7 (it has 0.7.4, record 2026-12-31_0428).** Open Gateway, menu, **Check for updates** (from 0.7.2, if it sticks on
       "Android will ask you to confirm": Force stop in Android's app settings, open, retry). Then look at the duration
       rows and the Custom time sheet, and tap the first and last button of each setting's group (the touch check below).
-- [ ] **Tablet (SM-X616B): 0.7.6** (last recorded 0.7.3, offline); open it.
+- [ ] **Tablet (SM-X616B)**: has app 0.7.7 (31 Dec, record 2026-12-31_0428); Harsh set it up again at 06:03 (new node `gateway-sm-x616b-1`); pairing and the permission prompt test are open.
 - [ ] With an app update, on a device: the notes as Markdown, the pinned button, quit mid-download and retry.
 - [ ] **0.7.2 on a device, the rest**: the home screen was seen on the tablet (26 Dec). Still open: the other screens
       (`scripts/app-demo`, branch `docs/gateway-m3-audit`) and a touch check of the connected button groups' end
