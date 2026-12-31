@@ -285,10 +285,6 @@ private fun TailscaleStep() {
     @Suppress("UNUSED_VARIABLE") val t = Live.tick
     val stage = EmbeddedTailnet.setupStage
     val st = EmbeddedTailnet.status
-    val machine = st?.machine?.ifEmpty { null } ?: EmbeddedTailnet.myHostname
-    StepHeader(Icons.Filled.Home, "Built-in Tailscale",
-        "The app has its own Tailscale node, so requests reach this device even when the Tailscale app is off. " +
-            "Sign in once with the account that owns your tailnet.")
     // 0.7.8: while approval or key expiry is open, read the node every 3 s as well (an admin may
     // change it from another device; the node's own callback is the main signal).
     LaunchedEffect(stage) {
@@ -300,34 +296,82 @@ private fun TailscaleStep() {
     LaunchedEffect(connected, st?.name) {
         stale = if (connected) withContext(Dispatchers.IO) { EmbeddedTailnet.staleCopies() } else emptyList()
     }
+    TailscaleStepContent(
+        TailscaleStepState(
+            stage = stage,
+            summary = EmbeddedTailnet.summary(),
+            machine = st?.machine?.ifEmpty { null } ?: EmbeddedTailnet.myHostname,
+            keyExpiry = st?.keyExpiry ?: 0,
+            nowSec = System.currentTimeMillis() / 1000,
+            waitingOnAdmin = SignInReturn.waitingOnAdmin,
+            stale = stale,
+        ),
+        TailscaleStepActions(
+            openAdmin = { from -> SignInReturn.openAdmin(act, from) },
+            cancelAdmin = { SignInReturn.cancelAdmin() },
+            keepExpiry = { keep -> EmbeddedTailnet.keepKeyExpiry = keep },
+            turnOn = { EmbeddedTailnet.enabled = true },
+            openMachines = { openMachinesPage(act) },
+        ),
+        signIn = { TailnetSignInButton(act) },
+    )
+}
+
+/** 0.7.8: what the Tailscale step shows (read from the node by TailscaleStep; built by hand for renders). */
+data class TailscaleStepState(
+    val stage: Stage,
+    val summary: String,
+    /** This device's name on the tailnet (or the one it asks for). */
+    val machine: String,
+    val keyExpiry: Long,
+    val nowSec: Long,
+    val waitingOnAdmin: Boolean,
+    val stale: List<TailPeer> = emptyList(),
+)
+
+/** 0.7.8: what the Tailscale step's buttons do. */
+class TailscaleStepActions(
+    val openAdmin: (Stage) -> Unit = {},
+    val cancelAdmin: () -> Unit = {},
+    val keepExpiry: (Boolean) -> Unit = {},
+    val turnOn: () -> Unit = {},
+    val openMachines: () -> Unit = {},
+)
+
+/** 0.7.8: the Tailscale step itself, with no node behind it ([signIn] is the sign-in button). */
+@Composable
+fun TailscaleStepContent(s: TailscaleStepState, a: TailscaleStepActions, signIn: @Composable () -> Unit) {
+    val stage = s.stage
+    StepHeader(Icons.Filled.Home, "Built-in Tailscale",
+        "The app has its own Tailscale node, so requests reach this device even when the Tailscale app is off. " +
+            "Sign in once with the account that owns your tailnet.")
     if (stage != Stage.OFF && stage != Stage.UNAVAILABLE) TailscaleChecklist(stage)
-    StateCard(stage == Stage.READY, EmbeddedTailnet.summary(), stageTitle(stage)) {
+    StateCard(stage == Stage.READY, s.summary, stageTitle(stage, s.summary)) {
         Spacer(Modifier.height(12.dp))
         when (stage) {
             Stage.READY -> {
-                val exp = st?.keyExpiry ?: 0
-                Text(TailscaleSetup.expiryLine(exp, System.currentTimeMillis() / 1000), style = MaterialTheme.typography.bodyLarge)
-                if (exp > 0) {
+                Text(TailscaleSetup.expiryLine(s.keyExpiry, s.nowSec), style = MaterialTheme.typography.bodyLarge)
+                if (s.keyExpiry > 0) {
                     // "Keep it on" was chosen: the way back to turning it off.
-                    TextButton(onClick = { EmbeddedTailnet.keepKeyExpiry = false }, shapes = ButtonDefaults.shapes()) { Text("Turn key expiry off instead") }
+                    TextButton(onClick = { a.keepExpiry(false) }, shapes = ButtonDefaults.shapes()) { Text("Turn key expiry off instead") }
                 }
             }
             Stage.APPROVAL -> {
-                Text("Your tailnet asks an admin to approve new devices. On the Machines page, find $machine " +
+                Text("Your tailnet asks an admin to approve new devices. On the Machines page, find ${s.machine} " +
                     "(marked Needs approval), open its menu and choose Approve. In the same menu, Disable key expiry keeps it signed in.",
                     style = MaterialTheme.typography.bodyLarge)
                 Spacer(Modifier.height(12.dp))
-                AdminButton(act, Stage.APPROVAL, "Approve this device")
+                AdminButton(s.waitingOnAdmin, "Approve this device", { a.openAdmin(Stage.APPROVAL) }, a.cancelAdmin)
             }
             Stage.KEY_EXPIRY -> {
-                Text(TailscaleSetup.expiryLine(st?.keyExpiry ?: 0, System.currentTimeMillis() / 1000), style = MaterialTheme.typography.bodyLarge)
+                Text(TailscaleSetup.expiryLine(s.keyExpiry, s.nowSec), style = MaterialTheme.typography.bodyLarge)
                 Spacer(Modifier.height(4.dp))
-                Text("Turn it off: on the Machines page, open $machine's menu and choose Disable key expiry.",
+                Text("Turn it off: on the Machines page, open ${s.machine}'s menu and choose Disable key expiry.",
                     style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.height(12.dp))
-                AdminButton(act, Stage.KEY_EXPIRY, "Turn off key expiry")
-                if (!SignInReturn.waitingOnAdmin) {
-                    TextButton(onClick = { EmbeddedTailnet.keepKeyExpiry = true }, shapes = ButtonDefaults.shapes()) { Text("Keep it on") }
+                AdminButton(s.waitingOnAdmin, "Turn off key expiry", { a.openAdmin(Stage.KEY_EXPIRY) }, a.cancelAdmin)
+                if (!s.waitingOnAdmin) {
+                    TextButton(onClick = { a.keepExpiry(true) }, shapes = ButtonDefaults.shapes()) { Text("Keep it on") }
                 }
             }
             Stage.STARTING -> Row(verticalAlignment = Alignment.CenterVertically) {
@@ -336,29 +380,29 @@ private fun TailscaleStep() {
             Stage.OFF -> {
                 Text("The Tailscale app is used instead. Turn the built-in one on to reach your computers without it.", style = MaterialTheme.typography.bodyLarge)
                 Spacer(Modifier.height(8.dp))
-                Button(onClick = { EmbeddedTailnet.enabled = true }, shapes = ButtonDefaults.shapes()) { Text("Turn on") }
+                Button(onClick = a.turnOn, shapes = ButtonDefaults.shapes()) { Text("Turn on") }
             }
             Stage.UNAVAILABLE -> Text("Not available on this device; the Tailscale app is used instead.",
                 style = MaterialTheme.typography.bodyLarge)
             else -> {
-                TailnetSignInButton(act)
+                signIn()
                 Spacer(Modifier.height(8.dp))
                 Text("After you sign in and tap Connect, the app comes back here by itself.", style = MaterialTheme.typography.bodyLarge)
             }
         }
-        TailscaleSetup.staleLine(machine, stale)?.let { line ->
+        TailscaleSetup.staleLine(s.machine, s.stale)?.let { line ->
             Spacer(Modifier.height(12.dp))
             Text(line, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            TextButton(onClick = { openMachinesPage(act) }, shapes = ButtonDefaults.shapes()) { Text("Open the Machines page") }
+            TextButton(onClick = a.openMachines, shapes = ButtonDefaults.shapes()) { Text("Open the Machines page") }
         }
     }
 }
 
 /** The card's title while the step is not done. */
-private fun stageTitle(stage: Stage): String = when (stage) {
+private fun stageTitle(stage: Stage, summary: String): String = when (stage) {
     Stage.APPROVAL -> "Signed in: waiting for approval"
-    Stage.KEY_EXPIRY -> "Approved: key expiry is on"
-    else -> EmbeddedTailnet.summary()
+    Stage.KEY_EXPIRY -> "Connected: one thing left"
+    else -> summary
 }
 
 /** 0.7.8: the three parts of the step, each ticked when done. */
@@ -376,28 +420,32 @@ private fun TailscaleChecklist(stage: Stage) {
 @Composable
 private fun CheckRow(done: Boolean, text: String, current: Boolean) {
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.heightIn(min = 32.dp)) {
-        if (done) Icon(Icons.Filled.CheckCircle, null, Modifier.size(20.dp), tint = StatusColors.online)
-        else StatusDot(if (current) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline, 12)
+        // One 24 dp slot for the tick or the dot, so the three lines start at the same place.
+        Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
+            if (done) Icon(Icons.Filled.CheckCircle, null, Modifier.size(20.dp), tint = StatusColors.online)
+            else StatusDot(if (current) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline, 12)
+        }
         Spacer(Modifier.width(12.dp))
         Text(text, style = if (current) MaterialTheme.typography.titleSmall else MaterialTheme.typography.bodyMedium,
             color = if (done || current) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
-/** The one button to the admin page; while the app waits for it: a spinner and Cancel. */
+/** The one button to the admin page; while the app waits for it: a spinner, Open it again and Cancel. */
 @Composable
-private fun AdminButton(act: Activity, from: Stage, label: String) {
-    if (SignInReturn.waitingOnAdmin) {
+private fun AdminButton(waiting: Boolean, label: String, open: () -> Unit, cancel: () -> Unit) {
+    if (waiting) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             LoadingIndicator(Modifier.size(32.dp)); Spacer(Modifier.width(8.dp))
             Text("Waiting for the admin page. This screen moves on by itself.", style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
         }
+        Spacer(Modifier.height(8.dp))
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = { SignInReturn.openAdmin(act, from) }, shapes = ButtonDefaults.shapes()) { Text("Open it again") }
-            TextButton(onClick = { SignInReturn.cancelAdmin() }, shapes = ButtonDefaults.shapes()) { Text("Cancel") }
+            OutlinedButton(onClick = open, shapes = ButtonDefaults.shapes()) { Text("Open it again") }
+            TextButton(onClick = cancel, shapes = ButtonDefaults.shapes()) { Text("Cancel") }
         }
     } else {
-        Button(onClick = { SignInReturn.openAdmin(act, from) }, shapes = ButtonDefaults.shapes(),
+        Button(onClick = open, shapes = ButtonDefaults.shapes(),
             modifier = Modifier.heightIn(min = ButtonDefaults.MediumContainerHeight)) { Text(label, style = MaterialTheme.typography.titleMedium) }
     }
 }
