@@ -6541,10 +6541,10 @@ index 0000000..1e0b686
 +}
 diff --git a/cmd/mcpproxyd/hubweb.go b/cmd/mcpproxyd/hubweb.go
 new file mode 100644
-index 0000000..d1a8957
+index 0000000..16ae86a
 --- /dev/null
 +++ b/cmd/mcpproxyd/hubweb.go
-@@ -0,0 +1,631 @@
+@@ -0,0 +1,696 @@
 +package main
 +
 +// Local patch (2026-12-03, CC-hub-website-and-seamless-devices): the hub's own
@@ -6574,6 +6574,7 @@ index 0000000..d1a8957
 +// 'none', a CSP that allows only this site's own script and style.
 +
 +import (
++	"bytes"
 +	"context"
 +	"crypto/hmac"
 +	"crypto/rand"
@@ -6594,6 +6595,7 @@ index 0000000..d1a8957
 +	"strings"
 +	"sync/atomic"
 +	"time"
++	"unicode"
 +
 +	"github.com/hoophq/mcpproxy/approval"
 +	"github.com/hoophq/mcpproxy/auth/authserver"
@@ -7001,8 +7003,69 @@ index 0000000..d1a8957
 +type item struct {
 +	ID, Kind, Title, Device, Who, Detail string
 +	Args                                 string
++	FullArgs                             string // set only when Args leaves the middle out
++	Hidden                               int    // characters Args leaves out
 +	CanTrust                             bool
 +	Created                              time.Time
++}
++
++// How much of a call's arguments the approvals page shows before "Show all":
++// the start and the end, so a long command cannot hide what it does at the
++// end (security audit D8). Counted in characters.
++const (
++	argsHead    = 900
++	argsTail    = 600
++	argsFullMax = 200_000
++)
++
++// readableJSON indents a call's arguments the way they will run: "&&" and ">"
++// stay as typed (the default encoder writes them as \u0026 and \u003e).
++func readableJSON(raw json.RawMessage) string {
++	var v any
++	d := json.NewDecoder(bytes.NewReader(raw))
++	d.UseNumber()
++	if len(raw) == 0 || d.Decode(&v) != nil {
++		return string(raw)
++	}
++	var b bytes.Buffer
++	e := json.NewEncoder(&b)
++	e.SetEscapeHTML(false)
++	e.SetIndent("", "  ")
++	if e.Encode(v) != nil {
++		return string(raw)
++	}
++	return strings.TrimSuffix(b.String(), "\n")
++}
++
++// visible writes invisible and direction-changing characters as \uXXXX, so
++// what the owner reads is what runs. Newline and tab are kept. Display only
++// (the desktop popup and the phone do the same, security audit F5).
++func visible(s string) string {
++	var b strings.Builder
++	for _, c := range s {
++		switch {
++		case c != '\n' && c != '\t' && unicode.In(c, unicode.Cc, unicode.Cf, unicode.Co, unicode.Cs, unicode.Zl, unicode.Zp):
++			if c <= 0xFFFF {
++				fmt.Fprintf(&b, "\\u%04x", c)
++			} else {
++				fmt.Fprintf(&b, "\\U%08x", c)
++			}
++		default:
++			b.WriteRune(c)
++		}
++	}
++	return b.String()
++}
++
++// headAndTail returns the first and last characters of a long text with a line
++// in between that says how many are left out, and that number (0 = all of s).
++func headAndTail(s string, head, tail int) (string, int) {
++	r := []rune(s)
++	if len(r) <= head+tail {
++		return s, 0
++	}
++	hidden := len(r) - head - tail
++	return fmt.Sprintf("%s\n\n[... %d characters NOT SHOWN ...]\n\n%s", string(r[:head]), hidden, string(r[len(r)-tail:])), hidden
 +}
 +
 +func (w *hubWeb) items() []item {
@@ -7038,16 +7101,18 @@ index 0000000..d1a8957
 +		default:
 +			it.Kind = "tool"
 +			it.Title = "Run " + v.Tool + " on " + it.Device + "?"
-+			if b, err := json.MarshalIndent(json.RawMessage(v.Args), "", "  "); err == nil {
-+				it.Args = string(b)
-+				if len(it.Args) > 1500 {
-+					it.Args = it.Args[:1500] + "\n…(cut)"
++			if full := visible(readableJSON(v.Args)); full != "" {
++				it.Args, it.Hidden = headAndTail(full, argsHead, argsTail)
++				if it.Hidden > 0 {
++					it.FullArgs, _ = headAndTail(full, argsFullMax/2, argsFullMax/2)
 +				}
 +			}
 +		}
 +		if _, err := trustable(v); err == nil && w.trust != nil && w.trust.path != "" {
 +			it.CanTrust = true
 +		}
++		// An app chooses its own name: mark what cannot be seen or reorders text.
++		it.Title, it.Detail, it.Who = visible(it.Title), visible(it.Detail), visible(it.Who)
 +		out = append(out, it)
 +	}
 +	return out
@@ -7193,10 +7258,10 @@ index 0000000..7be7808
 +{{end}}
 diff --git a/cmd/mcpproxyd/hubweb/approvals.html b/cmd/mcpproxyd/hubweb/approvals.html
 new file mode 100644
-index 0000000..be03952
+index 0000000..1a3de72
 --- /dev/null
 +++ b/cmd/mcpproxyd/hubweb/approvals.html
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,29 @@
 +{{define "title"}}Approvals{{end}}
 +{{define "content"}}
 +<h1>Approvals</h1>
@@ -7217,6 +7282,8 @@ index 0000000..be03952
 +{{with .Detail}}<p>{{.}}</p>{{end}}
 +<p class="muted">On {{.Device}} · from {{.Who}} · <time datetime="{{clock .Created}}">{{utc .Created}}</time></p>
 +{{with .Args}}<pre class="args">{{.}}</pre>{{end}}
++{{if .FullArgs}}<p><strong>{{.Hidden}} characters in the middle are not shown above.</strong></p>
++<details><summary>Show all arguments</summary><pre class="args full">{{.FullArgs}}</pre></details>{{end}}
 +<form method="post" action="/hub/approvals/{{.ID}}" class="buttons"><input type="hidden" name="csrf" value="{{$.CSRF}}">
 +{{if eq .Kind "oauth"}}{{if .CanTrust}}<button class="big primary" name="action" value="trust">Approve &amp; trust</button>{{end}}<button class="big{{if not .CanTrust}} primary{{end}}" name="action" value="approve">Approve once</button>
 +{{else}}<button class="big primary" name="action" value="approve">Approve</button>{{if .CanTrust}}<button class="big" name="action" value="trust">Approve &amp; trust</button>{{end}}{{end}}
@@ -7464,7 +7531,7 @@ index 0000000..b6bced9
 +})();
 diff --git a/cmd/mcpproxyd/hubweb/static/style.css b/cmd/mcpproxyd/hubweb/static/style.css
 new file mode 100644
-index 0000000..e5414c4
+index 0000000..5863e17
 --- /dev/null
 +++ b/cmd/mcpproxyd/hubweb/static/style.css
 @@ -0,0 +1,34 @@
@@ -7498,22 +7565,23 @@ index 0000000..e5414c4
 +.code{font-family:ui-monospace,monospace;letter-spacing:.1em}
 +.qr{background:#fff;padding:.5rem;border-radius:8px;max-width:280px}.qr svg{width:100%;height:auto;display:block}
 +.opt{display:flex;gap:.6rem;align-items:center;padding:.6rem 0;min-height:44px}.opt input{width:22px;height:22px;flex:0 0 auto}
-+.args{max-height:14rem;overflow:auto}
++.args.full{max-height:60vh;overflow:auto}summary{cursor:pointer;padding:.6rem 0}
 +footer{color:var(--muted);font-size:.8rem;text-align:center;padding:1.5rem 1rem}
 +a{color:var(--acc)}
 +.sys{border-collapse:collapse;width:100%}.sys th,.sys td{border-bottom:1px solid var(--line);text-align:left;padding:.4rem .3rem}.warnt{color:var(--warn)}
 diff --git a/cmd/mcpproxyd/hubweb_test.go b/cmd/mcpproxyd/hubweb_test.go
 new file mode 100644
-index 0000000..1348f85
+index 0000000..8b0972d
 --- /dev/null
 +++ b/cmd/mcpproxyd/hubweb_test.go
-@@ -0,0 +1,359 @@
+@@ -0,0 +1,391 @@
 +package main
 +
 +import (
 +	"bytes"
 +	"context"
 +	"encoding/json"
++	"fmt"
 +	"log/slog"
 +	"net/http"
 +	"net/http/httptest"
@@ -7525,6 +7593,7 @@ index 0000000..1348f85
 +	"sync"
 +	"testing"
 +	"time"
++	"unicode/utf8"
 +
 +	"github.com/hoophq/mcpproxy/approval"
 +	"github.com/hoophq/mcpproxy/config"
@@ -7865,6 +7934,36 @@ index 0000000..1348f85
 +	}
 +	if files, _ := filepath.Glob(filepath.Join(wt.dir, "codes", "*.json")); len(files) != 1 {
 +		t.Fatal("the code was spent although the device could not be reached")
++	}
++}
++
++// The approvals page is where a tool call is judged: it must show a command as
++// it runs (not HTML-escaped JSON), mark invisible characters, and never hide
++// the end of a long one (security audit D8).
++func TestHubWebApprovalArguments(t *testing.T) {
++	wt := newWebT(t)
++	long := "echo start; " + strings.Repeat("é", 4000) + " ; echo END-OF-COMMAND"
++	for i, cmd := range []string{"a && b > c < d", "echo safe \u202e txt", long} {
++		args, _ := json.Marshal(map[string]string{"command": cmd})
++		wt.store.Hold(context.Background(), gateway.HeldCall{Session: fmt.Sprint("s", i), User: "client:x",
++			Tool: "terminal_run_command", Rule: "approval", Args: args, Device: "Main laptop"})
++	}
++	page := wt.req("GET", "/hub/approvals", nil, nil).Body.String()
++	if !strings.Contains(page, "a &amp;&amp; b &gt; c &lt; d") || strings.Contains(page, `\u0026`) {
++		t.Fatalf("a command is not shown as it runs: %s", page)
++	}
++	if strings.Contains(page, "\u202e") || !strings.Contains(page, `echo safe \u202e txt`) {
++		t.Fatal("a direction override is not marked")
++	}
++	preview := page[strings.LastIndex(page, `<pre class="args">`):]
++	preview = preview[:strings.Index(preview, "</pre>")]
++	if !strings.Contains(preview, "echo start;") || !strings.Contains(preview, "echo END-OF-COMMAND") ||
++		!strings.Contains(preview, "characters NOT SHOWN") || !utf8.ValidString(preview) || len([]rune(preview)) > 1700 {
++		t.Fatalf("preview of a long command: %d runes: %s", len([]rune(preview)), preview)
++	}
++	if strings.Count(page, "<details>") != 1 || !strings.Contains(page, "Show all arguments") ||
++		!strings.Contains(page, strings.Repeat("é", 4000)) {
++		t.Fatal("the whole long command is not one click away (and only for the long one)")
 +	}
 +}
 diff --git a/cmd/mcpproxyd/icon.go b/cmd/mcpproxyd/icon.go
