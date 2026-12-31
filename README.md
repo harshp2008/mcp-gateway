@@ -48,7 +48,7 @@ The guided `setup` command was tested in two Ubuntu 24.04 systemd containers (0.
    mcp-gateway setup app
    ```
 
-   You should see `adb` checked, connected phones listed, signature and SHA-256 checks pass, Gateway installed and opened, and the steps to finish on the phone. Details: [docs/PHONE_APP.md](docs/PHONE_APP.md).
+   You should see `adb` checked, connected phones listed, signature and SHA-256 checks pass, Gateway installed and opened, and the steps to finish on the phone. On the phone, setup's Built-in Tailscale step has you sign in, approve the device if your tailnet asks for that, and turn key expiry off, each from one button (the step that stays until all three are done is on branch `gateway-onboarding-tailscale-fix`, not released yet). Details: [docs/PHONE_APP.md](docs/PHONE_APP.md#built-in-tailscale-in-setup).
 
 ## Only one computer
 
