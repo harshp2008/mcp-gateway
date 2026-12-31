@@ -539,6 +539,8 @@ app/src/main/java/dev/harshp/mcpgw/
   ui/HomeScreen.kt            Home (requests, computers, setup card)
   ui/OnboardingScreen.kt      onboarding steps (TailscaleStepContent), ComputerFinder, Add a computer
   core/TailscaleSetup.kt      0.7.8 Tailscale step stages, AdminWatch (admin page), AutoAdvance, old copies
+  core/HubKey.kt              the hub's Tailscale key helper: find it via a paired computer, card, actions
+  ui/HubKeyCard.kt            Home card "New devices on your tailnet" (Approve, key expiry, Remove old copy)
   ui/SignInReturn.kt          opens the sign-in and admin pages, comes back by itself
   features/sudo/              SudoApi, WatchService, Watchdog(+Receiver), ApprovalActivity,
                               Approver, ComputerScreen, SudoSettingsSection, CustomTimeSheet,

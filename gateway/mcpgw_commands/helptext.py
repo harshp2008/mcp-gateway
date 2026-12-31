@@ -9,7 +9,7 @@ ALL_COMMANDS = (
     "setup", "name", "url", "desktop", "extension", "win-setup", "uninstall", "remove",
     "connect", "info", "funnel", "doctor", "status", "restart", "logs", "render", "debug",
     "version", "update", "app", "backend", "client", "trust", "role", "pair", "join",
-    "devices", "approver", "whoami-config", "whoami-server", "devwatch", "help",
+    "devices", "approver", "whoami-config", "whoami-server", "devwatch", "tailscale-key", "help",
 )
 
 
@@ -26,6 +26,7 @@ KNOWN_SUBCOMMANDS = {
     "role": ("standalone", "hub", "node", "hub+node"),
     "setup": ("hub", "laptop", "app", "reboot", "device", "node", "computer", "pc", "desktop", "phone", "restart", "crash"),
     "connect": ("open", "close", "status", "devices", "scoped") + tuple(CLIENT_ALIASES),
+    "tailscale-key": ("set", "status", "log", "update", "wipe"),
 }
 
 
@@ -518,6 +519,85 @@ Options:
 
 Example:
   mcp-gateway whoami-config""",
+
+    ("tailscale-key",): """(hub) The hub's own Tailscale key: approve new devices of yours, key expiry off, old copies.
+
+Off until you store a key. The hub then approves a new phone or tablet with one tap in the Gateway app, turns its
+key expiry off, and (after you say yes in the app) removes its old offline copy. Guide: docs/TAILSCALE_HUB_KEY.md.
+Runs as root (sudo asks for your password); the secret stays in /etc/mcpgw-tskey/, readable by root only.
+
+Usage: mcp-gateway tailscale-key [set|status|log|update|wipe]
+
+Commands:
+  set       Store an OAuth client (asks for its ID and secret), check it with Tailscale, start the helper
+  status    Show on or off, the client ID's start, the owner and the newest actions (default)
+  log       Show the newest actions (approve, key expiry, removals, refusals)
+  update    Copy the helper again after a gateway update and restart it
+  wipe      Stop the helper and delete the stored secret (then revoke the client in the admin console)
+
+Options:
+  -h, --help   Print help
+
+Example:
+  mcp-gateway tailscale-key set""",
+
+    ("tailscale-key", "set"): """Store the hub's Tailscale OAuth client and start the helper.
+
+Asks for the client ID and the secret (not shown as you type), or reads them as two lines from stdin. Tailscale
+must accept it (one test call) or nothing is stored. The secret never goes on a command line or in the environment.
+
+Usage: mcp-gateway tailscale-key set [--owner LOGIN] [--no-check]
+
+Options:
+  --owner LOGIN   Your Tailscale login, when the hub is not signed in as you (for example a tagged hub)
+  --no-check      Store it without asking Tailscale first
+  -h, --help      Print help
+
+Example:
+  mcp-gateway tailscale-key set""",
+
+    ("tailscale-key", "status"): """Show whether the hub holds a Tailscale key, and its newest actions.
+
+Usage: mcp-gateway tailscale-key status
+
+Options:
+  -h, --help   Print help
+
+Example:
+  mcp-gateway tailscale-key status""",
+
+    ("tailscale-key", "log"): """Show the newest actions of the hub's Tailscale key (no secrets in it).
+
+Usage: mcp-gateway tailscale-key log [N]
+
+Options:
+  -h, --help   Print help
+
+Example:
+  mcp-gateway tailscale-key log 50""",
+
+    ("tailscale-key", "update"): """Copy the helper from the installed gateway again and restart it.
+
+Usage: mcp-gateway tailscale-key update
+
+Options:
+  -h, --help   Print help
+
+Example:
+  mcp-gateway tailscale-key update""",
+
+    ("tailscale-key", "wipe"): """Stop the helper and delete the stored secret from this hub.
+
+Then delete the client itself in the admin console (Settings > Trust credentials > the client > Revoke), which also
+ends any token made from it. The list of past actions stays.
+
+Usage: mcp-gateway tailscale-key wipe
+
+Options:
+  -h, --help   Print help
+
+Example:
+  mcp-gateway tailscale-key wipe""",
 
     ("devwatch",): """Optional activity hint helper for multi-device hubs (never decides alone).
 

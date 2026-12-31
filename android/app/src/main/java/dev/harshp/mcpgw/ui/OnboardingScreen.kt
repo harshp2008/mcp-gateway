@@ -84,6 +84,7 @@ import androidx.compose.ui.unit.dp
 import dev.harshp.mcpgw.core.DeviceStore
 import dev.harshp.mcpgw.core.Discovery
 import dev.harshp.mcpgw.core.EmbeddedTailnet
+import dev.harshp.mcpgw.core.HubKey
 import dev.harshp.mcpgw.core.FoundComputer
 import dev.harshp.mcpgw.core.PairList
 import dev.harshp.mcpgw.core.PairResult
@@ -290,6 +291,16 @@ private fun TailscaleStep() {
     LaunchedEffect(stage) {
         while (stage == Stage.APPROVAL || stage == Stage.KEY_EXPIRY) { delay(3_000); EmbeddedTailnet.poke() }
     }
+    // The hub's Tailscale key (docs/TAILSCALE_HUB_KEY.md): with a paired computer whose hub holds one, approval and
+    // key expiry are one tap here. A brand-new device has no pairing yet, so this shows only on a set-up-again
+    // device; otherwise another phone's Home card does it, or the Machines page.
+    LaunchedEffect(stage) {
+        while (stage == Stage.APPROVAL || stage == Stage.KEY_EXPIRY) {
+            withContext(Dispatchers.IO) { HubKeyLive.refresh(act) }
+            delay(5_000)
+        }
+    }
+    val offer = HubKey.offer(stage, EmbeddedTailnet.myHostname, st?.machine ?: "", HubKeyLive.card)
     // Older copies of this device left on the tailnet by an earlier setup (record 2026-12-31_0608).
     var stale by remember { mutableStateOf<List<TailPeer>>(emptyList()) }
     val connected = stage == Stage.READY || stage == Stage.KEY_EXPIRY
@@ -305,6 +316,10 @@ private fun TailscaleStep() {
             nowSec = System.currentTimeMillis() / 1000,
             waitingOnAdmin = SignInReturn.waitingOnAdmin,
             stale = stale,
+            hubOffer = offer,
+            hubBusy = HubKeyLive.busy.isNotEmpty(),
+            hubSaid = HubKeyLive.said,
+            hubName = HubKeyLive.route?.hubName ?: "",
         ),
         TailscaleStepActions(
             openAdmin = { from -> SignInReturn.openAdmin(act, from) },
@@ -312,6 +327,15 @@ private fun TailscaleStep() {
             keepExpiry = { keep -> EmbeddedTailnet.keepKeyExpiry = keep },
             turnOn = { EmbeddedTailnet.enabled = true },
             openMachines = { openMachinesPage(act) },
+            useHub = { o ->
+                Thread {
+                    when (o) {
+                        is HubKey.Offer.Approve -> HubKeyLive.act(act, o.id, "Approved by your hub; key expiry off.") { it.approve(o.id) }
+                        is HubKey.Offer.KeyOff -> HubKeyLive.act(act, o.id, "Key expiry turned off by your hub.") { it.keyOff(o.id) }
+                    }
+                    EmbeddedTailnet.poke()
+                }.start()
+            },
         ),
         signIn = { TailnetSignInButton(act) },
     )
@@ -327,6 +351,11 @@ data class TailscaleStepState(
     val nowSec: Long,
     val waitingOnAdmin: Boolean,
     val stale: List<TailPeer> = emptyList(),
+    /** What the hub's Tailscale key can do for this device now (null: no key, or nothing). */
+    val hubOffer: HubKey.Offer? = null,
+    val hubBusy: Boolean = false,
+    val hubSaid: String? = null,
+    val hubName: String = "",
 )
 
 /** 0.7.8: what the Tailscale step's buttons do. */
@@ -336,6 +365,7 @@ class TailscaleStepActions(
     val keepExpiry: (Boolean) -> Unit = {},
     val turnOn: () -> Unit = {},
     val openMachines: () -> Unit = {},
+    val useHub: (HubKey.Offer) -> Unit = {},
 )
 
 /** 0.7.8: the Tailscale step itself, with no node behind it ([signIn] is the sign-in button). */
@@ -356,20 +386,37 @@ fun TailscaleStepContent(s: TailscaleStepState, a: TailscaleStepActions, signIn:
                     TextButton(onClick = { a.keepExpiry(false) }, shapes = ButtonDefaults.shapes()) { Text("Turn key expiry off instead") }
                 }
             }
-            Stage.APPROVAL -> {
+            Stage.APPROVAL -> if (s.hubOffer is HubKey.Offer.Approve && !s.waitingOnAdmin) {
+                Text("Your tailnet asks an admin to approve new devices. Your hub ${s.hubName} holds a Tailscale key: " +
+                    "it can approve ${s.machine} and turn its key expiry off.", style = MaterialTheme.typography.bodyLarge)
+                Spacer(Modifier.height(12.dp))
+                HubButton(s, "Approve with your hub") { a.useHub(s.hubOffer) }
+                OutlinedButton(onClick = { a.openAdmin(Stage.APPROVAL) }, shapes = ButtonDefaults.shapes()) { Text("Use the Machines page instead") }
+            } else {
                 Text("Your tailnet asks an admin to approve new devices. On the Machines page, find ${s.machine} " +
                     "(marked Needs approval), open its menu and choose Approve. In the same menu, Disable key expiry keeps it signed in.",
                     style = MaterialTheme.typography.bodyLarge)
                 Spacer(Modifier.height(12.dp))
                 AdminButton(s.waitingOnAdmin, "Approve this device", { a.openAdmin(Stage.APPROVAL) }, a.cancelAdmin)
+                Spacer(Modifier.height(8.dp))
+                Text("Gateway on another phone or tablet? If your hub holds a Tailscale key, its Home screen shows this " +
+                    "device with an Approve button.", style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Stage.KEY_EXPIRY -> {
                 Text(TailscaleSetup.expiryLine(s.keyExpiry, s.nowSec), style = MaterialTheme.typography.bodyLarge)
                 Spacer(Modifier.height(4.dp))
-                Text("Turn it off: on the Machines page, open ${s.machine}'s menu and choose Disable key expiry.",
-                    style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Spacer(Modifier.height(12.dp))
-                AdminButton(s.waitingOnAdmin, "Turn off key expiry", { a.openAdmin(Stage.KEY_EXPIRY) }, a.cancelAdmin)
+                if (s.hubOffer is HubKey.Offer.KeyOff && !s.waitingOnAdmin) {
+                    Text("Your hub ${s.hubName} holds a Tailscale key: it can turn key expiry off for ${s.machine}.",
+                        style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.height(12.dp))
+                    HubButton(s, "Turn off key expiry") { a.useHub(s.hubOffer) }
+                } else {
+                    Text("Turn it off: on the Machines page, open ${s.machine}'s menu and choose Disable key expiry.",
+                        style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.height(12.dp))
+                    AdminButton(s.waitingOnAdmin, "Turn off key expiry", { a.openAdmin(Stage.KEY_EXPIRY) }, a.cancelAdmin)
+                }
                 if (!s.waitingOnAdmin) {
                     TextButton(onClick = { a.keepExpiry(true) }, shapes = ButtonDefaults.shapes()) { Text("Keep it on") }
                 }
@@ -448,6 +495,22 @@ private fun AdminButton(waiting: Boolean, label: String, open: () -> Unit, cance
         Button(onClick = open, shapes = ButtonDefaults.shapes(),
             modifier = Modifier.heightIn(min = ButtonDefaults.MediumContainerHeight)) { Text(label, style = MaterialTheme.typography.titleMedium) }
     }
+}
+
+/** The hub's one tap (docs/TAILSCALE_HUB_KEY.md), a spinner while it runs, and its last answer. */
+@Composable
+private fun HubButton(s: TailscaleStepState, label: String, onClick: () -> Unit) {
+    if (s.hubBusy) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            LoadingIndicator(Modifier.size(32.dp)); Spacer(Modifier.width(8.dp))
+            Text("Asking your hub...", style = MaterialTheme.typography.bodyLarge)
+        }
+    } else {
+        Button(onClick = onClick, shapes = ButtonDefaults.shapes(),
+            modifier = Modifier.heightIn(min = ButtonDefaults.MediumContainerHeight)) { Text(label, style = MaterialTheme.typography.titleMedium) }
+    }
+    s.hubSaid?.let { Text(it, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 4.dp)) }
+    Spacer(Modifier.height(8.dp))
 }
 
 /** The Machines page without a wait (to remove an old copy of this device). */

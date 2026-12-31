@@ -357,6 +357,7 @@ All endpoints need the bearer token, as before.
 
 | Endpoint | New or changed |
 | --- | --- |
+| `GET /v1/whoami` (0.1.9) | `{"ok": true, "service": "mcpgw-sudo", "device", "phone" (the paired phone's name), "hub": {"host", "name", "device"} or null}`. Read-only, not logged. The app uses it to find the hub, and the hub's Tailscale key helper uses it to check that a token belongs to a paired phone ([TAILSCALE_HUB_KEY.md](TAILSCALE_HUB_KEY.md)). |
 | `GET /v1/pending` | Each request has `chat` (label, or `null` when the request has no tag) and `grant_hours` (hours a yes allows this chat for; 0 when no grant would be made: no tag, `reboot-once`, or per-chat approval off). The raw tag is never sent. |
 | `POST /v1/answer` | Body may carry `"grant": false` to approve once only (default: grant when the request has a tag). A successful approval that made a grant answers `{"ok": true, "chat_grant": {"id", "chat", "expires"}}`. |
 | `GET /v1/grants` | `{"grants": [{"id", "chat", "created", "expires"}], "hours": 12}`: live grants only. Times are Unix seconds. |

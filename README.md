@@ -48,7 +48,7 @@ The guided `setup` command was tested in two Ubuntu 24.04 systemd containers (0.
    mcp-gateway setup app
    ```
 
-   You should see `adb` checked, connected phones listed, signature and SHA-256 checks pass, Gateway installed and opened, and the steps to finish on the phone. On the phone, setup's Built-in Tailscale step has you sign in, approve the device if your tailnet asks for that, and turn key expiry off, each from one button (the step stays until all three are done, since 0.7.8). Details: [docs/PHONE_APP.md](docs/PHONE_APP.md#built-in-tailscale-in-setup).
+   You should see `adb` checked, connected phones listed, signature and SHA-256 checks pass, Gateway installed and opened, and the steps to finish on the phone. On the phone, setup's Built-in Tailscale step has you sign in, approve the device if your tailnet asks for that, and turn key expiry off, each from one button (the step stays until all three are done, since 0.7.8). Details: [docs/PHONE_APP.md](docs/PHONE_APP.md#built-in-tailscale-in-setup). Optional, not released yet: give the hub its own Tailscale key and approval and key expiry become one tap in the app ([docs/TAILSCALE_HUB_KEY.md](docs/TAILSCALE_HUB_KEY.md)).
 
 ## Only one computer
 
@@ -97,7 +97,8 @@ See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) (symptom -> check -> fix,
 - Terminal commands pass through `dcg`. WhatsApp sends are not filtered.
 - Hub-to-laptop traffic, approvals, and the hub website use Tailscale (`:8766`), never Funnel.
 - Device scoping is a seatbelt against picking the wrong computer, not a security boundary.
-- Sudo broker code and secrets belong to your Linux user, so anything running as you can rewrite them (an optional root-owned broker, released in 0.7.7, is in [docs/ROOT-BROKER.md](docs/ROOT-BROKER.md)). Full notes: [docs/SECURITY.md](docs/SECURITY.md) and [docs/SUDO.md](docs/SUDO.md).
+- Sudo broker code and secrets belong to your Linux user, so anything running as you can rewrite them (an optional root-owned broker, released in 0.7.7, is in [docs/ROOT-BROKER.md](docs/ROOT-BROKER.md)).
+- The hub's optional Tailscale key is root-only on the hub and acts only on your own new Gateway devices; whoever holds the box can use it on your whole tailnet until you revoke it ([docs/TAILSCALE_HUB_KEY.md](docs/TAILSCALE_HUB_KEY.md#the-risk-in-one-paragraph)). Full notes: [docs/SECURITY.md](docs/SECURITY.md) and [docs/SUDO.md](docs/SUDO.md).
 
 ## Supported systems
 
@@ -121,6 +122,7 @@ See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) (symptom -> check -> fix,
 - Roles, hub website and multi-device: [docs/MULTIDEVICE.md](docs/MULTIDEVICE.md)
 - Security and revoking access: [docs/SECURITY.md](docs/SECURITY.md)
 - Claude Code permission prompts on the phone (0.7.7, off until you switch it on): [docs/PERMISSIONS.md](docs/PERMISSIONS.md)
+- The hub's own Tailscale key (optional, off until you give it one; not released yet): [docs/TAILSCALE_HUB_KEY.md](docs/TAILSCALE_HUB_KEY.md)
 - Sudo from the phone: [docs/SUDO.md](docs/SUDO.md); the optional root-owned broker (0.7.7, opt-in): [docs/ROOT-BROKER.md](docs/ROOT-BROKER.md)
 - Reboot once and crash log-in: [docs/REBOOT.md](docs/REBOOT.md)
 - Optional gortex backend: [docs/GORTEX.md](docs/GORTEX.md)
