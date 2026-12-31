@@ -175,8 +175,8 @@ four fixes now in 0.7.5 (record `docs/experiments/2026-12-30_1336_old-laptop-reb
     `feat/connect-window` (`docs/experiments/2026-12-23_2020_connect-window.md`), released in 0.1.5.
   - D6: both updaters trust GitHub alone; sign releases with an offline key and pin it.
   - D7: the Android key is a copy of a debug key with the public default password; rotate to a strong new key. **Done** in 0.5.0 (v3 key rotation, cert `ea386e85...`, lineage from `61c2d6f5...`).
-  - D8: the approver popup truncates long commands at 1500 characters; show head and tail. **Done, not released** (popup and hub website: start, end and "Show all"; `docs/experiments/2026-12-31_1026_status-tests-d8-d9-d12.md`).
-  - D9: `mcp-gateway-sudo self-update` defaults to an old branch; require a branch or follow the release. **Done, not released** (broker 0.1.8 follows the newest release tag, never an older broker).
+  - D8: the approver popup truncates long commands at 1500 characters; show head and tail. **Done, released in 0.7.8** (popup and hub website: start, end and "Show all"; `docs/experiments/2026-12-31_1026_status-tests-d8-d9-d12.md`).
+  - D9: `mcp-gateway-sudo self-update` defaults to an old branch; require a branch or follow the release. **Done, released in 0.7.8** (broker 0.1.8 follows the newest release tag, never an older broker).
   - D10: fluidsynth `*:9800` and Quick Share are reachable on the LAN; bind fluidsynth to localhost.
   - D11: hub sshd `X11Forwarding yes`, `kptr_restrict = 0`, old laptop `*:3000`; minor hardening.
-  - D12: session codes are unsalted SHA-256 of 6 digits; harmless, HMAC them if it matters. **Done, not released** (HMAC under `session-code.key`).
+  - D12: session codes are unsalted SHA-256 of 6 digits; harmless, HMAC them if it matters. **Done, released in 0.7.8** (HMAC under `session-code.key`).

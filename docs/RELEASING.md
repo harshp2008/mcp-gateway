@@ -70,7 +70,7 @@ Never mark it pre-release: computers follow `releases/latest`.
 
 Checklist: [ ] VERSION + release notes  [ ] gate (Go 5x, Python, broker, Android unit tests)  [ ] PR merged (merge
 commit)  [ ] tag pushed  [ ] workflow green (draft made)  [ ] `--publish-apk` finished  [ ] five assets, not draft
-[ ] after the hub updated: `mcp-gateway update helper` on each laptop (or `mcp-gateway-sudo self-update && mcp-gateway backend restart sudo` from a clone; a broker older than 0.1.8 needs `self-update main`, and one older than 0.1.4 needs it twice so it fetches `crash_login.py`). Note: current `VERSION` is `0.7.7`, which released broker `VERSION` `0.1.7` (PR 40, 47, 48); the source tree has `0.1.8` (`self-update` default, not released); the
+[ ] after the hub updated: `mcp-gateway update helper` on each laptop (or `mcp-gateway-sudo self-update && mcp-gateway backend restart sudo` from a clone; a broker older than 0.1.8 needs `self-update main`, and one older than 0.1.4 needs it twice so it fetches `crash_login.py`). Note: current `VERSION` is `0.7.8`, which released broker `VERSION` `0.1.8` (`self-update` default); `0.7.7` released `0.1.7` (PR 40, 47, 48); the
 `0.7.5` changed `crash_login.py` without bumping the broker's version string.
 
 ## Signing key (phone app)
@@ -127,7 +127,7 @@ same pin before anything reaches a phone.
 ## Roll back
 
 **The whole system, to an earlier release (hub pin).** On the box (see `docs/archive/` for the `mg` helper). The hub goes back at once, the
-laptops within about 5 minutes. Replace `X.Y.Z` with any published release tag (`0.1.0` is the oldest; current is `0.7.7`).
+laptops within about 5 minutes. Replace `X.Y.Z` with any published release tag (`0.1.0` is the oldest; current is `0.7.8`).
 
 ```bash
 mg /var/lib/mcpgw/.mcp-gateway/bin/mcp-gateway update pin X.Y.Z
