@@ -84,7 +84,7 @@ mcp-gateway app update         # update the phone app over adb (also automatic w
 ```
 
 - **Updates itself:** the gateway (`mcpproxyd`, CLI, approver, updater) on Linux `amd64` and `armv7`, hub first.
-- **Does not update itself:** the sudo broker and its tools (`mcp-gateway update helper`, or `mcp-gateway-sudo self-update main && mcp-gateway backend restart sudo` from a clone), the root helpers for reboot/crash log-in (run the exact `sudo bash ...scripts/linux/reboot-once/install.sh <user>` line printed by `mcp-gateway update`), and `dcg`/`open-terminal`.
+- **Does not update itself:** the sudo broker and its tools (`mcp-gateway update helper`, or `mcp-gateway-sudo self-update && mcp-gateway backend restart sudo` from a clone: it takes the newest release; on a broker older than 0.1.8 write `self-update main`), the root helpers for reboot/crash log-in (run the exact `sudo bash ...scripts/linux/reboot-once/install.sh <user>` line printed by `mcp-gateway update`), and `dcg`/`open-terminal`.
 - **Phone app:** updates by itself when plugged into a laptop running the gateway, or via Menu > Check for updates inside the app. Details: [docs/UPDATES.md](docs/UPDATES.md).
 
 ## If something is wrong

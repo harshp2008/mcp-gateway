@@ -51,6 +51,12 @@ The app also cannot approve the device, turn key expiry off or remove an old cop
 in the admin page or its API (proposal in docs/ROADMAP.md, backlog).
 Workaround: the step's buttons open the Machines page; the app comes back when it is done.
 
+**L34. A long command's middle is only shown on request (desktop popup and hub website).**
+Why: a popup has a screen's height, so both show the start and the end of the arguments and say how many characters are
+left out; a caller can pad both ends to move something into the middle. The Windows popup (not tested on Windows) has
+no full view and may clip even the shown part.
+Workaround: press "Show all" ("Show all arguments" on the website) whenever the note appears, or Deny.
+
 ## Multi-device (several computers behind one hub)
 
 **L1. Device scoping is a seatbelt, not a security boundary.**

@@ -61,7 +61,7 @@ Which apps accept this is **not verified yet**: `mcp-gateway debug trace on` sho
 
 `install.sh`, `mcp-gateway join` and `mcp-gateway desktop` add it on every device of a hub and on a hub with a screen: to Claude Desktop (backed up first; asks before closing) and to Claude Code if `claude` and `~/.claude.json` exist. To add only this: `mcp-gateway desktop --whoami-only`. Linux only; on other setups `mcp-gateway whoami-config` on the hub prints a snippet to paste.
 
-The hub's instructions carry a single-use init code (default lifetime `init_code_hours`: 12 h, stored as hashes in `device-codes.json` across hub restarts). A refusal carries a single-use refusal code (default lifetime `code_seconds`: 900 s / 15 min).
+The hub's instructions carry a single-use init code (default lifetime `init_code_hours`: 12 h, kept across hub restarts in `device-codes.json` as HMACs under `session-code.key` beside it (audit D12; releases up to 0.7.7 stored plain hashes)). A refusal carries a single-use refusal code (default lifetime `code_seconds`: 900 s / 15 min).
 
 ## Activity hint (`devwatch`, Linux)
 
