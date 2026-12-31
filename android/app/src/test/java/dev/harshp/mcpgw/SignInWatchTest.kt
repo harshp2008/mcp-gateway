@@ -1,6 +1,5 @@
 package dev.harshp.mcpgw
 
-import dev.harshp.mcpgw.core.AdvanceFlag
 import dev.harshp.mcpgw.core.SignInWatch
 import dev.harshp.mcpgw.core.SignInWatchLogic
 import dev.harshp.mcpgw.core.SignInWatchLogic.Decision
@@ -110,18 +109,5 @@ class SignInWatchTest {
         assertEquals("org.a", SignInWatchLogic.chooseCustomTabsBrowser(null, listOf("org.a", "org.b")))
         // None: plain browser intent.
         assertNull(SignInWatchLogic.chooseCustomTabsBrowser("com.microsoft.emmx", emptyList()))
-    }
-
-    @Test fun advanceFlagIsTakenOnceAndExpires() {
-        val f = AdvanceFlag(ttlMs = 1_000)
-        assertFalse(f.take(0))
-        f.set(100)
-        assertTrue(f.peek(500))
-        assertTrue(f.take(500))
-        assertFalse(f.take(600))
-        f.set(100)
-        assertFalse(f.take(1_101))
-        f.set(100)
-        assertFalse(f.take(50)) // clock backwards
     }
 }

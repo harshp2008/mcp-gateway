@@ -107,22 +107,3 @@ class SignInWatch(private val timeoutMs: Long = SignInWatchLogic.TIMEOUT_MS) {
         }
     }
 }
-
-/**
- * The "move onboarding on" hint left by a finished sign-in. Valid for [ttlMs] and taken once, so
- * a sign-in finished from Home's Tailscale dialog cannot make a later "Run setup again" skip the
- * Tailscale step.
- */
-class AdvanceFlag(private val ttlMs: Long = 120_000L) {
-    private var at = -1L
-    /** Start a time-limited marker. */
-    fun set(now: Long) { at = now }
-    /** Use it once if it is still fresh. */
-    fun take(now: Long): Boolean {
-        val ok = at >= 0 && now >= at && now - at <= ttlMs
-        at = -1L
-        return ok
-    }
-    /** Is it still fresh? */
-    fun peek(now: Long): Boolean = at >= 0 && now >= at && now - at <= ttlMs
-}

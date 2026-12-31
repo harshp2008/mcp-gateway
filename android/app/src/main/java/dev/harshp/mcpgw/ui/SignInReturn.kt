@@ -16,12 +16,14 @@ import android.widget.Toast
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.browser.customtabs.CustomTabsService
 import dev.harshp.mcpgw.R
-import dev.harshp.mcpgw.core.AdvanceFlag
+import dev.harshp.mcpgw.core.AdminWatch
 import dev.harshp.mcpgw.core.EmbeddedTailnet
 import dev.harshp.mcpgw.core.Notifications
 import dev.harshp.mcpgw.core.SignInWatch
 import dev.harshp.mcpgw.core.SignInWatchLogic
 import dev.harshp.mcpgw.core.SignInWatchLogic.Outcome
+import dev.harshp.mcpgw.core.TailscaleSetup
+import dev.harshp.mcpgw.core.TailscaleSetup.Return
 import java.lang.ref.WeakReference
 
 /**
@@ -39,6 +41,12 @@ import java.lang.ref.WeakReference
  *    Android blocks background activity starts there), a high-priority notification
  *    "Signed in to Tailscale. Tap to go back" is posted instead. It goes away when the app shows.
  *
+ * 0.7.8: the same return after the Tailscale admin page, opened from onboarding's Tailscale step to
+ * approve this device or turn key expiry off ([openAdmin], rules in core/AdminWatch). The sign-in
+ * still comes back at "waiting for approval": the step then has the one button to the approval
+ * page (before 0.7.8 it had only a line of text, which left the user stuck: bug 1 of record
+ * 2026-12-31_0608).
+ *
  * Nothing here logs or shows the sign-in URL. Logs use the tag "mcpgw", prefix "signin-return:".
  */
 object SignInReturn {
@@ -53,7 +61,7 @@ object SignInReturn {
 
     private val main = Handler(Looper.getMainLooper())
     private val watch = SignInWatch()
-    private val advance = AdvanceFlag()
+    private val admin = AdminWatch()
     private lateinit var app: Context
     private var activity = WeakReference<Activity>(null)
     @Volatile private var inFront = false
@@ -76,13 +84,30 @@ object SignInReturn {
         }
     }
 
-    /** Onboarding: true once after a finished sign-in (moves on from the Tailscale step). */
-    fun takeAdvance(): Boolean = advance.take(SystemClock.elapsedRealtime())
+    /** 0.7.8: the admin page is open from the Tailscale step and the app waits for it. */
+    val waitingOnAdmin: Boolean get() = admin.pending
+
+    /**
+     * 0.7.8: open the Tailscale admin page (Machines) from the Tailscale step at [from]
+     * (APPROVAL or KEY_EXPIRY) and come back by itself when the step is done.
+     */
+    fun openAdmin(act: Activity, from: TailscaleSetup.Stage) = act.runOnUiThread {
+        simulated = false
+        watch.cancel()
+        if (openPage(act, TailscaleSetup.ADMIN_MACHINES, forceBrowser = false) { now -> admin.opened(now, from) }) {
+            Log.i(TAG, "signin-return: admin page opened for $from")
+            Live.bump()
+        }
+    }
+
+    /** 0.7.8: stop waiting for the admin page (the user tapped Cancel on the step). */
+    fun cancelAdmin() { admin.cancel(); Live.bump() }
 
     /** Called with the one-time sign-in page (any thread). */
     fun open(act: Activity, url: String) = act.runOnUiThread {
         simulated = false
-        openPage(act, url, forceBrowser = false)
+        admin.cancel()
+        openPage(act, url, forceBrowser = false) { now -> watch.opened(now) }
     }
 
     /**
@@ -94,13 +119,13 @@ object SignInReturn {
         val act = activity.get()
         if (act == null || !inFront) return "app-not-in-front"
         simulated = true
-        if (!openPage(act, TEST_URL, forceBrowser)) { simulated = false; return "no-browser" }
+        if (!openPage(act, TEST_URL, forceBrowser) { now -> watch.opened(now) }) { simulated = false; return "no-browser" }
         if (notifyOnly) {
             // The fallback alone, as when Android blocks the start: only the notification.
             main.postDelayed({
                 Log.i(TAG, "signin-return: self-test posts the notification only")
                 watch.cancel(); simulated = false; main.removeCallbacks(poke)
-                notifyBack(outcome)
+                notifyBack(signInReturn(outcome))
             }, delayMs)
             return "started"
         }
@@ -118,7 +143,7 @@ object SignInReturn {
         return "started"
     }
 
-    private fun openPage(act: Activity, url: String, forceBrowser: Boolean): Boolean {
+    private fun openPage(act: Activity, url: String, forceBrowser: Boolean, onOpened: (Long) -> Unit): Boolean {
         val uri = Uri.parse(url)
         val pkg = if (forceBrowser) null else customTabsBrowser(act)
         var ok = false
@@ -147,7 +172,7 @@ object SignInReturn {
             }
         }
         openedAt = SystemClock.elapsedRealtime()
-        watch.opened(openedAt)
+        onOpened(openedAt)
         schedulePoke()
         return true
     }
@@ -171,31 +196,41 @@ object SignInReturn {
 
     private val poke = object : Runnable {
         override fun run() {
-            if (!watch.pending || simulated) return
+            if ((!watch.pending && !admin.pending) || simulated) return
             EmbeddedTailnet.poke()
             main.postDelayed(this, POKE_MS)
         }
     }
 
     private fun onNode() {
-        if (!watch.pending) return
-        handle(SignInWatchLogic.outcome(EmbeddedTailnet.status?.state))
+        if (watch.pending) handle(SignInWatchLogic.outcome(EmbeddedTailnet.status?.state))
+        if (admin.pending) {
+            val d = admin.onStage(EmbeddedTailnet.setupStage, inFront, SystemClock.elapsedRealtime())
+            if (d.done && !watch.pending) main.removeCallbacks(poke)
+            if (d.bringBack && d.why != null) bringBack(d.why, SystemClock.elapsedRealtime() - openedAt)
+            if (d.done) Live.bump()
+        }
     }
 
     private fun handle(outcome: Outcome) {
         val now = SystemClock.elapsedRealtime()
         val d = watch.onState(outcome, inFront, now)
-        if (d.advance) advance.set(now)
-        if (d.done) main.removeCallbacks(poke)
-        if (d.bringBack) bringBack(outcome, now - openedAt)
+        if (d.done && !admin.pending) main.removeCallbacks(poke)
+        if (d.bringBack) bringBack(signInReturn(outcome), now - openedAt)
         if (d.advance || d.bringBack) Live.bump()
     }
 
-    private fun bringBack(outcome: Outcome, afterMs: Long) {
-        Log.i(TAG, "signin-return: $outcome after $afterMs ms, bringing the app back")
+    /** Why the sign-in brought the app back: approval needed, ready, or signed in with key expiry still to do. */
+    private fun signInReturn(outcome: Outcome): Return = when (outcome) {
+        Outcome.APPROVAL -> Return.APPROVAL
+        else -> if (simulated || EmbeddedTailnet.setupStage == TailscaleSetup.Stage.READY) Return.READY else Return.SIGNED_IN
+    }
+
+    private fun bringBack(why: Return, afterMs: Long) {
+        Log.i(TAG, "signin-return: $why after $afterMs ms, bringing the app back")
         val act = activity.get()
         val ctx: Context = act ?: app
-        val intent = backIntent(ctx, outcome).apply { if (act == null) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+        val intent = backIntent(ctx, why).apply { if (act == null) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
         try {
             ctx.startActivity(intent)
         } catch (e: Exception) {
@@ -204,32 +239,31 @@ object SignInReturn {
         main.postDelayed({
             if (!inFront) {
                 Log.i(TAG, "signin-return: still behind the browser after $CHECK_MS ms, posting the notification")
-                notifyBack(outcome)
+                notifyBack(why)
             } else {
                 Log.i(TAG, "signin-return: back in front")
             }
         }, CHECK_MS)
     }
 
-    private fun backIntent(ctx: Context, outcome: Outcome): Intent =
+    private fun backIntent(ctx: Context, why: Return): Intent =
         Intent(ctx, MainActivity::class.java)
             .setAction("dev.harshp.mcpgw.SIGNIN_RETURN")
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            .putExtra(EXTRA_RETURN, outcome.name)
+            .putExtra(EXTRA_RETURN, why.name)
 
-    private fun notifyBack(outcome: Outcome) {
+    private fun notifyBack(why: Return) {
         val nm = app.getSystemService(NotificationManager::class.java)
         if (!nm.areNotificationsEnabled()) { Log.w(TAG, "signin-return: notifications are off, cannot post"); return }
         Notifications.createSignInChannel(nm)
         val open = PendingIntent.getActivity(
-            app, NOTIF_ID, backIntent(app, outcome).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            app, NOTIF_ID, backIntent(app, why).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        val (title, text) = notificationText(outcome)
         val n = Notification.Builder(app, Notifications.CH_SIGNIN)
             .setSmallIcon(R.drawable.ic_stat_gateway)
-            .setContentTitle(title)
-            .setContentText(text)
+            .setContentTitle(why.title)
+            .setContentText(why.text)
             .setCategory(Notification.CATEGORY_STATUS)
             .setContentIntent(open)
             .setAutoCancel(true)
@@ -237,20 +271,12 @@ object SignInReturn {
         nm.notify(NOTIF_ID, n)
     }
 
-    /** The title and text of the sign-in notification. */
-    fun notificationText(outcome: Outcome): Pair<String, String> = when (outcome) {
-        Outcome.APPROVAL -> "Tailscale: waiting for approval" to "Tap to go back to Gateway."
-        else -> "Signed in to Tailscale" to "Tap to go back to Gateway and pair your computers."
-    }
-
     /** MainActivity.onNewIntent / onCreate: a short line about how the sign-in ended. */
     fun toastFor(intent: Intent?, act: Activity) {
         val o = intent?.getStringExtra(EXTRA_RETURN) ?: return
         intent.removeExtra(EXTRA_RETURN)
-        val text = when (o) {
-            Outcome.APPROVAL.name -> "Signed in. Your tailnet needs to approve this device."
-            else -> "Signed in to Tailscale" + (EmbeddedTailnet.status?.machine?.takeIf { it.isNotEmpty() }?.let { " as $it" } ?: "")
-        }
+        val why = Return.entries.firstOrNull { it.name == o } ?: Return.SIGNED_IN
+        val text = if (why == Return.SIGNED_IN) why.toast + (EmbeddedTailnet.status?.machine?.takeIf { it.isNotEmpty() }?.let { " as $it" } ?: "") else why.toast
         Toast.makeText(act, text, Toast.LENGTH_LONG).show()
     }
 }

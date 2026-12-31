@@ -44,6 +44,13 @@ Workaround: none needed for ordinary folder names.
 `docs/experiments/2026-12-20-backend-cwd-reload.md` and `docs/experiments/STATUS.md` say it was not tried with the real gortex (fake backends only), while `docs/release-notes/0.1.3.md` says "checked with the real gortex, `tests/live_gortex_real.py`" (that test script exists in `tests/`, with no gateway or gortex version recorded in the note).
 Workaround: after installing a release, run `mcp-gateway backend add gortex --cwd FOLDER` and ask for `gateway_status`.
 
+**L33. The phone app's Tailscale step was tested against Tailscale's test control server only (2026-12-31).**
+Why: no fresh device on the real tailnet was free for it; device approval, key expiry and a second setup were acted
+out on the control server, and the real Machines page was opened but not used (record 2026-12-31_0608).
+The app also cannot approve the device, turn key expiry off or remove an old copy itself: Tailscale offers that only
+in the admin page or its API (proposal in docs/ROADMAP.md, backlog).
+Workaround: the step's buttons open the Machines page; the app comes back when it is done.
+
 ## Multi-device (several computers behind one hub)
 
 **L1. Device scoping is a seatbelt, not a security boundary.**

@@ -376,3 +376,38 @@ func TestParseInterfaces(t *testing.T) {
 		t.Fatal("bad JSON accepted")
 	}
 }
+
+// Onboarding (record 2026-12-31_0608): on a tailnet with device approval, the app must see
+// NeedsMachineAuth after the sign-in, Running once an admin approves, and keyExpiry go to 0 once
+// an admin turns key expiry off. Status is all the app reads, so this checks it end to end.
+func TestApprovalThenKeyExpiryOff(t *testing.T) {
+	url, c := control(t, func(c *testcontrol.Server) { c.RequireAuth = true; c.RequireMachineAuth = true })
+	n := start(t, url, "gateway-test", "")
+
+	page := await(t, n, "a sign-in page", func(s Status) bool { return s.AuthURL != "" })
+	if !c.CompleteAuth(page.AuthURL) {
+		t.Fatal("the sign-in page was not completed")
+	}
+	await(t, n, "waiting for approval", func(s Status) bool { return s.State == "NeedsMachineAuth" })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	st, err := n.client.StatusWithoutPeers(ctx)
+	if err != nil || st.Self == nil {
+		t.Fatalf("no self status: %v", err)
+	}
+	nk := st.Self.PublicKey
+	if !c.CompleteDeviceApproval(url, url+"/admin", &nk) {
+		t.Fatal("approval not completed")
+	}
+	on := await(t, n, "running after approval", running)
+
+	// Key expiry on (a date ahead), then turned off by the admin (no date): Status follows.
+	expireAt(c, on.IP, time.Now().Add(180*24*time.Hour))
+	await(t, n, "a key expiry date", func(s Status) bool { return s.KeyExpiry > time.Now().Unix() })
+	expireAt(c, on.IP, time.Time{})
+	off := await(t, n, "key expiry off", func(s Status) bool { return s.KeyExpiry == 0 })
+	if !running(off) {
+		t.Fatalf("not running after key expiry off: %s", off.State)
+	}
+}

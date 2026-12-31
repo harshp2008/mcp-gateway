@@ -124,6 +124,33 @@ object EmbeddedTailnet {
             }
         }
 
+    /**
+     * 0.7.8: the user chose "Keep it on" for key expiry in the Tailscale step. Cleared by a sign-out
+     * (a new node starts with the question again).
+     */
+    var keepKeyExpiry: Boolean
+        get() = prefs().getBoolean("keep_key_expiry", false)
+        set(v) { prefs().edit().putBoolean("keep_key_expiry", v).apply(); publish() }
+
+    /** 0.7.8: where onboarding's Tailscale step is (TailscaleSetup). */
+    val setupStage: TailscaleSetup.Stage
+        get() = TailscaleSetup.stage(phase, status?.keyExpiry ?: 0, keepKeyExpiry)
+
+    /** 0.7.8: the host name this device asks for on the tailnet. */
+    val myHostname: String get() = nodeHostname(Build.MODEL)
+
+    /**
+     * 0.7.8: offline older copies of this device on the tailnet (TailscaleSetup.staleCopies).
+     * Blocking like [peers]; call off the main thread.
+     */
+    fun staleCopies(): List<TailPeer> {
+        val all = peers()
+        val stale = TailscaleSetup.staleCopies(status?.name.orEmpty(), myHostname, all)
+        // Counts only: no names or addresses in the log.
+        Log.i(TAG, "tailnet: ${all.size} peers, ${all.count { !it.online }} offline, ${stale.size} older copies of this device")
+        return stale
+    }
+
     /** One line for the main screen. */
     fun summary(): String {
         val s = status
@@ -255,6 +282,7 @@ object EmbeddedTailnet {
         node?.let { n -> runCatching { n.logout() }.onFailure { Log.w(TAG, "tailnet: sign-out failed") } }
         close()
         File(app.noBackupFilesDir, "tailscale").deleteRecursively()
+        prefs().edit().remove("keep_key_expiry").apply()
         if (enabled) run()
     }
 
@@ -274,7 +302,7 @@ object EmbeddedTailnet {
         }
         startError = null
         val n = try {
-            Tsbridge.start(dir.absolutePath, nodeHostname(Build.MODEL), "", "", host)
+            Tsbridge.start(dir.absolutePath, nodeHostname(Build.MODEL), "", testControlUrl(), host)
         } catch (e: UnsatisfiedLinkError) {
             unavailable = true
             null
@@ -337,6 +365,19 @@ object EmbeddedTailnet {
             }
         }
         return out.toString()
+    }
+
+    /**
+     * 0.7.8, test runs only: a debuggable build reads the control server from
+     * noBackupFilesDir/test-control-url (written with `adb shell run-as`), so an emulator can sign in
+     * against tsbridge's harness (Tailscale's test control server) instead of Tailscale. A release
+     * build is not debuggable, so it always uses Tailscale ("").
+     */
+    private fun testControlUrl(): String {
+        if (app.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE == 0) return ""
+        val url = runCatching { File(app.noBackupFilesDir, "test-control-url").readText().trim() }.getOrDefault("")
+        if (url.isNotEmpty()) Log.w(TAG, "tailnet: TEST control server in use (debug build)")
+        return if (url.startsWith("http://") || url.startsWith("https://")) url else ""
     }
 
     /** The name this phone asks for in the tailnet, e.g. "gateway-sm-a556e". */

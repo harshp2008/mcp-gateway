@@ -6,7 +6,9 @@
 //	  go test -run TestHarness -timeout 0 -tags "$(cat build_tags.txt)" -v
 //
 // It prints the control address to give the debug app (DebugTailnetActivity "control") and the
-// admin address (loopback only) that switches the sign-in mode and expires keys.
+// admin address (loopback only) that switches the sign-in mode (/browser, /hold, /key, /open,
+// /approval), approves waiting devices (/approve), sets key expiry (/expire, /expiry-on,
+// /expiry-off), and acts out a device set up twice (/dedupe names the newer copy "<host>-1", /offline).
 
 package tsbridge
 
@@ -137,9 +139,35 @@ func TestHarness(t *testing.T) {
 			c.RequireAuth, c.RequireAuthKey = false, ""
 		case "/expire":
 			setExpiry(time.Now().Add(-time.Minute))
+		case "/approval": // new devices need an admin's approval (device approval on)
+			holdSignIn.Store(false)
+			c.RequireAuth, c.RequireAuthKey, c.RequireMachineAuth = true, "", true
+		case "/approve": // the admin approves every device waiting for it
+			for _, n := range c.AllNodes() {
+				if !n.MachineAuthorized {
+					nk := n.Key
+					c.CompleteDeviceApproval(web.URL, web.URL+"/admin", &nk)
+				}
+			}
+		case "/expiry-on": // a key expiry date 180 days ahead
+			setExpiry(time.Now().Add(180 * 24 * time.Hour))
+		case "/expiry-off": // the admin turns key expiry off
+			setExpiry(time.Time{})
+		case "/offline": // peers no longer reported online (an old copy of a device left behind)
+			c.AllOnline = false
+		case "/dedupe": // name a second node with the same host name "<host>-1", as Tailscale does
+			seen := map[string]int{}
+			for _, n := range c.AllNodes() { // in ID order: the first keeps the name
+				host := n.Hostinfo.Hostname()
+				if k := seen[host]; k > 0 {
+					n.Name = fmt.Sprintf("%s-%d.%s.", host, k, c.MagicDNSDomain)
+					c.UpdateNode(n)
+				}
+				seen[host]++
+			}
 		case "/nodes":
 			for _, n := range c.AllNodes() {
-				fmt.Fprintf(w, "%s %v expiry=%v\n", n.Name, n.Addresses[0].Addr(), n.KeyExpiry.Format(time.RFC3339))
+				fmt.Fprintf(w, "%s %v expiry=%v authorized=%v\n", n.Name, n.Addresses[0].Addr(), n.KeyExpiry.Format(time.RFC3339), n.MachineAuthorized)
 			}
 		case "/quit":
 			close(quit)

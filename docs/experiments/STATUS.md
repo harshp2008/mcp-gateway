@@ -1,6 +1,12 @@
-# Status (newest record: 2026-12-31_0428_permission-hook-on.md)
+# Status (newest record: 2026-12-31_0608_onboarding-tailscale-fix.md)
 
 ## Done
+- [x] **App: setup's built-in Tailscale step stays until the device is usable** (31 Dec, branch
+      `gateway-onboarding-tailscale-fix`, draft PR, not released; record 2026-12-31_0608): sign in, approval (one
+      button to the Machines page, the app returns by itself) and key expiry (turn off or keep), Next only when done,
+      Back keeps it; a second setup after clearing data names the old offline entry. Emulator run against Tailscale's
+      test control server; not yet on the tablet or with the real tailnet. The hub minting pre-approved tagged keys
+      was researched and not built (tagged devices cannot pair with the sudo broker).
 - [x] **Release 0.7.7** (31 Dec, record 2026-12-31_0428_permission-hook-on): PR 48 merged with PRs 40, 47 and 42
       already on `main`; hub, Main laptop and OLD-LAPTOP on 0.7.7, Main laptop's sudo helper 0.1.7, tablet app 0.7.7.
       **Claude Code permission prompts switched on on Main laptop** (`claude_permissions` on, hooks in
@@ -116,14 +122,18 @@
       hub + laptop timed in two containers on the old laptop (record 2026-12-24_0150).
 
 ## To do
-- [ ] **OLD-LAPTOP: do not run `mcp-gateway update helper` or the installer line `update status` prints** there (bug
-      below) until it runs a release with the fix; its sudo broker is the root-owned one (now on main, PR 47).
-- [ ] **Do not run `mcp-gateway-sudo self-update main`** on any computer before the next release: it pulls the broker
-      from main, which now has broker 0.1.7 and the hardening (merged 30 Dec, released in 0.7.7).
-- [ ] **Phone (SM-A556E): update to app 0.7.6.** Open Gateway, menu, **Check for updates** (from 0.7.2, if it sticks on
+- [ ] **Tablet (SM-X616B): the new Tailscale step with the real tailnet** after a release of branch
+      `gateway-onboarding-tailscale-fix` (Harsh's yes): Run setup again (or clear data), sign in, Approve this
+      device, Disable key expiry. And remove the stale `gateway-sm-x616b` node (offline, left by the re-setup of
+      31 Dec 06:05) on the Machines page, with Harsh's yes.
+- [ ] Decide on the hub holding a Tailscale OAuth client with `devices:core` (approve, key expiry, remove old copies;
+      docs/ROADMAP.md backlog).
+- [ ] OLD-LAPTOP runs 0.7.7 since 31 Dec (record 2026-12-31_0428), which has the fix for the root-owned helper check
+      (PR 47); its root-owned broker is still 0.1.6 (that record's NEEDS_HARSH 3).
+- [ ] **Phone (SM-A556E): update to app 0.7.7 (it has 0.7.4, record 2026-12-31_0428).** Open Gateway, menu, **Check for updates** (from 0.7.2, if it sticks on
       "Android will ask you to confirm": Force stop in Android's app settings, open, retry). Then look at the duration
       rows and the Custom time sheet, and tap the first and last button of each setting's group (the touch check below).
-- [ ] **Tablet (SM-X616B): 0.7.6** (last recorded 0.7.3, offline); open it.
+- [ ] **Tablet (SM-X616B)**: has app 0.7.7 (31 Dec, record 2026-12-31_0428); Harsh set it up again at 06:03 (new node `gateway-sm-x616b-1`); pairing and the permission prompt test are open.
 - [ ] With an app update, on a device: the notes as Markdown, the pinned button, quit mid-download and retry.
 - [ ] **0.7.2 on a device, the rest**: the home screen was seen on the tablet (26 Dec). Still open: the other screens
       (`scripts/app-demo`, branch `docs/gateway-m3-audit`) and a touch check of the connected button groups' end

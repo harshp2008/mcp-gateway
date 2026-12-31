@@ -152,6 +152,18 @@ four fixes now in 0.7.5 (record `docs/experiments/2026-12-30_1336_old-laptop-reb
   - Likely first step if ever built: MCP Tasks on the gateway's own long commands, since it needs no new client setup.
   - Also check whether the pinned mcpproxy base passes protocol 2026-07-28 and the extensions through: not checked.
   - Sources: https://code.claude.com/docs/en/mcp.md , https://code.claude.com/docs/en/channels , https://modelcontextprotocol.io/extensions/events/overview
+- **The hub approves new devices, turns key expiry off and removes old copies** (proposal, needs Harsh's yes; record
+  `docs/experiments/2026-12-31_0608_onboarding-tailscale-fix.md`, section "Can the hub mint pre-approved keys?").
+  - Not built: pre-approved **tagged** auth keys from an OAuth client. A tag "removes any user-based authentication"
+    (Tailscale's tags page), and the sudo broker pairs only a device signed in as the same Tailscale user
+    (`same_tailnet_owner`), so a tagged phone could not pair without loosening that check; and a phone not yet on the
+    tailnet cannot ask the hub for a key.
+  - What could be built: an OAuth client with only the `devices:core` scope held by the hub, used when the device
+    asks from inside the tailnet (it can, once approved) or the owner asks on the hub website: `POST
+    /api/v2/device/{id}/authorized`, `POST /api/v2/device/{id}/key {"keyExpiryDisabled": true}`, `DELETE
+    /api/v2/device/{id}` for an old copy. The secret does not expire and can approve and delete any device, so it
+    would be kept with the hub's other secrets (a file only the hub's user can read), and the website action would
+    need the owner's sign-in.
 - **Every device on the newest version**: once tests have settled and a release has a version number, install it on every device (hub, both laptops, sudo helper, root helpers, phone, tablet) and check each one, so none lags.
 - **Open decisions from the 2026-12-23 audit** (`docs/experiments/2026-12-23_1833_security-audit.md`):
   - D1: chat shells run as the user, so they can read user-owned secrets and rewrite the broker; move the broker and
