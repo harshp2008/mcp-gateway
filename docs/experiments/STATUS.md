@@ -187,7 +187,7 @@
 - App: `lintDebug --offline` fails (androidTest dependencies not in the offline cache); online it passes (2026-12-23).
 - A computer never reached since pairing has no tool list: a call to it is refused at once with the "offline" sentence,
   without the retry (noticed 2026-12-05, harmless).
-- Open limitations: docs/LIMITATIONS.md (newest: L32-L34).
+- Open limitations: docs/LIMITATIONS.md (newest: L32-L36).
 - From before: merged `terminal_*` descriptions carry the main laptop's text; L20; `live_resilience.py` "call to dead
   backend" flake (did not happen in the 2026-12-05 run); plain `mcp-gateway desktop` still imports other local servers;
   the Funnel check of `/hub` was made from inside the tailnet only.
