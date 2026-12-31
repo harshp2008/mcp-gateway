@@ -19,6 +19,66 @@ def visible(s):
     return "".join(ch if ch in "\n\t" or unicodedata.category(ch) not in ("Cf", "Cc", "Co", "Cs", "Zl", "Zp")
                    else ("\\u%04x" % ord(ch) if ord(ch) <= 0xFFFF else "\\U%08x" % ord(ch)) for ch in s)
 
+
+# A popup is as wide as its longest unbroken word, so lines are broken here; long arguments are shown as their
+# first and last lines (security audit D8: a long command must not hide what it does at the end).
+WRAP_COLS = 64          # popup line width; a wide (CJK) character counts 2
+ARGS_HEAD = 9           # display lines of the arguments shown from the start ...
+ARGS_TAIL = 8           # ... and from the end (with the lines around them the popup still fits a 720 px screen)
+ARGS_SHOW_ALL_MAX = 200_000    # characters the "Show all" window takes; a longer text loses its middle, and says so
+
+
+def wrap_spans(text, width=WRAP_COLS):
+    """(start, end) of every display line of text. A line wider than width columns is broken, after a space when
+    there is one in its second half. The spans hold every character except the newlines."""
+    spans, start = [], 0
+    for line in text.split("\n"):
+        end, i = start + len(line), start
+        while True:
+            cols, j, space = 0, i, -1
+            while j < end:
+                cols += 2 if unicodedata.east_asian_width(text[j]) in ("W", "F") else 1
+                if cols > width:
+                    break
+                if text[j] == " ":
+                    space = j
+                j += 1
+            if j >= end:
+                spans.append((i, end))
+                break
+            if space >= i + width // 2:
+                j = space + 1
+            spans.append((i, j))
+            i = j
+        start = end + 1
+    return spans
+
+
+def wrap(text, width=WRAP_COLS):
+    """text with no line wider than width columns."""
+    return "\n".join(text[s:e] for s, e in wrap_spans(text, width))
+
+
+def head_and_tail(text, head=ARGS_HEAD, tail=ARGS_TAIL, width=WRAP_COLS):
+    """-> (what to show, characters left out). The first and last display lines of a long text, with one line in
+    between that says how much is left out."""
+    spans = wrap_spans(text, width)
+    if len(spans) <= head + tail:
+        return "\n".join(text[s:e] for s, e in spans), 0
+    hidden = spans[-tail][0] - spans[head - 1][1]
+    lines = [text[s:e] for s, e in spans[:head]]
+    lines += ["", f"[... {hidden:,} characters NOT SHOWN ...]", ""]
+    lines += [text[s:e] for s, e in spans[-tail:]]
+    return "\n".join(lines), hidden
+
+
+def capped(text, limit=ARGS_SHOW_ALL_MAX):
+    """text for the "Show all" window: the start and the end when it is longer than limit."""
+    if len(text) <= limit:
+        return text
+    half = limit // 2
+    return f"{text[:half]}\n\n[... {len(text) - 2 * half:,} characters too long to show ...]\n\n{text[-half:]}"
+
 HOME_DIR = os.environ.get("MCPGW_HOME", os.path.expanduser("~/.mcp-gateway"))
 BASE = os.environ.get("MCPGW_URL", "http://127.0.0.1:8765")
 # Remote mode: this approver answers for a gateway on ANOTHER computer (a headless hub, reached over the
@@ -121,6 +181,8 @@ class Popup:
     """ask() shows a question and returns 'ok', 'extra', 'cancel', 'timeout' or 'gone' (closed because the
     question disappeared). still_pending() is polled every second while the popup is open."""
 
+    can_show_all = False      # True when the popup kind also has show() for a whole long text
+
     # The command line that shows the popup.
     def command(self, title, text, ok, cancel, extra, timeout):
         raise NotImplementedError
@@ -133,6 +195,10 @@ class Popup:
     def ask(self, title, text, ok, cancel, extra=None, timeout=280, still_pending=None):
         p = subprocess.Popen(self.command(title, text, ok, cancel, extra, timeout),
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        return self.wait(p, extra, still_pending)
+
+    def wait(self, p, extra, still_pending):
+        """The popup's answer; 'gone' if its question disappeared while it was open."""
         while p.poll() is None:
             time.sleep(1)
             if still_pending is not None and p.poll() is None and not still_pending():
@@ -148,13 +214,34 @@ class Popup:
 
 # Popups through zenity (Linux).
 class ZenityPopup(Popup):
+    can_show_all = True
+
     # The zenity command line.
     def command(self, title, text, ok, cancel, extra, timeout):
         cmd = ["zenity", "--question", f"--title={title}", "--width=520", f"--ok-label={ok}",
-               f"--cancel-label={cancel}", f"--timeout={int(timeout)}", "--no-markup", f"--text={text}"]
+               f"--cancel-label={cancel}", f"--timeout={int(timeout)}", "--no-markup", f"--text={wrap(text)}"]
         if extra:
             cmd.append(f"--extra-button={extra}")
         return cmd
+
+    # The command line of the scrollable window that holds a whole text (the text arrives on stdin).
+    def show_command(self, title, ok, cancel, timeout):
+        return ["zenity", "--text-info", f"--title={title}", "--width=920", "--height=600", f"--ok-label={ok}",
+                f"--cancel-label={cancel}", f"--timeout={int(timeout)}"]
+
+    def show(self, title, text, ok, cancel, timeout, still_pending=None):
+        """Show a long text in a scrollable window. -> 'ok', 'cancel', 'timeout' or 'gone'."""
+        p = subprocess.Popen(self.show_command(title, ok, cancel, timeout), stdin=subprocess.PIPE,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
+
+        def feed():
+            try:
+                p.stdin.write(wrap(text))      # a long word would not wrap by itself
+                p.stdin.close()
+            except (OSError, ValueError):
+                pass                      # the window was closed before it read everything
+        threading.Thread(target=feed, daemon=True).start()
+        return self.wait(p, None, still_pending)
 
     # zenity's exit code and output as an answer.
     def result(self, rc, out, extra):
@@ -292,12 +379,31 @@ def ask_device(item, dev, still):
 
 # Ask whether one tool call may run.
 def ask_tool(item, dev, still):
-    args = json.dumps(item.get("args"), indent=2, ensure_ascii=False)
-    if len(args) > 1500:
-        args = args[:1500] + "\n…(truncated)"
-    text = visible(f"{dev} wants to run: {item.get('tool')}\n\nComputer: {dev}\nCaller: {item.get('user')}\n\nArguments:\n{args}")
-    r = popup().ask(visible(f"{dev} wants to run: {item.get('tool')}"), text, "Approve", "Deny", None, 280, still)
-    return "gone" if r == "gone" else r == "ok"
+    full = visible(json.dumps(item.get("args"), indent=2, ensure_ascii=False))
+    args, hidden = head_and_tail(full)
+    p = popup()
+    show_all = bool(hidden) and p.can_show_all
+    note = ""
+    if hidden:
+        note = (f"LONG: {hidden:,} characters in the middle are not shown. "
+                + ('Read them with "Show all".\n' if show_all else "Deny if unsure.\n"))
+    title = visible(f"{dev} wants to run: {item.get('tool')}")
+    text = (visible(f"Computer: {dev}\nCaller: {item.get('user')}\n\n")      # the tool is named in the title
+            + note + "Arguments:\n" + args)
+    deadline = time.time() + 280
+    while True:
+        left = deadline - time.time()
+        if left < 1:
+            return False
+        r = p.ask(title, text, "Approve", "Deny", "Show all" if show_all else None, left, still)
+        if r == "extra" and show_all:
+            # reading never approves: "Back" returns to the question, anything else denies
+            r = p.show(visible(f"All arguments: {item.get('tool')}"), capped(full),
+                       "Back to the question", "Deny", max(1, deadline - time.time()), still)
+            if r == "ok":
+                continue
+            return "gone" if r == "gone" else False
+        return "gone" if r == "gone" else r == "ok"
 
 
 # Show the popup that fits a pending question.
