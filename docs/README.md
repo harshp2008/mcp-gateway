@@ -13,6 +13,7 @@ Start with the [main README](../README.md) (what the gateway is, install, daily 
 | [SECURITY.md](SECURITY.md) | Who can do what, and revoking access. |
 | [SUDO.md](SUDO.md) | Approving `sudo` from the phone: the settings, the API, what it does not protect against. |
 | [PERMISSIONS.md](PERMISSIONS.md) | Claude Code permission prompts answered on the phone (0.7.7, off until switched on). |
+| [TAILSCALE_HUB_KEY.md](TAILSCALE_HUB_KEY.md) | The hub's own Tailscale key (optional, not released yet): one-tap approval, key expiry and old-copy removal in the app; setup, revoke, risk. |
 | [ROOT-BROKER.md](ROOT-BROKER.md) | The optional root-owned sudo broker (0.7.7, opt-in). |
 | [REBOOT.md](REBOOT.md) | Restart and log in once, and logging back in after a crash. |
 | [UPDATES.md](UPDATES.md) | Versions and automatic updates (gateway and app). |

@@ -6,7 +6,7 @@
 |---|---|
 | `bin/mcp-gateway` | The CLI's entry point: loads `gateway/mcpgw_commands/`, runs `setup`, `app`, help and the command table. |
 | `gateway/mcpgw_commands/` | The CLI's commands, one module per area (table below). Installed to `~/.mcp-gateway/mcpgw_commands/`. |
-| `gateway/*.py` | Services and helpers installed beside the CLI: `approver`, `updater` + `platform_adapter`, `devwatch` + `devwatch_proxy`, `app_install` + `apksig`, `easysetup` + `tui`, `sudo_broker` + `sudo_mcp` + `crash_login` + `permission_hook` (Claude Code prompts, docs/PERMISSIONS.md), `appversion`, `patch_open_terminal`. |
+| `gateway/*.py` | Services and helpers installed beside the CLI: `approver`, `updater` + `platform_adapter`, `devwatch` + `devwatch_proxy`, `app_install` + `apksig`, `easysetup` + `tui`, `sudo_broker` + `sudo_mcp` + `crash_login` + `permission_hook` (Claude Code prompts, docs/PERMISSIONS.md), `ts_hubkey` (the hub's optional Tailscale key, a root service, docs/TAILSCALE_HUB_KEY.md), `appversion`, `patch_open_terminal`. |
 | `patches/mcpproxy.patch` | The Go gateway, as a patch on upstream `hoophq/mcpproxy`. |
 | `templates/` | systemd user units. |
 | `scripts/` | `release.sh`, `build_tsbridge.sh`, `android-key.py`; `linux/reboot-once/` (root helpers), `linux/watchdog/`. |

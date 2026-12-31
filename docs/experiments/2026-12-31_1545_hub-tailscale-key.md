@@ -110,4 +110,6 @@ the only narrower device scope, `devices:core:read`, only reads. `devices:routes
 cover routes and posture, not these three. So `devices:core` is the narrowest scope that does all three; the hub
 asks for a token with `scope=devices:core` only, so even a client created with more scopes gets a token that can do
 no more. Tailscale requires at least one tag on such a client; the guide makes a tag that is used for nothing
-(`tag:gateway-hub-key`, owned by admins) and the helper never sends a tag.
+(`tag:gateway-hub-key` with an empty owner list, so nobody can apply it: kb/1068 "A tag can also have an empty list of
+owners"; kb oauth-clients "Owners and Admins can create an OAuth client with any scope and any tag that is in the
+tailnet") and the helper never sends a tag.

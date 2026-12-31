@@ -46,6 +46,11 @@ Set up again after clearing the app's data or reinstalling: the device joins as 
 (`gateway-<model>-1`), and the step names the old, offline entry with a button to remove it on the Machines page.
 Screens: [screenshots/onboarding-tailscale](screenshots/onboarding-tailscale/README.md).
 
+With the hub's own Tailscale key (optional, [TAILSCALE_HUB_KEY.md](TAILSCALE_HUB_KEY.md), not released yet), Home on
+any paired Gateway app shows *New devices on your tailnet*: **Approve** (approval and key expiry off in one tap),
+**Turn off key expiry**, and **Remove old copy** (after a yes). The step itself offers the same one tap when this
+device can already reach the hub. Screens: [screenshots/hub-tailscale-key](screenshots/hub-tailscale-key/README.md).
+
 ## Verification and safety rules
 
 Before anything reaches the phone, the laptop checks:
