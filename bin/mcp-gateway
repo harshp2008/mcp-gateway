@@ -54,6 +54,7 @@ Hub and devices
   approver export|remote           Share a headless hub's approval popups with a PC
   whoami-config | whoami-server    Print device_whoami snippets, or run its stdio server
   devwatch status|once|run|proxy|chrome   Optional activity hints for the hub
+  tailscale-key set|status|log|wipe       (hub) The hub's own Tailscale key: approve new devices (opt-in)
 
 Options
   -h, --help                       Print help (use after any command for details)
@@ -123,6 +124,7 @@ from mcpgw_commands.activity import (devwatch_hosts, devwatch_gateway_host, devw
 from mcpgw_commands.doctor import (scope_counts, doctor_multidevice, doctor_hub, doctor_node, doctor_approvals,
     doctor_updates, doctor_optional, cmd_doctor)  # noqa: E402
 from mcpgw_commands.remote_approver import (REMOTE_DIR, cmd_approver)  # noqa: E402
+from mcpgw_commands.tailscale_key import (cmd_tailscale_key)  # noqa: E402
 from mcpgw_commands.connect import (_remote_hubs, _connect_window_target, cmd_connect_window, connect_info,
     cmd_connect)  # noqa: E402
 from mcpgw_commands.helptext import (COMMAND_ALIASES, ALL_COMMANDS, KNOWN_SUBCOMMANDS, COMMAND_HELP)  # noqa: E402
@@ -242,7 +244,8 @@ def main():
              "doctor": cmd_doctor, "pair": cmd_pair, "join": cmd_join, "devices": cmd_devices, "role": cmd_role,
              "debug": cmd_debug, "whoami-server": cmd_whoami_server, "whoami-config": cmd_whoami_config,
              "devwatch": cmd_devwatch, "win-setup": cmd_win_setup, "approver": cmd_approver,
-             "version": cmd_version, "update": cmd_update, "app": cmd_app, "setup": cmd_setup}
+             "version": cmd_version, "update": cmd_update, "app": cmd_app, "setup": cmd_setup,
+             "tailscale-key": cmd_tailscale_key}
     if c in table:
         table[c](rest)
     elif c == "render":

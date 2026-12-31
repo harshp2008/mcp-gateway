@@ -578,6 +578,29 @@ class Helper(unittest.TestCase):
         self.assertIn("nothing to do", r.stdout)
 
 
+class Cli(unittest.TestCase):
+    """`mcp-gateway tailscale-key`: runs the helper through sudo, names the gateway user, help and typos."""
+
+    def test_argv(self):
+        sys.path.insert(0, os.path.join(REPO, "gateway"))
+        from mcpgw_commands import tailscale_key as t
+        argv = t.helper_argv(["set"], euid=1000, user="owner")
+        self.assertEqual(argv[:2], ["sudo", "--"])
+        self.assertEqual(argv[-4:], [os.path.join(REPO, "gateway", "ts_hubkey.py"), "set", "--user", "owner"])
+        self.assertEqual(t.helper_argv([], euid=0)[-1], "status")
+        self.assertEqual(t.helper_argv(["set", "--user", "x"], euid=0)[-2:], ["--user", "x"])
+
+    def test_help_and_typo(self):
+        cli = os.path.join(REPO, "bin", "mcp-gateway")
+        r = subprocess.run([sys.executable, "-I", cli, "tailscale-key", "--help"], capture_output=True, text=True,
+                           timeout=30, env=dict(os.environ, MCPGW_HOME=os.path.join(TMP, "cli-home")))
+        self.assertIn("docs/TAILSCALE_HUB_KEY.md", r.stdout)
+        r = subprocess.run([sys.executable, "-I", cli, "tailscale-key", "wip"], capture_output=True, text=True,
+                           timeout=30, env=dict(os.environ, MCPGW_HOME=os.path.join(TMP, "cli-home")))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("wipe", r.stderr + r.stdout)
+
+
 if __name__ == "__main__":
     try:
         unittest.main(verbosity=2)
