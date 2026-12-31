@@ -10992,10 +10992,10 @@ index 0000000..450f8b2
 +}
 diff --git a/gateway/chattag.go b/gateway/chattag.go
 new file mode 100644
-index 0000000..7a27766
+index 0000000..4266180
 --- /dev/null
 +++ b/gateway/chattag.go
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,225 @@
 +package gateway
 +
 +// Local patch (2026-12-23, per-chat sudo approval): a per-chat tag on every
@@ -11033,6 +11033,7 @@ index 0000000..7a27766
 +	"crypto/sha256"
 +	"encoding/hex"
 +	"encoding/json"
++	"log/slog"
 +	"os"
 +	"strings"
 +	"unicode"
@@ -11064,23 +11065,34 @@ index 0000000..7a27766
 +}
 +
 +func loadOrCreateChatKey(path string, g *Gateway) []byte {
++	var log *slog.Logger
++	if g != nil {
++		log = g.log
++	}
++	return loadOrCreateKey(path, "chat key", "chats are asked again", log)
++}
++
++// loadOrCreateKey reads a 32-byte key from path (hex, mode 600), or makes one
++// there. what and lost name it in the log. With no path, or a path that cannot
++// be written, the key lives in memory until the process ends.
++func loadOrCreateKey(path, what, lost string, log *slog.Logger) []byte {
 +	if path != "" {
 +		if b, err := os.ReadFile(path); err == nil {
 +			if k, derr := hex.DecodeString(strings.TrimSpace(string(b))); derr == nil && len(k) == chatKeyBytes {
 +				return k
 +			}
-+			if g != nil && g.log != nil {
-+				g.log.Warn("chat key file is damaged; making a new one (chats are asked again)", "file", path)
++			if log != nil {
++				log.Warn(what+" file is damaged; making a new one ("+lost+")", "file", path)
 +			}
 +		}
 +	}
 +	k := make([]byte, chatKeyBytes)
 +	if _, err := rand.Read(k); err != nil {
-+		panic("chat key: no randomness: " + err.Error())
++		panic(what + ": no randomness: " + err.Error())
 +	}
 +	if path != "" {
-+		if err := atomicfile.Write(path, []byte(hex.EncodeToString(k)+"\n"), 0o600); err != nil && g != nil && g.log != nil {
-+			g.log.Warn("chat key not saved; it lives in memory until restart", "file", path, "err", err)
++		if err := atomicfile.Write(path, []byte(hex.EncodeToString(k)+"\n"), 0o600); err != nil && log != nil {
++			log.Warn(what+" not saved; it lives in memory until restart", "file", path, "err", err)
 +		}
 +	}
 +	return k
@@ -12641,10 +12653,10 @@ index 0000000..41ce94e
 +}
 diff --git a/gateway/devcodes.go b/gateway/devcodes.go
 new file mode 100644
-index 0000000..2661723
+index 0000000..bbee1b2
 --- /dev/null
 +++ b/gateway/devcodes.go
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,196 @@
 +package gateway
 +
 +// Local patch: session codes that survive a hub restart.
@@ -12655,8 +12667,9 @@ index 0000000..2661723
 +// laptop restarted, held a code the hub no longer knew ("wrong, expired or
 +// already used"). Now:
 +//
-+//   - codes are kept on disk (CodeFile) as SHA-256 hashes, never in clear
-+//     text (a code is not logged or written anywhere in the clear);
++//   - codes are kept on disk (CodeFile) as HMACs under this hub's own key
++//     (session-code.key beside it), never in clear text (a code is not
++//     logged or written anywhere in the clear);
 +//   - a spent or expired code stays as a short-lived tombstone, so the hub
 +//     can say WHY a code does not work (and what to do next);
 +//   - a chat may hold a few live codes at once (the one in its instructions
@@ -12667,11 +12680,13 @@ index 0000000..2661723
 +// per-device attempt limits (10/min, 30 failures/hour) still apply.
 +
 +import (
++	"crypto/hmac"
 +	"crypto/sha256"
 +	"encoding/hex"
 +	"encoding/json"
 +	"errors"
 +	"os"
++	"path/filepath"
 +	"time"
 +
 +	"github.com/hoophq/mcpproxy/internal/atomicfile"
@@ -12711,9 +12726,38 @@ index 0000000..2661723
 +	Codes map[string]*pendingCode `json:"codes"`
 +}
 +
-+func codeKey(code string) string {
++// codeKeyFile is where the key for the stored codes lives: beside the code
++// file. No code file = no file, the key lives in memory.
++func codeKeyFile(codeFile string) string {
++	if codeFile == "" {
++		return ""
++	}
++	return filepath.Join(filepath.Dir(codeFile), "session-code.key")
++}
++
++// codeKey is a code's name in the map and in the code file. It is an HMAC
++// under this hub's key, so the code file alone does not give the codes away (a
++// plain hash of 6 digits falls to a million guesses, security audit D12).
++func (md *multiDevice) codeKey(code string) string {
++	m := hmac.New(sha256.New, md.codeSecret)
++	m.Write([]byte("mcpgw-session-code:" + code))
++	return hex.EncodeToString(m.Sum(nil))
++}
++
++// oldCodeKey is how a hub from before the key named a code. Codes it handed
++// out keep working until they expire; nothing new is stored this way.
++func oldCodeKey(code string) string {
 +	h := sha256.Sum256([]byte("mcpgw-session-code:" + code))
 +	return hex.EncodeToString(h[:])
++}
++
++// findCodeLocked finds a code's entry under either name; md.mu must be held.
++func (md *multiDevice) findCodeLocked(code string) (*pendingCode, bool) {
++	if pc, ok := md.codes[md.codeKey(code)]; ok {
++		return pc, true
++	}
++	pc, ok := md.codes[oldCodeKey(code)]
++	return pc, ok
 +}
 +
 +// loadCodes reads the code file (md.mu need not be held: called at start).
@@ -12769,7 +12813,7 @@ index 0000000..2661723
 +	if !codeRe.MatchString(code) {
 +		return nil, codeUnknown
 +	}
-+	pc, ok := md.codes[codeKey(code)]
++	pc, ok := md.findCodeLocked(code)
 +	switch {
 +	case !ok:
 +		return nil, codeUnknown
@@ -12811,13 +12855,17 @@ index 0000000..2661723
 +}
 diff --git a/gateway/devcodes_test.go b/gateway/devcodes_test.go
 new file mode 100644
-index 0000000..d51dedd
+index 0000000..2cb5e6a
 --- /dev/null
 +++ b/gateway/devcodes_test.go
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,357 @@
 +package gateway_test
 +
 +import (
++	"crypto/hmac"
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
 +	"os"
 +	"path/filepath"
 +	"regexp"
@@ -13061,6 +13109,111 @@ index 0000000..d51dedd
 +	}
 +	if msg, ok := whoami(h, "laptop-b", code); !ok || !strings.Contains(msg, "Done") {
 +		t.Fatalf("the real code must survive guessing from another computer: %q", msg)
++	}
++}
++
++// storedCodes is the code file's map: stored name -> entry.
++func storedCodes(t *testing.T, dir string) map[string]json.RawMessage {
++	t.Helper()
++	b, err := os.ReadFile(filepath.Join(dir, "codes.json"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	var f struct{ Codes map[string]json.RawMessage }
++	if err := json.Unmarshal(b, &f); err != nil {
++		t.Fatal(err)
++	}
++	return f.Codes
++}
++
++func plainHash(code string) string {
++	h := sha256.Sum256([]byte("mcpgw-session-code:" + code))
++	return hex.EncodeToString(h[:])
++}
++
++// A 6-digit code's plain hash falls to a million guesses, so the stored name is
++// an HMAC under this hub's own key (security audit D12).
++func TestCodeStoredUnderThisHubsKey(t *testing.T) {
++	dir := t.TempDir()
++	h := codeHub(t, dir, twoNodes(t), nil)
++	waitOnline(t, h)
++	code := initCode(t, h.client(t, "/mcp"))
++
++	keyFile := filepath.Join(dir, "session-code.key")
++	st, err := os.Stat(keyFile)
++	if err != nil || st.Mode().Perm() != 0o600 {
++		t.Fatalf("key file: %v %v", st, err)
++	}
++	b, _ := os.ReadFile(keyFile)
++	key, err := hex.DecodeString(strings.TrimSpace(string(b)))
++	if err != nil || len(key) != 32 {
++		t.Fatalf("key: %d bytes, %v", len(key), err)
++	}
++	m := hmac.New(sha256.New, key)
++	m.Write([]byte("mcpgw-session-code:" + code))
++	codes := storedCodes(t, dir)
++	if _, ok := codes[hex.EncodeToString(m.Sum(nil))]; !ok {
++		t.Fatalf("the code is not stored as its HMAC: %v", codes)
++	}
++	if _, ok := codes[plainHash(code)]; ok {
++		t.Fatal("the code is stored as a plain hash")
++	}
++}
++
++// Codes a hub from before the key handed out keep working after the update.
++func TestCodeFromBeforeTheKeyStillWorks(t *testing.T) {
++	nodes, dir := twoNodes(t), t.TempDir()
++	h := codeHub(t, dir, nodes, nil)
++	waitOnline(t, h)
++	c := h.client(t, "/mcp")
++	code := initCode(t, c)
++	h.front.Close()
++	h.gw.Close()
++
++	codes := storedCodes(t, dir)
++	if len(codes) != 1 {
++		t.Fatalf("codes: %v", codes)
++	}
++	for _, entry := range codes {
++		b, _ := json.Marshal(map[string]any{"codes": map[string]json.RawMessage{plainHash(code): entry}})
++		if err := os.WriteFile(filepath.Join(dir, "codes.json"), b, 0o600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if err := os.Remove(filepath.Join(dir, "session-code.key")); err != nil {
++		t.Fatal(err)
++	}
++	h2 := codeHub(t, dir, nodes, nil)
++	waitOnline(t, h2)
++	if msg, ok := whoami(h2, "laptop-b", code); !ok || !strings.Contains(msg, "Done") {
++		t.Fatalf("a code from before the update: ok=%v %q", ok, msg)
++	}
++}
++
++// A lost or damaged key only costs the outstanding codes; it is not an error
++// for the chat, and a new key is written.
++func TestCodeKeyDamaged(t *testing.T) {
++	nodes, dir := twoNodes(t), t.TempDir()
++	h := codeHub(t, dir, nodes, nil)
++	waitOnline(t, h)
++	code := initCode(t, h.client(t, "/mcp"))
++	h.front.Close()
++	h.gw.Close()
++	keyFile := filepath.Join(dir, "session-code.key")
++	if err := os.WriteFile(keyFile, []byte("not a key\n"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	h2 := codeHub(t, dir, nodes, nil)
++	waitOnline(t, h2)
++	if msg, ok := whoami(h2, "laptop-b", code); !ok || !strings.Contains(msg, "no longer valid") {
++		t.Fatalf("old code under a new key: ok=%v %q", ok, msg)
++	}
++	if b, _ := os.ReadFile(keyFile); len(strings.TrimSpace(string(b))) != 64 {
++		t.Fatalf("no new key: %q", b)
++	}
++	c := h2.client(t, "/mcp")
++	if msg, ok := whoami(h2, "laptop-b", initCode(t, c)); !ok || !strings.Contains(msg, "Done") {
++		t.Fatalf("a new code: %q", msg)
 +	}
 +}
 diff --git a/gateway/devfirstuse_test.go b/gateway/devfirstuse_test.go
@@ -13847,10 +14000,10 @@ index 0000000..eed1369
 +}
 diff --git a/gateway/devices.go b/gateway/devices.go
 new file mode 100644
-index 0000000..199e9dd
+index 0000000..141f7cc
 --- /dev/null
 +++ b/gateway/devices.go
-@@ -0,0 +1,1780 @@
+@@ -0,0 +1,1782 @@
 +package gateway
 +
 +// Local patch: several computers behind one hub ("multi-device").
@@ -14030,11 +14183,12 @@ index 0000000..199e9dd
 +	log    *slog.Logger
 +	now    func() time.Time
 +
-+	mu      sync.Mutex
-+	hints   map[string]Hint
-+	codes   map[string]*pendingCode // hash of code -> session (see devcodes.go)
-+	picks   map[string]*pickRun     // session key -> latest picker
-+	waiters map[string][]chan struct{}
++	mu         sync.Mutex
++	hints      map[string]Hint
++	codes      map[string]*pendingCode // hash of code -> session (see devcodes.go)
++	codeSecret []byte                  // names the codes; see devcodes.go
++	picks      map[string]*pickRun     // session key -> latest picker
++	waiters    map[string][]chan struct{}
 +	// whoamiHits: recent code reports per device (rate limit).
 +	whoamiHits  map[string][]time.Time
 +	whoamiFails map[string][]time.Time // failed codes per device, last hour
@@ -14103,6 +14257,7 @@ index 0000000..199e9dd
 +	}
 +	sort.Slice(md.devs, func(i, j int) bool { return md.devs[i].Label < md.devs[j].Label })
 +	md.scopes = newScopeStore(o.ScopeFile, o.ScopeIdle, g.log)
++	md.codeSecret = loadOrCreateKey(codeKeyFile(o.CodeFile), "session code key", "chats get fresh codes", g.log)
 +	md.loadCodes()
 +	md.sticky = newStickyStore(o.StickyFile, o.StickyTTL, g.log)
 +	md.prefs = newPrefsStore(o.PrefsFile, Prefs{DefaultDevice: o.DefaultDevice, Mode: o.Mode}, g.log)
@@ -14800,8 +14955,8 @@ index 0000000..199e9dd
 +		if code == "" {
 +			continue
 +		}
-+		if _, used := md.codes[codeKey(code)]; !used {
-+			md.codes[codeKey(code)] = &pendingCode{Key: key, Expires: now.Add(ttl), Issued: now, plain: code}
++		if _, used := md.findCodeLocked(code); !used {
++			md.codes[md.codeKey(code)] = &pendingCode{Key: key, Expires: now.Add(ttl), Issued: now, plain: code}
 +			md.saveCodesLocked()
 +			return code
 +		}
