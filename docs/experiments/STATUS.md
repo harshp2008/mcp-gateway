@@ -1,6 +1,11 @@
-# Status (newest record: 2026-12-31_0608_onboarding-tailscale-fix.md)
+# Status (newest record: 2026-12-31_1026_status-tests-d8-d9-d12.md)
 
 ## Done
+- [x] **Audit decisions D8, D9, D12 and test fixes** (31 Dec, branch `chore/status-tests-d8-d9-d12`, draft PR, not
+      released; record 2026-12-31_1026): long arguments show their start and end, all on request (popup and hub
+      website, which also showed `&&` as `\u0026\u0026`); `self-update` with no name takes the newest release, never an
+      older broker (broker 0.1.8); session codes stored as HMACs; `Close` waits for device checks (the flaky Go test);
+      two unit tests run from a path with a space; the fresh-setup container scripts have an exit status.
 - [x] **App: setup's built-in Tailscale step stays until the device is usable** (31 Dec, branch
       `gateway-onboarding-tailscale-fix`, draft PR, not released; record 2026-12-31_0608): sign in, approval (one
       button to the Machines page, the app returns by itself) and key expiry (turn off or keep), Next only when done,
@@ -126,6 +131,10 @@
       `gateway-onboarding-tailscale-fix` (Harsh's yes): Run setup again (or clear data), sign in, Approve this
       device, Disable key expiry. And remove the stale `gateway-sm-x616b` node (offline, left by the re-setup of
       31 Dec 06:05) on the Machines page, with Harsh's yes.
+- [ ] **Release the D8/D9/D12 work** (Harsh's yes): merge PRs #49 and #50, then this branch's PR (it contains both),
+      tag, then `mcp-gateway update helper` on each laptop for broker 0.1.8; then look at a long command's popup and the
+      hub's approvals page.
+- [ ] PR 43 (crash events) also calls itself broker 0.1.7: it needs a rebase and a new broker number.
 - [ ] Decide on the hub holding a Tailscale OAuth client with `devices:core` (approve, key expiry, remove old copies;
       docs/ROADMAP.md backlog).
 - [ ] OLD-LAPTOP runs 0.7.7 since 31 Dec (record 2026-12-31_0428), which has the fix for the root-owned helper check
@@ -145,8 +154,7 @@
       "Logging Main laptop back in" notification, then turn it off. Not tested on a real laptop or phone yet.
 - [ ] **Watchdog on Main laptop: needs Harsh's yes** (`sudo scripts/linux/watchdog/install.sh --apply`).
 - [ ] App switches for the remote features (gateway-reboot-app-toggle; what it needs: docs/REBOOT.md "Turning features
-      on and off"). A release of main (broker 0.1.7: PRs 40 and 47; the cleanup, PR 42). A hardware test of SDDM,
-      LightDM or greetd.
+      on and off"). A hardware test of SDDM, LightDM or greetd.
 - [ ] M3 audit of the app: password fields, overflow menu, screen transitions and predictive back, tablet layout, font
       (record 2026-12-25_0255, deviations 7 to 11).
 - [ ] Try `setup hub` on the real TV box over SSH and `setup app` with a real phone (record 2026-12-24_0150).
@@ -169,28 +177,17 @@
       `/tmp/w11c-sandbox.eTsyKG` and `/tmp/w11c-sandbox.rI9txV` on the box; `claude auth login` on the old laptop.
 
 ## Bugs
-- On a root-owned sudo install (OLD-LAPTOP), 0.7.6 says the helpers are behind and prints commands that would put older
-  files back and start the disabled user broker (2026-12-30, record _1722 bug 5). Fixed in 0.7.7 (PR 47).
-- Go test `TestIncompatibleDeviceIsNotUsedBeforeItsFirstProbe` fails now and then under `-race` (1 of 32 runs on
-  30 Dec; test only): `Gateway.Close()` does not wait for its device watcher, so an earlier test's probe can still
-  read the protocol numbers this test sets. Fix idea: let `Close` wait for the watcher. Records 2026-12-30_1210, _1934.
 - `tests/live_signin.py` can score 14/15 on an idle machine (a race in the test; fix in PR 45, not merged).
 - `update helper` on a brand-new install: `current/` does not exist until the first update, so it should say "cannot
   check" until then (found by reading, 2026-12-30; not run).
-- `tests/fresh_setup/run_yes.sh` and `run_tty.sh` exit 0 when the containers died (2026-12-30, test only).
-- App **0.7.2 and older**: quitting during an update, or leaving Android's install dialog, can leave both buttons of
-  App updates off. Force stop Gateway, open it again, retry. Fixed in 0.7.3.
 - App: for the first seconds after a cold start Home lists each computer as "Offline" while its Tailscale is still
   connecting (tablet, 26 Dec: "Offline" at 8 s, "Connected" by 35 s; cosmetic, not compared with 0.7.1).
 - App: Home re-reads each computer every 30 s, so a bypass turned off elsewhere can show for that long
   (pull down or Refresh updates it; 2026-12-24).
-- Fixed on `feat/easy-setup`: doctor crashed on a hub with no tools and no devices; a failed `join` left role "node"
-  with no hub (record 2026-12-24_0150).
 - App: `lintDebug --offline` fails (androidTest dependencies not in the offline cache); online it passes (2026-12-23).
 - A computer never reached since pairing has no tool list: a call to it is refused at once with the "offline" sentence,
   without the retry (noticed 2026-12-05, harmless).
-- `tests/unit_multidevice.py` fails one test when the shell has `MCP_LABEL` set (2026-12-20, test only).
-- L24-L32.
+- Open limitations: docs/LIMITATIONS.md (newest: L32-L34).
 - From before: merged `terminal_*` descriptions carry the main laptop's text; L20; `live_resilience.py` "call to dead
   backend" flake (did not happen in the 2026-12-05 run); plain `mcp-gateway desktop` still imports other local servers;
   the Funnel check of `/hub` was made from inside the tailnet only.
