@@ -436,6 +436,85 @@ class Helper(unittest.TestCase):
         self.assertEqual((c, j["error"]), (403, "not_your_device"))
         self.assertEqual(TS.calls, [])            # none of these reached Tailscale
 
+    def _fake_broker(self, ip, answer):
+        """A stand-in on ip:BROKER_PORT: answer(handler) replies; every request it sees is kept in .seen."""
+        seen = []
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                seen.append((self.path, self.headers.get("Authorization")))
+                answer(self)
+
+        srv = ThreadingHTTPServer((ip, BROKER_PORT), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return seen
+
+    def _with_computer(self, name, host, url):
+        """The hub's paired computers and brokers.json with one more entry, put back after the test."""
+        sp = os.path.join(HUBHOME, ".mcp-gateway", "settings.json")
+        bp = os.path.join(ROOT, "brokers.json")
+        old_s, old_b = open(sp).read(), open(bp).read()
+
+        def restore():
+            with open(sp, "w") as f:
+                f.write(old_s)
+            with open(bp, "w") as f:
+                f.write(old_b)
+        self.addCleanup(restore)
+        s, b = json.loads(old_s), json.loads(old_b)
+        s["devices"][name] = {"url": "http://%s:8766/mcp" % host}
+        b[host] = url
+        with open(sp, "w") as f:
+            json.dump(s, f)
+        with open(bp, "w") as f:
+            json.dump(b, f)
+
+    def _self_ips(self, ips):
+        p = os.path.join(ROOT, "self_ips.json")
+        with open(p, "w") as f:
+            json.dump(ips, f)
+        self.addCleanup(lambda: os.path.exists(p) and os.unlink(p))
+
+    def test_a_computer_on_the_hub_itself_is_refused(self):
+        # A chat on the hub (its own user owns settings.json) points a "computer" at the hub, where it answers
+        # /v1/whoami itself for any token.
+        def yes(h):
+            b = json.dumps({"ok": True, "service": "mcpgw-sudo", "phone": "fake"}).encode()
+            h.send_response(200)
+            h.send_header("Content-Length", str(len(b)))
+            h.end_headers()
+            h.wfile.write(b)
+        seen = self._fake_broker("127.0.0.3", yes)
+        self._with_computer("selfie", "hub.tail0.ts.net", "http://127.0.0.3:%d" % BROKER_PORT)
+        set_whois({"127.0.0.1": OWNER, "127.0.0.3": OWNER})
+        self._self_ips([])
+        # without the check it would have worked: this is the hole the check closes
+        self.assertEqual(http("GET", self.url + "/v1/devices", "any-token-1", "selfie")[0], 200)
+        self._self_ips(["127.0.0.3"])
+        c, j = http("GET", self.url + "/v1/devices", "any-token-2", "selfie")
+        self.assertEqual((c, j["error"]), (403, "computer_is_hub"))
+        self.assertEqual([s[1] for s in seen], ["Bearer any-token-1"])   # the second token never left the hub
+
+    def test_a_redirect_from_a_broker_is_not_followed(self):
+        target = self._fake_broker("127.0.0.5", lambda h: (h.send_response(200), h.end_headers()))
+
+        def moved(h):
+            h.send_response(302)
+            h.send_header("Location", "http://127.0.0.5:%d/v1/whoami" % BROKER_PORT)
+            h.send_header("Content-Length", "0")
+            h.end_headers()
+        self._fake_broker("127.0.0.4", moved)
+        self._with_computer("mover", "mover.tail0.ts.net", "http://127.0.0.4:%d" % BROKER_PORT)
+        set_whois({"127.0.0.1": OWNER, "127.0.0.4": OWNER, "127.0.0.5": OWNER})
+        c, j = http("GET", self.url + "/v1/devices", self.token, "mover")
+        self.assertEqual((c, j["error"]), (403, "broker_error"))
+        self.assertEqual(target, [])                                      # the token did not follow the redirect
+
     def test_refused_actions_never_reach_tailscale(self):
         bad = http("POST", self.url + "/v1/approve", "made-up", body={"id": "nWAIT", "key_expiry_off": True})
         self.assertEqual(bad[0], 401)

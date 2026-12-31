@@ -309,6 +309,17 @@ class ApiError(Exception):
         self.http = http
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is an error: the secret, a token or a phone's pairing token never follows one to another host."""
+
+    def redirect_request(self, *a, **k):
+        return None
+
+
+# no proxy from the environment, no redirects: requests go straight to Tailscale or to the computer's broker
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+
+
 class Tailscale:
     """The OAuth client: one access token at a time (1 hour), in memory only."""
 
@@ -325,7 +336,7 @@ class Tailscale:
 
     def _open(self, req):
         try:
-            with urllib.request.urlopen(req, timeout=API_TIMEOUT) as r:
+            with OPENER.open(req, timeout=API_TIMEOUT) as r:
                 body = r.read(4_000_000)
                 return r.status, body
         except urllib.error.HTTPError as e:
@@ -456,6 +467,21 @@ def my_tailnet_ip():
         return None
 
 
+def my_tailnet_ips():
+    """Every tailnet address of this hub (IPv4 and IPv6); an empty set when Tailscale does not answer."""
+    if _TESTING:
+        try:
+            with open(os.path.join(_TEST_ROOT, "self_ips.json")) as f:
+                return set(json.load(f))
+        except (OSError, ValueError, TypeError):
+            return set()
+    try:
+        out = subprocess.run([TAILSCALE, "ip"], capture_output=True, text=True, timeout=10)
+        return {ip for ip in out.stdout.split() if is_tailnet_ip(ip)} if out.returncode == 0 else set()
+    except (OSError, subprocess.TimeoutExpired):
+        return set()
+
+
 def paired_computers(conf):
     """{name: host} of the computers paired to this hub, read from the gateway user's settings.json (data only)."""
     home = conf.get("gateway_home") or ""
@@ -558,12 +584,16 @@ class Gate:
         if not url:
             raise PermissionError("computer_not_on_tailnet")
         broker_ip = urllib.parse.urlparse(url).hostname
+        if broker_ip in my_tailnet_ips():
+            # the hub's settings.json belongs to the hub's own user: a chat there could point a "computer" at the
+            # hub and answer for any token itself. A computer's broker is never on the hub.
+            raise PermissionError("computer_is_hub")
         if (whois_login(broker_ip) or "").lower() != owner.lower():
             raise PermissionError("computer_not_yours")
         req = urllib.request.Request(url + "/v1/whoami", headers={"Authorization": "Bearer " + token,
                                                                   "Accept": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=8) as r:
+            with OPENER.open(req, timeout=8) as r:
                 j = json.loads(r.read(65536) or b"{}")
         except urllib.error.HTTPError as e:
             raise PermissionError("token_rejected" if e.code in (401, 403) else
