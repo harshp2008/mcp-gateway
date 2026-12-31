@@ -13218,10 +13218,10 @@ index 0000000..2cb5e6a
 +}
 diff --git a/gateway/devfirstuse_test.go b/gateway/devfirstuse_test.go
 new file mode 100644
-index 0000000..2891eca
+index 0000000..19e7261
 --- /dev/null
 +++ b/gateway/devfirstuse_test.go
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,134 @@
 +package gateway_test
 +
 +// Local patch (0.1.1): nothing is sent to a device before the hub has heard in
@@ -13229,7 +13229,11 @@ index 0000000..2891eca
 +// startup probe runs, so only the first use itself can ask.
 +
 +import (
++	"net/http"
++	"net/http/httptest"
++	"runtime"
 +	"strings"
++	"sync/atomic"
 +	"testing"
 +	"time"
 +
@@ -13302,6 +13306,54 @@ index 0000000..2891eca
 +	}
 +	if st := deviceState(hub, "main-laptop"); !st.UpdateNeeded {
 +		t.Fatalf("state: %+v", st)
++	}
++}
++
++// Close must end the device health checks it started: one left running reads the protocol numbers that the next
++// test (or the rest of the program) writes. The health URL here never answers, so a check is in flight at Close.
++func TestCloseEndsRunningDeviceChecks(t *testing.T) {
++	f := newFlakyNode(t)
++	release := make(chan struct{})
++	var stall atomic.Bool
++	entered := make(chan struct{}, 1)
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if stall.Load() && r.URL.Path == "/healthz" {
++			select {
++			case entered <- struct{}{}:
++			default:
++			}
++			select {
++			case <-release:
++			case <-r.Context().Done():
++			}
++			return
++		}
++		f.srv.Config.Handler.ServeHTTP(w, r)
++	}))
++	t.Cleanup(func() { close(release); srv.Close() })
++	watchers := func() int {
++		buf := make([]byte, 1<<22)
++		return strings.Count(string(buf[:runtime.Stack(buf, true)]), "gateway.(*health).deviceWatch(")
++	}
++	before := watchers() // gateways that other tests never closed
++	hub, _, _ := newFlakyHub(t, srv.URL, 0, func(o *gateway.Options) { o.DeviceProbeTimeout = time.Minute })
++	stall.Store(true)
++	select {
++	case <-entered:
++	case <-time.After(5 * time.Second):
++		t.Fatal("no heartbeat arrived")
++	}
++	start := time.Now()
++	hub.Close()
++	if d := time.Since(start); d > 10*time.Second {
++		t.Fatalf("Close took %s: it waited for the check instead of cancelling it", d)
++	}
++	deadline := time.Now().Add(2 * time.Second) // a goroutine that has signalled done may not have exited yet
++	for watchers() > before {
++		if time.Now().After(deadline) {
++			t.Fatal("a device check is still running after Close")
++		}
++		time.Sleep(10 * time.Millisecond)
 +	}
 +}
 diff --git a/gateway/devhealth.go b/gateway/devhealth.go
@@ -18058,7 +18110,7 @@ index 0000000..3112c09
 +	g.health.checked[name] = time.Time{}
 +}
 diff --git a/gateway/gateway.go b/gateway/gateway.go
-index dd4228f..0c9c0bd 100644
+index dd4228f..179b058 100644
 --- a/gateway/gateway.go
 +++ b/gateway/gateway.go
 @@ -11,10 +11,12 @@ import (
@@ -18235,7 +18287,7 @@ index dd4228f..0c9c0bd 100644
  	}
 +	for name := range opts.Backends {
 +		if g.spec(name).Kind == config.BackendKindDevice {
-+			go g.health.deviceWatch(name)
++			g.health.check(func() { g.health.deviceWatch(name) })
 +		}
 +	}
 +	if opts.ProbeOnStart {
@@ -18317,7 +18369,15 @@ index dd4228f..0c9c0bd 100644
  	conns := make([]*conn, 0, len(g.sess))
  	for _, c := range g.sess {
  		conns = append(conns, c)
-@@ -177,12 +345,23 @@ func (g *Gateway) reaper() {
+@@ -154,6 +322,7 @@ func (g *Gateway) Close() {
+ 	for _, c := range conns {
+ 		c.shutdown()
+ 	}
++	g.health.wait()
+ }
+ 
+ func (g *Gateway) reaper() {
+@@ -177,12 +346,23 @@ func (g *Gateway) reaper() {
  			g.log.Info("reaping idle session", "sid", c.state.ID())
  			c.shutdown()
  		}
@@ -18343,7 +18403,7 @@ index dd4228f..0c9c0bd 100644
  	c := &conn{
  		g:        g,
  		state:    st,
-@@ -192,24 +371,13 @@ func (g *Gateway) startSession(ctx context.Context, identity inspect.Identity) (
+@@ -192,24 +372,13 @@ func (g *Gateway) startSession(ctx context.Context, identity inspect.Identity) (
  	}
  	c.touch()
  	c.setCaller(ctx)
@@ -18376,10 +18436,10 @@ index dd4228f..0c9c0bd 100644
  	g.sink.Emit(ctx, audit.Event{
 diff --git a/gateway/health.go b/gateway/health.go
 new file mode 100644
-index 0000000..c963ae5
+index 0000000..1fac1c7
 --- /dev/null
 +++ b/gateway/health.go
-@@ -0,0 +1,1018 @@
+@@ -0,0 +1,1050 @@
 +package gateway
 +
 +// Local patch: per-backend health. One backend in any state (failing to
@@ -18482,6 +18542,12 @@ index 0000000..c963ae5
 +	callSeq  uint64
 +	stop     chan struct{}
 +	stopOnce sync.Once
++	// The goroutines that check devices: close cancels the check in flight (ctx) and wait returns once they ended.
++	ctx      context.Context
++	cancel   context.CancelFunc
++	checks   sync.WaitGroup
++	checksMu sync.Mutex // no goroutine is added once closed: Add must not race Wait
++	closed   bool       // under checksMu
 +	hookMu   sync.Mutex // serialises hook calls so the status file is never written out of order
 +	catMu    sync.Mutex // serialises catalog saves: compare, remember and write as one step
 +
@@ -18505,6 +18571,7 @@ index 0000000..c963ae5
 +		calls:    map[string]map[uint64]context.CancelCauseFunc{},
 +		stop:     make(chan struct{}),
 +	}
++	h.ctx, h.cancel = context.WithCancel(context.Background())
 +	now := time.Now()
 +	for name := range g.opts.Backends {
 +		h.checked[name] = now // the first periodic probe is one interval after the start-up check
@@ -18525,10 +18592,31 @@ index 0000000..c963ae5
 +
 +func (h *health) close() {
 +	h.stopOnce.Do(func() {
++		h.checksMu.Lock()
++		h.closed = true
++		h.checksMu.Unlock()
 +		close(h.stop)
++		h.cancel()
 +		h.saveDevices(true)
 +	})
 +}
++
++// check runs a device check in a goroutine that wait waits for; after close it does nothing.
++func (h *health) check(f func()) {
++	h.checksMu.Lock()
++	defer h.checksMu.Unlock()
++	if h.closed {
++		return
++	}
++	h.checks.Add(1)
++	go func() {
++		defer h.checks.Done()
++		f()
++	}()
++}
++
++// wait returns once every device check started with check has ended. Not under g.mu: a check may need it.
++func (h *health) wait() { h.checks.Wait() }
 +
 +// setVersion records what a device's health answer said about its version.
 +func (h *health) setVersion(name, version string, protocol int, updateNeeded bool) {
@@ -18796,15 +18884,19 @@ index 0000000..c963ae5
 +	}
 +	var wg sync.WaitGroup
 +	for _, n := range names {
++		if h.g.spec(n).Kind == config.BackendKindDevice {
++			h.check(func() {
++				if h.state(n).State == StateUnknown { // else a session got there first
++					h.heartbeat(n)
++				}
++			})
++			continue
++		}
 +		wg.Add(1)
 +		go func(n string) {
 +			defer wg.Done()
 +			if h.state(n).State != StateUnknown {
 +				return // a session got there first
-+			}
-+			if h.g.spec(n).Kind == config.BackendKindDevice {
-+				h.heartbeat(n)
-+				return
 +			}
 +			gen := h.generation(n)
 +			reason, tail, err := h.g.probe(n)
@@ -18949,7 +19041,7 @@ index 0000000..c963ae5
 +		return err.Error(), nil, err
 +	}
 +	if sp.Kind == config.BackendKindDevice && sp.HealthURL != "" {
-+		ctx, cancel := context.WithTimeout(context.Background(), g.opts.DeviceProbeTimeout)
++		ctx, cancel := context.WithTimeout(g.health.ctx, g.opts.DeviceProbeTimeout)
 +		defer cancel()
 +		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, sp.HealthURL, nil)
 +		resp, err := g.probeClient.Do(req)
@@ -23425,7 +23517,7 @@ index 0000000..559b5f1
 +func (g *Gateway) TraceOn() bool { return g.tr.enabled() }
 diff --git a/gateway/version.go b/gateway/version.go
 new file mode 100644
-index 0000000..2e7de4b
+index 0000000..c644dc5
 --- /dev/null
 +++ b/gateway/version.go
 @@ -0,0 +1,125 @@
@@ -23550,7 +23642,7 @@ index 0000000..2e7de4b
 +		g.health.setVersion(name, version, protocol, true) // markDown keeps the flag only for this reason; set it again anyway
 +	}
 +	if compatible && st.UpdateNeeded {
-+		go func() { _, _, _ = g.probeNow(name) }()
++		g.health.check(func() { _, _, _ = g.probeNow(name) })
 +	}
 +	return compatible
 +}
