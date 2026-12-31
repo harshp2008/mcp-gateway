@@ -1,6 +1,13 @@
-# Status (newest record: 2026-12-31_1026_status-tests-d8-d9-d12.md)
+# Status (newest record: 2026-12-31_1545_hub-tailscale-key.md)
 
 ## Done
+- [x] **The hub's own Tailscale key, built** (31 Dec, branch `gateway-hub-tailscale-key`, draft PR, not released, off
+      until Harsh gives the hub a key; record 2026-12-31_1545, guide docs/TAILSCALE_HUB_KEY.md): a root service on
+      the hub with an OAuth client (`devices:core` only) approves a new Gateway device of his, turns key expiry off
+      (one tap from any paired app's Home, or in setup's step when the device can reach the hub) and removes an old
+      offline copy after a yes; asked only through the app's pairing (checked with the laptop's sudo broker 0.1.9
+      `/v1/whoami`), every action logged and shown. Tested with a fake Tailscale API (31 tests) and on the emulator;
+      no real key made or used.
 - [x] **Audit decisions D8, D9, D12 and test fixes** (31 Dec, branch `chore/status-tests-d8-d9-d12`, PR 51, released
       in 0.7.8; record 2026-12-31_1026): long arguments show their start and end, all on request (popup and hub
       website, which also showed `&&` as `\u0026\u0026`); `self-update` with no name takes the newest release, never an
@@ -135,8 +142,9 @@
       tag, then `mcp-gateway update helper` on each laptop for broker 0.1.8; then look at a long command's popup and the
       hub's approvals page.
 - [ ] PR 43 (crash events) also calls itself broker 0.1.7: it needs a rebase and a new broker number.
-- [ ] Decide on the hub holding a Tailscale OAuth client with `devices:core` (approve, key expiry, remove old copies;
-      docs/ROADMAP.md backlog).
+- [ ] **The hub's Tailscale key** (Harsh): release the branch's PR, then the tag, the OAuth client and
+      `mcp-gateway tailscale-key set` on the hub (docs/TAILSCALE_HUB_KEY.md); check whether the hub's user has sudo
+      without a password; accept or not the risk in LIMITATIONS L37.
 - [ ] OLD-LAPTOP runs 0.7.7 since 31 Dec (record 2026-12-31_0428), which has the fix for the root-owned helper check
       (PR 47); its root-owned broker is still 0.1.6 (that record's NEEDS_HARSH 3).
 - [ ] **Phone (SM-A556E): update to app 0.7.7 (it has 0.7.4, record 2026-12-31_0428).** Open Gateway, menu, **Check for updates** (from 0.7.2, if it sticks on

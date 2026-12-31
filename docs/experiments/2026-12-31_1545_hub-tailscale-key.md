@@ -1,6 +1,6 @@
 # The hub's own Tailscale key: approve a new device, key expiry off, remove an old copy (31 Dec)
 
-- Date: 2026-12-31, start 15:45 IST, end (to follow)
+- Date: 2026-12-31, start 15:45 IST, end 16:45 IST
 - Asked for by: Harsh, 31 Dec 12:10 IST, answering "should the hub get its own Tailscale key? Say you set up a new
   phone: the hub could approve it and turn off key expiry for you. The catch is that the box would hold a key that
   can manage your devices": "Yes, build it". Work-queue item `gateway-hub-tailscale-key`, attempt 1.
@@ -23,16 +23,21 @@ Done:
 - Read the onboarding fix report and record (PR 50), the ROADMAP backlog entry, ARCHITECTURE, PHONE_APP, SUDO, the
   app's client and pairing code and the sudo broker's phone API.
 - Tailscale's docs read again (section "What Tailscale says").
-- Design (section "Design"), hub helper `gateway/ts_hubkey.py` + 27 tests against a fake Tailscale API (c34b670).
+- Design (section "Design"), hub helper `gateway/ts_hubkey.py` + tests against a fake Tailscale API (c34b670).
 - Sudo broker 0.1.9 `GET /v1/whoami` (ace94d0); the broker's own suites still pass (section "Test counts").
 - `mcp-gateway tailscale-key set|status|log|update|wipe`, help, docs/CLI.md, installer list (09a67af).
 - App: `core/HubKey.kt` (29e31e7), Home card (9ec41c7), the Tailscale step's one tap (dc64df3), HubKeyTest 10 +
   HubKeyUiTest 11 (cd912b4); renders in docs/screenshots/hub-tailscale-key.
 
-To do:
-- Emulator run of the Home card against a sandbox broker, helper and fake Tailscale API.
-- Full Android suite and lint; Python unit files.
-- Docs: docs/TAILSCALE_HUB_KEY.md, README, ROADMAP, STATUS, index; security review; PR; report.
+- Emulator run (section "Emulator run"): found bug 4, fixed (d398988).
+- docs/TAILSCALE_HUB_KEY.md and links (README, docs index, PHONE_APP, SUDO, ARCHITECTURE, android/README, ROADMAP,
+  LIMITATIONS L37, STATUS, experiments index); screenshots with a README.
+- Security review (section "Security review"): found bug 5, fixed (8135417).
+- Full suites (section "Test counts").
+
+To do (waiting for Harsh, see NEEDS_HARSH):
+- Release; create the tag and the OAuth client; `mcp-gateway tailscale-key set` on the hub; laptops on broker 0.1.9.
+- Then the real test: set up the tablet again, approve from the phone's Home, check the hub's log.
 
 Bugs:
 1. **Fixed before commit.** The helper's log named devices that are not the owner's Gateway devices when it refused
@@ -43,6 +48,16 @@ Bugs:
    helper.
 3. **Build setup, not code.** A new worktree has no `android/local.properties`; `sdk.dir=/home/harsh/Android/Sdk`
    (git-ignored) as in the main checkout.
+4. **Fixed (emulator).** The card said "Your hub 100 holds a Tailscale key" when the computer knew the hub by its IP
+   address: the name was the address's first label. It now uses the hub's name from the computer's `/v1/whoami`, else
+   the whole address (HubKeyTest `hubOf`).
+5. **Fixed (security review).** The hub's `settings.json` belongs to the hub's own user, so a chat on the hub could
+   point a "computer" at the hub and answer `/v1/whoami` for any token itself: the helper would then act (within the
+   rules) for anyone on the hub. A computer whose broker address is one of the hub's own is now refused
+   (`computer_is_hub`); tokens never follow a redirect or an environment proxy (2 new tests; the first one shows the
+   hole first, then the refusal).
+6. **Lint, fixed.** A test helper composable named `theCard` (ComposableNaming): renamed `TheCard`. The other lint
+   warnings are older than this branch (49 warnings, 0 errors).
 
 ## Design
 
@@ -226,3 +241,35 @@ the card short.
 - After release: on the hub `mcp-gateway tailscale-key wipe`, then revoke the client in the admin console and remove
   the tag line; `git revert` the commits of this branch (broker 0.1.9's `/v1/whoami` is read-only and may stay); the
   app without the card is the previous release.
+
+## Test counts
+
+| Suite | Result | Time |
+|---|---|---|
+| `tests/unit_ts_hubkey.py` (fake Tailscale API, real scratch broker) | 31 tests, OK (Rules 6, Helper 23, Cli 2) | 3 s |
+| Every `tests/unit_*.py` (23 files, one at a time) | 522 unittest tests OK (2 skipped, as before), plus `unit_bootstrap` 19 passed / 0 failed and `unit_setup` 89 passed / 0 failed | about 4 min |
+| `tests/unit_sudo_broker.sh` after broker 0.1.9 (the broker did not change after) | rc 0, 185 PASS, 0 failed | 118 s |
+| `scripts/gen_cli_docs.py --check` | OK | - |
+| Android `testDebugUnitTest` (all) | 352 tests, 0 failures, 0 errors, 0 skipped (331 before this branch, +10 HubKeyTest, +11 HubKeyUiTest) | 166 s |
+| Android `lintDebug` | 0 errors, 49 warnings (the one new warning fixed: bug 6) | 110 s |
+| Emulator run | 8 of 8 steps as expected (table above) | 10 min |
+
+No real key was created or used: every Tailscale answer came from a fake API on loopback.
+
+## NEEDS_HARSH
+
+1. **Release it**: merge this branch's PR, tag a release, update the hub and both laptops (the laptops need sudo
+   helper 0.1.9: `mcp-gateway update helper`) and the phone and tablet apps.
+2. **Turn it on** (his steps, in docs/TAILSCALE_HUB_KEY.md): the tag line in the policy file, the OAuth client with
+   `devices:core` Write and that tag, then `mcp-gateway tailscale-key set` on the hub.
+3. **Accept the risk, or not** (section "Security review", LIMITATIONS L37): whoever gets root on the box can use the
+   secret on his whole tailnet until he revokes it; a chat on a laptop with the user-level broker can trigger the
+   three actions within the rules.
+4. **Check the hub's sudo**: if the hub's gateway user can use sudo without a password, a chat on the hub could read
+   the secret. This run did not look at the hub (no live installs touched).
+
+## Next steps
+
+- After the release and his key: set up the tablet again and approve it from the phone's Home; check the log.
+- A match code: the new device shows a short code from its node key and the card shows the same, so the phone that
+  approves can tell it is the right device (needs `Node.nodeKey()` in `tsbridge.aar`, a rebuild).

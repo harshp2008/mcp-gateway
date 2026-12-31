@@ -66,6 +66,13 @@ Why: both are mode 600 files in one folder, so the HMAC only helps if the code f
 a partial backup). Whoever can read the folder can still try all the codes.
 Workaround: none needed; a code is bound to one chat and expires (12 h by default).
 
+**L37. The hub's Tailscale key is bound by the hub's rules, not by Tailscale (optional feature, not released).**
+Why: Tailscale's `devices:core` scope covers every device in the tailnet; the "only my new Gateway devices" rules are
+the hub helper's code. Whoever gets root on the box can use the secret on the whole tailnet until it is revoked, and a
+chat that can rewrite a laptop's user-level sudo broker can trigger the three actions within the rules.
+Workaround: leave the feature off, or use the root-owned broker; revoke the client in the admin console if the box is
+lost (docs/TAILSCALE_HUB_KEY.md).
+
 ## Multi-device (several computers behind one hub)
 
 **L1. Device scoping is a seatbelt, not a security boundary.**

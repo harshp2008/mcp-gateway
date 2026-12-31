@@ -101,7 +101,7 @@ class HubKeyUiTest {
     }
 
     @Composable
-    private fun theCard(c: HubKey.Card = card, busy: String = "", said: String? = null) =
+    private fun TheCard(c: HubKey.Card = card, busy: String = "", said: String? = null) =
         HubKeyCard(c, "tvbox", "gateway-sm-x616b-1", now, busy, said, actions, TimeZone.getTimeZone("UTC"))
 
     private fun step(stage: Stage, offer: HubKey.Offer?, busy: Boolean = false, said: String? = null) =
@@ -113,8 +113,8 @@ class HubKeyUiTest {
 
     @Test fun renders() {
         for (dark in listOf(false, true)) {
-            show(dark, "card") { theCard() }
-            show(dark, "card-busy") { theCard(busy = "nW", said = "Key expiry off for gateway-sm-x616b-1.") }
+            show(dark, "card") { TheCard() }
+            show(dark, "card-busy") { TheCard(busy = "nW", said = "Key expiry off for gateway-sm-x616b-1.") }
             show(dark, "step-approval") { TailscaleStepContent(step(Stage.APPROVAL, HubKey.Offer.Approve("nW")), stepActions) { } }
             show(dark, "step-key-expiry") { TailscaleStepContent(step(Stage.KEY_EXPIRY, HubKey.Offer.KeyOff("nN")), stepActions) { } }
             show(dark, "step-approval-nokey") { TailscaleStepContent(step(Stage.APPROVAL, null), stepActions) { } }
@@ -122,21 +122,21 @@ class HubKeyUiTest {
     }
 
     @Test fun approveIsOneTap() {
-        show { theCard() }
+        show { TheCard() }
         compose.onNodeWithText("Approves it and turns its key expiry off", substring = true).assertExists()
         compose.onNodeWithTag("approve:nW").performClick()
         assertEquals(listOf("approve:nW"), calls)
     }
 
     @Test fun keyExpiryForADeviceThatJustJoined() {
-        show { theCard() }
+        show { TheCard() }
         compose.onNodeWithText("gateway-sm-x616b-1 (this device)").assertExists()
         compose.onNodeWithTag("keyoff:nN").performClick()
         assertEquals(listOf("keyoff:nN"), calls)
     }
 
     @Test fun removeAsksFirstAndCancelRemovesNothing() {
-        show { theCard() }
+        show { TheCard() }
         compose.onNodeWithTag("remove:nO").performClick()
         compose.onNodeWithText("This can't be undone", substring = true).assertExists()
         compose.onNodeWithTag("remove-no").performClick()
@@ -145,26 +145,26 @@ class HubKeyUiTest {
     }
 
     @Test fun removeAfterYes() {
-        show { theCard() }
+        show { TheCard() }
         compose.onNodeWithTag("remove:nO").performClick()
         compose.onNodeWithTag("remove-yes").performClick()
         assertEquals(listOf("remove:nO:nN"), calls)
     }
 
     @Test fun whileAskingTheButtonIsReplacedAndTheResultShown() {
-        show { theCard(busy = "nW", said = "Approved gateway-pixel-9; key expiry off.") }
+        show { TheCard(busy = "nW", said = "Approved gateway-pixel-9; key expiry off.") }
         compose.onNodeWithTag("approve:nW").assertDoesNotExist()
         compose.onNodeWithText("Asking your hub…").assertExists()
         compose.onNodeWithTag("hubkey-said").assertExists()
     }
 
     @Test fun theLogIsShown() {
-        show { theCard() }
+        show { TheCard() }
         compose.onNodeWithText("Approved gateway-pixel-8 · 31 Dec 09:56 · phone via laptop").assertExists()
     }
 
     @Test fun anErrorIsShown() {
-        show { theCard(HubKey.parseCard(JSONObject("""{"ok": false, "error": "broker_unreachable", "log": []}"""))) }
+        show { TheCard(HubKey.parseCard(JSONObject("""{"ok": false, "error": "broker_unreachable", "log": []}"""))) }
         compose.onNodeWithText("The hub could not reach your computer to check this phone. Is it on?").assertExists()
     }
 
