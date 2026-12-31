@@ -72,7 +72,7 @@ API_TIMEOUT = 15
 TAILNET4 = ipaddress.ip_network("100.64.0.0/10")
 TAILNET6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
 ADMIN_MACHINES = "https://login.tailscale.com/admin/machines"
-ADMIN_CREDENTIALS = "https://login.tailscale.com/admin/settings/trust-credentials"
+ADMIN_CREDENTIALS = "https://console.tailscale.com/admin/settings/trust-credentials"
 
 # Test seams, only for an unprivileged process with MCPGW_TSKEY_TEST_ROOT set (tests/unit_ts_hubkey.py): every path
 # moves under that folder, the API base and the whois answers come from files there. Root never uses them.
