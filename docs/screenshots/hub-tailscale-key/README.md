@@ -25,4 +25,5 @@ on the laptop in a sandbox (no real key, no real tailnet). The emulator reached 
 | ![](emu-home-card.png) | ![](emu-remove-dialog.png) | ![](emu-after-remove.png) |
 
 `emu-after-approve.png`: after Approve (one tap: approved and key expiry off). `emu-bug-hub-name-before.png`: the bug
-found on this run ("Your hub 100" when the hub's address was an IP address), fixed in `d398988`.
+found on this run ("Your hub 100" when the hub's address was an IP address), fixed in `d398988`. After this run the
+remove dialog's icon became a warning sign in the error colour (as Home's other destructive dialog).
