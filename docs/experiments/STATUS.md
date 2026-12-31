@@ -7,8 +7,11 @@
       Back keeps it; a second setup after clearing data names the old offline entry. Emulator run against Tailscale's
       test control server; not yet on the tablet or with the real tailnet. The hub minting pre-approved tagged keys
       was researched and not built (tagged devices cannot pair with the sudo broker).
-- [x] **Release 0.7.7** (31 Dec, record 2026-12-31_0428_permission-hook-on, in progress): PR 48 merged with PRs 40,
-      47 and 42 already on `main`. Switch-on, tablet and real-device test: see that record.
+- [x] **Release 0.7.7** (31 Dec, record 2026-12-31_0428_permission-hook-on): PR 48 merged with PRs 40, 47 and 42
+      already on `main`; hub, Main laptop and OLD-LAPTOP on 0.7.7, Main laptop's sudo helper 0.1.7, tablet app 0.7.7.
+      **Claude Code permission prompts switched on on Main laptop** (`claude_permissions` on, hooks in
+      `~/.claude/settings.json` and in the queue's command). Not yet: the tablet's pairing and the first real-device
+      test, OLD-LAPTOP's root-owned broker (still 0.1.6, switch off), Main laptop's root helpers.
 - [x] **Claude Code permission prompts on the phone, built** (PR 48, released in 0.7.7): a PermissionRequest hook asks the phone through the sudo broker; Allow or Deny there
       answers; anything else gives no decision (docs/PERMISSIONS.md, record 2026-12-31_0235). Tested with scratch
       Claude Code sessions and a scratch broker; not yet with his real phone.
