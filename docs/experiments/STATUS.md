@@ -1,6 +1,10 @@
-# Status (newest record: 2026-12-31_1026_status-tests-d8-d9-d12.md)
+# Status (newest record: 2026-12-31_1353_release-0.7.8.md)
 
 ## Done
+- [x] **Release 0.7.8** (31 Dec 15:27 IST, record 2026-12-31_1353): PRs 49, 50, 51 and 52 merged; signed APK code
+      708900. Hub, Main laptop and OLD-LAPTOP on 0.7.8, Main laptop's sudo helper 0.1.8. Tablet (not on adb) and phone
+      still have app 0.7.7. Not yet tried on the real system: the new Tailscale step, a long command's popup, the hub
+      website's approvals page.
 - [x] **Audit decisions D8, D9, D12 and test fixes** (31 Dec, branch `chore/status-tests-d8-d9-d12`, PR 51, released
       in 0.7.8; record 2026-12-31_1026): long arguments show their start and end, all on request (popup and hub
       website, which also showed `&&` as `\u0026\u0026`); `self-update` with no name takes the newest release, never an
@@ -127,22 +131,18 @@
       hub + laptop timed in two containers on the old laptop (record 2026-12-24_0150).
 
 ## To do
-- [ ] **Tablet (SM-X616B): the new Tailscale step with the real tailnet** after a release of branch
-      `gateway-onboarding-tailscale-fix` (Harsh's yes): Run setup again (or clear data), sign in, Approve this
-      device, Disable key expiry. And remove the stale `gateway-sm-x616b` node (offline, left by the re-setup of
-      31 Dec 06:05) on the Machines page, with Harsh's yes.
-- [ ] **Release the D8/D9/D12 work** (Harsh's yes): merge PRs #49 and #50, then this branch's PR (it contains both),
-      tag, then `mcp-gateway update helper` on each laptop for broker 0.1.8; then look at a long command's popup and the
-      hub's approvals page.
+- [ ] **Tablet (SM-X616B): update to app 0.7.8 and try the new Tailscale step with the real tailnet** (menu, **Check
+      for updates**, then Run setup again: sign in, Approve this device, Turn off key expiry). And remove the stale
+      `gateway-sm-x616b` node (offline, left by the re-setup of 31 Dec 06:05) on the Machines page, with Harsh's yes.
+- [ ] After 0.7.8, on the real system: look at a long command's approval popup and the hub's approvals page.
 - [ ] PR 43 (crash events) also calls itself broker 0.1.7: it needs a rebase and a new broker number.
 - [ ] Decide on the hub holding a Tailscale OAuth client with `devices:core` (approve, key expiry, remove old copies;
       docs/ROADMAP.md backlog).
-- [ ] OLD-LAPTOP runs 0.7.7 since 31 Dec (record 2026-12-31_0428), which has the fix for the root-owned helper check
-      (PR 47); its root-owned broker is still 0.1.6 (that record's NEEDS_HARSH 3).
-- [ ] **Phone (SM-A556E): update to app 0.7.7 (it has 0.7.4, record 2026-12-31_0428).** Open Gateway, menu, **Check for updates** (from 0.7.2, if it sticks on
-      "Android will ask you to confirm": Force stop in Android's app settings, open, retry). Then look at the duration
-      rows and the Custom time sheet, and tap the first and last button of each setting's group (the touch check below).
-- [ ] **Tablet (SM-X616B)**: has app 0.7.7 (31 Dec, record 2026-12-31_0428); Harsh set it up again at 06:03 (new node `gateway-sm-x616b-1`); pairing and the permission prompt test are open.
+- [ ] OLD-LAPTOP runs 0.7.8 since 31 Dec 15:32. Its root-owned broker is still behind (record 2026-12-31_0428,
+      NEEDS_HARSH 3) and `update status` says its root helpers are too (record 2026-12-31_1353, NEEDS_HARSH 4).
+- [ ] **Phone (SM-A556E): has app 0.7.7** (31 Dec, read from OLD-LAPTOP's `phones.json`). When it takes 0.7.8, look at
+      the duration rows and the Custom time sheet, and tap the first and last button of each setting's group (the
+      touch check below).
 - [ ] With an app update, on a device: the notes as Markdown, the pinned button, quit mid-download and retry.
 - [ ] **0.7.2 on a device, the rest**: the home screen was seen on the tablet (26 Dec). Still open: the other screens
       (`scripts/app-demo`, branch `docs/gateway-m3-audit`) and a touch check of the connected button groups' end
