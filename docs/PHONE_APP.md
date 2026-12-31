@@ -29,7 +29,7 @@ From then on, plugging the phone into a laptop running the gateway **updates the
 
 ## Built-in Tailscale in setup
 
-Setup's Built-in Tailscale step (0.7.8, not released yet) stays until this device can really be reached:
+Setup's Built-in Tailscale step (since 0.7.8) stays until this device can really be reached:
 
 1. **Sign in and connect.** Sign in (opens the browser), sign in with the account that owns your tailnet, tap
    Connect. The app comes back by itself.

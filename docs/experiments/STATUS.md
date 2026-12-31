@@ -1,13 +1,13 @@
 # Status (newest record: 2026-12-31_1026_status-tests-d8-d9-d12.md)
 
 ## Done
-- [x] **Audit decisions D8, D9, D12 and test fixes** (31 Dec, branch `chore/status-tests-d8-d9-d12`, draft PR, not
-      released; record 2026-12-31_1026): long arguments show their start and end, all on request (popup and hub
+- [x] **Audit decisions D8, D9, D12 and test fixes** (31 Dec, branch `chore/status-tests-d8-d9-d12`, PR 51, released
+      in 0.7.8; record 2026-12-31_1026): long arguments show their start and end, all on request (popup and hub
       website, which also showed `&&` as `\u0026\u0026`); `self-update` with no name takes the newest release, never an
       older broker (broker 0.1.8); session codes stored as HMACs; `Close` waits for device checks (the flaky Go test);
       two unit tests run from a path with a space; the fresh-setup container scripts have an exit status.
 - [x] **App: setup's built-in Tailscale step stays until the device is usable** (31 Dec, branch
-      `gateway-onboarding-tailscale-fix`, draft PR, not released; record 2026-12-31_0608): sign in, approval (one
+      `gateway-onboarding-tailscale-fix`, PR 50, released in 0.7.8; record 2026-12-31_0608): sign in, approval (one
       button to the Machines page, the app returns by itself) and key expiry (turn off or keep), Next only when done,
       Back keeps it; a second setup after clearing data names the old offline entry. Emulator run against Tailscale's
       test control server; not yet on the tablet or with the real tailnet. The hub minting pre-approved tagged keys
