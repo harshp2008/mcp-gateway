@@ -6,7 +6,7 @@ download is throttled to 256 KB/s and cut once in `run_yes.sh`). `tcpfwd.py` sta
 two containers. `run_yes.sh` answers with flags (`--yes`); `run_tty.sh` answers through a real pseudo-terminal
 (`ptydrive.py` with `hub_keys.json` / `lap_keys.json`: arrow keys, Enter, typed text). Needs Docker; the containers
 run systemd (`--privileged`, private cgroup namespace) so the user services, linger and the updater are real.
-Nothing outside the containers is installed or changed. Not run in CI (Docker, real GitHub for dcg and PyPI for
+Both scripts exit 1 if a step failed or a container died, and name it in `times.txt`. Nothing outside the containers is installed or changed. Not run in CI (Docker, real GitHub for dcg and PyPI for
 open-terminal).
 
 ```bash

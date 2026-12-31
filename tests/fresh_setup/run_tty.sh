@@ -10,6 +10,8 @@ DIST="${DIST:?set DIST to a folder with a release archive + SHA256SUMS: scripts/
 INST="${INST:-$REPO/install.sh}"
 OUT="${OUT:-/tmp/mcpgw-fresh-out}/tty"; rm -rf "$OUT"; mkdir -p "$OUT"
 V=$(tr -d ' \n' < "$REPO/VERSION")   # the archive in DIST is built from this checkout
+fail=0      # the exit status: 1 after any step that failed, so a run whose containers died does not pass
+step() { [ "$1" = 0 ] || { fail=1; echo "FAILED (rc=$1): $2" | tee -a "$OUT/times.txt"; }; }
 start_c() {
   docker rm -f "$1" >/dev/null 2>&1
   docker run -d -t --name "$1" --hostname "$2" --network $NET --privileged --cgroupns=private \
@@ -35,14 +37,24 @@ EX="docker exec -it -u tester -e XDG_RUNTIME_DIR=/run/user/1001 -e HOME=/home/te
 
 python3 -I "$D/ptydrive.py" "$D/hub_keys.json" "$OUT/1-hub.raw" -- $EX $H bash -lc \
   "curl -fsSL http://127.0.0.1:8800/install.sh | env $BOOT MCPGW_TAILNET_URL=http://127.0.0.1:8765 bash -s -- hub" > "$OUT/1-hub.timeline" 2>&1
-echo "hub (interactive): exit $? | $(tail -1 "$OUT/1-hub.timeline")" | tee "$OUT/times.txt"
+rc=$?
+echo "hub (interactive): exit $rc | $(tail -1 "$OUT/1-hub.timeline")" | tee -a "$OUT/times.txt"
+step $rc "hub setup"
 CODE=$(sed 's/\x1b\[[0-9;?]*[A-Za-z]//g' "$OUT/1-hub.raw" | grep -o 'mcp-gateway join http://127.0.0.1:8765 [A-Z0-9-]*' | tail -1 | awk '{print $4}')
 echo "code: ${CODE:+(found)}" | tee -a "$OUT/times.txt"
+[ -n "$CODE" ]; step $? "the hub printed a join code"
 
 CODE="$CODE" python3 -I "$D/ptydrive.py" "$D/lap_keys.json" "$OUT/2-laptop.raw" -- $EX $L bash -lc \
   "curl -fsSL http://127.0.0.1:8800/install.sh | env $BOOT MCPGW_TAILNET_URL=http://127.0.0.1:18766 bash -s -- laptop" > "$OUT/2-laptop.timeline" 2>&1
-echo "laptop (interactive): exit $? | $(tail -1 "$OUT/2-laptop.timeline")" | tee -a "$OUT/times.txt"
+rc=$?
+echo "laptop (interactive): exit $rc | $(tail -1 "$OUT/2-laptop.timeline")" | tee -a "$OUT/times.txt"
+step $rc "laptop setup"
 
 docker exec -u tester -e XDG_RUNTIME_DIR=/run/user/1001 $H bash -lc "~/.local/bin/mcp-gateway restart >/dev/null; ~/.local/bin/mcp-gateway devices list" > "$OUT/3-hub-devices.log" 2>&1
+step $? "hub restart and device list"
 for f in 1-hub 2-laptop; do sed 's/\x1b\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$OUT/$f.raw" > "$OUT/$f.txt"; done
+for c in $H $L; do
+  [ "$(docker inspect -f '{{.State.Running}}' "$c" 2>/dev/null)" = true ]; step $? "container $c is still running"
+done
 echo DONE | tee -a "$OUT/times.txt"
+exit $fail
