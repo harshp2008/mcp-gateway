@@ -1,7 +1,7 @@
 # Status (newest record: 2026-12-31_1545_hub-tailscale-key.md)
 
 ## Done
-- [x] **The hub's own Tailscale key, built** (31 Dec, branch `gateway-hub-tailscale-key`, draft PR, not released, off
+- [x] **The hub's own Tailscale key, built** (31 Dec, branch `gateway-hub-tailscale-key`, draft PR 54, not released, off
       until Harsh gives the hub a key; record 2026-12-31_1545, guide docs/TAILSCALE_HUB_KEY.md): a root service on
       the hub with an OAuth client (`devices:core` only) approves a new Gateway device of his, turns key expiry off
       (one tap from any paired app's Home, or in setup's step when the device can reach the hub) and removes an old

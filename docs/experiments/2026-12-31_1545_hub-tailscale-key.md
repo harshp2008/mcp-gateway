@@ -11,6 +11,7 @@
 
 - Main laptop: hostname `harsh`, HP Laptop 15-fd1xxx, Intel Core Ultra 7 155H (16 cores, 22 threads), 22 GiB RAM,
   Ubuntu 24.04.5 LTS, GNOME Shell 46.0, kernel 7.0.0-56-generic; 48 GB free on / at the start.
+- Draft PR: https://github.com/harshp2008/mcp-gateway/pull/54
 - Repo `harshp2008/mcp-gateway`, branch `gateway-hub-tailscale-key` (own worktree
   `~/.cache/mcpgw-wt/hub-tailscale-key`), base `origin/main` f0aaf76 (0.7.8).
 - Tools: Python 3.12.3, OpenJDK 21 (Gradle, Robolectric), Go 1.27.4 (`~/go-toolchains`).

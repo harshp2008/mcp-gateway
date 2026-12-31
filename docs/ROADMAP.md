@@ -153,7 +153,7 @@ four fixes now in 0.7.5 (record `docs/experiments/2026-12-30_1336_old-laptop-reb
   - Also check whether the pinned mcpproxy base passes protocol 2026-07-28 and the extensions through: not checked.
   - Sources: https://code.claude.com/docs/en/mcp.md , https://code.claude.com/docs/en/channels , https://modelcontextprotocol.io/extensions/events/overview
 - **The hub approves new devices, turns key expiry off and removes old copies**: Harsh said yes on 31 Dec 12:10;
-  **built** on branch `gateway-hub-tailscale-key` (draft PR, not released, off until he gives the hub a key; record
+  **built** on branch `gateway-hub-tailscale-key` (draft PR 54, not released, off until he gives the hub a key; record
   `docs/experiments/2026-12-31_1545_hub-tailscale-key.md`, guide `docs/TAILSCALE_HUB_KEY.md`).
   - An OAuth client with only `devices:core`, held by a root service on the hub (`gateway/ts_hubkey.py`,
     `mcp-gateway tailscale-key set|status|log|update|wipe`); only the owner's own untagged `gateway-...` devices that
