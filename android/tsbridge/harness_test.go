@@ -7,8 +7,8 @@
 //
 // It prints the control address to give the debug app (DebugTailnetActivity "control") and the
 // admin address (loopback only) that switches the sign-in mode (/browser, /hold, /key, /open,
-// /approval), approves waiting devices (/approve) and sets key expiry (/expire, /expiry-on,
-// /expiry-off).
+// /approval), approves waiting devices (/approve), sets key expiry (/expire, /expiry-on,
+// /expiry-off), and acts out a device set up twice (/dedupe names the newer copy "<host>-1", /offline).
 
 package tsbridge
 
@@ -153,6 +153,18 @@ func TestHarness(t *testing.T) {
 			setExpiry(time.Now().Add(180 * 24 * time.Hour))
 		case "/expiry-off": // the admin turns key expiry off
 			setExpiry(time.Time{})
+		case "/offline": // peers no longer reported online (an old copy of a device left behind)
+			c.AllOnline = false
+		case "/dedupe": // name a second node with the same host name "<host>-1", as Tailscale does
+			seen := map[string]int{}
+			for _, n := range c.AllNodes() { // in ID order: the first keeps the name
+				host := n.Hostinfo.Hostname()
+				if k := seen[host]; k > 0 {
+					n.Name = fmt.Sprintf("%s-%d.%s.", host, k, c.MagicDNSDomain)
+					c.UpdateNode(n)
+				}
+				seen[host]++
+			}
 		case "/nodes":
 			for _, n := range c.AllNodes() {
 				fmt.Fprintf(w, "%s %v expiry=%v authorized=%v\n", n.Name, n.Addresses[0].Addr(), n.KeyExpiry.Format(time.RFC3339), n.MachineAuthorized)

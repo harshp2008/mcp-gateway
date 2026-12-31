@@ -296,7 +296,7 @@ object EmbeddedTailnet {
         }
         startError = null
         val n = try {
-            Tsbridge.start(dir.absolutePath, nodeHostname(Build.MODEL), "", "", host)
+            Tsbridge.start(dir.absolutePath, nodeHostname(Build.MODEL), "", testControlUrl(), host)
         } catch (e: UnsatisfiedLinkError) {
             unavailable = true
             null
@@ -359,6 +359,19 @@ object EmbeddedTailnet {
             }
         }
         return out.toString()
+    }
+
+    /**
+     * 0.7.8, test runs only: a debuggable build reads the control server from
+     * noBackupFilesDir/test-control-url (written with `adb shell run-as`), so an emulator can sign in
+     * against tsbridge's harness (Tailscale's test control server) instead of Tailscale. A release
+     * build is not debuggable, so it always uses Tailscale ("").
+     */
+    private fun testControlUrl(): String {
+        if (app.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE == 0) return ""
+        val url = runCatching { File(app.noBackupFilesDir, "test-control-url").readText().trim() }.getOrDefault("")
+        if (url.isNotEmpty()) Log.w(TAG, "tailnet: TEST control server in use (debug build)")
+        return if (url.startsWith("http://") || url.startsWith("https://")) url else ""
     }
 
     /** The name this phone asks for in the tailnet, e.g. "gateway-sm-a556e". */
