@@ -1,6 +1,6 @@
 # Onboarding: the built-in Tailscale step stays until the device is usable (31 Dec)
 
-- Date: 2026-12-31, start 06:08 IST, end (running)
+- Date: 2026-12-31, start 06:08 IST, end 07:05 IST
 - Asked for by: Harsh, 31 Dec 05:26 IST: "...You connect your device. The moment you connect your device, it pulls
   you back out before you can do anything further with it... it pulled me back before I could approve it. And then
   after you approve it, then you need to also have a separate setting to disable the key expiry..." and 06:03 IST:
@@ -31,13 +31,32 @@ Done:
 - Emulator run of the fresh path and the re-setup path against the harness (section "Emulator run"), screenshots
   in docs/screenshots/onboarding-tailscale (c875cb0).
 
-To do:
-- Full test runs; docs (PHONE_APP, README, STATUS, ROADMAP, release notes draft); PR; report; tracker; cleanup.
+- Full test runs (below); docs: PHONE_APP "Built-in Tailscale in setup", android/README (sign-in steps, re-setup,
+  test control server how-to, file list), README, docs index, ROADMAP backlog proposal, LIMITATIONS L33, STATUS
+  (plus four stale device lines brought up to date), experiments index.
+- Draft PR, report, tracker line, cleanup.
+
+To do (later runs):
+- On the tablet with the real tailnet, after a release (Harsh's yes).
+- Release notes and VERSION 0.7.8 come with the release PR (docs/RELEASING.md), not here.
+- If Harsh wants it: the hub's `devices:core` client (ROADMAP backlog).
 
 Bugs:
-1. (cause found by reading, 06:20) `SignInWatch` brings the app back on `NeedsMachineAuth`; the return uses
-   CLEAR_TOP, which closes the Custom Tab the user was in, and the step then shows only a line of text with no way
-   to the approval page.
+1. **Fixed (1572eb2).** `SignInWatch` brings the app back on `NeedsMachineAuth`; the return uses CLEAR_TOP, which
+   closes the Custom Tab the user was in, and the step then showed only a line of text with no way to the approval
+   page (Harsh's report).
+2. **Fixed (1572eb2).** Setup moved on to pairing at sign-in (`AdvanceFlag`), before approval, and key expiry was only
+   a tip; Next was always on.
+3. **Explained, not preventable in the app.** A setup after clearing data or reinstalling makes a new node
+   (`<host>-1`, as `gateway-sm-x616b-1` on his tablet at 06:05): the old keys are gone with the data, so the old node
+   cannot be reused; the app now names the old entry and links the Machines page. Removing his stale
+   `gateway-sm-x616b` needs his yes (NEEDS_HARSH 2).
+4. **Test setup, documented.** The committed `tsbridge.aar` is arm64 only and Go's runtime dies under arm64
+   translation on an x86_64 emulator (signal 4); an x86_64 build was used for the emulator only.
+5. **Test code, fixed before commit.** The first `TailscaleStepUiTest` closed each activity before its clicks (8 of
+   9 failed with "No compose hierarchies found").
+6. **Layout, fixed before commit.** In the first renders the checklist lines started at different places (tick 20 dp,
+   dot 12 dp) and the key expiry card's title repeated its first line.
 
 ## Emulator run (06:33-06:49 IST)
 
@@ -167,3 +186,43 @@ theme (`ui/Theme.kt`), light and dark rendered. Deviations:
 
 No undo or redo stack was added or changed. "Keep it on" is a stored choice with its own reverse button on the same
 step ("Turn key expiry off instead"), so no time-based undo applies.
+
+## Test counts (Main laptop, HEAD 8227cd4 for the code; docs after)
+
+| Suite | Before (base 56cd604) | After |
+|---|---|---|
+| Android `testDebugUnitTest` (Robolectric, JDK 21) | 301 / 301 in 27 classes (record 2026-12-31_0235) | 331 / 331 in 29 classes, 0 failures, 0 errors, 0 skipped, 123 s; new `TailscaleSetupTest` 22, `TailscaleStepUiTest` 9; `SignInWatchTest` 12 -> 11 (the `AdvanceFlag` test went with it) |
+| Go `android/tsbridge` | 7 run + `TestHarness` skipped | 8 pass + `TestHarness` skipped (new `TestApprovalThenKeyExpiryOff`, 0.58 s), 8.8 s |
+| Python `tests/unit_*.py` | not touched | 22 files, all pass (unit_login_backend and unit_windows 1 skipped each, as before), 186 s |
+| Emulator run | — | 9 paths, all pass (section "Emulator run") |
+
+Load: the builds and tests ran one at a time with `--max-workers=1`, 1.5 GB heap; other queue runs were active
+(`wq-clipsync-b81-deploy`, `wq-hotswap-trust-check`; at 06:58 load 12.6, 13 claude processes). No timing measurement
+was the aim here; the return times in the emulator table are functional checks (the app is back within about 0.1 to
+1 s of the change) and were taken under that load.
+
+## NEEDS_HARSH
+
+1. Release: merge the draft PR and cut 0.7.8 (VERSION, notes, gate) only on your yes.
+2. Remove the stale `gateway-sm-x616b` (offline) on the Machines page, if you agree; the tablet is now
+   `gateway-sm-x616b-1`. Nothing in your tailnet was changed by this run.
+3. Decide on the hub's `devices:core` OAuth client (ROADMAP backlog). Not built.
+
+## State left behind
+
+- Branch `gateway-onboarding-tailscale-fix` pushed, draft PR. Nothing installed on any real device; the tablet was not
+  on adb, the phone (on OLD-LAPTOP's adb) was not touched.
+- Removed at the end: the sandbox `/tmp/w11c-sandbox.LWvFKG` (AVD, emulator APKs, x86_64 aar, scratch key, harness
+  log, screenshots, copied to docs/screenshots/onboarding-tailscale first), the tmux session `onbts-harness`, the
+  private adb server, this run's worktree and Gradle build outputs. Kept: `~/agy-runs/onb-ts/answer.md` (agy's
+  research answer, 12 KB).
+
+## Revert
+
+`git revert` the app commits (9d2986d c875cb0 e11971c 1572eb2 9c16b0b) or close the PR; the tsbridge test commits
+(fadcf9d 996d918) and the docs can stay. Nothing was released or installed, so there is nothing to roll back on a
+device.
+
+## Tracker entry
+
+Written to ~/Documents/project-tracker.md on Main laptop (31 Dec).
