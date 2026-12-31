@@ -23,15 +23,59 @@ Done:
 - Read the onboarding fix report and record (PR 50), the ROADMAP backlog entry, ARCHITECTURE, PHONE_APP, SUDO, the
   app's client and pairing code and the sudo broker's phone API.
 - Tailscale's docs read again (section "What Tailscale says").
+- Design (section "Design"), hub helper `gateway/ts_hubkey.py` + 27 tests against a fake Tailscale API (c34b670).
+- Sudo broker 0.1.9 `GET /v1/whoami` (ace94d0); the broker's own suites still pass (section "Test counts").
+- `mcp-gateway tailscale-key set|status|log|update|wipe`, help, docs/CLI.md, installer list (09a67af).
+- App: `core/HubKey.kt` (29e31e7), Home card (9ec41c7), the Tailscale step's one tap (dc64df3), HubKeyTest 10 +
+  HubKeyUiTest 11 (cd912b4); renders in docs/screenshots/hub-tailscale-key.
 
 To do:
-- Hub helper `gateway/ts_hubkey.py` and its tests with a fake Tailscale API.
-- Broker: tell the paired app where its hub is.
-- App: the hub's card, the onboarding step's one tap, tests, emulator run.
+- Emulator run of the Home card against a sandbox broker, helper and fake Tailscale API.
+- Full Android suite and lint; Python unit files.
 - Docs: docs/TAILSCALE_HUB_KEY.md, README, ROADMAP, STATUS, index; security review; PR; report.
 
 Bugs:
-- (none yet)
+1. **Fixed before commit.** The helper's log named devices that are not the owner's Gateway devices when it refused
+   an action on them (a guest's device, his laptop); the app shows that log, so it would have told any paired phone
+   the names of other devices. Refused lines about such a device now carry no name or id (test
+   `test_card_lists_only_the_new_devices`).
+2. **Fixed before commit.** The rate-limit test counted earlier tests' refusals (same minute); it now starts a fresh
+   helper.
+3. **Build setup, not code.** A new worktree has no `android/local.properties`; `sdk.dir=/home/harsh/Android/Sdk`
+   (git-ignored) as in the main checkout.
+
+## Design
+
+The constraint that shapes everything: a device that is waiting for approval cannot talk to anything on the tailnet,
+and a brand-new phone has no pairing yet. So the device being set up cannot itself ask the hub to approve it. What
+can ask is a Gateway app that is already paired (Harsh's phone while he sets up the tablet, or the reverse), through
+the pairing it already has.
+
+```
+ Gateway app (paired with a computer)          hub (RK3188-BOX)                        Tailscale
+   GET  broker:8768/v1/whoami  ──────────► laptop's sudo broker 0.1.9: phone name, the hub it is joined to
+   GET  hub:8769/v1/devices    ──────────► mcpgw-tskey (root)  ── checks the token: broker /v1/whoami
+   POST hub:8769/v1/approve    ──────────►   rules on a fresh list ──────────────────► api.tailscale.com
+        {id, key_expiry_off}                 log line                                   (scope devices:core)
+```
+
+- **Where the key lives**: `/etc/mcpgw-tskey/client.json`, root, 0600, folder 0700; the service runs as root from a
+  root-owned copy of its code (`/usr/local/lib/mcpgw-tskey/`), so the hub's gateway user, and any chat on the hub
+  running as that user, can neither read the key nor change the code that holds it.
+- **Who may ask**: a tailnet address of the owner's Tailscale user (`tailscale whois`), carrying the app's pairing
+  token for one of the hub's paired computers and that computer's name. The hub sends the token only to that
+  computer's broker (its address from the hub's own settings.json, a tailnet address of the owner), and acts only if
+  the broker says it is a paired phone. No new secret on the phone, no new pairing step.
+- **What it acts on**: only the owner's own Gateway devices (Tailscale user = owner, no tags, not shared in, host name
+  `gateway-...`). Approve: waiting for approval and added in the last 30 minutes. Key expiry: added in the last 60
+  minutes and approved. Remove: an offline (60 s+), older device with the same host name as such a device. Every
+  action reads the device list fresh and checks these rules first.
+- **One tap**: Approve on Home approves and turns key expiry off. In the onboarding step the same one tap appears when
+  the device itself can reach the hub (a set-up-again device that still has a pairing, or one whose Tailscale app is
+  connected); a brand-new device shows the manual path from PR 50 and a line saying another phone's Home can approve
+  it. Remove is never one tap: a dialog says it cannot be undone.
+- **Shown in the app**: the hub's newest three actions on the card (who asked: phone and computer), every refusal
+  logged on the hub (`mcp-gateway tailscale-key log`).
 
 ## What Tailscale says (read 31 Dec 15:50-16:00 IST)
 
