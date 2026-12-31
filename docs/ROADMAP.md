@@ -162,7 +162,8 @@ four fixes now in 0.7.5 (record `docs/experiments/2026-12-30_1336_old-laptop-reb
     asks from inside the tailnet (it can, once approved) or the owner asks on the hub website: `POST
     /api/v2/device/{id}/authorized`, `POST /api/v2/device/{id}/key {"keyExpiryDisabled": true}`, `DELETE
     /api/v2/device/{id}` for an old copy. The secret does not expire and can approve and delete any device, so it
-    would sit in the hub's state file (root-only, 0600) and the website action would need the owner's sign-in.
+    would be kept with the hub's other secrets (a file only the hub's user can read), and the website action would
+    need the owner's sign-in.
 - **Every device on the newest version**: once tests have settled and a release has a version number, install it on every device (hub, both laptops, sudo helper, root helpers, phone, tablet) and check each one, so none lags.
 - **Open decisions from the 2026-12-23 audit** (`docs/experiments/2026-12-23_1833_security-audit.md`):
   - D1: chat shells run as the user, so they can read user-owned secrets and rewrite the broker; move the broker and
