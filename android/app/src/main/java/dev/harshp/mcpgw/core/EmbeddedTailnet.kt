@@ -124,6 +124,27 @@ object EmbeddedTailnet {
             }
         }
 
+    /**
+     * 0.7.8: the user chose "Keep it on" for key expiry in the Tailscale step. Cleared by a sign-out
+     * (a new node starts with the question again).
+     */
+    var keepKeyExpiry: Boolean
+        get() = prefs().getBoolean("keep_key_expiry", false)
+        set(v) { prefs().edit().putBoolean("keep_key_expiry", v).apply(); publish() }
+
+    /** 0.7.8: where onboarding's Tailscale step is (TailscaleSetup). */
+    val setupStage: TailscaleSetup.Stage
+        get() = TailscaleSetup.stage(phase, status?.keyExpiry ?: 0, keepKeyExpiry)
+
+    /** 0.7.8: the host name this device asks for on the tailnet. */
+    val myHostname: String get() = nodeHostname(Build.MODEL)
+
+    /**
+     * 0.7.8: offline older copies of this device on the tailnet (TailscaleSetup.staleCopies).
+     * Blocking like [peers]; call off the main thread.
+     */
+    fun staleCopies(): List<TailPeer> = TailscaleSetup.staleCopies(status?.name.orEmpty(), myHostname, peers())
+
     /** One line for the main screen. */
     fun summary(): String {
         val s = status
@@ -255,6 +276,7 @@ object EmbeddedTailnet {
         node?.let { n -> runCatching { n.logout() }.onFailure { Log.w(TAG, "tailnet: sign-out failed") } }
         close()
         File(app.noBackupFilesDir, "tailscale").deleteRecursively()
+        prefs().edit().remove("keep_key_expiry").apply()
         if (enabled) run()
     }
 
